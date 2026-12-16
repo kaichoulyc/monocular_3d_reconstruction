@@ -119,9 +119,18 @@ async function recordWithWebCodecs({
   const totalFrames = Math.max(2, Math.round((durationMs / 1000) * fps));
   const frameDurationUs = Math.round(1_000_000 / fps);
   let encoderError = null;
+  let chunksReceived = 0;
+  let hasDecoderConfig = false;
 
   const encoder = new VideoEncoderCtor({
-    output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
+    output: (chunk, meta) => {
+      chunksReceived += 1;
+      const desc = meta?.decoderConfig?.description;
+      if ((desc?.byteLength ?? desc?.length ?? 0) > 0) {
+        hasDecoderConfig = true;
+      }
+      muxer.addVideoChunk(chunk, meta);
+    },
     error: err => {
       encoderError = err instanceof Error ? err : new Error(String(err));
     },
@@ -151,6 +160,9 @@ async function recordWithWebCodecs({
     }
     await encoder.flush();
     if (encoderError) throw encoderError;
+    if (chunksReceived === 0 || !hasDecoderConfig) {
+      throw new Error("WebCodecs encoder did not emit AVC decoder configuration.");
+    }
     muxer.finalize();
     return {
       blob: new Blob([target.buffer], { type: "video/mp4" }),
@@ -300,19 +312,23 @@ export async function recordLoopVideo(
       cfg => VideoEncoderCtor.isConfigSupported(cfg),
     );
     if (codecConfig) {
-      return await recordWithWebCodecs({
-        viewer,
-        width,
-        height,
-        maxAngle,
-        durationMs,
-        fps,
-        codecConfig,
-        onProgress,
-        loadMuxer,
-        VideoEncoderCtor,
-        VideoFrameCtor,
-      });
+      try {
+        return await recordWithWebCodecs({
+          viewer,
+          width,
+          height,
+          maxAngle,
+          durationMs,
+          fps,
+          codecConfig,
+          onProgress,
+          loadMuxer,
+          VideoEncoderCtor,
+          VideoFrameCtor,
+        });
+      } catch {
+        // Fall back to MediaRecorder + MP4 transcode below.
+      }
     }
   }
 
