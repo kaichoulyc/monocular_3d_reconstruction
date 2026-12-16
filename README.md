@@ -1,176 +1,89 @@
-# SHARP Studio (Windows & RK3588)
+# Splat Studio
 
-**[Apple ML-SHARP](https://github.com/apple-aiml-research/ml-sharp)** is a research model that reconstructs a 3D Gaussian scene from a single photo. It uses that scene to render nearby viewpoints. This repository provides an interactive local studio and browser preview for **Windows** (PyTorch with automatic NVIDIA CUDA 12.8 or CPU fallback via `uv`) and **Rockchip RK3588** (FP16 NPU encoders + CPU decoder).
+Local monocular 3D Gaussian Splatting workbench for turning single photos into interactive, tilt-explorable 3D scenes on Windows (CUDA GPU or CPU).
 
-## Horse scene demo
+## Overview
 
-![Full SHARP Studio dashboard showing the horse scene, download controls, and processing timings](docs/horse-dashboard.jpg)
+Splat Studio provides two reconstruction workflows from a single JPEG, PNG, or WebP photograph:
 
-*SHARP Studio reconstructs this scene from a single photo. Dragging the view shifts the mountains relative to the horse.*
+- **Subject Focus (Layered Mode):** Segments the foreground subject with **BiRefNet**, allows interactive mask refinement (`Overlay`/`Cutout`, brush add/erase, edge grow/softness, optional LaMa background inpainting), reconstructs unified metric geometry for foreground and background with **MoGe-2**, aligns inpainted holes and outpainted borders seamlessly via inverse-depth Poisson stitching, and lifts both layers into a merged 3D Gaussian scene.
+- **Full Scene:** Runs single-pass **MoGe-2** depth and surface normal estimation with tilt-aware **LaMa** border outpainting and packs a budget-sized 3D Gaussian scene.
 
-![Animated horse scene demonstrating the background shift in the 3D viewer](docs/horse-demo.gif)
+In both modes, the interactive **WebGL 2** preview lets you explore parallax depth (up to `9°` tilt with pre-outpainted borders), zoom (`0.5×`–`4.0×`) and pan (`Shift`+drag / right-drag), download compact `.splat` previews, export metric `.ply` point/Gaussian clouds, or export seamless 4-second looping **H.264 MP4** orbit videos.
 
-## Quick start on Windows
+## Features
 
-Use Windows 10/11 with [`uv`](https://docs.astral.sh/uv/), [Node.js 22 or newer](https://nodejs.org/en/download), and Git. An NVIDIA GPU with CUDA support is detected automatically via `nvidia-smi` (installing PyTorch `cu128` wheels); otherwise the launcher falls back to CPU PyTorch. Review the [Apple research model terms](LICENSE_MODEL) before running, as the first launch downloads the Apple ML-SHARP checkpoint (`models/sharp_2572gikvuh.pt`, about **2.6 GB**).
+- **Subject Mask Editor:** Inspect and paint-refine the BiRefNet alpha mask, adjust morphological `Edge grow` and Gaussian `Edge softness`, and toggle background inpainting before 3D lifting.
+- **Inpainted Depth Alignment:** Inverse-depth Poisson solver matches inpainted regions and extrapolated borders smoothly to real background geometry while keeping reconstructed hole regions behind the subject.
+- **Native-Resolution Foreground Lifting:** Dynamically sizes foreground splat resolution to use up to the `1,000,000` preview splat budget, uses uniform pinhole grid reconstruction with anisotropic grazing-angle tangent stretching, and blends edges smoothly.
+- **Interactive WebGL 2 Viewer & Exports:**
+  - `.splat` real-time preview (32 bytes per splat, default `1,000,000` splat limit)
+  - Binary `.ply` export unprojected to metric 3D coordinates (`ply_url`)
+  - Looping 4-second H.264 `.mp4` orbit export via WebCodecs + `mp4-muxer`, native `MediaRecorder` MP4, or server-side `ffmpeg` fallback (`/api/video/mp4`)
+
+## Quick Start (Windows)
+
+### Prerequisites
+
+- **Windows 10/11** (64-bit)
+- [`uv`](https://docs.astral.sh/uv/)
+- [Node.js 22 or newer](https://nodejs.org/) and `npm`
+- **NVIDIA GPU** with CUDA support (detected automatically via `nvidia-smi` for PyTorch `cu128`; falls back to CPU PyTorch when unavailable)
+- Optional: `ffmpeg` on `PATH` for server-side MP4 fallback conversion in browsers without H.264 WebCodecs
+
+### Launch
 
 ```powershell
-git clone https://github.com/kaichoulyc/monocular_gausian_splatting.git
-cd monocular_gausian_splatting
 .\run.bat
 ```
 
 Or invoke PowerShell directly:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\run.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\run.ps1
 ```
 
-On first run, the launcher installs Python 3.12 and dependencies into `.venv` via `uv`, downloads `models/sharp_2572gikvuh.pt`, builds the web UI (`web/index.html` and `web/ui/`), and starts the server. Subsequent runs reuse the cached environment and checkpoint, rebuilding the UI only when frontend sources change.
+On first run, `run.ps1`:
 
-Open `http://127.0.0.1:8765/` in a WebGL 2 browser. Upload a JPEG, PNG, or WebP image, choose **Subject Focus** (layered foreground/background reconstruction with interactive Mask Preview editing) or **Full Scene**, click **Generate scene**, drag to explore depth, and use **Download preview (.splat)** or **Download PLY** to export.
+1. Installs Python 3.12 dependencies into `.venv` via `uv`.
+2. Downloads the LaMa TorchScript inpainting weights (`models/big-lama.pt`, ~196 MB).
+3. Builds the React + Vite frontend bundle (`web/index.html` and `web/ui/`).
+4. Starts FastAPI + Uvicorn at `http://127.0.0.1:8765/`.
 
-On first layered run, `.\run.ps1` also downloads `models/big-lama.pt` (~196 MB) for background inpainting, while BiRefNet and MoGe-2 weights are cached by Hugging Face on demand.
+BiRefNet (`ZhengPeng7/BiRefNet`) and MoGe-2 (`microsoft/moge-2-vitl-normal`) weights are downloaded on demand and cached by Hugging Face.
 
-### Windows launcher options
+### Launcher Options & Environment Variables
 
-- Force CPU-only mode: `.\run.bat -Cpu`
-- Prepare environment, checkpoint, and UI without starting the server: `.\run.bat -SetupOnly`
-- Custom bind address and port: `.\run.bat -BindHost 0.0.0.0 -Port 8765`
-- Supported environment variables: `SHARP_HOST`, `SHARP_PORT`, `SHARP_TORCH_DEVICE` (`auto`, `cuda`, `cpu`), and `SHARP_CHECKPOINT`.
+- **CPU-only mode:** `.\run.bat -Cpu`
+- **Setup only (sync Python + download LaMa + build UI):** `.\run.bat -SetupOnly`
+- **Custom host / port:** `.\run.bat -BindHost 0.0.0.0 -Port 8765`
+- **Environment variables:**
+  - `SPLAT_HOST` — bind address (default `127.0.0.1`)
+  - `SPLAT_PORT` — bind port (default `8765`)
+  - `SPLAT_TORCH_DEVICE` — device override (`auto`, `cuda`, `mps`, `cpu`)
+  - `SPLAT_VIEW_SPLATS` — maximum splats in `.splat` preview (default `1000000`)
+  - `SPLAT_CPU_THREADS` — PyTorch CPU worker thread count
 
-## Quick start on RK3588
+## Project Layout
 
-Use an ARM64 RK3588 board with a working RKNPU driver, Python 3.11 or 3.12 with venv support, and [Node.js 22 or newer](https://nodejs.org/en/download). The first run downloads about **1.47 GB** of model files from [Hugging Face](https://huggingface.co/HanzoHuang/sharp-studio-rk3588). Review the [Apple research model terms](LICENSE_MODEL) before running the script.
-
-```bash
-sudo apt update
-sudo apt install -y ca-certificates curl git libgomp1 python3 python3-venv util-linux
-```
-
-```bash
-git clone https://github.com/Hanzo-Huang/sharp-studio-rk3588.git
-cd sharp-studio-rk3588
-```
-
-```bash
-./run.sh
-```
-
-The script creates `.venv`, installs the Python dependencies, downloads any missing models, verifies the RKNN runtime from Rockchip, and builds the web UI before starting the server. Later runs reuse the downloaded files and rebuild the UI only when its sources change. If `python3` points to a different version, set `SHARP_PYTHON=python3.12` or `SHARP_PYTHON=python3.11` when launching.
-
-Open `http://<board-ip>:8765/` in a WebGL 2 browser on the same trusted network. Upload a JPEG, PNG, or WebP, or select the built-in astronaut photo. Generate a scene, then drag to explore its depth. **Download preview (.splat)** saves the browser preview. **Download PLY** exports the full scene on demand.
-
-## Build the models from source
-
-Build on an **x86-64 Linux host** and copy the artifacts to the board, or build directly on an **ARM64 RK3588**. Both routes use the same Apple checkpoint and export commands.
-
-### Export ONNX and pack the CPU weights
-
-On the build machine, clone the repository and create a Python 3.11 or 3.12 environment for export.
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-```
-
-```bash
-mkdir -p models
-curl -fL --retry 2 -C - https://ml-site.cdn-apple.com/models/sharp/sharp_2572gikvuh.pt -o models/sharp_2572gikvuh.pt.part
-mv models/sharp_2572gikvuh.pt.part models/sharp_2572gikvuh.pt
-```
-
-```bash
-python -m tools.export_onnx --resume
-python -m tools.pack_runtime
-```
-
-### Option A · Compile on x86-64 Linux
-
-Run the [RKNN compiler](#run-the-rknn-compiler) on the host. On the board, install the prerequisites and clone the repository from [Quick start](#quick-start-on-rk3588). Transfer the compiled models and CPU weights before running `./run.sh`. Replace `user@rk3588` with the board's SSH address and adjust the checkout path if needed.
-
-```bash
-board=user@rk3588
-tar -cf - models/runtime.pt models/rknn |
-  ssh "$board" 'tar -xf - -C ~/sharp-studio-rk3588'
-```
-
-On the board, run `./run.sh` from the checkout to use the transferred models.
-
-### Option B · Compile directly on RK3588
-
-Run the [RKNN compiler](#run-the-rknn-compiler) on the board. Then run `./run.sh` from the checkout to start the app with the models you built.
-
-### Run the RKNN compiler
-
-Build the compiler image on the machine where you will run it. The image installs and verifies the pinned Rockchip SDK for the host architecture and isolates its PyTorch version from the app. Compilation writes eight FP16 stages to `models/rknn/`.
-
-```bash
-docker build -t sharp-rknn-compiler - < Dockerfile.compiler
-```
-
-For x86-64 Linux, run as your user.
-
-```bash
-docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" sharp-rknn-compiler --resume
-```
-
-For RK3588, pass through the board's RKNPU device and use the container's default root user.
-
-```bash
-docker run --rm --device /dev/dri -v "$PWD:/work" sharp-rknn-compiler --resume
-```
-
-```bash
-sudo chown -R "$(id -u):$(id -g)" models/rknn
-```
-
-## Project layout
-
-| Directory | Contents |
+| Path | Purpose |
 | --- | --- |
-| `sharp_studio/` | FastAPI server, SHARP inference, RKNN bindings, and scene export |
-| `frontend/` | React dashboard source |
-| `web/` | WebGL viewer, browser workflow, and sample photo |
-| `tools/` | ONNX export, CPU weight packaging, and RKNN compilation |
-| `third_party/ml-sharp/` | Pinned Apple ML-SHARP source and license notices |
+| `splat_studio/server.py` | FastAPI endpoints, job queue, scene streaming, MP4 transcode route |
+| `splat_studio/gaussians.py` | `Gaussians3D`, quaternion/covariance math, unprojection, binary `.ply` export |
+| `splat_studio/model.py` | EXIF-aware image loading, device selection, `.splat` packing, PLY export |
+| `splat_studio/layered/` | BiRefNet matting, LaMa inpainting/outpainting, MoGe-2 lifting, depth alignment, packing, video |
+| `frontend/` | React 19 + Tailwind CSS v4 + Vite UI source |
+| `web/` | WebGL 2 `.splat` viewer, mask editor, workflow timeline, MP4 exporter |
+| `tests/` | Python (`pytest`) and JavaScript (`node --test`) verification suites |
 
-## How it works
+## Development & Quality Gates
 
-```mermaid
-flowchart LR
-    A[Photo upload] --> B[CPU: resize and tile]
-    B --> C[NPU: patch and global image encoders]
-    C --> D[CPU: depth fusion and Gaussian decoder]
-    D --> E[Compact SPLAT preview]
-    E --> F[WebGL 2 viewer]
-    D --> G[Retained full Gaussian data]
-    G -->|Download PLY| H[Metric conversion and SHARP PLY export]
+```powershell
+uv run --no-sync ruff format --check splat_studio tests
+uv run --no-sync ruff check splat_studio tests
+uv run --no-sync mypy splat_studio tests
+uv run --no-sync pytest -v
+node --test tests/viewer_zoom.test.mjs tests/mask_editor.test.mjs tests/video_export.test.mjs
 ```
 
-SHARP uses a 1536 × 1536 model input. The RKNN port splits each 24-block transformer into four six-block stages. Three FP16 patch contexts share weights and process independent tiles in parallel, one per NPU core. The single global image uses all three cores. PyTorch on the CPU merges the features and decodes the Gaussians. The browser renders a budgeted preview of up to 1,000,000 splats (configurable via `SHARP_VIEW_SPLATS`). PLY export uses SHARP's upstream writer and retains the full predicted scene and camera metadata. The board only performs that export when requested, then reuses it for subsequent downloads while the job is retained.
-
-## Performance and bottleneck
-
-Measured on a Seeed reComputer RK3588 Dev Kit with a 1260 × 840 photo from the [SHARP gallery](https://apple-aiml-research.github.io/ml-sharp/). Prediction excludes initial model loading, preview packing, and download time.
-
-| Configuration | Prediction |
-| --- | ---: |
-| Sequential FP16 encoder, original CPU layout | 153.2 s |
-| Sequential FP16 encoder, channels-last CPU layout | 122.1 s |
-| Parallel FP16 encoder, channels-last CPU layout | **102.8 s** |
-
-The optimized run spent about **20 s on the NPU encoders** and **83 s on the CPU path**, with depth fusion (about 39 s) and Gaussian feature decoding (about 27 s) leading the CPU profile. Running the 35 patch tiles concurrently cut patch encoding from 37.8 to 18.9 s, with exactly matching feature tensors in that test. The faster CPU layout reduced CPU time from about 114 to 83 s.
-
-A separate browser verification packed the 19.2 MB preview in **0.5 s** after inference. The first PLY click took **10.8 s**, including export and download of the 66.1 MB file containing 1,179,648 Gaussians. The preview was available before that click. An INT8 test on the first six-block stage reduced median latency from 305 ms to 221 ms, but held-out cosine similarity fell from 0.99988 to 0.47045. The supported configuration uses FP16.
-
-## Credits and terms
-
-This repository is forked from and adds Windows support to [Hanzo-Huang/sharp-studio-rk3588](https://github.com/Hanzo-Huang/sharp-studio-rk3588).
-
-This independent research port uses Apple's [ML-SHARP](https://github.com/apple-aiml-research/ml-sharp) model. Apple Machine Learning Research Model is licensed under the Apple Machine Learning Research Model License Agreement. The RKNN artifacts you build are model derivatives for research use. Changes include partitioning the patch and image transformers and compiling their weights and operators to FP16 for RK3588. See [the model license](LICENSE_MODEL) for the terms.
-
-The bundled ML-SHARP source is unchanged from [Apple’s pinned revision](https://github.com/apple-aiml-research/ml-sharp/tree/aed6527499ef91cba3b54c18d49a870f25947190). Its [software license](third_party/ml-sharp/LICENSE) and [third-party notices](third_party/ml-sharp/ACKNOWLEDGEMENTS) are included.
-
-The dashboard uses [shadcn/ui](https://github.com/shadcn-ui/ui), whose [license notice](docs/LICENSE-shadcn.md) is included.
+Where `make` is installed, `make quality` runs formatting, lint, strict type checks, and tests.

@@ -61,7 +61,7 @@ if ($LASTEXITCODE -ne 0) {
     throw "Install Node.js 22 or newer."
 }
 
-$useCpu = $Cpu.IsPresent -or ($env:SHARP_TORCH_DEVICE -eq "cpu")
+$useCpu = $Cpu.IsPresent -or ($env:SPLAT_TORCH_DEVICE -eq "cpu")
 if (-not $useCpu) {
     $nvidiaSmi = Get-Command "nvidia-smi" -ErrorAction SilentlyContinue
     if ($null -eq $nvidiaSmi) {
@@ -79,30 +79,6 @@ Write-Host "Syncing Python 3.12 environment with uv (extra: $extra)..."
 & uv sync --python 3.12 --extra $extra
 if ($LASTEXITCODE -ne 0) {
     throw "uv sync failed with exit code $LASTEXITCODE."
-}
-
-$checkpoint = if ($env:SHARP_CHECKPOINT) {
-    $env:SHARP_CHECKPOINT
-} else {
-    Join-Path $Root "models\sharp_2572gikvuh.pt"
-}
-
-if (-not (Test-Path $checkpoint -PathType Leaf) -or (Get-Item $checkpoint).Length -eq 0) {
-    $modelDir = Split-Path -Parent $checkpoint
-    New-Item -ItemType Directory -Force -Path $modelDir | Out-Null
-    $partFile = "$checkpoint.part"
-    $modelUrl = "https://ml-site.cdn-apple.com/models/sharp/sharp_2572gikvuh.pt"
-    Write-Host "Downloading Apple ML-SHARP checkpoint to $checkpoint..."
-    if (Get-Command "curl.exe" -ErrorAction SilentlyContinue) {
-        & curl.exe -fL --retry 2 -C - $modelUrl -o $partFile
-        if ($LASTEXITCODE -ne 0) {
-            throw "Checkpoint download failed with exit code $LASTEXITCODE."
-        }
-    } else {
-        $ProgressPreference = "SilentlyContinue"
-        Invoke-WebRequest -Uri $modelUrl -OutFile $partFile -UseBasicParsing
-    }
-    Move-Item -Force $partFile $checkpoint
 }
 
 $lamaCheckpoint = Join-Path $Root "models\big-lama.pt"
@@ -124,7 +100,7 @@ if (-not (Test-Path $lamaCheckpoint -PathType Leaf) -or (Get-Item $lamaCheckpoin
     Move-Item -Force $lamaPart $lamaCheckpoint
 }
 
-$cacheDir = Join-Path $Root ".cache\sharp-studio"
+$cacheDir = Join-Path $Root ".cache\splat-studio"
 New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
 $frontendStamp = Join-Path $cacheDir "frontend.sha256"
 $frontendHash = Get-FrontendHash
@@ -153,28 +129,26 @@ if ($SetupOnly.IsPresent) {
     exit 0
 }
 
-$env:SHARP_BACKEND = "torch"
-$env:SHARP_CHECKPOINT = $checkpoint
-if ($useCpu -and -not $env:SHARP_TORCH_DEVICE) {
-    $env:SHARP_TORCH_DEVICE = "cpu"
+if ($useCpu -and -not $env:SPLAT_TORCH_DEVICE) {
+    $env:SPLAT_TORCH_DEVICE = "cpu"
 }
 
 $serverHost = if ($BindHost) {
     $BindHost
-} elseif ($env:SHARP_HOST) {
-    $env:SHARP_HOST
+} elseif ($env:SPLAT_HOST) {
+    $env:SPLAT_HOST
 } else {
     "127.0.0.1"
 }
 
 $serverPort = if ($Port -gt 0) {
     $Port
-} elseif ($env:SHARP_PORT) {
-    [int]$env:SHARP_PORT
+} elseif ($env:SPLAT_PORT) {
+    [int]$env:SPLAT_PORT
 } else {
     8765
 }
 
-Write-Host "Starting SHARP Studio at http://${serverHost}:${serverPort}/"
-& uv run --no-sync python -m uvicorn sharp_studio.server:app --host $serverHost --port $serverPort
+Write-Host "Starting Splat Studio at http://${serverHost}:${serverPort}/"
+& uv run --no-sync python -m uvicorn splat_studio.server:app --host $serverHost --port $serverPort
 exit $LASTEXITCODE

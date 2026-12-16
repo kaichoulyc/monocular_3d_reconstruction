@@ -1,4 +1,4 @@
-"""Tests for Windows compatibility in SHARP Studio."""
+"""Tests for Windows compatibility, Gaussian math, and scene export."""
 
 from __future__ import annotations
 
@@ -10,8 +10,10 @@ import pytest
 import torch
 from fastapi.testclient import TestClient
 from PIL import Image
+from plyfile import PlyData
 
-from sharp_studio import model, server
+from splat_studio import model, server
+from splat_studio.gaussians import Gaussians3D, save_ply, unproject_gaussians
 
 
 def test_js_mimetype_registered() -> None:
@@ -23,9 +25,9 @@ def test_js_mimetype_registered() -> None:
 def test_device_for_respects_cpu_override(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify SHARP_TORCH_DEVICE=cpu forces CPU device selection."""
-    monkeypatch.setenv("SHARP_TORCH_DEVICE", "cpu")
-    device = model.device_for("torch")
+    """Verify SPLAT_TORCH_DEVICE=cpu forces CPU device selection."""
+    monkeypatch.setenv("SPLAT_TORCH_DEVICE", "cpu")
+    device = model.device_for()
     assert device.type == "cpu"
 
 
@@ -35,9 +37,9 @@ def test_status_endpoint_reports_device() -> None:
         response = client.get("/api/status")
     assert response.status_code == 200
     payload = response.json()
-    assert payload["backend"] in {"torch", "rknn"}
+    assert payload["backend"] == "torch"
     assert isinstance(payload["device"], str)
-    assert isinstance(payload["ready"], bool)
+    assert payload["ready"] is True
     assert isinstance(payload["max_bytes"], int)
 
 
@@ -53,18 +55,18 @@ def test_read_image_and_pack_scene(tmp_path: Path) -> None:
     assert focal > 0
 
     count = 8
-    gaussians = (
-        torch.tensor(
+    gaussians = Gaussians3D(
+        mean_vectors=torch.tensor(
             [[[0.1 * i, 0.0, 2.0 + 0.1 * i] for i in range(count)]],
             dtype=torch.float32,
         ),
-        torch.full((1, count, 3), 0.05, dtype=torch.float32),
-        torch.tensor(
+        singular_values=torch.full((1, count, 3), 0.05, dtype=torch.float32),
+        quaternions=torch.tensor(
             [[[1.0, 0.0, 0.0, 0.0] for _ in range(count)]],
             dtype=torch.float32,
         ),
-        torch.full((1, count, 3), 0.5, dtype=torch.float32),
-        torch.full((1, count), 0.8, dtype=torch.float32),
+        colors=torch.full((1, count, 3), 0.5, dtype=torch.float32),
+        opacities=torch.full((1, count), 0.8, dtype=torch.float32),
     )
     splat_path = tmp_path / "scene.splat"
     meta = model.pack_scene(
@@ -74,29 +76,53 @@ def test_read_image_and_pack_scene(tmp_path: Path) -> None:
     assert splat_path.stat().st_size == count * 32
 
 
-def test_export_retained_ply(tmp_path: Path) -> None:
-    """Verify retained .pt Gaussians export to .ply and clean up source."""
+def test_export_retained_ply_and_unproject(tmp_path: Path) -> None:
+    """Verify unproject_gaussians, finite save_ply, and export_retained_ply."""
     count = 4
-    tensors = (
-        torch.tensor(
-            [[[0.1 * i, 0.0, 2.0] for i in range(count)]],
+    focal, width, height = 500.0, 100, 80
+    g_ndc = Gaussians3D(
+        mean_vectors=torch.tensor(
+            [[[0.25 * (i + 1), -0.1 * i, 2.0] for i in range(count)]],
             dtype=torch.float32,
         ),
-        torch.full((1, count, 3), 0.05, dtype=torch.float32),
-        torch.tensor(
+        singular_values=torch.full((1, count, 3), 0.05, dtype=torch.float32),
+        quaternions=torch.tensor(
             [[[1.0, 0.0, 0.0, 0.0] for _ in range(count)]],
             dtype=torch.float32,
         ),
-        torch.full((1, count, 3), 0.5, dtype=torch.float32),
-        torch.full((1, count), 0.8, dtype=torch.float32),
+        colors=torch.full((1, count, 3), 0.5, dtype=torch.float32),
+        opacities=torch.tensor([[0.0, 0.5, 0.9, 1.0]], dtype=torch.float32),
     )
+    intrinsics = torch.tensor(
+        [
+            [focal, 0.0, width * 0.5, 0.0],
+            [0.0, focal, height * 0.5, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        dtype=torch.float32,
+    )
+    unproj = unproject_gaussians(
+        g_ndc, torch.eye(4, dtype=torch.float32), intrinsics, (width, height)
+    )
+    assert np.isclose(
+        float(unproj.mean_vectors[0, 0, 0]),
+        0.25 * width / (2.0 * focal),
+        atol=1e-4,
+    )
+
+    direct_ply = tmp_path / "direct.ply"
+    save_ply(unproj, focal, (height, width), direct_ply)
+    ply = PlyData.read(direct_ply)
+    opac = np.asarray(ply["vertex"].data["opacity"], dtype=np.float32)
+    assert np.all(np.isfinite(opac))
+
     retained = tmp_path / "scene.pt"
     ply_out = tmp_path / "scene.ply"
-    model.retain_gaussians(tensors, retained)
+    model.retain_gaussians(g_ndc, retained)
     assert retained.is_file()
-
     model.export_retained_ply(
-        retained, ply_out, focal=500.0, height=64, width=64
+        retained, ply_out, focal=focal, height=height, width=width
     )
     assert ply_out.is_file()
     assert ply_out.stat().st_size > 0

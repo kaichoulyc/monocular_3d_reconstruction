@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 import numpy.typing as npt
 
-from sharp_studio.layered.bg_align import (
+from splat_studio.layered.bg_align import (
     MogeBgAlignInput,
     align_moge_background,
     extrapolate_border_inv_depth,

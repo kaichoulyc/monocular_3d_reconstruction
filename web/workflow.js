@@ -1,20 +1,15 @@
-const stages = [
+const fullStages = [
   ["upload", "Upload photo"],
   ["queue", "Wait for processor"],
-  ["load", "Load models"],
   ["prepare", "Prepare image"],
-  ["patch", "NPU patch encoder"],
-  ["assemble", "CPU tile assembly"],
-  ["image", "NPU image encoder"],
-  ["decode", "CPU decoder"],
-  ["predict", "Run model"],
+  ["predict", "Estimate 3D"],
+  ["inpaint", "Outpaint borders"],
   ["pack", "Pack preview"],
   ["preview", "Load 3D preview"],
 ];
 const layeredStages = [
   ["upload", "Upload photo"],
   ["queue", "Wait for processor"],
-  ["load", "Load models"],
   ["segment", "Segment subject"],
   ["inpaint", "Inpaint background"],
   ["predict_bg", "Background 3D"],
@@ -23,7 +18,6 @@ const layeredStages = [
   ["pack", "Pack preview"],
   ["preview", "Load 3D preview"],
 ];
-const rknnStages = new Set(["patch", "assemble", "image", "decode"]);
 
 function duration(seconds) {
   if (seconds < .1) return "<0.1 s";
@@ -40,14 +34,11 @@ export class Workflow {
     this.snapshot = { current: null, seconds: {} };
   }
 
-  configure(backend, mode = "full") {
+  configure(mode = "layered") {
     this.rows.clear();
     const rows = [];
-    const activeStages = mode === "layered" && backend !== "rknn" ? layeredStages : stages;
+    const activeStages = mode === "layered" ? layeredStages : fullStages;
     for (const [name, label] of activeStages) {
-      if (activeStages === stages &&
-          ((name === "predict" && backend === "rknn") ||
-          (rknnStages.has(name) && backend !== "rknn"))) continue;
       const row = document.createElement("li");
       const title = document.createElement("span");
       const time = document.createElement("time");

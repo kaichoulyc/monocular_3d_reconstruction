@@ -1,6 +1,6 @@
 .PHONY: fmt fmt-check lint mypy typecheck test test-e2e quality ci
 
-PY_TARGETS = tests sharp_studio/layered
+PY_TARGETS = tests splat_studio
 
 fmt:
 	uv run ruff format $(PY_TARGETS)
@@ -20,7 +20,7 @@ test:
 	uv run pytest -v
 
 test-e2e:
-	SHARP_RUN_E2E=1 uv run --no-sync pytest tests/test_layered_e2e.py -v -s
+	SPLAT_RUN_E2E=1 uv run --no-sync pytest tests/test_layered_e2e.py -v -s
 
 quality: fmt-check lint mypy test
 

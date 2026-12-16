@@ -9,7 +9,7 @@ Every major change should be commited.
 ## Documentation Sync Policy
 
 - Any commit that modifies code, UI, launchers, dependencies, or tests
-  (`sharp_studio/`, `web/`, `frontend/`, `run.ps1`, `run.bat`, `run.sh`,
+  (`splat_studio/`, `web/`, `frontend/`, `run.ps1`, `run.bat`,
   `pyproject.toml`, `Makefile`, `tests/`) MUST update the relevant files in
   `docs/kb/` (`tools.md`, `decisions.md`, `run-history.md`, `README.md`) and
   `README.md` (when user-facing) in the same commit.

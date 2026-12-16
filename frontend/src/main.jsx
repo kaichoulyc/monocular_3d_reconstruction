@@ -15,11 +15,11 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 const sample = "/assets/example.webp";
 
 function sourceAction(action, id) {
-  document.dispatchEvent(new CustomEvent("sharp:source-action", { detail: { action, id } }));
+  document.dispatchEvent(new CustomEvent("splat:source-action", { detail: { action, id } }));
 }
 
 function maskAction(action, value) {
-  document.dispatchEvent(new CustomEvent("sharp:mask-action", { detail: { action, value } }));
+  document.dispatchEvent(new CustomEvent("splat:mask-action", { detail: { action, value } }));
 }
 
 function Dashboard() {
@@ -27,8 +27,7 @@ function Dashboard() {
   const [view, setView] = useState({ mode: "photo", sceneReady: false });
   const [progress, setProgress] = useState(undefined);
   const [sources, setSources] = useState({ selected: "example", photos: [], exampleAvailable: false });
-  const [reconMode, setReconMode] = useState({ mode: "layered", rknnOnly: false, locked: false });
-  const [sceneBg, setSceneBg] = useState({ available: false, pushBgBehind: true, busy: false });
+  const [reconMode, setReconMode] = useState({ mode: "layered", locked: false });
   const [maskState, setMaskState] = useState({
     active: false,
     view: "overlay",
@@ -37,8 +36,6 @@ function Dashboard() {
     edgeGrow: 0,
     edgeFeather: 1,
     inpaintBg: true,
-    pushBgBehind: true,
-    bgModel: "moge",
     canUndo: false,
     dirty: false,
     noSubjectDetected: false,
@@ -49,14 +46,12 @@ function Dashboard() {
     const progressListener = (event) => setProgress(event.detail.value);
     const modeListener = (event) => setReconMode(event.detail);
     const maskListener = (event) => setMaskState(event.detail);
-    const sceneBgListener = (event) => setSceneBg(event.detail);
-    document.addEventListener("sharp:view", listener);
-    document.addEventListener("sharp:progress", progressListener);
-    document.addEventListener("sharp:mode", modeListener);
-    document.addEventListener("sharp:mask", maskListener);
-    document.addEventListener("sharp:scene-bg", sceneBgListener);
+    document.addEventListener("splat:view", listener);
+    document.addEventListener("splat:progress", progressListener);
+    document.addEventListener("splat:mode", modeListener);
+    document.addEventListener("splat:mask", maskListener);
     const sourcesListener = (event) => setSources(event.detail);
-    document.addEventListener("sharp:sources", sourcesListener);
+    document.addEventListener("splat:sources", sourcesListener);
     import("../../web/app.js").catch((error) => {
       console.error(error);
       const notice = document.getElementById("notice");
@@ -64,19 +59,18 @@ function Dashboard() {
       document.getElementById("notice-panel").hidden = false;
     });
     return () => {
-      document.removeEventListener("sharp:view", listener);
-      document.removeEventListener("sharp:progress", progressListener);
-      document.removeEventListener("sharp:mode", modeListener);
-      document.removeEventListener("sharp:mask", maskListener);
-      document.removeEventListener("sharp:scene-bg", sceneBgListener);
-      document.removeEventListener("sharp:sources", sourcesListener);
+      document.removeEventListener("splat:view", listener);
+      document.removeEventListener("splat:progress", progressListener);
+      document.removeEventListener("splat:mode", modeListener);
+      document.removeEventListener("splat:mask", maskListener);
+      document.removeEventListener("splat:sources", sourcesListener);
     };
   }, []);
 
   function toggleTheme() {
     const next = !dark;
     document.documentElement.classList.toggle("dark", next);
-    try { localStorage.setItem("sharp-theme", next ? "dark" : "light"); } catch { /* storage can be disabled */ }
+    try { localStorage.setItem("splat-theme", next ? "dark" : "light"); } catch { /* storage can be disabled */ }
     setDark(next);
   }
 
@@ -86,7 +80,7 @@ function Dashboard() {
         <div className="shell top-inner">
           <a className="brand" href="/">
             <span className="brand-icon"><Focus aria-hidden="true" /></span>
-            <span><span className="brand-label">Spatial imaging</span><strong>SHARP Studio</strong></span>
+            <span><span className="brand-label">Spatial imaging</span><strong>Splat Studio</strong></span>
           </a>
           <div className="top-tools">
             <Badge variant="secondary" id="runtime" role="status">
@@ -100,7 +94,7 @@ function Dashboard() {
       </header>
 
       <main className="shell studio">
-        <h1 className="sr-only">SHARP Studio photo to 3D</h1>
+        <h1 className="sr-only">Splat Studio photo to 3D</h1>
         <div className="workspace">
           <Card className="source-card" role="region" aria-labelledby="source-title">
             <CardHeader>
@@ -159,18 +153,17 @@ function Dashboard() {
                   className="w-full"
                   onValueChange={(value) => {
                     if (value) {
-                      document.dispatchEvent(new CustomEvent("sharp:mode-select", { detail: { mode: value } }));
+                      document.dispatchEvent(new CustomEvent("splat:mode-select", { detail: { mode: value } }));
                     }
                   }}
                 >
-                  <ToggleGroupItem id="mode-layered" value="layered" className="flex-1" disabled={reconMode.rknnOnly || reconMode.locked}>
+                  <ToggleGroupItem id="mode-layered" value="layered" className="flex-1" disabled={reconMode.locked}>
                     Subject Focus
                   </ToggleGroupItem>
                   <ToggleGroupItem id="mode-full" value="full" className="flex-1" disabled={reconMode.locked}>
                     Full Scene
                   </ToggleGroupItem>
                 </ToggleGroup>
-                {reconMode.rknnOnly && <p className="mode-hint">RKNN NPU uses Full Scene mode.</p>}
               </div>
               <Button id="generate" className="w-full" type="button" disabled>
                 <Layers3 data-icon="inline-start" aria-hidden="true" /> Generate scene
@@ -236,16 +229,6 @@ function Dashboard() {
                         <ToggleGroupItem id="mask-inpaint-on" value="on">Inpaint</ToggleGroupItem>
                         <ToggleGroupItem id="mask-inpaint-off" value="off">No inpaint</ToggleGroupItem>
                       </ToggleGroup>
-                      <ToggleGroup type="single" value={maskState.pushBgBehind ? "behind" : "original"} aria-label="Background depth" variant="outline" size="sm"
-                        onValueChange={(value) => value && maskAction("pushBgBehind", value === "behind")}>
-                        <ToggleGroupItem id="mask-bg-behind" value="behind">BG behind</ToggleGroupItem>
-                        <ToggleGroupItem id="mask-bg-original" value="original">BG original</ToggleGroupItem>
-                      </ToggleGroup>
-                      <ToggleGroup type="single" value={maskState.bgModel} aria-label="Background model" variant="outline" size="sm"
-                        onValueChange={(value) => value && maskAction("bgModel", value)}>
-                        <ToggleGroupItem id="mask-bg-moge" value="moge">BG: MoGe-2</ToggleGroupItem>
-                        <ToggleGroupItem id="mask-bg-sharp" value="sharp">BG: SHARP</ToggleGroupItem>
-                      </ToggleGroup>
                       <Button id="mask-undo" variant="outline" size="sm" type="button" disabled={!maskState.canUndo}
                         onClick={() => maskAction("undo")}>
                         <Undo2 data-icon="inline-start" aria-hidden="true" /> Undo
@@ -289,24 +272,6 @@ function Dashboard() {
             <CardFooter className="preview-footer">
               <p id="scene-help" role="status">Upload a photo or open the example.</p>
               <div className="preview-actions">
-                {view.sceneReady && view.mode === "scene" && sceneBg.available && (
-                  <ToggleGroup
-                    id="scene-bg-depth"
-                    type="single"
-                    value={sceneBg.pushBgBehind ? "behind" : "original"}
-                    aria-label="Scene background depth"
-                    variant="outline"
-                    size="sm"
-                    onValueChange={(value) => {
-                      if (value && !sceneBg.busy) {
-                        document.dispatchEvent(new CustomEvent("sharp:scene-bg-toggle", { detail: { pushBgBehind: value === "behind" } }));
-                      }
-                    }}
-                  >
-                    <ToggleGroupItem id="scene-bg-behind" value="behind" disabled={sceneBg.busy}>BG behind</ToggleGroupItem>
-                    <ToggleGroupItem id="scene-bg-original" value="original" disabled={sceneBg.busy}>BG original</ToggleGroupItem>
-                  </ToggleGroup>
-                )}
                 <div id="zoom-controls" className="zoom-controls" role="group" aria-label="Zoom controls" hidden>
                   <Button id="zoom-out" variant="outline" size="sm" type="button" aria-label="Zoom out" title="Zoom out"><ZoomOut aria-hidden="true" /></Button>
                   <Button id="zoom-reset" variant="outline" size="sm" type="button" aria-label="Reset zoom to 100%" title="Reset zoom to 100%">100%</Button>
@@ -333,10 +298,6 @@ function Dashboard() {
               <Separator />
               <div className="processor-detail">
                 <h3 className="section-title"><Cpu aria-hidden="true" /> Runtime</h3>
-                <dl id="processor-rknn" hidden>
-                  <div><dt>Depth encoders</dt><dd><Badge variant="secondary">FP16 NPU</Badge></dd></div>
-                  <div><dt>Scene decoder</dt><dd><Badge variant="secondary">FP32 CPU</Badge></dd></div>
-                </dl>
                 <p id="processor-detail">Checking processor…</p>
               </div>
             </CardContent>
@@ -356,8 +317,8 @@ function Dashboard() {
           </Card>
         </div>
         <footer className="site-footer">
-          <span>SHARP photo-to-3D workbench</span>
-          <a href="https://github.com/apple-aiml-research/ml-sharp">Apple SHARP research <ArrowUpRight aria-hidden="true" /></a>
+          <span>Splat Studio</span>
+          <span>Monocular 3D Gaussian Splatting workbench</span>
         </footer>
       </main>
     </>
