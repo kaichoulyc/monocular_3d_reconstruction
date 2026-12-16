@@ -129,25 +129,14 @@ def hole_far_depth(
     return float(np.percentile(samples, 99)) * 1.05
 
 
-def push_bg_behind_depth(
+def _scale_gaussians_along_rays(
     bg: Gaussians3D,
-    far_z: float | None,
+    factors: npt.NDArray[np.float32],
 ) -> Gaussians3D:
-    """Push any background splats closer than ``far_z`` behind ``far_z``."""
+    """Scale splat centers and sizes radially along their camera rays."""
     with model_sources():
         from sharp.utils.gaussians import Gaussians3D
 
-    if far_z is None:
-        return bg
-    pos = bg.mean_vectors[0].detach().float().cpu().numpy()
-    z = pos[:, 2]
-    valid = np.isfinite(pos).all(axis=1) & (z > 1e-4)
-    needs_push = valid & (z < far_z)
-    if not np.any(needs_push):
-        return bg
-
-    factors = np.ones_like(z, dtype=np.float32)
-    factors[needs_push] = far_z / z[needs_push]
     scale_t = torch.from_numpy(factors).to(
         device=bg.mean_vectors.device, dtype=bg.mean_vectors.dtype
     )
@@ -159,6 +148,118 @@ def push_bg_behind_depth(
         colors=bg.colors,
         opacities=bg.opacities,
     )
+
+
+def _splats_in_mask(
+    pos: npt.NDArray[np.float32],
+    mask: npt.NDArray[np.uint8],
+) -> npt.NDArray[np.bool_]:
+    """Return boolean mask of valid splats projecting inside nonzero mask."""
+    height, width = mask.shape[:2]
+    z = pos[:, 2]
+    valid = np.isfinite(pos).all(axis=1) & (z > 1e-4)
+    x_ndc = np.zeros_like(z)
+    y_ndc = np.zeros_like(z)
+    x_ndc[valid] = pos[valid, 0] / z[valid]
+    y_ndc[valid] = pos[valid, 1] / z[valid]
+    u = np.clip(
+        np.rint((x_ndc + 1.0) * 0.5 * max(width - 1, 1)), 0, width - 1
+    ).astype(np.intp)
+    v = np.clip(
+        np.rint((y_ndc + 1.0) * 0.5 * max(height - 1, 1)), 0, height - 1
+    ).astype(np.intp)
+    return np.asarray(valid & (mask[v, u] > 0), dtype=np.bool_)
+
+
+def fg_far_bounds(
+    fg: Gaussians3D,
+    camera_xy: tuple[float, float],
+) -> tuple[float, float] | None:
+    """Return outlier-safe far ``(Z, R)`` bounds from lifted FG splats.
+
+    Args:
+        fg: Foreground ``Gaussians3D`` in ML-SHARP NDC-scaled space.
+        camera_xy: Normalized focal ratio ``(width / (2*f), height / (2*f))``.
+
+    Returns:
+        Tuple ``(far_z, far_r)`` just behind the foreground, or ``None`` when
+        no valid foreground splats exist.
+    """
+    pos = fg.mean_vectors[0].detach().float().cpu().numpy()
+    valid = np.isfinite(pos).all(axis=1) & (pos[:, 2] > 1e-4)
+    if not np.any(valid):
+        return None
+    pts = pos[valid]
+    z = pts[:, 2]
+    p99_z = float(np.percentile(z, 99))
+    far_z = min(float(np.max(z)), p99_z * 1.25) * 1.05
+
+    scale_x, scale_y = camera_xy
+    r = np.sqrt((pts[:, 0] * scale_x) ** 2 + (pts[:, 1] * scale_y) ** 2 + z**2)
+    p99_r = float(np.percentile(r, 99))
+    far_r = min(float(np.max(r)), p99_r * 1.25) * 1.05
+    return far_z, far_r
+
+
+def push_bg_behind_depth(
+    bg: Gaussians3D,
+    far_z: float | None,
+) -> Gaussians3D:
+    """Push any background splats closer than ``far_z`` behind ``far_z``."""
+    if far_z is None:
+        return bg
+    pos = bg.mean_vectors[0].detach().float().cpu().numpy()
+    z = pos[:, 2]
+    valid = np.isfinite(pos).all(axis=1) & (z > 1e-4)
+    needs_push = valid & (z < far_z)
+    if not np.any(needs_push):
+        return bg
+
+    factors = np.ones_like(z, dtype=np.float32)
+    factors[needs_push] = far_z / z[needs_push]
+    return _scale_gaussians_along_rays(bg, factors)
+
+
+def push_in_hole_bg_behind_fg(
+    bg: Gaussians3D,
+    fg: Gaussians3D,
+    hole_mask: npt.NDArray[np.uint8],
+    camera_xy: tuple[float, float],
+) -> Gaussians3D:
+    """Push close in-hole background splats behind foreground ``(Z, R)``.
+
+    Args:
+        bg: Background ``Gaussians3D`` in ML-SHARP NDC-scaled space.
+        fg: Foreground ``Gaussians3D`` in ML-SHARP NDC-scaled space.
+        hole_mask: Binary ``(H, W)`` uint8 inpainted hole mask.
+        camera_xy: Normalized focal ratio ``(width / (2*f), height / (2*f))``.
+
+    Returns:
+        Updated ``Gaussians3D`` where in-hole BG splats never precede FG.
+    """
+    bounds = fg_far_bounds(fg, camera_xy)
+    if bounds is None:
+        return bg
+    far_z, far_r = bounds
+
+    pos = bg.mean_vectors[0].detach().float().cpu().numpy()
+    in_hole = _splats_in_mask(pos, hole_mask)
+    if not np.any(in_hole):
+        return bg
+
+    z = pos[:, 2]
+    scale_x, scale_y = camera_xy
+    r = np.sqrt((pos[:, 0] * scale_x) ** 2 + (pos[:, 1] * scale_y) ** 2 + z**2)
+    needed = np.maximum(
+        far_z / np.maximum(z, 1e-4), far_r / np.maximum(r, 1e-4)
+    )
+    needs_push = in_hole & (needed > 1.0)
+    if not np.any(needs_push):
+        return bg
+
+    factors = np.ones_like(z, dtype=np.float32)
+    factors[needs_push] = needed[needs_push]
+    return _scale_gaussians_along_rays(bg, factors)
 
 
 def push_bg_behind_foreground(
@@ -185,18 +286,8 @@ def filter_bg_outside_mask(
 ) -> Gaussians3D:
     """Remove background splats projecting inside the blacked-out cutout."""
     pos = bg.mean_vectors[0].detach().float().cpu().numpy()
-    height, width = cutout_mask.shape[:2]
-    z = pos[:, 2]
-    valid = np.isfinite(pos).all(axis=1) & (z > 1e-4)
-    x_ndc = np.zeros_like(z)
-    y_ndc = np.zeros_like(z)
-    x_ndc[valid] = pos[valid, 0] / z[valid]
-    y_ndc[valid] = pos[valid, 1] / z[valid]
-    u = np.clip(np.rint((x_ndc + 1.0) * 0.5 * max(width - 1, 1)), 0, width - 1)
-    v = np.clip(
-        np.rint((y_ndc + 1.0) * 0.5 * max(height - 1, 1)), 0, height - 1
-    )
-    outside = valid & (cutout_mask[v.astype(np.intp), u.astype(np.intp)] == 0)
+    valid = np.isfinite(pos).all(axis=1) & (pos[:, 2] > 1e-4)
+    outside = valid & (~_splats_in_mask(pos, cutout_mask))
     return _slice_gaussians(bg, np.flatnonzero(outside))
 
 
@@ -329,7 +420,7 @@ def pack_budgeted_scene(
     bg_budget = max(0, limit - fg_kept)
     bg_sub, bg_total, bg_kept = _select_bg_subset(bg, bg_budget)
 
-    combined = merge_gaussians(fg_sub, bg_sub)
+    combined = merge_gaussians(bg_sub, fg_sub)
     meta = cast(dict[str, Any], pack_scene(combined, output, limit, camera_xy))
     meta["predicted"] = fg_total + bg_total
     meta["fg_splats"] = fg_kept

@@ -35,12 +35,13 @@ from sharp_studio.layered.matting import (
 )
 from sharp_studio.layered.merge import (
     FG_BUDGET_FRACTION,
+    fg_far_bounds,
     filter_bg_outside_mask,
-    hole_far_depth,
     merge_gaussians,
     pack_budgeted_scene,
     pack_layered_scene,
     push_bg_behind_depth,
+    push_in_hole_bg_behind_fg,
     retain_layered_state,
 )
 from sharp_studio.model import input_tensor, read_image, retain_gaussians
@@ -186,21 +187,68 @@ def _align_moge_bg_to_fg(
     fg_pts: npt.NDArray[np.float32],
     hole_mask: npt.NDArray[np.uint8],
 ) -> npt.NDArray[np.float32]:
-    """Align two-pass MoGe-2 background points to FG's metric scale."""
+    """Align MoGe-2 BG scale on a boundary ring and composite outside hole."""
+    height, width = hole_mask.shape[:2]
+    radius = max(4, round(max(height, width) * 0.03))
+    ksize = 2 * radius + 1
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize))
+    ring = (cv2.dilate(hole_mask, kernel, iterations=1) > 0) & (hole_mask == 0)
+
     bg_z = bg_pts[..., 2]
     fg_z = fg_pts[..., 2]
-    shared = (
-        (hole_mask == 0)
-        & np.isfinite(bg_z)
+    valid = (
+        np.isfinite(bg_z)
         & (bg_z > _MIN_DEPTH)
         & np.isfinite(fg_z)
         & (fg_z > _MIN_DEPTH)
     )
-    if not np.any(shared):
+    ref = ring & valid
+    if int(np.count_nonzero(ref)) < 16:
+        ref = (hole_mask == 0) & valid
+    if not np.any(ref):
         return bg_pts
-    ratios = fg_z[shared] / bg_z[shared]
-    scale = max(0.25, min(4.0, float(np.median(ratios))))
-    return (np.asarray(bg_pts, dtype=np.float32) * scale).astype(np.float32)
+
+    scale = max(0.25, min(4.0, float(np.median(fg_z[ref] / bg_z[ref]))))
+    aligned = (np.asarray(bg_pts, dtype=np.float32) * scale).astype(np.float32)
+    use_fg = (
+        (hole_mask == 0)
+        & np.isfinite(fg_pts).all(axis=-1)
+        & (fg_z > _MIN_DEPTH)
+    )
+    return np.where(use_fg[..., None], fg_pts, aligned).astype(np.float32)
+
+
+def _merge_moge_outside_normals(
+    bg_nrm: npt.NDArray[np.float32],
+    fg_nrm: npt.NDArray[np.float32],
+    hole_mask: npt.NDArray[np.uint8],
+) -> npt.NDArray[np.float32]:
+    """Use single-pass FG normals outside the inpainted hole mask."""
+    use_fg = (hole_mask == 0) & np.isfinite(fg_nrm).all(axis=-1)
+    return np.where(use_fg[..., None], fg_nrm, bg_nrm).astype(np.float32)
+
+
+def _finalize_bg_layer(
+    raw_bg: Gaussians3D,
+    fg: Gaussians3D,
+    hole_mask: npt.NDArray[np.uint8] | None,
+    camera_xy: tuple[float, float],
+    push_bg_behind: bool,
+) -> tuple[Gaussians3D, Gaussians3D, float | None]:
+    """Sanitize in-hole BG splats and apply push-behind depth policy."""
+    bounds = fg_far_bounds(fg, camera_xy)
+    far_z = bounds[0] if bounds is not None else None
+    safe_raw_bg = (
+        push_in_hole_bg_behind_fg(raw_bg, fg, hole_mask, camera_xy)
+        if hole_mask is not None
+        else raw_bg
+    )
+    bg = (
+        push_bg_behind_depth(safe_raw_bg, far_z)
+        if push_bg_behind
+        else safe_raw_bg
+    )
+    return safe_raw_bg, bg, far_z
 
 
 def _sync_device(device: torch.device) -> None:
@@ -342,12 +390,6 @@ class LayeredRunner:
             points_3d, normals, scene.alpha
         )
         aligned = align_foreground_depth(clean_pts, scene.alpha, bg_depth)
-        far_z = hole_far_depth(aligned, dilate_inpaint_mask(scene.alpha))
-        pushed_bg = (
-            push_bg_behind_depth(bg_gaussians, far_z)
-            if request.settings.push_bg_behind
-            else bg_gaussians
-        )
         fg_rgb = decontaminate_edge_colors(scene.rgb, scene.alpha)
         fg_gaussians = lift_foreground_gaussians(
             ForegroundLiftInput(
@@ -359,9 +401,22 @@ class LayeredRunner:
                 config=self._fg_config,
             )
         )
+        hole_mask = (
+            dilate_inpaint_mask(scene.alpha)
+            if request.settings.inpaint_bg
+            else None
+        )
+        camera_xy = (width / (2.0 * scene.focal), height / (2.0 * scene.focal))
+        raw_bg, pushed_bg, far_z = _finalize_bg_layer(
+            bg_gaussians,
+            fg_gaussians,
+            hole_mask,
+            camera_xy,
+            request.settings.push_bg_behind,
+        )
         retain_layered_state(
             fg_gaussians,
-            bg_gaussians,
+            raw_bg,
             far_z,
             request.splat_out.with_suffix(".layers.pt"),
         )
@@ -375,6 +430,7 @@ class LayeredRunner:
         request: ReconstructRequest,
     ) -> tuple[Gaussians3D, Gaussians3D, float, float]:
         """Run MoGe-2 for background and foreground in a unified frame."""
+        height, width = scene.rgb.shape[:2]
         bg_budget = max(
             1, request.limit - round(request.limit * FG_BUDGET_FRACTION)
         )
@@ -395,7 +451,8 @@ class LayeredRunner:
                     scene.rgb, scene.focal, request.device
                 )
                 bg_pts = _align_moge_bg_to_fg(bg_pts, fg_pts, hole_mask)
-                bg_alpha = np.ones(scene.rgb.shape[:2], dtype=np.float32)
+                bg_nrm = _merge_moge_outside_normals(bg_nrm, fg_nrm, hole_mask)
+                bg_alpha = np.ones((height, width), dtype=np.float32)
             else:
                 request.step("predict_bg")
                 request.publish("predicting_bg", 40)
@@ -421,12 +478,6 @@ class LayeredRunner:
         clean_pts, clean_nrm = clean_foreground_edge_depth(
             fg_pts, fg_nrm, scene.alpha
         )
-        far_z = hole_far_depth(clean_pts, hole_mask)
-        bg_g = (
-            push_bg_behind_depth(raw_bg_g, far_z)
-            if request.settings.push_bg_behind
-            else raw_bg_g
-        )
         fg_rgb = decontaminate_edge_colors(scene.rgb, scene.alpha)
         fg_g = lift_foreground_gaussians(
             ForegroundLiftInput(
@@ -437,6 +488,14 @@ class LayeredRunner:
                 scene.focal,
                 self._fg_config,
             )
+        )
+        camera_xy = (width / (2.0 * scene.focal), height / (2.0 * scene.focal))
+        raw_bg_g, bg_g, far_z = _finalize_bg_layer(
+            raw_bg_g,
+            fg_g,
+            hole_mask if cutout_mask is None else None,
+            camera_xy,
+            request.settings.push_bg_behind,
         )
         retain_layered_state(
             fg_g, raw_bg_g, far_z, request.splat_out.with_suffix(".layers.pt")
