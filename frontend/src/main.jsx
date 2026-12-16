@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { Activity, ArrowDownToLine, ArrowUpRight, Box, Cpu, Focus, Image, Layers3, Maximize2, Moon, RotateCcw, Smartphone, Sun, Trash2, Upload } from "lucide-react";
+import { Activity, ArrowDownToLine, ArrowUpRight, Box, Cpu, Focus, Image, Layers3, Maximize2, Moon, RotateCcw, Smartphone, Sun, Trash2, Upload, ZoomIn, ZoomOut } from "lucide-react";
 import "@fontsource-variable/geist";
 import "./styles.css";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -148,7 +148,7 @@ function Dashboard() {
               <figure id="stage">
                 <div className="scene-frame">
                   <img id="photo" src={sample} alt="NASA astronaut Eileen Collins" width="512" height="512" fetchPriority="high" />
-                  <canvas id="canvas" aria-label="Interactive 3D scene. Use arrows to look around and plus or minus to zoom." tabIndex={0} hidden />
+                  <canvas id="canvas" aria-label="Interactive 3D scene. Use arrows to look around, plus or minus to zoom, and Shift plus drag to pan." tabIndex={0} hidden />
                 </div>
                 <Badge id="view-tag" className="view-tag" variant="secondary">Example photo</Badge>
               </figure>
@@ -156,6 +156,11 @@ function Dashboard() {
             <CardFooter className="preview-footer">
               <p id="scene-help" role="status">Upload a photo or open the example.</p>
               <div className="preview-actions">
+                <div id="zoom-controls" className="zoom-controls" role="group" aria-label="Zoom controls" hidden>
+                  <Button id="zoom-out" variant="outline" size="sm" type="button" aria-label="Zoom out" title="Zoom out"><ZoomOut aria-hidden="true" /></Button>
+                  <Button id="zoom-reset" variant="outline" size="sm" type="button" aria-label="Reset zoom to 100%" title="Reset zoom to 100%">100%</Button>
+                  <Button id="zoom-in" variant="outline" size="sm" type="button" aria-label="Zoom in" title="Zoom in"><ZoomIn aria-hidden="true" /></Button>
+                </div>
                 <Button id="phone-motion" variant="outline" size="sm" type="button" aria-pressed="false" hidden><Smartphone data-icon="inline-start" aria-hidden="true" /> Phone motion</Button>
                 <Button id="reset" variant="outline" size="sm" type="button" hidden><RotateCcw data-icon="inline-start" aria-hidden="true" /> Reset view</Button>
                 <Button id="expand" variant="ghost" size="icon" type="button" aria-label="Expand preview" title="Expand preview" hidden><Maximize2 aria-hidden="true" /></Button>

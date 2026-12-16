@@ -116,6 +116,8 @@ button:not(:disabled) { cursor: pointer; }
 .preview-footer { justify-content: space-between; gap: .5rem; flex-wrap: wrap; min-height: 2.35rem; }
 .preview-footer p { color: var(--muted-foreground); font-size: .78rem; }
 .preview-actions { display: flex; align-items: center; flex-wrap: wrap; gap: .35rem; margin-inline-start: auto; }
+.zoom-controls { display: inline-flex; align-items: center; gap: .2rem; }
+#zoom-reset { min-inline-size: 3.3rem; font-variant-numeric: tabular-nums; }
 #phone-motion[aria-pressed="true"] { background: var(--signal-soft); color: var(--signal); }
 #stage {
   position: relative; container-type: size; overflow: clip; background: var(--media);
@@ -131,7 +133,10 @@ button:not(:disabled) { cursor: pointer; }
   aspect-ratio: var(--scene-aspect); transform: translate(-50%, -50%);
 }
 #stage img, #stage canvas { width: 100%; height: 100%; display: block; object-fit: contain; }
-#stage[data-scene] img { transform: scale(var(--scene-scale, 1)); pointer-events: none; }
+#stage[data-scene] img {
+  transform: translate(calc(var(--scene-pan-x, 0) * 100%), calc(var(--scene-pan-y, 0) * 100%)) scale(var(--scene-scale, 1));
+  pointer-events: none;
+}
 #stage canvas { position: absolute; inset: 0; touch-action: none; cursor: grab; }
 #stage canvas:active { cursor: grabbing; }
 #stage canvas:focus-visible { outline-offset: -4px; }

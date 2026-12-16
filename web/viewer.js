@@ -5,6 +5,7 @@ layout(location=1) in vec3 scale;
 layout(location=2) in vec4 rgba;
 layout(location=3) in vec4 encodedQ;
 uniform vec2 frame;
+uniform vec2 pan;
 uniform vec3 ndcToCamera;
 uniform mat3 worldToCamera;
 uniform float focusDepth;
@@ -50,7 +51,7 @@ void main() {
   local = corner * 2.8;
   vec2 ellipse = axis * local.x * min(sqrt(major), 768.) +
                  vec2(-axis.y, axis.x) * local.y * min(sqrt(minor), 768.);
-  vec2 pixel = point.xy * projection + ellipse;
+  vec2 pixel = point.xy * projection + pan + ellipse;
   gl_Position = vec4(pixel / frame * vec2(2., -2.), 0., 1.);
   color = rgba;
 }`;
@@ -103,6 +104,29 @@ export function centerDepth(scene, data) {
 }
 
 const MAX_TILT = Math.PI / 40;
+export const MIN_ZOOM = 0.5;
+export const MAX_ZOOM = 4;
+
+export function clampZoom(zoom) {
+  return Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, zoom));
+}
+
+export function clampPan(panX, panY, zoom) {
+  const maxPan = Math.max(0, (zoom - 1) * 0.5);
+  if (maxPan === 0) return [0, 0];
+  return [
+    Math.min(maxPan, Math.max(-maxPan, panX)),
+    Math.min(maxPan, Math.max(-maxPan, panY)),
+  ];
+}
+
+export function zoomAroundPoint(panX, panY, zoom, factor, anchorX = 0, anchorY = 0) {
+  const nextZoom = clampZoom(zoom * factor);
+  const scale = zoom > 0 ? nextZoom / zoom : 1;
+  const nextPanX = anchorX - (anchorX - panX) * scale;
+  const nextPanY = anchorY - (anchorY - panY) * scale;
+  return { zoom: nextZoom, pan: clampPan(nextPanX, nextPanY, nextZoom) };
+}
 
 function fitScale(scene, width, height) {
   return Math.min(width / scene.width, height / scene.height);
@@ -113,9 +137,10 @@ function angleDelta(current, initial) {
 }
 
 export class SplatViewer {
-  constructor(canvas, onIssue) {
+  constructor(canvas, onIssue, onViewChange = () => {}) {
     this.canvas = canvas;
     this.frame = canvas.parentElement;
+    this.onViewChange = onViewChange;
     this.gl = canvas.getContext("webgl2", {
       alpha: true, premultipliedAlpha: true, antialias: false, depth: false,
     });
@@ -131,7 +156,7 @@ export class SplatViewer {
     gl.deleteShader(frag);
     if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
     gl.useProgram(program);
-    this.uniforms = Object.fromEntries(["frame", "ndcToCamera", "worldToCamera", "focusDepth", "focal"].map(
+    this.uniforms = Object.fromEntries(["frame", "pan", "ndcToCamera", "worldToCamera", "focusDepth", "focal"].map(
       name => [name, gl.getUniformLocation(program, name)],
     ));
     this.buffer = gl.createBuffer();
@@ -148,6 +173,9 @@ export class SplatViewer {
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     this.angles = [0, 0];
     this.zoom = 1;
+    this.pan = [0, 0];
+    this.pointers = new Map();
+    this.pinch = undefined;
     new ResizeObserver(() => {
       if (this.scene && canvas.clientWidth && canvas.clientHeight) this.look(...this.angles);
     }).observe(canvas);
@@ -155,28 +183,85 @@ export class SplatViewer {
       event.preventDefault();
       onIssue("The 3D graphics context was lost. Reload the page to restore it.");
     });
+    canvas.addEventListener("contextmenu", event => event.preventDefault());
 
     canvas.addEventListener("pointerdown", event => {
-      if (!event.isPrimary || event.button !== 0) return;
+      this.pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
       canvas.setPointerCapture(event.pointerId);
-      this.drag = { x: event.clientX, y: event.clientY, angles: [...this.angles] };
+      if (this.pointers.size === 2) {
+        this.drag = undefined;
+        const [a, b] = [...this.pointers.values()];
+        this.pinch = {
+          distance: Math.hypot(b.x - a.x, b.y - a.y),
+          midX: (a.x + b.x) / 2,
+          midY: (a.y + b.y) / 2,
+        };
+        return;
+      }
+      if (!event.isPrimary) return;
+      if (event.button === 2 || event.button === 1 || (event.button === 0 && event.shiftKey)) {
+        this.drag = { mode: "pan", pointerId: event.pointerId, x: event.clientX, y: event.clientY, pan: [...this.pan] };
+      } else if (event.button === 0) {
+        this.drag = { mode: "tilt", pointerId: event.pointerId, x: event.clientX, y: event.clientY, angles: [...this.angles] };
+      }
     });
     canvas.addEventListener("pointermove", event => {
+      if (this.pointers.has(event.pointerId)) {
+        this.pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+      }
+      if (this.pointers.size === 2 && this.pinch && this.scene) {
+        const [a, b] = [...this.pointers.values()];
+        const distance = Math.hypot(b.x - a.x, b.y - a.y);
+        const midX = (a.x + b.x) / 2;
+        const midY = (a.y + b.y) / 2;
+        const rect = canvas.getBoundingClientRect();
+        const factor = this.pinch.distance > 0 && distance > 0 ? distance / this.pinch.distance : 1;
+        const anchorX = rect.width ? (midX - rect.left) / rect.width - 0.5 : 0;
+        const anchorY = rect.height ? (midY - rect.top) / rect.height - 0.5 : 0;
+        const next = zoomAroundPoint(this.pan[0], this.pan[1], this.zoom, factor, anchorX, anchorY);
+        const dx = rect.width ? (midX - this.pinch.midX) / rect.width : 0;
+        const dy = rect.height ? (midY - this.pinch.midY) / rect.height : 0;
+        this.zoom = next.zoom;
+        this.pan = clampPan(next.pan[0] + dx, next.pan[1] + dy, this.zoom);
+        this.pinch = { distance, midX, midY };
+        this.applyView();
+        return;
+      }
       const drag = this.drag;
-      if (!drag || !event.isPrimary || !this.scene) return;
+      if (!drag || drag.pointerId !== event.pointerId || !this.scene) return;
+      if (drag.mode === "pan") {
+        if (!canvas.clientWidth || !canvas.clientHeight) return;
+        this.pan = clampPan(
+          drag.pan[0] + (event.clientX - drag.x) / canvas.clientWidth,
+          drag.pan[1] + (event.clientY - drag.y) / canvas.clientHeight,
+          this.zoom,
+        );
+        this.applyView();
+        return;
+      }
       const fit = fitScale(this.scene, canvas.clientWidth, canvas.clientHeight);
       const focal = this.scene.focal * fit * this.zoom;
       this.look(drag.angles[0] - Math.atan2(event.clientX - drag.x, focal),
                 drag.angles[1] - Math.atan2(event.clientY - drag.y, focal));
     });
-    canvas.addEventListener("lostpointercapture", () => {
-      this.drag = undefined;
-      this.motionReference = null;
-    });
+    const endPointer = event => {
+      this.pointers.delete(event.pointerId);
+      if (this.pointers.size < 2) this.pinch = undefined;
+      if (this.drag?.pointerId === event.pointerId || !this.pointers.size) {
+        this.drag = undefined;
+        this.motionReference = null;
+      }
+    };
+    canvas.addEventListener("pointerup", endPointer);
+    canvas.addEventListener("pointercancel", endPointer);
+    canvas.addEventListener("lostpointercapture", endPointer);
     canvas.addEventListener("wheel", event => {
       if (!this.scene) return;
       event.preventDefault();
-      this.magnify(Math.exp(-event.deltaY * .001));
+      const rect = canvas.getBoundingClientRect();
+      const anchorX = rect.width ? (event.clientX - rect.left) / rect.width - 0.5 : 0;
+      const anchorY = rect.height ? (event.clientY - rect.top) / rect.height - 0.5 : 0;
+      this.magnify(Math.exp(-event.deltaY * .001), anchorX, anchorY);
     }, { passive: false });
     canvas.addEventListener("keydown", event => {
       if (!this.scene) return;
@@ -241,20 +326,51 @@ export class SplatViewer {
     }
   }
 
-  setZoom(zoom) {
-    this.zoom = Math.min(2, Math.max(1, zoom));
+  applyView() {
     this.frame.style.setProperty("--scene-scale", String(this.zoom));
+    this.frame.style.setProperty("--scene-pan-x", String(this.pan[0]));
+    this.frame.style.setProperty("--scene-pan-y", String(this.pan[1]));
+    this.onViewChange({
+      zoom: this.zoom,
+      pan: [...this.pan],
+      minZoom: MIN_ZOOM,
+      maxZoom: MAX_ZOOM,
+    });
     this.invalidate();
   }
 
-  magnify(factor) {
-    this.setZoom(this.zoom * factor);
+  setZoom(zoom, anchorX = 0, anchorY = 0) {
+    const factor = this.zoom > 0 ? zoom / this.zoom : 1;
+    const next = zoomAroundPoint(this.pan[0], this.pan[1], this.zoom, factor, anchorX, anchorY);
+    this.zoom = next.zoom;
+    this.pan = next.pan;
+    this.applyView();
+  }
+
+  magnify(factor, anchorX = 0, anchorY = 0) {
+    const next = zoomAroundPoint(this.pan[0], this.pan[1], this.zoom, factor, anchorX, anchorY);
+    this.zoom = next.zoom;
+    this.pan = next.pan;
+    this.applyView();
+  }
+
+  panBy(dx, dy) {
+    this.pan = clampPan(this.pan[0] + dx, this.pan[1] + dy, this.zoom);
+    this.applyView();
+  }
+
+  resetZoom() {
+    this.zoom = 1;
+    this.pan = [0, 0];
+    this.applyView();
   }
 
   reset() {
     this.motionReference = null;
     this.angles = [0, 0];
-    this.setZoom(1);
+    this.zoom = 1;
+    this.pan = [0, 0];
+    this.applyView();
   }
 
   invalidate() {
@@ -283,6 +399,7 @@ export class SplatViewer {
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT);
     gl.uniform2f(u.frame, width, height);
+    gl.uniform2f(u.pan, this.pan[0] * width, this.pan[1] * height);
     gl.uniform3f(u.ndcToCamera, scene.width / (2 * scene.focal), scene.height / (2 * scene.focal), 1);
     const [yaw, pitch] = this.angles;
     const cy = Math.cos(yaw), sy = Math.sin(yaw);

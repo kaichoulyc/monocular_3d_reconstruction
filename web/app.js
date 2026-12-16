@@ -13,6 +13,10 @@ const sceneMode = element("view-scene");
 const notice = element("notice");
 const expand = element("expand");
 const reset = element("reset");
+const zoomControls = element("zoom-controls");
+const zoomIn = element("zoom-in");
+const zoomOut = element("zoom-out");
+const zoomReset = element("zoom-reset");
 const motionButton = element("phone-motion");
 const sceneHelp = element("scene-help");
 const preview = stage.closest(".preview-card");
@@ -102,9 +106,15 @@ function presentStatus() {
 }
 
 function sceneInstructions() {
-  if (!touchDevice) return "Drag for depth · scroll to zoom";
-  if (!isSecureContext) return "Drag for depth · phone motion needs HTTPS";
-  return motionAvailable ? "Drag or enable phone motion" : "Drag for depth";
+  if (!touchDevice) return "Drag for depth · scroll to zoom · Shift+drag to pan";
+  if (!isSecureContext) return "Drag for depth · pinch to zoom · phone motion needs HTTPS";
+  return motionAvailable ? "Drag or enable phone motion · pinch to zoom" : "Drag for depth · pinch to zoom";
+}
+
+function updateZoomControls({ zoom, minZoom, maxZoom }) {
+  zoomReset.textContent = `${Math.round(zoom * 100)}%`;
+  zoomOut.disabled = zoom <= minZoom + 0.001;
+  zoomIn.disabled = zoom >= maxZoom - 0.001;
 }
 
 function stopMotion() {
@@ -160,6 +170,7 @@ function mode(scene) {
   if (showing) photo.setAttribute("aria-hidden", "true");
   else photo.removeAttribute("aria-hidden");
   reset.hidden = !showing;
+  zoomControls.hidden = !showing;
   motionButton.hidden = !showing || !motionAvailable;
   if (!showing) stopMotion();
   if (currentScene) sceneHelp.textContent = showing ? sceneInstructions() : "Switch to 3D to explore depth";
@@ -237,7 +248,7 @@ async function showResult(entry) {
         mode(false);
         announce(message, true);
         sceneHelp.textContent = "The saved scene is available to download.";
-      });
+      }, updateZoomControls);
     }
     viewer.setScene(scene, data);
     currentScene = scene;
@@ -383,6 +394,9 @@ document.addEventListener("sharp:source-action", ({ detail }) => {
 photoMode.addEventListener("click", () => mode(false));
 sceneMode.addEventListener("click", () => mode(true));
 reset.addEventListener("click", () => viewer?.reset());
+zoomIn.addEventListener("click", () => viewer?.magnify(1.25));
+zoomOut.addEventListener("click", () => viewer?.magnify(1 / 1.25));
+zoomReset.addEventListener("click", () => viewer?.resetZoom());
 motionButton.addEventListener("click", toggleMotion);
 if (document.fullscreenEnabled && preview.requestFullscreen) {
   expand.hidden = false;
