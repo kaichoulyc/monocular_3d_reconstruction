@@ -103,7 +103,8 @@ export function centerDepth(scene, data) {
   return scene.depth;
 }
 
-const MAX_TILT = Math.PI / 40;
+export const MAX_TILT = Math.PI / 20;
+export const TILT_COVERAGE = 0.2;
 export const MIN_ZOOM = 0.5;
 export const MAX_ZOOM = 4;
 
@@ -126,6 +127,15 @@ export function zoomAroundPoint(panX, panY, zoom, factor, anchorX = 0, anchorY =
   const nextPanX = anchorX - (anchorX - panX) * scale;
   const nextPanY = anchorY - (anchorY - panY) * scale;
   return { zoom: nextZoom, pan: clampPan(nextPanX, nextPanY, nextZoom) };
+}
+
+export function clampTilt(yaw, pitch, width, height, focal) {
+  const coverage = Math.atan((TILT_COVERAGE * Math.min(width, height)) / focal);
+  // Share one angular budget across both axes so a diagonal drag keeps the corners covered.
+  const length = Math.hypot(yaw, pitch);
+  const maximum = Math.min(MAX_TILT, coverage);
+  const ratio = length > maximum ? maximum / length : 1;
+  return [yaw * ratio, pitch * ratio];
 }
 
 function fitScale(scene, width, height) {
@@ -297,12 +307,7 @@ export class SplatViewer {
   look(yaw, pitch) {
     const { clientWidth: width, clientHeight: height } = this.canvas;
     const focal = this.scene.focal * fitScale(this.scene, width, height);
-    const coverage = Math.atan(.095 * Math.min(width, height) / focal);
-    // Share one angular budget across both axes so a diagonal drag keeps the corners covered.
-    const length = Math.hypot(yaw, pitch);
-    const maximum = Math.min(MAX_TILT, coverage);
-    const ratio = length > maximum ? maximum / length : 1;
-    this.angles = [yaw * ratio, pitch * ratio];
+    this.angles = clampTilt(yaw, pitch, width, height, focal);
     this.invalidate();
   }
 

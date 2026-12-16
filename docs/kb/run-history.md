@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `4287da0`
+Verified against: `ac81bc0`
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -78,3 +78,6 @@ Verified against: `4287da0`
 ## In-Hole Background Occlusion Fix (`BG original`)
 - Added `fg_far_bounds` and `push_in_hole_bg_behind_fg` (`merge.py`) so reconstructed background splats inside the inpainted cut-out `hole_mask` are always pushed behind the lifted foreground in both `Z` and radial distance `R` (preserving outside-hole original background depths), and updated `pack_budgeted_scene` to serialize BG before FG so FG wins equal-distance ties.
 - Updated `_align_moge_bg_to_fg` and `_merge_moge_outside_normals` (`pipeline.py`) to align Pass 1 MoGe-2 scale on a boundary ring around `hole_mask` and composite Pass 2 geometry/normals outside `hole_mask`.
+
+## Viewer Tilt Angle Increase (`web/viewer.js`)
+- Doubled maximum 3D scene tilt from `Math.PI / 40` (4.5°) to `Math.PI / 20` (9°) and increased `TILT_COVERAGE` from `0.095` to `0.2`, extracted into `clampTilt`, rebuilt the Vite UI bundle, and added `clampTilt` coverage in `tests/viewer_zoom.test.mjs`.
