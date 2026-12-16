@@ -22,6 +22,7 @@ _MIN_DEPTH = 1e-4
 _SCALE_MIN = 0.5
 _SCALE_MAX = 2.0
 _IN_FRONT_MARGIN = 0.995
+_MAX_OPACITY = 1.0 - 1e-4
 
 
 @dataclass(frozen=True)
@@ -41,6 +42,27 @@ class ForegroundConfig:
     normal_thickness: float = 0.15
 
 
+@dataclass(frozen=True)
+class ForegroundLiftInput:
+    """Input bundle for lifting foreground pixels into 3D Gaussians.
+
+    Attributes:
+        rgb: Foreground ``(H, W, 3)`` uint8 RGB image.
+        alpha: Foreground matte ``(H, W)`` in ``[0.0, 1.0]``.
+        points_3d: Aligned metric ``(H, W, 3)`` XYZ points.
+        normals: Surface normals ``(H, W, 3)``.
+        focal_px: Camera focal length in pixels.
+        config: Optional lifting parameters.
+    """
+
+    rgb: npt.NDArray[np.uint8]
+    alpha: npt.NDArray[np.float32]
+    points_3d: npt.NDArray[np.float32]
+    normals: npt.NDArray[np.float32]
+    focal_px: float
+    config: ForegroundConfig = ForegroundConfig()
+
+
 def _boundary_ring_mask(
     fg_mask: npt.NDArray[np.bool_],
     height: int,
@@ -54,6 +76,54 @@ def _boundary_ring_mask(
         bool
     )
     return dilated & (~fg_mask)
+
+
+def _compute_depth_scale(
+    fg_z: npt.NDArray[np.float32],
+    alpha: npt.NDArray[np.float32],
+    bg_depth_map: npt.NDArray[np.float32],
+) -> float:
+    """Compute clamped 25th-percentile depth ratio on foreground boundary."""
+    height, width = alpha.shape[:2]
+    fg_core = alpha > 0.5
+    if not np.any(fg_core):
+        fg_core = alpha > 0.02
+    ring = _boundary_ring_mask(fg_core, height, width)
+    ring_valid = (
+        ring
+        & np.isfinite(bg_depth_map)
+        & (bg_depth_map > _MIN_DEPTH)
+        & np.isfinite(fg_z)
+        & (fg_z > _MIN_DEPTH)
+    )
+    if not np.any(ring_valid):
+        return 1.0
+    ratios = bg_depth_map[ring_valid] / fg_z[ring_valid]
+    raw_scale = float(np.percentile(ratios, 25))
+    return max(_SCALE_MIN, min(_SCALE_MAX, raw_scale))
+
+
+def _clamp_behind_background(
+    aligned: npt.NDArray[np.float32],
+    alpha: npt.NDArray[np.float32],
+    bg_depth_map: npt.NDArray[np.float32],
+) -> npt.NDArray[np.float32]:
+    """Pull foreground pixels sitting behind bg_depth_map in front."""
+    height, width = alpha.shape[:2]
+    fg_mask = (
+        (alpha > 0.02)
+        & np.isfinite(bg_depth_map)
+        & (bg_depth_map > _MIN_DEPTH)
+        & np.isfinite(aligned[..., 2])
+        & (aligned[..., 2] > _MIN_DEPTH)
+    )
+    max_z = np.maximum(bg_depth_map * _IN_FRONT_MARGIN, _MIN_DEPTH)
+    needs_clamp = fg_mask & (aligned[..., 2] > max_z)
+    if np.any(needs_clamp):
+        ratio = np.ones((height, width), dtype=np.float32)
+        ratio[needs_clamp] = max_z[needs_clamp] / aligned[needs_clamp, 2]
+        aligned *= ratio[..., None]
+    return aligned.astype(np.float32)
 
 
 def align_foreground_depth(
@@ -76,43 +146,9 @@ def align_foreground_depth(
     Returns:
         Aligned ``(H, W, 3)`` float32 point map.
     """
-    height, width = alpha.shape[:2]
-    fg_core = alpha > 0.5
-    if not np.any(fg_core):
-        fg_core = alpha > 0.02
-
-    fg_z = fg_points[..., 2]
-    ring = _boundary_ring_mask(fg_core, height, width)
-    ring_valid = (
-        ring
-        & np.isfinite(bg_depth_map)
-        & (bg_depth_map > _MIN_DEPTH)
-        & np.isfinite(fg_z)
-        & (fg_z > _MIN_DEPTH)
-    )
-
-    scale = 1.0
-    if np.any(ring_valid):
-        ratios = bg_depth_map[ring_valid] / fg_z[ring_valid]
-        raw_scale = float(np.percentile(ratios, 25))
-        scale = max(_SCALE_MIN, min(_SCALE_MAX, raw_scale))
-
+    scale = _compute_depth_scale(fg_points[..., 2], alpha, bg_depth_map)
     aligned = np.asarray(fg_points, dtype=np.float32).copy() * scale
-    fg_mask = (
-        (alpha > 0.02)
-        & np.isfinite(bg_depth_map)
-        & (bg_depth_map > _MIN_DEPTH)
-        & np.isfinite(aligned[..., 2])
-        & (aligned[..., 2] > _MIN_DEPTH)
-    )
-    max_z = np.maximum(bg_depth_map * _IN_FRONT_MARGIN, _MIN_DEPTH)
-    needs_clamp = fg_mask & (aligned[..., 2] > max_z)
-    if np.any(needs_clamp):
-        ratio = np.ones((height, width), dtype=np.float32)
-        ratio[needs_clamp] = max_z[needs_clamp] / aligned[needs_clamp, 2]
-        aligned *= ratio[..., None]
-
-    return aligned.astype(np.float32)
+    return _clamp_behind_background(aligned, alpha, bg_depth_map)
 
 
 def decontaminate_edge_colors(
@@ -198,119 +234,129 @@ def _srgb_to_linear(srgb: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]:
     ).astype(np.float32)
 
 
-def _downsample_inputs(
-    rgb: npt.NDArray[np.uint8],
-    alpha: npt.NDArray[np.float32],
-    points_3d: npt.NDArray[np.float32],
+def _normalize_vectors(
     normals: npt.NDArray[np.float32],
-    focal_px: float,
-    max_long_edge: int,
-) -> tuple[
-    npt.NDArray[np.uint8],
-    npt.NDArray[np.float32],
-    npt.NDArray[np.float32],
-    npt.NDArray[np.float32],
-    float,
-]:
-    """Downsample foreground inputs if their long edge exceeds limit."""
-    height, width = rgb.shape[:2]
-    long_edge = max(height, width)
-    if long_edge <= max_long_edge:
-        return rgb, alpha, points_3d, normals, focal_px
+) -> npt.NDArray[np.float32]:
+    """Normalize a 3-vector field, falling back to +Z for zero norms."""
+    norm = np.linalg.norm(normals, axis=-1, keepdims=True)
+    fallback = np.array([0.0, 0.0, 1.0], dtype=np.float32)
+    return np.where(
+        norm > 1e-6, normals / np.maximum(norm, 1e-6), fallback
+    ).astype(np.float32)
 
-    scale = max_long_edge / float(long_edge)
-    new_w = max(1, round(width * scale))
-    new_h = max(1, round(height * scale))
+
+def _downsample_inputs(inputs: ForegroundLiftInput) -> ForegroundLiftInput:
+    """Downsample foreground inputs if their long edge exceeds limit."""
+    height, width = inputs.rgb.shape[:2]
+    long_edge = max(height, width)
+    if long_edge <= inputs.config.max_long_edge:
+        return inputs
+
+    scale = inputs.config.max_long_edge / float(long_edge)
+    size = (max(1, round(width * scale)), max(1, round(height * scale)))
     rgb_ds = np.asarray(
-        cv2.resize(rgb, (new_w, new_h), interpolation=cv2.INTER_AREA),
+        cv2.resize(inputs.rgb, size, interpolation=cv2.INTER_AREA),
         dtype=np.uint8,
     )
     alpha_ds = np.asarray(
-        cv2.resize(alpha, (new_w, new_h), interpolation=cv2.INTER_AREA),
+        cv2.resize(inputs.alpha, size, interpolation=cv2.INTER_AREA),
         dtype=np.float32,
     )
     pts_ds = np.asarray(
-        cv2.resize(points_3d, (new_w, new_h), interpolation=cv2.INTER_LINEAR),
+        cv2.resize(inputs.points_3d, size, interpolation=cv2.INTER_LINEAR),
         dtype=np.float32,
     )
-    nrm_ds = np.asarray(
-        cv2.resize(normals, (new_w, new_h), interpolation=cv2.INTER_LINEAR),
-        dtype=np.float32,
+    nrm_ds = _normalize_vectors(
+        np.asarray(
+            cv2.resize(inputs.normals, size, interpolation=cv2.INTER_LINEAR),
+            dtype=np.float32,
+        )
     )
-    nrm_norm = np.linalg.norm(nrm_ds, axis=-1, keepdims=True)
-    nrm_ds = np.where(
-        nrm_norm > 1e-6,
-        nrm_ds / np.maximum(nrm_norm, 1e-6),
-        np.array([0.0, 0.0, 1.0], dtype=np.float32),
-    ).astype(np.float32)
-    return rgb_ds, alpha_ds, pts_ds, nrm_ds, focal_px * scale
+    return ForegroundLiftInput(
+        rgb=rgb_ds,
+        alpha=alpha_ds,
+        points_3d=pts_ds,
+        normals=nrm_ds,
+        focal_px=inputs.focal_px * scale,
+        config=inputs.config,
+    )
 
 
-def lift_foreground_gaussians(
-    rgb: npt.NDArray[np.uint8],
-    alpha: npt.NDArray[np.float32],
-    points_3d: npt.NDArray[np.float32],
+def _ndc_scales_and_quats(
     normals: npt.NDArray[np.float32],
-    focal_px: float,
-    config: ForegroundConfig | None = None,
-) -> Gaussians3D:
+    z: npt.NDArray[np.float32],
+    dims: tuple[float, int, int],
+    cfg: ForegroundConfig,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Transform metric disk covariance S @ R_cam @ diag(r) into NDC SVD."""
+    focal_w, width, height = dims
+    r_xy = (z / (2.0 * max(focal_w, 1e-3))) * cfg.radius_factor
+    r_z = r_xy * cfg.normal_thickness
+    quats_cam = torch.from_numpy(normals_to_quaternions(normals))
+
+    with model_sources():
+        from sharp.utils import linalg
+
+    rot_cam = linalg.rotation_matrices_from_quaternions(quats_cam)
+    radii = torch.from_numpy(
+        np.stack([r_xy, r_xy, r_z], axis=-1).astype(np.float32)
+    )
+    s_vec = torch.tensor(
+        [2.0 * focal_w / width, 2.0 * focal_w / height, 1.0],
+        dtype=torch.float32,
+    )
+    transform = s_vec.view(1, 3, 1) * (rot_cam * radii.unsqueeze(1))
+    u_mat, singular_values, _ = torch.linalg.svd(transform.to(torch.float64))
+    neg_det = torch.linalg.det(u_mat) < 0
+    if torch.any(neg_det):
+        u_mat[neg_det, :, -1] *= -1
+    quats = linalg.quaternions_from_rotation_matrices(u_mat).to(torch.float32)
+    return singular_values.to(torch.float32), quats
+
+
+def lift_foreground_gaussians(inputs: ForegroundLiftInput) -> Gaussians3D:
     """Lift foreground pixels into ML-SHARP NDC-scaled ``Gaussians3D``.
 
     Args:
-        rgb: Foreground ``(H, W, 3)`` uint8 RGB image.
-        alpha: Foreground matte ``(H, W)`` in ``[0.0, 1.0]``.
-        points_3d: Aligned metric ``(H, W, 3)`` XYZ points.
-        normals: Surface normals ``(H, W, 3)``.
-        focal_px: Camera focal length in pixels.
-        config: Optional lifting parameters.
+        inputs: Bundled RGB, alpha, aligned 3D points, normals, focal, config.
 
     Returns:
         ``Gaussians3D`` in ML-SHARP NDC-scaled coordinate space with batch
         dimension 1.
     """
-    cfg = config or ForegroundConfig()
-    rgb_w, alpha_w, pts_w, nrm_w, focal_w = _downsample_inputs(
-        rgb, alpha, points_3d, normals, focal_px, cfg.max_long_edge
-    )
-    height, width = rgb_w.shape[:2]
+    work = _downsample_inputs(inputs)
+    cfg = work.config
+    height, width = work.rgb.shape[:2]
     valid = (
-        (alpha_w >= cfg.alpha_threshold)
-        & np.isfinite(pts_w).all(axis=-1)
-        & (pts_w[..., 2] > _MIN_DEPTH)
-        & np.isfinite(nrm_w).all(axis=-1)
+        (work.alpha >= cfg.alpha_threshold)
+        & np.isfinite(work.points_3d).all(axis=-1)
+        & (work.points_3d[..., 2] > _MIN_DEPTH)
+        & np.isfinite(work.normals).all(axis=-1)
     )
 
-    pts = pts_w[valid]
+    pts = work.points_3d[valid]
     z = pts[:, 2]
     mean_ndc = np.stack(
         [
-            pts[:, 0] * (2.0 * focal_w) / (z * width),
-            pts[:, 1] * (2.0 * focal_w) / (z * height),
+            pts[:, 0] * (2.0 * work.focal_px) / width,
+            pts[:, 1] * (2.0 * work.focal_px) / height,
             z,
         ],
         axis=-1,
     ).astype(np.float32)
-
-    sx = (z / float(width)) * cfg.radius_factor
-    sy = (z / float(height)) * cfg.radius_factor
-    sz = (
-        (z / (2.0 * max(focal_w, 1e-3)))
-        * cfg.radius_factor
-        * cfg.normal_thickness
+    scales, quats = _ndc_scales_and_quats(
+        work.normals[valid], z, (work.focal_px, width, height), cfg
     )
-    scales = np.stack([sx, sy, sz], axis=-1).astype(np.float32)
-
-    quats = normals_to_quaternions(nrm_w[valid])
-    colors_lin = _srgb_to_linear(rgb_w[valid].astype(np.float32) / 255.0)
-    opacities = np.clip(alpha_w[valid], 0.0, 1.0).astype(np.float32)
+    colors_lin = _srgb_to_linear(work.rgb[valid].astype(np.float32) / 255.0)
+    opacities = np.clip(work.alpha[valid], 0.0, _MAX_OPACITY).astype(np.float32)
 
     with model_sources():
         from sharp.utils.gaussians import Gaussians3D
 
     return Gaussians3D(
         mean_vectors=torch.from_numpy(mean_ndc).unsqueeze(0),
-        singular_values=torch.from_numpy(scales).unsqueeze(0),
-        quaternions=torch.from_numpy(quats).unsqueeze(0),
+        singular_values=scales.unsqueeze(0),
+        quaternions=quats.unsqueeze(0),
         colors=torch.from_numpy(colors_lin).unsqueeze(0),
         opacities=torch.from_numpy(opacities).unsqueeze(0),
     )
@@ -364,7 +410,12 @@ class ForegroundGeometryModel:
         with torch.no_grad():
             out = cast(
                 dict[str, torch.Tensor],
-                model.infer(tensor, fov_x=fov_x, apply_mask=False),
+                model.infer(
+                    tensor,
+                    fov_x=fov_x,
+                    apply_mask=False,
+                    use_fp16=(device.type == "cuda"),
+                ),
             )
         points = out["points"].detach().float().cpu().numpy()
         normals = out["normal"].detach().float().cpu().numpy()

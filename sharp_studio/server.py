@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import mimetypes
 import os
@@ -9,6 +10,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
@@ -59,6 +61,8 @@ class Runner:
     def ensure_predictor(self, publish, step):
         """Load and cache the SHARP predictor and target device if needed."""
         if self.predictor is not None:
+            if self.device is not None and hasattr(self.predictor, "to"):
+                self.predictor.to(self.device)
             return self.predictor, self.device
         import torch
 
@@ -95,6 +99,8 @@ class Runner:
             start = time.perf_counter()
             self.ensure_predictor(publish, step)
             timings["load"] = round(time.perf_counter() - start, 3)
+        elif self.device is not None and hasattr(self.predictor, "to"):
+            self.predictor.to(self.device)
 
         step("prepare")
         try:
@@ -303,6 +309,27 @@ async def process_job(state, job, source):
         prune(state)
 
 
+def _make_job_callbacks(job: dict):
+    """Build thread-safe publish and step callbacks for an executor job."""
+    loop = asyncio.get_running_loop()
+
+    def publish(phase, percent):
+        loop.call_soon_threadsafe(job.update, {"phase": phase, "progress": percent})
+
+    def step(name):
+        loop.call_soon_threadsafe(advance, job, name, time.monotonic())
+
+    return loop, publish, step
+
+
+def _fail_job(job: dict, target: Path, detail: str) -> None:
+    """Clean up artifacts and transition a job into the error state."""
+    delete_scene_files(target)
+    job.update(phase="error", detail=detail)
+    job["finished"] = time.monotonic()
+    advance(job, None, job["finished"])
+
+
 def _run_segment(state, source: Path, mask_path: Path, publish, step):
     """Execute Phase 1 BiRefNet segmentation in the worker thread."""
     from sharp_studio.model import device_for
@@ -315,16 +342,9 @@ def _run_segment(state, source: Path, mask_path: Path, publish, step):
 
 async def segment_job(state, job, source: Path) -> None:
     """Run Phase 1 segmentation and pause the job at awaiting_mask."""
-    loop = asyncio.get_running_loop()
+    loop, publish, step = _make_job_callbacks(job)
     target = state.storage / f"{job['id']}.splat"
     mask_path = state.storage / f"{job['id']}.mask.png"
-
-    def publish(phase, percent):
-        loop.call_soon_threadsafe(job.update, {"phase": phase, "progress": percent})
-
-    def step(name):
-        loop.call_soon_threadsafe(advance, job, name, time.monotonic())
-
     try:
         meta = await loop.run_in_executor(
             state.pool, _run_segment, state, source, mask_path, publish, step
@@ -338,91 +358,74 @@ async def segment_job(state, job, source: Path) -> None:
             mask_url=f"/api/jobs/{job['id']}/mask",
             mask_meta=meta,
         )
-        prune(state)
     except ValueError as exc:
-        delete_scene_files(target)
-        job.update(phase="error", detail=str(exc))
-        job["finished"] = time.monotonic()
-        advance(job, None, job["finished"])
-        prune(state)
+        _fail_job(job, target, str(exc))
     except Exception:
         LOG.exception("Layered segmentation failed")
-        delete_scene_files(target)
-        job.update(
-            phase="error",
-            detail="Subject segmentation failed. Check the server log.",
-        )
-        job["finished"] = time.monotonic()
-        advance(job, None, job["finished"])
+        _fail_job(job, target, "Subject segmentation failed. Check the server log.")
+    finally:
         prune(state)
 
 
-def _run_reconstruct(
-    state, source: Path, mask_path: Path, target: Path, settings, publish, step
-):
+@dataclass(frozen=True)
+class _ReconstructTask:
+    """Bundled arguments for Phase 2 layered reconstruction."""
+
+    state: object
+    job: dict
+    source: Path
+    mask_path: Path
+    settings: object
+
+
+def _run_reconstruct(task: _ReconstructTask, publish, step):
     """Execute Phase 2 layered reconstruction in the worker thread."""
     from sharp_studio.layered.pipeline import ReconstructRequest
+    from sharp_studio.model import device_for
 
-    predictor, device = state.runner.ensure_predictor(publish, step)
+    target = task.state.storage / f"{task.job['id']}.splat"
     req = ReconstructRequest(
-        source=source,
-        mask_path=mask_path,
+        source=task.source,
+        mask_path=task.mask_path,
         splat_out=target,
-        settings=settings,
-        sharp_predictor=predictor,
-        device=device,
+        settings=task.settings,
+        predictor_loader=lambda: task.state.runner.ensure_predictor(publish, step),
+        device=device_for(BACKEND),
         limit=LIMIT,
         publish=publish,
         step=step,
     )
-    return state.layered_runner.reconstruct(req)
+    return task.state.layered_runner.reconstruct(req)
 
 
-async def reconstruct_job(
-    state, job, source: Path, mask_path: Path, settings
-) -> None:
+async def reconstruct_job(task: _ReconstructTask) -> None:
     """Run Phase 2 layered reconstruction to produce .splat and .pt."""
-    loop = asyncio.get_running_loop()
-    target = state.storage / f"{job['id']}.splat"
-
-    def publish(phase, percent):
-        loop.call_soon_threadsafe(job.update, {"phase": phase, "progress": percent})
-
-    def step(name):
-        loop.call_soon_threadsafe(advance, job, name, time.monotonic())
-
+    loop, publish, step = _make_job_callbacks(task.job)
+    target = task.state.storage / f"{task.job['id']}.splat"
     try:
         scene = await loop.run_in_executor(
-            state.pool,
-            _run_reconstruct,
-            state,
-            source,
-            mask_path,
-            target,
-            settings,
-            publish,
-            step,
+            task.state.pool, _run_reconstruct, task, publish, step
         )
-        scene["url"] = f"/api/jobs/{job['id']}/scene"
-        scene["ply_url"] = f"/api/jobs/{job['id']}/scene.ply"
+        scene["url"] = f"/api/jobs/{task.job['id']}/scene"
+        scene["ply_url"] = f"/api/jobs/{task.job['id']}/scene.ply"
         scene["prepare_ply_url"] = scene["ply_url"]
-        job.update(phase="ready", progress=100, scene=scene)
+        task.job.update(phase="ready", progress=100, scene=scene)
     except ValueError as exc:
         delete_scene_files(target)
-        job.update(phase="error", detail=str(exc))
+        task.job.update(phase="error", detail=str(exc))
     except Exception:
         LOG.exception("Layered reconstruction failed")
         delete_scene_files(target)
-        job.update(
+        task.job.update(
             phase="error",
             detail="Layered reconstruction failed. Check the server log.",
         )
     finally:
-        source.unlink(missing_ok=True)
-        mask_path.unlink(missing_ok=True)
-        job["finished"] = time.monotonic()
-        advance(job, None, job["finished"])
-        prune(state)
+        task.source.unlink(missing_ok=True)
+        task.mask_path.unlink(missing_ok=True)
+        task.job["finished"] = time.monotonic()
+        advance(task.job, None, task.job["finished"])
+        prune(task.state)
 
 
 def runtime_device() -> str:
@@ -449,6 +452,20 @@ async def status():
     }
 
 
+async def _stream_upload(request: Request, source: Path) -> None:
+    """Stream request body to source file within size and timeout limits."""
+    size = 0
+    with source.open("wb") as file:
+        async with asyncio.timeout(90):
+            async for chunk in request.stream():
+                size += len(chunk)
+                if size > MAX_UPLOAD:
+                    raise HTTPException(413, "Choose an image under 20 MB.")
+                file.write(chunk)
+    if not size:
+        raise HTTPException(400, "Choose an image to upload.")
+
+
 @app.post("/api/jobs", status_code=202)
 async def create_job(request: Request, mode: str | None = None):
     if error := availability():
@@ -470,17 +487,8 @@ async def create_job(request: Request, mode: str | None = None):
     }
     state.jobs[identifier] = job
     source = state.storage / f"{identifier}.upload"
-    size = 0
     try:
-        with source.open("wb") as file:
-            async with asyncio.timeout(90):
-                async for chunk in request.stream():
-                    size += len(chunk)
-                    if size > MAX_UPLOAD:
-                        raise HTTPException(413, "Choose an image under 20 MB.")
-                    file.write(chunk)
-        if not size:
-            raise HTTPException(400, "Choose an image to upload.")
+        await _stream_upload(request, source)
     except BaseException:
         source.unlink(missing_ok=True)
         del state.jobs[identifier]
@@ -515,37 +523,64 @@ async def mask_file(identifier: str, request: Request):
     )
 
 
+def _parse_int_field(value: object, name: str, default: int) -> int:
+    """Parse an integer form/JSON field, rejecting booleans and non-ints."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        raise HTTPException(400, f"{name} must be an integer.")
+    if isinstance(value, float) and not value.is_integer():
+        raise HTTPException(400, f"{name} must be an integer.")
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(400, f"{name} must be an integer.") from exc
+
+
+async def _parse_reconstruct_multipart(
+    request: Request,
+) -> tuple[str | None, int, int, bytes | None]:
+    """Parse multipart/form-data payload for POST /reconstruct."""
+    form = await request.form()
+    raw_mode = form.get("mode")
+    req_mode = str(raw_mode) if raw_mode is not None else None
+    edge_grow = _parse_int_field(form.get("edge_grow"), "edge_grow", 0)
+    edge_feather = _parse_int_field(form.get("edge_feather"), "edge_feather", 1)
+    mask_upload = form.get("mask")
+    mask_bytes: bytes | None = None
+    if mask_upload is not None and hasattr(mask_upload, "read"):
+        data = await mask_upload.read()
+        if len(data) > MAX_UPLOAD:
+            raise HTTPException(413, "Mask file exceeds 20 MB.")
+        if data:
+            mask_bytes = data
+    return req_mode, edge_grow, edge_feather, mask_bytes
+
+
 async def _parse_reconstruct_body(
-    request: Request, mask_path: Path
-) -> tuple[str | None, int, int]:
+    request: Request,
+) -> tuple[str | None, int, int, bytes | None]:
     """Parse multipart or JSON payload for POST /reconstruct."""
     content_type = request.headers.get("content-type", "")
     if "multipart/form-data" in content_type:
-        form = await request.form()
-        raw_mode = form.get("mode")
-        req_mode = str(raw_mode) if raw_mode is not None else None
-        edge_grow = int(form.get("edge_grow", 0))
-        edge_feather = int(form.get("edge_feather", 0))
-        mask_upload = form.get("mask")
-        if mask_upload is not None and hasattr(mask_upload, "read"):
-            data = await mask_upload.read()
-            if len(data) > MAX_UPLOAD:
-                raise HTTPException(413, "Mask file exceeds 20 MB.")
-            if data:
-                mask_path.write_bytes(data)
-        return req_mode, edge_grow, edge_feather
+        return await _parse_reconstruct_multipart(request)
 
     raw_body = await request.body()
     if not raw_body:
-        return None, 0, 0
-    payload = await request.json()
+        return None, 0, 1, None
+    try:
+        payload = json.loads(raw_body)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(400, "Invalid JSON payload.") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(400, "JSON payload must be an object.")
     raw_mode = payload.get("mode")
     req_mode = str(raw_mode) if raw_mode is not None else None
-    return (
-        req_mode,
-        int(payload.get("edge_grow", 0)),
-        int(payload.get("edge_feather", 0)),
+    edge_grow = _parse_int_field(payload.get("edge_grow"), "edge_grow", 0)
+    edge_feather = _parse_int_field(
+        payload.get("edge_feather"), "edge_feather", 1
     )
+    return req_mode, edge_grow, edge_feather, None
 
 
 @app.post("/api/jobs/{identifier}/reconstruct", status_code=202)
@@ -563,27 +598,30 @@ async def reconstruct_endpoint(identifier: str, request: Request):
     if _active_count(state.jobs) >= MAX_ACTIVE:
         raise HTTPException(429, "The processor is busy. Try again when a job completes.")
 
-    mask_path = state.storage / f"{identifier}.mask.png"
-    req_mode, edge_grow, edge_feather = await _parse_reconstruct_body(
-        request, mask_path
+    req_mode, edge_grow, edge_feather, mask_bytes = (
+        await _parse_reconstruct_body(request)
     )
     resolved_mode = resolve_mode(req_mode)
     source = state.storage / f"{identifier}.upload"
     if not source.is_file():
         raise HTTPException(404, "Uploaded source image is missing.")
+    mask_path = state.storage / f"{identifier}.mask.png"
+    if resolved_mode == "layered" and mask_bytes is not None:
+        mask_path.write_bytes(mask_bytes)
     if resolved_mode == "layered" and not mask_path.is_file():
         raise HTTPException(404, "Mask file is missing.")
 
     job.pop("_paused_at", None)
     advance(job, "queue", time.monotonic())
     job.update(phase="queued", progress=12, mode=resolved_mode)
-
     if resolved_mode == "full":
         mask_path.unlink(missing_ok=True)
         coro = process_job(state, job, source)
     else:
         settings = MaskSettings(edge_grow=edge_grow, edge_feather=edge_feather)
-        coro = reconstruct_job(state, job, source, mask_path, settings)
+        coro = reconstruct_job(
+            _ReconstructTask(state, job, source, mask_path, settings)
+        )
 
     task = asyncio.create_task(coro)
     state.tasks.add(task)

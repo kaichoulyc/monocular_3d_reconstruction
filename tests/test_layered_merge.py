@@ -13,7 +13,11 @@ from PIL import Image
 
 from sharp_studio.layered.matting import MaskSettings
 from sharp_studio.layered.merge import merge_gaussians, pack_layered_scene
-from sharp_studio.layered.pipeline import LayeredRunner, ReconstructRequest
+from sharp_studio.layered.pipeline import (
+    LayeredRunner,
+    ReconstructRequest,
+    _estimate_bg_depth_map,
+)
 from sharp_studio.model import model_sources
 
 
@@ -179,7 +183,7 @@ def test_layered_runner_reconstruct_calls_stages_in_order(
         mask_path=mask_path,
         splat_out=splat_out,
         settings=MaskSettings(edge_grow=0, edge_feather=0),
-        sharp_predictor=sharp_predictor,
+        predictor_loader=lambda: (sharp_predictor, torch.device("cpu")),
         device=torch.device("cpu"),
         limit=500,
         publish=lambda phase, pct: phases.append((phase, pct)),
@@ -204,6 +208,20 @@ def test_layered_runner_reconstruct_calls_stages_in_order(
         "inpaint",
         "predict_bg",
         "predict_fg",
+        "predict",
         "merge",
         "pack",
     }
+
+
+def test_estimate_bg_depth_map_applies_perspective_divide() -> None:
+    """Verify _estimate_bg_depth_map divides NDC x/y by Z before pixel map."""
+    bg = _make_gaussians(1, z_value=4.0)
+    # In ML-SHARP NDC space, x_ndc = X_clip / Z. Setting mean_vectors = [2.0, -2.0, 4.0]
+    # gives x_ndc = 0.5 -> px = (0.5 + 1) * 0.5 * 10 = 7.5 -> 8,
+    # and y_ndc = -0.5 -> py = (-0.5 + 1) * 0.5 * 10 = 2.5 -> 2.
+    bg.mean_vectors[0, 0] = torch.tensor([2.0, -2.0, 4.0], dtype=torch.float32)
+
+    depth_map = _estimate_bg_depth_map(bg, height=11, width=11)
+    assert depth_map[2, 8] == 4.0
+    assert depth_map[10, 10] != 4.0 or float(np.median(depth_map)) == 4.0

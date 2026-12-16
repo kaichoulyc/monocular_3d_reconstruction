@@ -14,6 +14,7 @@ const stages = [
 const layeredStages = [
   ["upload", "Upload photo"],
   ["queue", "Wait for processor"],
+  ["load", "Load models"],
   ["segment", "Segment subject"],
   ["inpaint", "Inpaint background"],
   ["predict_bg", "Background 3D"],

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import cast
+from typing import TypeVar, cast
 
 import cv2
 import numpy as np
@@ -13,12 +13,13 @@ import torch
 ROOT = Path(__file__).resolve().parents[2]
 LAMA_CHECKPOINT = ROOT / "models/big-lama.pt"
 MAX_INPAINT_DIM = 1536
+_DTypeT = TypeVar("_DTypeT", np.uint8, np.float32)
 
 
-def pad_to_multiple[DTypeT: (np.uint8, np.float32)](
-    image: npt.NDArray[DTypeT],
+def pad_to_multiple(  # noqa: UP047
+    image: npt.NDArray[_DTypeT],
     multiple: int = 8,
-) -> tuple[npt.NDArray[DTypeT], tuple[int, int]]:
+) -> tuple[npt.NDArray[_DTypeT], tuple[int, int]]:
     """Pad an image on bottom/right so height and width are multiples.
 
     Args:
@@ -40,13 +41,13 @@ def pad_to_multiple[DTypeT: (np.uint8, np.float32)](
         else cv2.BORDER_REPLICATE
     )
     padded = cv2.copyMakeBorder(image, 0, pad_h, 0, pad_w, border)
-    return cast(npt.NDArray[DTypeT], padded), (height, width)
+    return cast(npt.NDArray[_DTypeT], padded), (height, width)
 
 
-def unpad_image[DTypeT: (np.uint8, np.float32)](
-    image: npt.NDArray[DTypeT],
+def unpad_image(  # noqa: UP047
+    image: npt.NDArray[_DTypeT],
     original_hw: tuple[int, int],
-) -> npt.NDArray[DTypeT]:
+) -> npt.NDArray[_DTypeT]:
     """Crop a padded image back to its original height and width.
 
     Args:

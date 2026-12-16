@@ -1,6 +1,6 @@
 # Tools & Architecture
 
-Verified against: `66f2952`
+Verified against: `c1b62a3`
 
 ## Windows Launcher (`run.ps1`, `run.bat`)
 
@@ -35,7 +35,7 @@ Preserved upstream Linux ARM64 launcher for Rockchip RK3588 boards (`SHARP_BACKE
   - `GET /api/jobs/{identifier}/scene`: Streams the 32-byte-per-splat `.splat` preview file.
   - `POST /api/jobs/{identifier}/scene.ply`: Generates the full metric `.ply` scene from retained `.pt` Gaussians on demand.
   - `GET /api/jobs/{identifier}/scene.ply`: Downloads the generated `.ply` file.
-- **Limits**: `MAX_UPLOAD = 20 * 1024 * 1024`, `MAX_ACTIVE = 3`, `MAX_PAUSED = 3`, `MAX_FINISHED = 8`, `TTL = 3600` seconds, `PAUSED_TTL = 1800` seconds.
+- **Limits**: `MAX_UPLOAD = 20 * 1024 * 1024`, `MAX_ACTIVE = 3`, `MAX_PAUSED = 8`, `MAX_FINISHED = 8`, `TTL = 3600` seconds, `PAUSED_TTL = 1800` seconds.
 - **Environment variables**: `SHARP_BACKEND` (`torch` | `rknn`), `SHARP_CHECKPOINT`, `SHARP_RKNN_BUNDLE`, `SHARP_TORCH_DEVICE` (`auto` | `cuda` | `cpu` | `mps`), `SHARP_NPU_CORE`, `SHARP_DECODER_MODE`, `SHARP_VIEW_SPLATS` (default `600000`), `SHARP_CPU_THREADS`, `SHARP_HOST`, `SHARP_PORT`.
 
 ## Inference & Scene Export (`sharp_studio/model.py`)
@@ -59,7 +59,7 @@ Preserved upstream Linux ARM64 launcher for Rockchip RK3588 boards (`SHARP_BACKE
 - **Dashboard**: `frontend/src/main.jsx` (React 19 + Tailwind CSS v4 + shadcn/ui + Vite 6) with `Subject Focus` / `Full Scene` reconstruction mode toggle and interactive Mask Preview toolbar.
 - **Controller**: `web/app.js` manages uploads, two-phase job polling (`awaiting_mask` pause/resume), per-photo paused mask state, PLY export, and runtime status display (`PyTorch (CUDA)` / `PyTorch (CPU)` / `RK3588 hybrid`).
 - **Mask Editor**: `web/mask_editor.js` (`MaskEditor`) provides a 2D canvas editor with `Overlay`/`Cutout` views, `Add`/`Erase` brush + size, `Undo` stack, `Reset`, live `Edge grow` (`[-10, 10]`) and `Edge softness` (`[0, 10]`) preview, and `exportMaskBlob()`.
-- **Workflow**: `web/workflow.js` renders backend- and mode-appropriate pipeline stages (`upload`, `queue`, `segment`, `inpaint`, `predict_bg`, `predict_fg`, `merge`, `pack`, `preview` for layered; `load`, `prepare`, `predict`, `pack`, `preview` for full PyTorch).
+- **Workflow**: `web/workflow.js` renders backend- and mode-appropriate pipeline stages (`upload`, `queue`, `load`, `segment`, `inpaint`, `predict_bg`, `predict_fg`, `merge`, `pack`, `preview` for layered; `load`, `prepare`, `predict`, `pack`, `preview` for full PyTorch).
 - **Viewer**: `web/viewer.js` renders the `.splat` preview in WebGL 2 with:
   - **Zoom (`0.5x`–`4.0x`, default `1.0x`)**: Cursor-anchored mouse-wheel zoom (`zoomAroundPoint`), `+`/`-`/`=` keyboard shortcuts, two-finger pinch-to-zoom, and preview footer `-` / `100%` / `+` buttons (`frontend/src/main.jsx`, `web/app.js`).
   - **Pan**: Right-drag, middle-drag, `Shift`+left-drag, or two-finger touch drag, clamped proportionally to zoom (`clampPan`) while preserving left-drag 3D depth parallax.
@@ -75,7 +75,7 @@ Preserved upstream Linux ARM64 launcher for Rockchip RK3588 boards (`SHARP_BACKE
 - **Quality gates**: `Makefile` defines `fmt`, `fmt-check`, `lint`, `mypy`, `typecheck`, `test`, `quality`, and `ci` targeting `sharp_studio/layered` and `tests`.
 - **Tests**:
   - `tests/test_windows_compat.py` verifies `.js` MIME type, `SHARP_TORCH_DEVICE=cpu`, `/api/status` device reporting, `read_image` + `pack_scene`, and `export_retained_ply`.
-  - `tests/layered/` (`test_matting.py`, `test_inpaint.py`, `test_foreground.py`, `test_merge.py`, `test_pipeline.py`, `test_server_layered.py`) verifies the layered reconstruction modules and two-phase server endpoints.
+  - `tests/test_layered_*.py` (`test_layered_matting.py`, `test_layered_inpaint.py`, `test_layered_foreground.py`, `test_layered_merge.py`, `test_layered_api.py`) verifies the layered reconstruction modules and two-phase server endpoints.
   - `tests/viewer_zoom.test.mjs` (`node --test`) verifies `clampZoom`, `clampPan`, and cursor-anchored `zoomAroundPoint`.
   - `tests/mask_editor.test.mjs` (`node --test`) verifies `clampEdgeParams`, `applyBrushStroke`, `MaskEditor` undo, and `reset()`.
   - `tests/test_docs_sync_hook.py` verifies `.agents/scripts/check_docs_sync.py`.

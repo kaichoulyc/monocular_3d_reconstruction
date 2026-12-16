@@ -264,3 +264,114 @@ def test_delete_paused_job_cleans_up_files(
         assert not (storage / f"{job_id}.upload").exists()
         assert not (storage / f"{job_id}.mask.png").exists()
         assert client.get(f"/api/jobs/{job_id}").status_code == 404
+
+
+def test_reconstruct_multipart_mask_and_invalid_json(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify multipart mask upload writes mask and invalid JSON returns 400."""
+    _patch_layered_env(monkeypatch)
+    seen_masks: list[bytes] = []
+
+    def fake_reconstruct(
+        self: LayeredRunner, request: ReconstructRequest
+    ) -> dict[str, Any]:
+        del self
+        seen_masks.append(request.mask_path.read_bytes())
+        request.splat_out.write_bytes(b"splat")
+        return {
+            "splats": 10,
+            "width": 16,
+            "height": 16,
+            "focal": 20.0,
+            "backend": "cpu",
+            "mode": "layered",
+            "timings": {"predict": 0.1},
+        }
+
+    monkeypatch.setattr(LayeredRunner, "reconstruct", fake_reconstruct)
+    monkeypatch.setattr(
+        server.Runner,
+        "ensure_predictor",
+        lambda self, publish, step: (object(), torch.device("cpu")),
+        raising=False,
+    )
+
+    custom_buf = io.BytesIO()
+    Image.new("L", (16, 16), color=128).save(custom_buf, format="PNG")
+    custom_mask_bytes = custom_buf.getvalue()
+
+    with TestClient(server.app) as client:
+        r_bad = client.post(
+            "/api/jobs?mode=layered",
+            content=_png_bytes(),
+            headers={"content-type": "image/png"},
+        )
+        bad_id = r_bad.json()["id"]
+        _poll_until(client, bad_id, {"awaiting_mask"})
+
+        bad_json = client.post(
+            f"/api/jobs/{bad_id}/reconstruct",
+            content=b"{not-valid-json",
+            headers={"content-type": "application/json"},
+        )
+        assert bad_json.status_code == 400
+
+        bad_int = client.post(
+            f"/api/jobs/{bad_id}/reconstruct",
+            json={"edge_grow": "nope"},
+        )
+        assert bad_int.status_code == 400
+
+        rec = client.post(
+            f"/api/jobs/{bad_id}/reconstruct",
+            data={"mode": "layered", "edge_grow": "2", "edge_feather": "3"},
+            files={"mask": ("mask.png", custom_mask_bytes, "image/png")},
+        )
+        assert rec.status_code == 202
+        done = _poll_until(client, bad_id, {"ready", "error"})
+        assert done["phase"] == "ready"
+        assert seen_masks == [custom_mask_bytes]
+        del tmp_path
+
+
+def test_runner_moves_offloaded_predictor_back_to_device(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify Full Scene Runner restores predictor device after CPU offload."""
+    moves: list[torch.device] = []
+
+    class DummyPredictor:
+        def to(self, device: torch.device) -> DummyPredictor:
+            moves.append(device)
+            return self
+
+        def __call__(self, tensor: torch.Tensor, factor: torch.Tensor) -> Any:
+            del tensor, factor
+            return "dummy_gaussians"
+
+    runner = server.Runner()
+    runner.predictor = DummyPredictor()
+    runner.device = torch.device("cpu")
+
+    img_path = tmp_path / "src.png"
+    Image.new("RGB", (8, 8), color=(10, 20, 30)).save(img_path)
+    monkeypatch.setattr(server, "BACKEND", "torch")
+    monkeypatch.setattr(
+        "sharp_studio.model.pack_scene",
+        lambda result, dest, limit, cam: (
+            dest.write_bytes(b"ok"),
+            {"splats": 1},
+        )[1],
+    )
+    monkeypatch.setattr(
+        "sharp_studio.model.retain_gaussians",
+        lambda result, dest: None,
+    )
+
+    runner.ensure_predictor(lambda *_: None, lambda _: None)  # type: ignore[no-untyped-call]
+    runner.process(img_path, tmp_path / "out.splat", lambda *_: None)
+    assert len(moves) == 2
+    assert all(d == torch.device("cpu") for d in moves)
