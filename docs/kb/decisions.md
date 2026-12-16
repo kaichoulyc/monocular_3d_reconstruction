@@ -1,6 +1,6 @@
 # Standing Decisions
 
-Verified against: `91b5d8c`
+Verified against: `146902d`
 
 1. **Git remote layout**:
    - `origin` points to `https://github.com/kaichoulyc/monocular_gausian_splatting.git`.
@@ -22,4 +22,10 @@ Verified against: `91b5d8c`
    - `run.ps1` uses `$BindHost` instead of `$Host` to avoid colliding with PowerShell's read-only `$Host` automatic variable, and prefers `curl.exe` over `Invoke-WebRequest` for large checkpoint downloads.
 
 5. **Quality gate scoping**:
-   - `ruff` (`line-length = 80`) and strict `mypy` are enforced on our maintained Python files (`tests/`), with `[[tool.mypy.overrides]]` silencing untyped upstream `sharp_studio.*` and `sharp.*` modules so upstream code is not churned unnecessarily.
+   - `ruff` (`line-length = 80`) and strict `mypy` are enforced on our maintained Python files (`tests/`, `.agents/scripts/check_docs_sync.py`), with `[[tool.mypy.overrides]]` silencing untyped upstream `sharp_studio.*` and `sharp.*` modules so upstream code is not churned unnecessarily.
+
+6. **3D viewer zoom & pan model**:
+   - Uses cursor-anchored lens zoom (`0.5x`–`4.0x`) + 2D screen-space pan (right-drag, middle-drag, `Shift`+left-drag, two-finger pinch/pan) rather than full 3D camera dolly, avoiding single-photo occlusion holes while keeping left-drag for 3D depth parallax.
+
+7. **Documentation sync enforcement**:
+   - `AGENTS.md` requires updating `docs/kb/` (and `README.md` when user-facing) in the same commit as code/test changes, enforced automatically by `.agents/hooks.json` + `.agents/scripts/check_docs_sync.py` (`DOCS_SYNC_SKIP=1` for purely internal refactors).

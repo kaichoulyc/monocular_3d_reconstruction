@@ -1,0 +1,23 @@
+{
+  "docs-sync-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "uv run --no-sync python scripts/check_docs_sync.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "uv run --no-sync python scripts/check_docs_sync.py",
+        "timeout": 10
+      }
+    ]
+  }
+}
