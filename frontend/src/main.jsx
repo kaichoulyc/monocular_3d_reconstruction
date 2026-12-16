@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { Activity, ArrowDownToLine, ArrowUpRight, Box, Cpu, Focus, Image, Layers3, Maximize2, Moon, RotateCcw, Smartphone, Sun, Trash2, Upload, ZoomIn, ZoomOut } from "lucide-react";
+import { Activity, AlertTriangle, ArrowDownToLine, ArrowUpRight, Box, Brush, Cpu, Eraser, Focus, Image, Layers3, Maximize2, Moon, RotateCcw, Smartphone, Sun, Trash2, Undo2, Upload, ZoomIn, ZoomOut } from "lucide-react";
 import "@fontsource-variable/geist";
 import "./styles.css";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -18,17 +18,37 @@ function sourceAction(action, id) {
   document.dispatchEvent(new CustomEvent("sharp:source-action", { detail: { action, id } }));
 }
 
+function maskAction(action, value) {
+  document.dispatchEvent(new CustomEvent("sharp:mask-action", { detail: { action, value } }));
+}
+
 function Dashboard() {
   const [dark, setDark] = useState(() => document.documentElement.classList.contains("dark"));
   const [view, setView] = useState({ mode: "photo", sceneReady: false });
   const [progress, setProgress] = useState(undefined);
   const [sources, setSources] = useState({ selected: "example", photos: [], exampleAvailable: false });
+  const [reconMode, setReconMode] = useState({ mode: "layered", rknnOnly: false, locked: false });
+  const [maskState, setMaskState] = useState({
+    active: false,
+    view: "overlay",
+    tool: "add",
+    brushSize: 24,
+    edgeGrow: 0,
+    edgeFeather: 0,
+    canUndo: false,
+    dirty: false,
+    noSubjectDetected: false,
+  });
 
   useEffect(() => {
     const listener = (event) => setView(event.detail);
     const progressListener = (event) => setProgress(event.detail.value);
+    const modeListener = (event) => setReconMode(event.detail);
+    const maskListener = (event) => setMaskState(event.detail);
     document.addEventListener("sharp:view", listener);
     document.addEventListener("sharp:progress", progressListener);
+    document.addEventListener("sharp:mode", modeListener);
+    document.addEventListener("sharp:mask", maskListener);
     const sourcesListener = (event) => setSources(event.detail);
     document.addEventListener("sharp:sources", sourcesListener);
     import("../../web/app.js").catch((error) => {
@@ -40,6 +60,8 @@ function Dashboard() {
     return () => {
       document.removeEventListener("sharp:view", listener);
       document.removeEventListener("sharp:progress", progressListener);
+      document.removeEventListener("sharp:mode", modeListener);
+      document.removeEventListener("sharp:mask", maskListener);
       document.removeEventListener("sharp:sources", sourcesListener);
     };
   }, []);
@@ -119,6 +141,30 @@ function Dashboard() {
                 ))}
               </ul>
               <Separator />
+              <div className="mode-section">
+                <span className="mode-label" id="mode-label">Reconstruction mode</span>
+                <ToggleGroup
+                  type="single"
+                  value={reconMode.mode}
+                  aria-labelledby="mode-label"
+                  variant="outline"
+                  size="sm"
+                  className="w-full"
+                  onValueChange={(value) => {
+                    if (value) {
+                      document.dispatchEvent(new CustomEvent("sharp:mode-select", { detail: { mode: value } }));
+                    }
+                  }}
+                >
+                  <ToggleGroupItem id="mode-layered" value="layered" className="flex-1" disabled={reconMode.rknnOnly || reconMode.locked}>
+                    Subject Focus
+                  </ToggleGroupItem>
+                  <ToggleGroupItem id="mode-full" value="full" className="flex-1" disabled={reconMode.locked}>
+                    Full Scene
+                  </ToggleGroupItem>
+                </ToggleGroup>
+                {reconMode.rknnOnly && <p className="mode-hint">RKNN NPU uses Full Scene mode.</p>}
+              </div>
               <Button id="generate" className="w-full" type="button" disabled>
                 <Layers3 data-icon="inline-start" aria-hidden="true" /> Generate scene
               </Button>
@@ -139,7 +185,7 @@ function Dashboard() {
                 <CardTitle><h2 className="section-title" id="scene-title"><Box aria-hidden="true" /> Spatial preview</h2></CardTitle>
                 <CardDescription id="source-current">Eileen Collins</CardDescription>
               </div>
-              <ToggleGroup type="single" value={view.mode} aria-label="Preview mode" variant="outline" size="sm">
+              <ToggleGroup type="single" value={view.mode} aria-label="Preview mode" variant="outline" size="sm" hidden={maskState.active}>
                 <ToggleGroupItem id="view-photo" value="photo">Photo</ToggleGroupItem>
                 <ToggleGroupItem id="view-scene" value="scene" disabled={!view.sceneReady}>3D scene</ToggleGroupItem>
               </ToggleGroup>
@@ -148,10 +194,72 @@ function Dashboard() {
               <figure id="stage">
                 <div className="scene-frame">
                   <img id="photo" src={sample} alt="NASA astronaut Eileen Collins" width="512" height="512" fetchPriority="high" />
+                  <canvas id="mask-canvas" aria-label="Subject mask editor. Paint to add or erase the foreground subject." hidden={!maskState.active} />
                   <canvas id="canvas" aria-label="Interactive 3D scene. Use arrows to look around, plus or minus to zoom, and Shift plus drag to pan." tabIndex={0} hidden />
                 </div>
                 <Badge id="view-tag" className="view-tag" variant="secondary">Example photo</Badge>
               </figure>
+              {maskState.active && (
+                <div className="mask-editor-panel" role="region" aria-label="Mask preview controls">
+                  {maskState.noSubjectDetected && (
+                    <Alert className="mask-warning" role="status">
+                      <AlertTriangle aria-hidden="true" />
+                      <AlertDescription>
+                        No clear subject detected. Paint the subject manually or switch to Full Scene.
+                      </AlertDescription>
+                    </Alert>
+                  )}
+                  <div className="mask-toolbar">
+                    <div className="mask-tool-group">
+                      <ToggleGroup type="single" value={maskState.view} aria-label="Mask view" variant="outline" size="sm"
+                        onValueChange={(value) => value && maskAction("view", value)}>
+                        <ToggleGroupItem id="mask-view-overlay" value="overlay">Overlay</ToggleGroupItem>
+                        <ToggleGroupItem id="mask-view-cutout" value="cutout">Cutout</ToggleGroupItem>
+                      </ToggleGroup>
+                      <ToggleGroup type="single" value={maskState.tool} aria-label="Brush tool" variant="outline" size="sm"
+                        onValueChange={(value) => value && maskAction("tool", value)}>
+                        <ToggleGroupItem id="mask-tool-add" value="add"><Brush aria-hidden="true" /> Add</ToggleGroupItem>
+                        <ToggleGroupItem id="mask-tool-erase" value="erase"><Eraser aria-hidden="true" /> Erase</ToggleGroupItem>
+                      </ToggleGroup>
+                      <Button id="mask-undo" variant="outline" size="sm" type="button" disabled={!maskState.canUndo}
+                        onClick={() => maskAction("undo")}>
+                        <Undo2 data-icon="inline-start" aria-hidden="true" /> Undo
+                      </Button>
+                      <Button id="mask-reset" variant="outline" size="sm" type="button" disabled={!maskState.dirty}
+                        onClick={() => maskAction("reset")}>
+                        <RotateCcw data-icon="inline-start" aria-hidden="true" /> Reset
+                      </Button>
+                    </div>
+                    <div className="mask-sliders">
+                      <label className="mask-slider" htmlFor="mask-brush-size">
+                        <span>Brush <strong>{maskState.brushSize}px</strong></span>
+                        <input id="mask-brush-size" type="range" min="4" max="80" step="2" value={maskState.brushSize}
+                          onChange={(e) => maskAction("brushSize", Number(e.target.value))} />
+                      </label>
+                      <label className="mask-slider" htmlFor="mask-edge-grow">
+                        <span>Edge grow <strong>{maskState.edgeGrow > 0 ? `+${maskState.edgeGrow}` : maskState.edgeGrow}px</strong></span>
+                        <input id="mask-edge-grow" type="range" min="-10" max="10" step="1" value={maskState.edgeGrow}
+                          onChange={(e) => maskAction("edgeGrow", Number(e.target.value))} />
+                      </label>
+                      <label className="mask-slider" htmlFor="mask-edge-feather">
+                        <span>Edge softness <strong>{maskState.edgeFeather}px</strong></span>
+                        <input id="mask-edge-feather" type="range" min="0" max="10" step="1" value={maskState.edgeFeather}
+                          onChange={(e) => maskAction("edgeFeather", Number(e.target.value))} />
+                      </label>
+                    </div>
+                    <div className="mask-actions">
+                      <Button id="mask-switch-full" variant="outline" size="sm" type="button"
+                        onClick={() => maskAction("switchFull")}>
+                        Switch to Full Scene
+                      </Button>
+                      <Button id="mask-reconstruct" size="sm" type="button"
+                        onClick={() => maskAction("reconstruct")}>
+                        <Layers3 data-icon="inline-start" aria-hidden="true" /> Reconstruct 3D
+                      </Button>
+                    </div>
+                  </div>
+                </div>
+              )}
             </CardContent>
             <CardFooter className="preview-footer">
               <p id="scene-help" role="status">Upload a photo or open the example.</p>

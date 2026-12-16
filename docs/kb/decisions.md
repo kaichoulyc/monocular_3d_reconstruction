@@ -1,6 +1,6 @@
 # Standing Decisions
 
-Verified against: `146902d`
+Verified against: `66f2952`
 
 1. **Git remote layout**:
    - `origin` points to `https://github.com/kaichoulyc/monocular_gausian_splatting.git`.
@@ -29,3 +29,7 @@ Verified against: `146902d`
 
 7. **Documentation sync enforcement**:
    - `AGENTS.md` requires updating `docs/kb/` (and `README.md` when user-facing) in the same commit as code/test changes, enforced automatically by `.agents/hooks.json` + `.agents/scripts/check_docs_sync.py` (`DOCS_SYNC_SKIP=1` for purely internal refactors).
+
+8. **Layered Subject Reconstruction (`Subject Focus` mode)**:
+   - Uses a two-phase pipeline (`awaiting_mask` pause after BiRefNet matting, then sequential LaMa inpainting, ML-SHARP background, MoGe-2 foreground lifting, and NDC-space `Gaussians3D` merge) with explicit model offloading + `torch.cuda.empty_cache()` between stages to keep peak VRAM under 12 GB on a 16 GB RTX 4090 Laptop GPU without custom C++/CUDA extensions.
+   - `SHARP_BACKEND=rknn` forces `mode=full` so upstream RK3588 NPU pipelines remain unchanged.

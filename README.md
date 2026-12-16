@@ -28,7 +28,9 @@ powershell -ExecutionPolicy Bypass -File .\run.ps1
 
 On first run, the launcher installs Python 3.12 and dependencies into `.venv` via `uv`, downloads `models/sharp_2572gikvuh.pt`, builds the web UI (`web/index.html` and `web/ui/`), and starts the server. Subsequent runs reuse the cached environment and checkpoint, rebuilding the UI only when frontend sources change.
 
-Open `http://127.0.0.1:8765/` in a WebGL 2 browser. Upload a JPEG, PNG, or WebP image, click **Generate scene**, drag to explore depth, and use **Download preview (.splat)** or **Download PLY** to export.
+Open `http://127.0.0.1:8765/` in a WebGL 2 browser. Upload a JPEG, PNG, or WebP image, choose **Subject Focus** (layered foreground/background reconstruction with interactive Mask Preview editing) or **Full Scene**, click **Generate scene**, drag to explore depth, and use **Download preview (.splat)** or **Download PLY** to export.
+
+On first layered run, `.\run.ps1` also downloads `models/big-lama.pt` (~196 MB) for background inpainting, while BiRefNet and MoGe-2 weights are cached by Hugging Face on demand.
 
 ### Windows launcher options
 

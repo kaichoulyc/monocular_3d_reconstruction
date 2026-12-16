@@ -11,6 +11,17 @@ const stages = [
   ["pack", "Pack preview"],
   ["preview", "Load 3D preview"],
 ];
+const layeredStages = [
+  ["upload", "Upload photo"],
+  ["queue", "Wait for processor"],
+  ["segment", "Segment subject"],
+  ["inpaint", "Inpaint background"],
+  ["predict_bg", "Background 3D"],
+  ["predict_fg", "Foreground 3D"],
+  ["merge", "Merge layers"],
+  ["pack", "Pack preview"],
+  ["preview", "Load 3D preview"],
+];
 const rknnStages = new Set(["patch", "assemble", "image", "decode"]);
 
 function duration(seconds) {
@@ -28,12 +39,14 @@ export class Workflow {
     this.snapshot = { current: null, seconds: {} };
   }
 
-  configure(backend) {
+  configure(backend, mode = "full") {
     this.rows.clear();
     const rows = [];
-    for (const [name, label] of stages) {
-      if ((name === "predict" && backend === "rknn") ||
-          (rknnStages.has(name) && backend !== "rknn")) continue;
+    const activeStages = mode === "layered" && backend !== "rknn" ? layeredStages : stages;
+    for (const [name, label] of activeStages) {
+      if (activeStages === stages &&
+          ((name === "predict" && backend === "rknn") ||
+          (rknnStages.has(name) && backend !== "rknn"))) continue;
       const row = document.createElement("li");
       const title = document.createElement("span");
       const time = document.createElement("time");
