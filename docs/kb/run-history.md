@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `10d97b8`
+Verified against: `3bb1354`
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -106,3 +106,8 @@ Verified against: `10d97b8`
 - Added `mp4-muxer` to `frontend/package.json` with a Vite alias in `frontend/vite.config.js` and updated `web/video_export.js` (`pickWebCodecsConfig`, `recordWithWebCodecs`, `transcodeToMp4`) + `web/app.js` to export guaranteed `video/mp4` across all browsers (WebCodecs `VideoEncoder` + `mp4-muxer` primary, native `MediaRecorder` MP4 fallback, or `POST /api/video/mp4` server transcode fallback).
 - Added `sharp_studio/layered/video.py` (`transcode_to_mp4` via `ffmpeg` `libx264` + `yuv420p` + `+faststart`) and `POST /api/video/mp4` in `sharp_studio/server.py`, plus rebuilt the UI bundle (`run.ps1 -SetupOnly`).
 - **Verification**: Added `tests/test_video_mp4.py` and expanded `tests/video_export.test.mjs`; verified `ruff`, strict `mypy` (18 source files), `pytest`, and `node --test` passed.
+
+## SHARP/RKNN Removal & Rename to Splat Studio
+- Removed Apple ML-SHARP (`third_party/ml-sharp/`, `LICENSE_MODEL`, checkpoints/runners), RK3588/RKNN code and tooling (`tools/`, `sharp_studio/rknn*.py`, `Dockerfile.compiler`, `run.sh`, `requirements.txt`, `onnx` dep), legacy demo assets (`docs/horse-*.jpg/gif`), and the `push_bg_behind` ("move background to back") UI/API option.
+- Migrated all code and tests into `splat_studio/` with self-contained Gaussian/PLY math (`splat_studio/gaussians.py`) and added single-pass MoGe-2 `LayeredRunner.reconstruct_full` with tilt-aware LaMa border outpainting (`splat_studio/layered/pipeline.py`).
+- Renamed branding, env vars (`SPLAT_*`), theme key (`splat-theme`), and DOM events (`splat:*`), replaced `README.md` with no images, synced `docs/kb/`, synced `uv` env, rebuilt `web/`, and verified all Python/JS quality gates.

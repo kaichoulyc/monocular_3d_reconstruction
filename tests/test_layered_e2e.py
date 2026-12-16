@@ -1,4 +1,4 @@
-"""Live end-to-end tests for layered and full-scene reconstruction."""
+"""Live end-to-end tests for layered and full-scene MoGe-2 reconstruction."""
 
 from __future__ import annotations
 
@@ -13,19 +13,18 @@ from fastapi.testclient import TestClient
 from PIL import Image
 from plyfile import PlyData
 
-from sharp_studio import server
-from sharp_studio.layered.inpaint import LAMA_CHECKPOINT
-from sharp_studio.model import CHECKPOINT as SHARP_CHECKPOINT
+from splat_studio import server
+from splat_studio.layered.inpaint import LAMA_CHECKPOINT
 
 SAMPLE_IMAGE = server.WEB / "assets/example.webp"
 
 
 def _e2e_skip_reason() -> str | None:
-    if os.environ.get("SHARP_RUN_E2E") != "1":
-        return "Set SHARP_RUN_E2E=1 to run live model E2E tests."
+    if os.environ.get("SPLAT_RUN_E2E") != "1":
+        return "Set SPLAT_RUN_E2E=1 to run live model E2E tests."
     missing = [
         str(path)
-        for path in (SHARP_CHECKPOINT, LAMA_CHECKPOINT, SAMPLE_IMAGE)
+        for path in (LAMA_CHECKPOINT, SAMPLE_IMAGE)
         if not path.is_file()
     ]
     if missing:
@@ -80,7 +79,7 @@ def _verify_mask(client: TestClient, job_id: str) -> None:
 
 
 def test_layered_and_full_scene_e2e() -> None:
-    """Run real BiRefNet, LaMa, ML-SHARP, MoGe-2, PLY, and Full Scene."""
+    """Run real BiRefNet, LaMa, MoGe-2, PLY export, and Full Scene."""
     if reason := _e2e_skip_reason():
         pytest.skip(reason)
 

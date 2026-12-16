@@ -1,4 +1,4 @@
-"""Tests for two-phase layered reconstruction FastAPI endpoints."""
+"""Tests for two-phase layered and full-scene FastAPI endpoints."""
 
 from __future__ import annotations
 
@@ -12,9 +12,13 @@ import torch
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from sharp_studio import server
-from sharp_studio.layered.matting import MaskSettings
-from sharp_studio.layered.pipeline import LayeredRunner, ReconstructRequest
+from splat_studio import server
+from splat_studio.layered.matting import MaskSettings
+from splat_studio.layered.pipeline import (
+    FullSceneRequest,
+    LayeredRunner,
+    ReconstructRequest,
+)
 
 
 def _png_bytes(width: int = 16, height: int = 16) -> bytes:
@@ -65,16 +69,7 @@ def _mock_segment(
 
 
 def _patch_layered_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Stub checkpoint availability, device, and segmenter."""
-    monkeypatch.setattr(server, "availability", lambda: None)
-    monkeypatch.setattr(server, "BACKEND", "torch")
-    monkeypatch.setattr(
-        server.Runner,
-        "process",
-        lambda self, *args, **kwargs: (_ for _ in ()).throw(
-            RuntimeError("Runner.process should not run in segment test")
-        ),
-    )
+    """Stub segmenter and full-scene reconstruction."""
     monkeypatch.setattr(
         LayeredRunner,
         "segment",
@@ -117,7 +112,7 @@ def test_paused_jobs_do_not_exhaust_max_active(
     assert server.MAX_PAUSED == 8
 
     with TestClient(server.app) as client:
-        for _ in range(4):
+        for _ in range(8):
             resp = client.post(
                 "/api/jobs?mode=layered",
                 content=_png_bytes(),
@@ -129,15 +124,6 @@ def test_paused_jobs_do_not_exhaust_max_active(
             )
             assert status["phase"] == "awaiting_mask"
 
-        for _ in range(4):
-            resp = client.post(
-                "/api/jobs?mode=layered",
-                content=_png_bytes(),
-                headers={"content-type": "image/png"},
-            )
-            assert resp.status_code == 202
-            _poll_until(client, resp.json()["id"], {"awaiting_mask", "error"})
-
         overflow = client.post(
             "/api/jobs?mode=layered",
             content=_png_bytes(),
@@ -146,17 +132,18 @@ def test_paused_jobs_do_not_exhaust_max_active(
         assert overflow.status_code == 429
 
 
-def test_reconstruct_without_mask_reuses_auto_mask_and_supports_full_fallback(
+def test_reconstruct_reuses_mask_and_supports_full_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify JSON reconstruct reuses mask and mode=full runs Runner."""
+    """Verify JSON reconstruct reuses mask and mode=full calls reconstruct_full."""
     _patch_layered_env(monkeypatch)
     seen_requests: list[ReconstructRequest] = []
-    seen_full_sources: list[Path] = []
+    seen_full: list[FullSceneRequest] = []
 
     def fake_reconstruct(
         self: LayeredRunner, request: ReconstructRequest
     ) -> dict[str, Any]:
+        del self
         seen_requests.append(request)
         request.splat_out.write_bytes(b"splat")
         return {
@@ -169,33 +156,24 @@ def test_reconstruct_without_mask_reuses_auto_mask_and_supports_full_fallback(
             "timings": {},
         }
 
-    def fake_full_process(
-        self: server.Runner,
-        source: Path,
-        destination: Path,
-        publish: Any,
-        step: Any = lambda _: None,
+    def fake_full(
+        self: LayeredRunner, request: FullSceneRequest
     ) -> dict[str, Any]:
-        del publish, step
-        seen_full_sources.append(source)
-        destination.write_bytes(b"splat")
+        del self
+        seen_full.append(request)
+        request.splat_out.write_bytes(b"splat")
         return {
             "splats": 10,
             "width": 16,
             "height": 16,
             "focal": 20.0,
             "backend": "cpu",
+            "mode": "full",
             "timings": {},
         }
 
     monkeypatch.setattr(LayeredRunner, "reconstruct", fake_reconstruct)
-    monkeypatch.setattr(server.Runner, "process", fake_full_process)
-    monkeypatch.setattr(
-        server.Runner,
-        "ensure_predictor",
-        lambda self, publish, step: (object(), torch.device("cpu")),
-        raising=False,
-    )
+    monkeypatch.setattr(LayeredRunner, "reconstruct_full", fake_full)
 
     with TestClient(server.app) as client:
         r1 = client.post(
@@ -236,8 +214,8 @@ def test_reconstruct_without_mask_reuses_auto_mask_and_supports_full_fallback(
         assert rec2.status_code == 202
         done2 = _poll_until(client, id2, {"ready", "error"})
         assert done2["phase"] == "ready"
-        assert len(seen_full_sources) == 1
-        assert seen_full_sources[0].name == f"{id2}.upload"
+        assert len(seen_full) == 1
+        assert seen_full[0].source.name == f"{id2}.upload"
 
 
 def test_delete_paused_job_cleans_up_files(
@@ -268,7 +246,6 @@ def test_delete_paused_job_cleans_up_files(
 
 def test_reconstruct_multipart_mask_and_invalid_json(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
 ) -> None:
     """Verify multipart mask upload writes mask and invalid JSON returns 400."""
     _patch_layered_env(monkeypatch)
@@ -291,12 +268,6 @@ def test_reconstruct_multipart_mask_and_invalid_json(
         }
 
     monkeypatch.setattr(LayeredRunner, "reconstruct", fake_reconstruct)
-    monkeypatch.setattr(
-        server.Runner,
-        "ensure_predictor",
-        lambda self, publish, step: (object(), torch.device("cpu")),
-        raising=False,
-    )
 
     custom_buf = io.BytesIO()
     Image.new("L", (16, 16), color=128).save(custom_buf, format="PNG")
@@ -324,183 +295,23 @@ def test_reconstruct_multipart_mask_and_invalid_json(
         )
         assert bad_int.status_code == 400
 
+        bad_bool = client.post(
+            f"/api/jobs/{bad_id}/reconstruct",
+            json={"inpaint_bg": "maybe"},
+        )
+        assert bad_bool.status_code == 400
+
         rec = client.post(
             f"/api/jobs/{bad_id}/reconstruct",
-            data={"mode": "layered", "edge_grow": "2", "edge_feather": "3"},
+            data={
+                "mode": "layered",
+                "edge_grow": "2",
+                "edge_feather": "3",
+                "inpaint_bg": "false",
+            },
             files={"mask": ("mask.png", custom_mask_bytes, "image/png")},
         )
         assert rec.status_code == 202
         done = _poll_until(client, bad_id, {"ready", "error"})
         assert done["phase"] == "ready"
         assert seen_masks == [custom_mask_bytes]
-        del tmp_path
-
-
-def test_runner_moves_offloaded_predictor_back_to_device(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """Verify Full Scene Runner restores predictor device after CPU offload."""
-    moves: list[torch.device] = []
-
-    class DummyPredictor:
-        def to(self, device: torch.device) -> DummyPredictor:
-            moves.append(device)
-            return self
-
-        def __call__(self, tensor: torch.Tensor, factor: torch.Tensor) -> Any:
-            del tensor, factor
-            return "dummy_gaussians"
-
-    runner = server.Runner()
-    runner.predictor = DummyPredictor()
-    runner.device = torch.device("cpu")
-
-    img_path = tmp_path / "src.png"
-    Image.new("RGB", (8, 8), color=(10, 20, 30)).save(img_path)
-    monkeypatch.setattr(server, "BACKEND", "torch")
-    monkeypatch.setattr(
-        "sharp_studio.model.pack_scene",
-        lambda result, dest, limit, cam: (
-            dest.write_bytes(b"ok"),
-            {"splats": 1},
-        )[1],
-    )
-    monkeypatch.setattr(
-        "sharp_studio.model.retain_gaussians",
-        lambda result, dest: None,
-    )
-
-    runner.ensure_predictor(lambda *_: None, lambda _: None)  # type: ignore[no-untyped-call]
-    runner.process(img_path, tmp_path / "out.splat", lambda *_: None)
-    assert len(moves) == 2
-    assert all(d == torch.device("cpu") for d in moves)
-
-
-def test_reconstruct_passes_inpaint_and_bg_depth_flags(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Verify inpaint_bg and push_bg_behind flags reach MaskSettings."""
-    monkeypatch.setattr(server, "BACKEND", "torch")
-    monkeypatch.setattr(server, "availability", lambda: None)
-    monkeypatch.setattr(LayeredRunner, "segment", staticmethod(_mock_segment))
-    seen_settings: list[MaskSettings] = []
-
-    def fake_reconstruct(
-        self: object, req: ReconstructRequest
-    ) -> dict[str, Any]:
-        seen_settings.append(req.settings)
-        req.splat_out.write_bytes(b"\x00" * 32)
-        return {
-            "splats": 1,
-            "predicted": 1,
-            "depth": 2.0,
-            "width": 8,
-            "height": 8,
-            "focal": 10.0,
-            "backend": "cpu",
-            "timings": {"predict": 0.1},
-        }
-
-    monkeypatch.setattr(
-        "sharp_studio.layered.pipeline.LayeredRunner.reconstruct",
-        fake_reconstruct,
-    )
-
-    with TestClient(server.app) as client:
-        res = client.post("/api/jobs?mode=layered", content=_png_bytes())
-        assert res.status_code == 202
-        job_id = res.json()["id"]
-        _poll_until(client, job_id, {"awaiting_mask"})
-
-        bad_bool = client.post(
-            f"/api/jobs/{job_id}/reconstruct",
-            json={"inpaint_bg": "maybe"},
-        )
-        assert bad_bool.status_code == 400
-
-        bad_bg = client.post(
-            f"/api/jobs/{job_id}/reconstruct",
-            json={"bg_model": "invalid"},
-        )
-        assert bad_bg.status_code == 400
-
-        ok = client.post(
-            f"/api/jobs/{job_id}/reconstruct",
-            json={
-                "inpaint_bg": False,
-                "push_bg_behind": False,
-                "bg_model": "sharp",
-            },
-        )
-        assert ok.status_code == 202
-        _poll_until(client, job_id, {"ready"})
-
-    assert len(seen_settings) == 1
-    settings = seen_settings[0]
-    assert settings.inpaint_bg is False
-    assert settings.push_bg_behind is False
-    assert settings.bg_model == "sharp"
-
-
-def test_bg_depth_endpoint_repacks_ready_layered_scene(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Verify POST /api/jobs/{id}/bg-depth repacks ready layered scenes."""
-    monkeypatch.setattr(server, "BACKEND", "torch")
-    monkeypatch.setattr(server, "availability", lambda: None)
-    monkeypatch.setattr(LayeredRunner, "segment", staticmethod(_mock_segment))
-
-    def fake_reconstruct(
-        self: object, req: ReconstructRequest
-    ) -> dict[str, Any]:
-        req.splat_out.write_bytes(b"\x00" * 32)
-        req.splat_out.with_suffix(".layers.pt").write_bytes(b"layers")
-        return {
-            "splats": 1,
-            "predicted": 2,
-            "depth": 5.0,
-            "width": 16,
-            "height": 16,
-            "focal": 20.0,
-            "backend": "cpu",
-            "push_bg_behind": True,
-            "timings": {"predict": 0.1},
-        }
-
-    monkeypatch.setattr(
-        "sharp_studio.layered.pipeline.LayeredRunner.reconstruct",
-        fake_reconstruct,
-    )
-    monkeypatch.setattr(
-        "sharp_studio.layered.merge.repack_layered_scene",
-        lambda layers, splat, cfg: (
-            splat.write_bytes(b"\x01" * 64),
-            {
-                "splats": 2,
-                "predicted": 2,
-                "depth": 5.0,
-                "fg_splats": 1,
-                "bg_splats": 1,
-                "push_bg_behind": cfg.push_bg_behind,
-            },
-        )[1],
-    )
-
-    with TestClient(server.app) as client:
-        res = client.post("/api/jobs?mode=layered", content=_png_bytes())
-        job_id = res.json()["id"]
-        _poll_until(client, job_id, {"awaiting_mask"})
-        client.post(f"/api/jobs/{job_id}/reconstruct", json={"mode": "layered"})
-        ready = _poll_until(client, job_id, {"ready"})
-        bg_url = ready["scene"]["bg_depth_url"]
-
-        bad = client.post(bg_url, json={"push_bg_behind": "nope"})
-        assert bad.status_code == 400
-
-        updated = client.post(bg_url, json={"push_bg_behind": False})
-        assert updated.status_code == 200
-        scene = updated.json()["scene"]
-        assert scene["push_bg_behind"] is False
-        assert scene["splats"] == 2
-        assert "?v=" in scene["url"]

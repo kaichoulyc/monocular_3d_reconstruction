@@ -10,7 +10,7 @@ import numpy as np
 import numpy.typing as npt
 import torch
 
-from sharp_studio.layered.inpaint import (
+from splat_studio.layered.inpaint import (
     BackgroundInpainter,
     compute_tilt_border_pad,
     pad_for_outpaint,

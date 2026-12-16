@@ -10,12 +10,12 @@ from unittest.mock import patch
 import pytest
 from fastapi.testclient import TestClient
 
-from sharp_studio.layered.video import (
+from splat_studio.layered.video import (
     MAX_VIDEO_BYTES,
     FfmpegUnavailableError,
     transcode_to_mp4,
 )
-from sharp_studio.server import app
+from splat_studio.server import app
 
 
 def test_transcode_to_mp4_validates_payload_and_missing_ffmpeg() -> None:
@@ -27,7 +27,7 @@ def test_transcode_to_mp4_validates_payload_and_missing_ffmpeg() -> None:
         transcode_to_mp4(b"x" * (MAX_VIDEO_BYTES + 1))
 
     with (
-        patch("sharp_studio.layered.video.shutil.which", return_value=None),
+        patch("splat_studio.layered.video.shutil.which", return_value=None),
         pytest.raises(FfmpegUnavailableError, match="ffmpeg"),
     ):
         transcode_to_mp4(b"webm-stub")
@@ -72,7 +72,7 @@ def test_video_mp4_endpoint_handles_empty_missing_and_success() -> None:
     assert empty.status_code == 400
 
     with patch(
-        "sharp_studio.layered.video.transcode_to_mp4",
+        "splat_studio.layered.video.transcode_to_mp4",
         side_effect=FfmpegUnavailableError("ffmpeg missing"),
     ):
         unavailable = client.post("/api/video/mp4", content=b"webm")
@@ -80,7 +80,7 @@ def test_video_mp4_endpoint_handles_empty_missing_and_success() -> None:
 
     fake_mp4 = b"\x00\x00\x00\x18ftypmp42"
     with patch(
-        "sharp_studio.layered.video.transcode_to_mp4",
+        "splat_studio.layered.video.transcode_to_mp4",
         return_value=fake_mp4,
     ):
         ok = client.post("/api/video/mp4", content=b"webm")

@@ -30,23 +30,18 @@ def _to_float_mask(mask: npt.NDArray[np.generic]) -> npt.NDArray[np.float32]:
 
 @dataclass(frozen=True)
 class MaskSettings:
-    """User-adjustable mask refinement and layering parameters.
+    """User-adjustable mask refinement and inpainting parameters.
 
     Attributes:
         edge_grow: Morphological dilation (>0) or erosion (<0) in pixels,
             clamped to [-10, 10].
         edge_feather: Gaussian blur radius in pixels, clamped to [0, 10].
         inpaint_bg: Whether to run LaMa inpainting on the subject hole.
-        push_bg_behind: Whether to push close background splats behind the
-            subject and serialize background before foreground.
-        bg_model: Background 3D model (``"moge"`` or ``"sharp"``).
     """
 
     edge_grow: int = 0
     edge_feather: int = 1
     inpaint_bg: bool = True
-    push_bg_behind: bool = True
-    bg_model: str = "moge"
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -55,8 +50,6 @@ class MaskSettings:
         object.__setattr__(
             self, "edge_feather", _clamp_int(self.edge_feather, 0, 10)
         )
-        if self.bg_model not in {"moge", "sharp"}:
-            raise ValueError("bg_model must be 'moge' or 'sharp'.")
 
 
 def _apply_morph(

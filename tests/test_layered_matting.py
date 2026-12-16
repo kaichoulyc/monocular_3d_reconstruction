@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from sharp_studio.layered.matting import (
+from splat_studio.layered.matting import (
     MaskSettings,
     compute_coverage,
     dilate_inpaint_mask,

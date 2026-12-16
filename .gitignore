@@ -1,8 +1,5 @@
 .*venv/
-/.board-python/
-/.upstream/
 /models/
-/vendor/
 /web/index.html
 /web/ui/
 /web/assets/example.json
@@ -17,7 +14,7 @@ __pycache__/
 .env
 .env.*
 /.cache/huggingface/
-/.cache/sharp-studio/
+/.cache/splat-studio/
 /frontend/node_modules/
 /frontend/dist/
 .pytest_cache/

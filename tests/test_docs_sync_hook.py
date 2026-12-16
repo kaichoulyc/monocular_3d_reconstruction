@@ -27,7 +27,7 @@ def test_path_classification() -> None:
     """Verify code/doc path and git commit command matchers."""
     hook = _load_hook()
     assert hook.is_code_path("web/viewer.js")
-    assert hook.is_code_path("sharp_studio/server.py")
+    assert hook.is_code_path("splat_studio/server.py")
     assert hook.is_code_path("tests/test_windows_compat.py")
     assert hook.is_code_path("run.ps1")
     assert not hook.is_code_path("docs/kb/tools.md")

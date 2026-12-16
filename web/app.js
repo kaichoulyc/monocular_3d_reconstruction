@@ -29,7 +29,7 @@ const motionAvailable = touchDevice && isSecureContext && "DeviceOrientationEven
 const sample = "/assets/example.webp";
 const workflow = new Workflow(element("workflow-steps"), element("workflow-total"), element("workflow-summary"));
 const emptyWorkflow = { current: null, seconds: {} };
-workflow.configure("rknn");
+workflow.configure("layered");
 workflow.update(emptyWorkflow, "Upload an image to measure each stage.");
 
 let server = {};
@@ -54,7 +54,7 @@ function announce(text, error = false) {
 }
 
 function reportProgress(value) {
-  document.dispatchEvent(new CustomEvent("sharp:progress", { detail: { value } }));
+  document.dispatchEvent(new CustomEvent("splat:progress", { detail: { value } }));
 }
 
 function predictSeconds(scene) {
@@ -86,18 +86,16 @@ async function jsonResponse(response) {
 }
 
 function dispatchMode() {
-  const rknnOnly = server.backend === "rknn";
-  const modeValue = rknnOnly ? "full" : selectedMode;
   const locked = Boolean(activeGeneration) || Boolean(selected.pending) ||
     selected.phase === "awaiting_mask" || Boolean(selected.result);
-  document.dispatchEvent(new CustomEvent("sharp:mode", {
-    detail: { mode: modeValue, rknnOnly, locked },
+  document.dispatchEvent(new CustomEvent("splat:mode", {
+    detail: { mode: selectedMode, locked },
   }));
 }
 
 function dispatchMaskState() {
   const active = selected.phase === "awaiting_mask" && !selected.pending;
-  document.dispatchEvent(new CustomEvent("sharp:mask", {
+  document.dispatchEvent(new CustomEvent("splat:mask", {
     detail: {
       active,
       view: maskEditor?.view ?? "overlay",
@@ -106,8 +104,6 @@ function dispatchMaskState() {
       edgeGrow: selected.edgeGrow ?? 0,
       edgeFeather: selected.edgeFeather ?? 1,
       inpaintBg: selected.inpaintBg ?? true,
-      pushBgBehind: selected.pushBgBehind ?? true,
-      bgModel: selected.bgModel ?? "moge",
       canUndo: maskEditor?.canUndo() ?? false,
       dirty: maskEditor?.isDirty() ?? false,
       noSubjectDetected: Boolean(selected.maskMeta?.no_subject_detected),
@@ -131,11 +127,11 @@ function updateControls() {
   }
   downloadPly.disabled = Boolean(selected.exporting);
   element("download-ply-label").textContent = selected.exporting ? "Preparing PLY…" : "Download PLY";
-  downloadVideo.disabled = Boolean(selected.exportingVideo || selected.repacking);
+  downloadVideo.disabled = Boolean(selected.exportingVideo);
   downloadVideoLabel.textContent = selected.exportingVideo
     ? `Exporting video… ${Math.round((selected.videoProgress ?? 0) * 100)}%`
     : "Download loop video";
-  document.dispatchEvent(new CustomEvent("sharp:sources", { detail: {
+  document.dispatchEvent(new CustomEvent("splat:sources", { detail: {
     selected: selected.id,
     exampleAvailable: Boolean(server.example || server.ready || example.result),
     photos: [...sources.values()].filter(entry => entry.file).map(entry => ({
@@ -149,19 +145,6 @@ function updateControls() {
   } }));
   dispatchMode();
   dispatchMaskState();
-  dispatchSceneBgState();
-}
-
-function dispatchSceneBgState() {
-  const scene = selected.result?.scene;
-  const available = Boolean(scene?.bg_depth_url);
-  document.dispatchEvent(new CustomEvent("sharp:scene-bg", {
-    detail: {
-      available,
-      pushBgBehind: scene?.push_bg_behind ?? true,
-      busy: Boolean(selected.repacking || selected.exportingVideo),
-    },
-  }));
 }
 
 function presentStatus() {
@@ -252,7 +235,7 @@ function mode(scene) {
   motionButton.hidden = !showing || !motionAvailable;
   if (!showing) stopMotion();
   if (currentScene) sceneHelp.textContent = showing ? sceneInstructions() : "Switch to 3D to explore depth";
-  document.dispatchEvent(new CustomEvent("sharp:view", {
+  document.dispatchEvent(new CustomEvent("splat:view", {
     detail: { mode: showing ? "scene" : "photo", sceneReady: Boolean(currentScene) },
   }));
   element("view-tag").textContent = showing ? "Live 3D scene"
@@ -336,7 +319,7 @@ function selectSource(entry, loadExample = true) {
   currentScene = undefined;
   setMetrics(entry.result?.scene);
   const activeMode = entry.mode ?? (entry === example ? "full" : selectedMode);
-  workflow.configure(server.backend, activeMode);
+  workflow.configure(activeMode);
   mode(false);
   updateControls();
   presentStatus();
@@ -406,14 +389,13 @@ async function showResult(entry) {
 
 const stages = {
   queued: "Waiting for the processor…",
-  loading: "Loading SHARP for the first run…",
+  preparing: "Preparing image…",
   segmenting: "Segmenting subject…",
   inpainting: "Inpainting background…",
-  predicting: "Estimating depth and scene geometry…",
+  predicting: "Estimating depth and 3D geometry…",
   predicting_bg: "Reconstructing background 3D…",
   predicting_fg: "Reconstructing foreground 3D…",
   merging: "Merging foreground and background…",
-  decoding: "Decoding the Gaussian scene…",
   packing: "Preparing the interactive preview…",
 };
 
@@ -450,7 +432,7 @@ async function finalizeScene(entry, scene, builtIn) {
   entry.workflow = { current: null, seconds: {
     ...seconds, preview: (performance.now() - previewStart) / 1000,
   } };
-  const name = scene.backend === "rk3588-hybrid" ? "RK3588 hybrid" : scene.backend.toUpperCase();
+  const name = scene.backend.toUpperCase();
   const inference = predictSeconds(scene);
   const timeText = Number.isFinite(inference) ? `${inference.toFixed(1)} s inference on ${name}` : `Ready on ${name}`;
   entry.message = builtIn ? "Example scene ready." : `Scene ready. ${timeText}.`;
@@ -460,7 +442,7 @@ async function finalizeScene(entry, scene, builtIn) {
 async function run(entry) {
   const builtIn = entry === example && server.example;
   if (entry.pending || entry.result || entry.phase === "awaiting_mask" || (!builtIn && (!server.ready || activeGeneration))) return;
-  const runMode = builtIn || server.backend === "rknn" ? "full" : selectedMode;
+  const runMode = builtIn ? "full" : selectedMode;
   if (!builtIn) activeGeneration = entry;
   entry.mode = runMode;
   entry.pending = true;
@@ -469,7 +451,7 @@ async function run(entry) {
   entry.progress = null;
   entry.message = builtIn ? "Loading the example scene…" : "Uploading image…";
   entry.workflow = builtIn ? emptyWorkflow : { current: "upload", seconds: {} };
-  if (!builtIn) workflow.configure(server.backend, runMode);
+  if (!builtIn) workflow.configure(runMode);
   updateControls();
   if (entry === selected) presentStatus();
 
@@ -491,8 +473,6 @@ async function run(entry) {
         entry.edgeGrow = 0;
         entry.edgeFeather = 1;
         entry.inpaintBg = true;
-        entry.pushBgBehind = true;
-        entry.bgModel = "moge";
         entry.maskState = undefined;
         entry.progress = undefined;
         entry.message = "Review the subject mask, then click Reconstruct 3D.";
@@ -526,7 +506,7 @@ async function reconstructEntry(entry, targetMode) {
   entry.error = "";
   entry.progress = 12;
   entry.message = "Starting 3D reconstruction…";
-  workflow.configure(server.backend, targetMode);
+  workflow.configure(targetMode);
   updateControls();
   if (entry === selected) {
     mode(false);
@@ -548,8 +528,6 @@ async function reconstructEntry(entry, targetMode) {
       form.append("edge_grow", String(entry.edgeGrow ?? 0));
       form.append("edge_feather", String(entry.edgeFeather ?? 1));
       form.append("inpaint_bg", String(entry.inpaintBg ?? true));
-      form.append("push_bg_behind", String(entry.pushBgBehind ?? true));
-      form.append("bg_model", entry.bgModel ?? "moge");
       form.append("mask", maskBlob, "mask.png");
       response = await fetch(`/api/jobs/${entry.jobId}/reconstruct`, {
         method: "POST",
@@ -564,8 +542,6 @@ async function reconstructEntry(entry, targetMode) {
           edge_grow: entry.edgeGrow ?? 0,
           edge_feather: entry.edgeFeather ?? 1,
           inpaint_bg: entry.inpaintBg ?? true,
-          push_bg_behind: entry.pushBgBehind ?? true,
-          bg_model: entry.bgModel ?? "moge",
         }),
       });
     }
@@ -634,7 +610,7 @@ downloadPly.addEventListener("click", async () => {
 
 downloadVideo.addEventListener("click", async () => {
   const entry = selected;
-  if (!entry?.result || entry.exportingVideo || entry.repacking) return;
+  if (!entry?.result || entry.exportingVideo) return;
   if (canvas.hidden) mode(true);
   if (!viewer?.scene) return;
   entry.exportingVideo = true;
@@ -671,21 +647,20 @@ downloadVideo.addEventListener("click", async () => {
 });
 
 generate.addEventListener("click", () => void run(selected));
-document.addEventListener("sharp:source-action", ({ detail }) => {
+document.addEventListener("splat:source-action", ({ detail }) => {
   const entry = sources.get(detail.id);
   if (!entry) return;
   if (detail.action === "select") selectSource(entry);
   if (detail.action === "remove") removeSource(entry);
 });
-document.addEventListener("sharp:mode-select", ({ detail }) => {
-  if (server.backend === "rknn") return;
+document.addEventListener("splat:mode-select", ({ detail }) => {
   selectedMode = detail.mode === "full" ? "full" : "layered";
   if (!selected.result && !selected.pending && selected.phase !== "awaiting_mask") {
-    workflow.configure(server.backend, selectedMode);
+    workflow.configure(selectedMode);
   }
   dispatchMode();
 });
-document.addEventListener("sharp:mask-action", ({ detail }) => {
+document.addEventListener("splat:mask-action", ({ detail }) => {
   if (selected.phase !== "awaiting_mask") return;
   const { action, value } = detail;
   if (action === "view") {
@@ -710,12 +685,6 @@ document.addEventListener("sharp:mask-action", ({ detail }) => {
   } else if (action === "inpaintBg") {
     selected.inpaintBg = Boolean(value);
     dispatchMaskState();
-  } else if (action === "pushBgBehind") {
-    selected.pushBgBehind = Boolean(value);
-    dispatchMaskState();
-  } else if (action === "bgModel") {
-    selected.bgModel = value === "sharp" ? "sharp" : "moge";
-    dispatchMaskState();
   } else if (action === "undo") {
     maskEditor?.undo();
   } else if (action === "reset") {
@@ -729,43 +698,6 @@ document.addEventListener("sharp:mask-action", ({ detail }) => {
     void reconstructEntry(selected, "layered");
   }
 });
-document.addEventListener("sharp:scene-bg-toggle", ({ detail }) => {
-  void toggleSceneBgDepth(selected, Boolean(detail.pushBgBehind));
-});
-async function toggleSceneBgDepth(entry, pushBgBehind) {
-  const scene = entry?.result?.scene;
-  if (!scene?.bg_depth_url || entry.repacking || scene.push_bg_behind === pushBgBehind) return;
-  entry.repacking = true;
-  dispatchSceneBgState();
-  announce(pushBgBehind ? "Moving background behind subject…" : "Restoring original background depth…");
-  try {
-    const response = await fetch(scene.bg_depth_url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ push_bg_behind: pushBgBehind }),
-    }).then(jsonResponse);
-    const updatedScene = response.scene;
-    const splatResponse = await fetch(updatedScene.url);
-    if (!splatResponse.ok) throw new Error("The repacked scene could not be loaded.");
-    const blob = await splatResponse.blob();
-    if (!Number.isSafeInteger(updatedScene.splats) || updatedScene.splats <= 0 || blob.size !== updatedScene.splats * 32) {
-      throw new Error("The repacked scene data is incomplete.");
-    }
-    if (entry.result?.url) URL.revokeObjectURL(entry.result.url);
-    entry.result = { scene: updatedScene, blob, url: URL.createObjectURL(blob) };
-    if (entry === selected) {
-      setMetrics(updatedScene);
-      updateControls();
-      await showResult(entry);
-      announce(pushBgBehind ? "Background moved behind subject." : "Original background depth restored.");
-    }
-  } catch (error) {
-    if (entry === selected) announce(error.message, true);
-  } finally {
-    entry.repacking = false;
-    dispatchSceneBgState();
-  }
-}
 
 photoMode.addEventListener("click", () => mode(false));
 sceneMode.addEventListener("click", () => mode(true));
@@ -794,24 +726,16 @@ if (document.fullscreenEnabled && preview.requestFullscreen) {
 async function checkProcessor() {
   try {
     server = await fetch("/api/status", { cache: "no-store" }).then(jsonResponse);
-    if (server.backend === "rknn") selectedMode = "full";
-    workflow.configure(server.backend, selectedMode);
+    workflow.configure(selectedMode);
     if (server.ready) {
-      if (server.backend === "rknn") {
-        element("processor-rknn").hidden = false;
-        element("processor-detail").textContent = server.npu_core === "parallel"
-          ? "Three NPU cores process photo tiles in parallel."
-          : "RKNN estimates depth on the NPU.";
-      } else {
-        const deviceLabel = server.device ? server.device.toUpperCase() : "";
-        element("processor-detail").textContent = deviceLabel
-          ? `Scene generation uses PyTorch on ${deviceLabel}.`
-          : "Scene generation uses PyTorch.";
-      }
+      const deviceLabel = server.device ? server.device.toUpperCase() : "";
+      element("processor-detail").textContent = deviceLabel
+        ? `Scene generation uses PyTorch on ${deviceLabel}.`
+        : "Scene generation uses PyTorch.";
       element("runtime").dataset.ready = "true";
-      element("runtime-text").textContent = server.backend === "rknn"
-        ? "RK3588 hybrid"
-        : (server.device ? `PyTorch (${server.device.toUpperCase()})` : "PyTorch processor");
+      element("runtime-text").textContent = server.device
+        ? `PyTorch (${server.device.toUpperCase()})`
+        : "PyTorch processor";
     } else {
       element("processor-detail").textContent = "Processor unavailable.";
       element("runtime-text").textContent = "Processor unavailable";

@@ -1,11 +1,11 @@
-"""MoGe-2 foreground geometry estimation, depth alignment, and 3DGS lifting."""
+"""MoGe-2 geometry estimation, rim cleaning, and 3D Gaussian lifting."""
 
 from __future__ import annotations
 
 import gc
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, cast
 
 import cv2
 import numpy as np
@@ -13,25 +13,24 @@ import numpy.typing as npt
 import torch
 from scipy.ndimage import distance_transform_edt
 
-from sharp_studio.model import model_sources
-
-if TYPE_CHECKING:
-    from sharp.utils.gaussians import Gaussians3D
+from splat_studio.gaussians import (
+    Gaussians3D,
+    quaternions_from_rotation_matrices,
+    rotation_matrices_from_quaternions,
+)
 
 MOGE_MODEL_ID = "microsoft/moge-2-vitl-normal"
 _MIN_DEPTH = 1e-4
-_SCALE_MIN = 0.5
-_SCALE_MAX = 2.0
 _MAX_OPACITY = 1.0 - 1e-4
 
 
 @dataclass(frozen=True)
 class ForegroundConfig:
-    """Configuration for lifting foreground pixels into 3D Gaussians.
+    """Configuration for lifting image pixels into 3D Gaussians.
 
     Attributes:
         max_long_edge: Maximum image long edge before downsampling.
-        alpha_threshold: Minimum foreground alpha to emit a Gaussian.
+        alpha_threshold: Minimum alpha to emit a Gaussian.
         radius_factor: Multiplier on half-pixel tangent-plane radius.
         normal_thickness: Ratio of normal-axis scale to tangent scale.
         max_grazing_stretch: Max anisotropic multiplier along grazing slopes.
@@ -51,12 +50,13 @@ class ForegroundLiftInput:
     """Input bundle for lifting foreground pixels into 3D Gaussians.
 
     Attributes:
-        rgb: Foreground ``(H, W, 3)`` uint8 RGB image.
-        alpha: Foreground matte ``(H, W)`` in ``[0.0, 1.0]``.
-        points_3d: Aligned metric ``(H, W, 3)`` XYZ points.
+        rgb: Input ``(H, W, 3)`` uint8 RGB image.
+        alpha: Matte ``(H, W)`` in ``[0.0, 1.0]``.
+        points_3d: Metric ``(H, W, 3)`` XYZ points.
         normals: Surface normals ``(H, W, 3)``.
         focal_px: Camera focal length in pixels.
         config: Optional lifting parameters.
+        ndc_size: Optional reference ``(W, H)`` for extended padded grids.
     """
 
     rgb: npt.NDArray[np.uint8]
@@ -66,46 +66,6 @@ class ForegroundLiftInput:
     focal_px: float
     config: ForegroundConfig = ForegroundConfig()
     ndc_size: tuple[float, float] | None = None
-
-
-def _boundary_ring_mask(
-    fg_mask: npt.NDArray[np.bool_],
-    height: int,
-    width: int,
-) -> npt.NDArray[np.bool_]:
-    """Return a boolean ring mask immediately outside the foreground."""
-    radius = max(3, round(max(height, width) * 0.02))
-    ksize = 2 * radius + 1
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize))
-    dilated = cv2.dilate(fg_mask.astype(np.uint8), kernel, iterations=1).astype(
-        bool
-    )
-    return dilated & (~fg_mask)
-
-
-def _compute_depth_scale(
-    fg_z: npt.NDArray[np.float32],
-    alpha: npt.NDArray[np.float32],
-    bg_depth_map: npt.NDArray[np.float32],
-) -> float:
-    """Compute clamped 25th-percentile depth ratio on foreground boundary."""
-    height, width = alpha.shape[:2]
-    fg_core = alpha > 0.5
-    if not np.any(fg_core):
-        fg_core = alpha > 0.02
-    ring = _boundary_ring_mask(fg_core, height, width)
-    ring_valid = (
-        ring
-        & np.isfinite(bg_depth_map)
-        & (bg_depth_map > _MIN_DEPTH)
-        & np.isfinite(fg_z)
-        & (fg_z > _MIN_DEPTH)
-    )
-    if not np.any(ring_valid):
-        return 1.0
-    ratios = bg_depth_map[ring_valid] / fg_z[ring_valid]
-    raw_scale = float(np.percentile(ratios, 25))
-    return max(_SCALE_MIN, min(_SCALE_MAX, raw_scale))
 
 
 def _reliable_interior_mask(
@@ -161,30 +121,6 @@ def clean_foreground_edge_depth(
     )
     nrm[fg_rim] = nrm[ny, nx]
     return pts, nrm
-
-
-def align_foreground_depth(
-    fg_points: npt.NDArray[np.float32],
-    alpha: npt.NDArray[np.float32],
-    bg_depth_map: npt.NDArray[np.float32],
-) -> npt.NDArray[np.float32]:
-    """Align MoGe-2 foreground 3D points rigidly to the background depth scale.
-
-    Uses the 25th-percentile depth ratio on a boundary ring around the
-    foreground, clamped to ``[0.5, 2.0]`` to guard against distant sky
-    pixels. Scales all points uniformly so hallucinated inpainted background
-    depth inside the silhouette cannot warp or tear the subject.
-
-    Args:
-        fg_points: Metric ``(H, W, 3)`` XYZ points from MoGe-2.
-        alpha: Foreground matte ``(H, W)`` in ``[0.0, 1.0]``.
-        bg_depth_map: Background Z depth map ``(H, W)`` in meters.
-
-    Returns:
-        Aligned ``(H, W, 3)`` float32 point map.
-    """
-    scale = _compute_depth_scale(fg_points[..., 2], alpha, bg_depth_map)
-    return (np.asarray(fg_points, dtype=np.float32) * scale).astype(np.float32)
 
 
 def decontaminate_edge_colors(
@@ -245,10 +181,7 @@ def normals_to_quaternions(
         norms > 1e-6, n / np.maximum(norms, 1e-6), [0.0, 0.0, 1.0]
     )
 
-    nx = safe_n[:, 0]
-    ny = safe_n[:, 1]
-    nz = safe_n[:, 2]
-
+    nx, ny, nz = safe_n[:, 0], safe_n[:, 1], safe_n[:, 2]
     w = 1.0 + nz
     x = -ny
     y = nx
@@ -303,7 +236,7 @@ def _pinhole_points_from_depth(
 
 
 def _downsample_inputs(inputs: ForegroundLiftInput) -> ForegroundLiftInput:
-    """Downsample foreground inputs if their long edge exceeds limit."""
+    """Downsample inputs cleanly when long edge exceeds config limit."""
     height, width = inputs.rgb.shape[:2]
     long_edge = max(height, width)
     if long_edge <= inputs.config.max_long_edge:
@@ -337,7 +270,6 @@ def _downsample_inputs(inputs: ForegroundLiftInput) -> ForegroundLiftInput:
         if inputs.ndc_size is not None
         else (float(width), float(height))
     )
-    ndc_ds = (base_ndc[0] * scale, base_ndc[1] * scale)
     return ForegroundLiftInput(
         rgb=rgb_ds,
         alpha=alpha_ds,
@@ -345,7 +277,7 @@ def _downsample_inputs(inputs: ForegroundLiftInput) -> ForegroundLiftInput:
         normals=nrm_ds,
         focal_px=inputs.focal_px * scale,
         config=inputs.config,
-        ndc_size=ndc_ds,
+        ndc_size=(base_ndc[0] * scale, base_ndc[1] * scale),
     )
 
 
@@ -357,12 +289,10 @@ def _tangent_frames_and_stretch(
     """Build local tangent frames ``[t1, t2, n]`` and grazing stretch."""
     n = _normalize_vectors(normals)
     if max_stretch <= 1.0:
-        with model_sources():
-            from sharp.utils import linalg
-
         quats_cam = torch.from_numpy(normals_to_quaternions(n))
-        rot_cam = linalg.rotation_matrices_from_quaternions(quats_cam)
-        return rot_cam, np.ones(len(n), dtype=np.float32)
+        return rotation_matrices_from_quaternions(quats_cam), np.ones(
+            len(n), dtype=np.float32
+        )
 
     v = pts / np.maximum(np.linalg.norm(pts, axis=-1, keepdims=True), 1e-6)
     ndotv = np.sum(n * v, axis=-1, keepdims=True)
@@ -400,10 +330,6 @@ def _ndc_scales_and_quats(
     rot_cam, stretch = _tangent_frames_and_stretch(
         pts, normals, cfg.max_grazing_stretch
     )
-
-    with model_sources():
-        from sharp.utils import linalg
-
     radii = torch.from_numpy(
         np.stack([r_xy * stretch, r_xy, r_z], axis=-1).astype(np.float32)
     )
@@ -416,19 +342,18 @@ def _ndc_scales_and_quats(
     neg_det = torch.linalg.det(u_mat) < 0
     if torch.any(neg_det):
         u_mat[neg_det, :, -1] *= -1
-    quats = linalg.quaternions_from_rotation_matrices(u_mat).to(torch.float32)
+    quats = quaternions_from_rotation_matrices(u_mat).to(torch.float32)
     return singular_values.to(torch.float32), quats
 
 
 def lift_foreground_gaussians(inputs: ForegroundLiftInput) -> Gaussians3D:
-    """Lift foreground pixels into ML-SHARP NDC-scaled ``Gaussians3D``.
+    """Lift masked image pixels into NDC-scaled ``Gaussians3D``.
 
     Args:
         inputs: Bundled RGB, alpha, aligned 3D points, normals, focal, config.
 
     Returns:
-        ``Gaussians3D`` in ML-SHARP NDC-scaled coordinate space with batch
-        dimension 1.
+        ``Gaussians3D`` in NDC-scaled coordinate space with batch dim 1.
     """
     work = _downsample_inputs(inputs)
     cfg = work.config
@@ -467,9 +392,6 @@ def lift_foreground_gaussians(inputs: ForegroundLiftInput) -> Gaussians3D:
     else:
         opacities = clamped_alpha.astype(np.float32)
 
-    with model_sources():
-        from sharp.utils.gaussians import Gaussians3D
-
     return Gaussians3D(
         mean_vectors=torch.from_numpy(mean_ndc).unsqueeze(0),
         singular_values=scales.unsqueeze(0),
@@ -503,17 +425,7 @@ class ForegroundGeometryModel:
         focal_px: float,
         device: torch.device,
     ) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32]]:
-        """Predict metric 3D points and surface normals from an RGB image.
-
-        Args:
-            rgb: Input ``(H, W, 3)`` uint8 RGB image.
-            focal_px: Camera focal length in pixels.
-            device: Target PyTorch device.
-
-        Returns:
-            Tuple of ``(points_3d, normals)`` float32 arrays of shape
-            ``(H, W, 3)``.
-        """
+        """Predict metric 3D points and surface normals from an RGB image."""
         width = rgb.shape[1]
         fov_x = 2.0 * math.degrees(
             math.atan(width / (2.0 * max(focal_px, 1e-3)))

@@ -9,17 +9,15 @@ import numpy as np
 import numpy.typing as npt
 import torch
 
-from sharp_studio.layered.foreground import (
+from splat_studio.layered.foreground import (
     ForegroundConfig,
     ForegroundGeometryModel,
     ForegroundLiftInput,
-    align_foreground_depth,
     clean_foreground_edge_depth,
     decontaminate_edge_colors,
     lift_foreground_gaussians,
     normals_to_quaternions,
 )
-from sharp_studio.model import model_sources
 
 
 def _quat_rotate_z(quats: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]:
@@ -32,48 +30,6 @@ def _quat_rotate_z(quats: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]:
     ry = 2.0 * (y * z - w * x)
     rz = 1.0 - 2.0 * (x * x + y * y)
     return np.stack([rx, ry, rz], axis=-1).astype(np.float32)
-
-
-def test_align_foreground_depth_distant_sky_guard() -> None:
-    """Verify 25th-percentile ring ratio and [0.5, 2.0] clamp guard against sky."""
-    height, width = 64, 64
-    fg_points = np.zeros((height, width, 3), dtype=np.float32)
-    fg_points[..., 2] = 1.5
-
-    alpha = np.zeros((height, width), dtype=np.float32)
-    alpha[20:44, 20:44] = 1.0
-
-    bg_depth = np.full((height, width), 1.8, dtype=np.float32)
-    bg_depth[: height // 2, :] = 40.0
-
-    aligned = align_foreground_depth(fg_points, alpha, bg_depth)
-    fg_z = aligned[alpha > 0.5, 2]
-
-    # Scale must be driven by the lower-25th percentile (~1.8 / 1.5 = 1.2),
-    # clamped within [0.5, 2.0], never pushed toward 40.0.
-    assert float(np.median(fg_z)) <= 1.8 * 2.0
-    assert np.all(fg_z <= 3.0)
-    assert np.all(fg_z >= 0.75)
-
-
-def test_align_foreground_depth_stays_rigid_with_close_bg_outlier() -> None:
-    """Verify close inpainted background spikes do not warp foreground Z."""
-    height, width = 48, 48
-    fg_points = np.zeros((height, width, 3), dtype=np.float32)
-    fg_points[..., 0] = 0.2
-    fg_points[..., 1] = -0.1
-    fg_points[..., 2] = 2.0
-
-    alpha = np.zeros((height, width), dtype=np.float32)
-    alpha[12:36, 12:36] = 1.0
-    bg_depth = np.full((height, width), 2.4, dtype=np.float32)
-    # Hallucinated close pillar inside foreground silhouette must not pull FG.
-    bg_depth[16:28, 16:28] = 0.5
-
-    aligned = align_foreground_depth(fg_points, alpha, bg_depth)
-    fg_z = aligned[alpha > 0.02, 2]
-    assert np.allclose(fg_z, fg_z[0], atol=1e-5)
-    assert float(fg_z[0]) > 2.0
 
 
 def test_clean_foreground_edge_depth_snaps_flying_rim_pixels() -> None:
@@ -268,8 +224,7 @@ def test_lift_roundtrip_unproject_and_finite_ply(tmp_path: Path) -> None:
         )
     )
 
-    with model_sources():
-        from sharp.utils.gaussians import save_ply, unproject_gaussians
+    from splat_studio.gaussians import save_ply, unproject_gaussians
 
     extrinsics = torch.eye(4, dtype=torch.float32)
     intrinsics = torch.tensor(
@@ -337,8 +292,7 @@ def test_lift_foreground_gaussians_respects_custom_ndc_size() -> None:
     assert np.isclose(pos[0, 0] / pos[0, 2], 1.0, atol=1e-5)
     assert np.isclose(pos[1, 0] / pos[1, 2], 1.3, atol=1e-5)
 
-    with model_sources():
-        from sharp.utils.gaussians import unproject_gaussians
+    from splat_studio.gaussians import unproject_gaussians
 
     intrinsics = torch.tensor(
         [
@@ -393,8 +347,7 @@ def test_lift_grazing_surface_stretches_disk_along_slope_only() -> None:
         )
     )
 
-    with model_sources():
-        from sharp.utils.gaussians import unproject_gaussians
+    from splat_studio.gaussians import unproject_gaussians
 
     intrinsics = torch.tensor(
         [
