@@ -530,6 +530,7 @@ class _ReconstructPayload:
     edge_feather: int = 1
     inpaint_bg: bool = True
     push_bg_behind: bool = True
+    bg_model: str = "moge"
     mask_bytes: bytes | None = None
 
 
@@ -562,6 +563,15 @@ def _parse_bool_field(value: object, name: str, default: bool) -> bool:
     raise HTTPException(400, f"{name} must be a boolean.")
 
 
+def _parse_bg_model(value: object) -> str:
+    """Parse background model selector ('moge' or 'sharp')."""
+    if value is None:
+        return "moge"
+    if isinstance(value, str) and value.strip().lower() in {"moge", "sharp"}:
+        return value.strip().lower()
+    raise HTTPException(400, "bg_model must be 'moge' or 'sharp'.")
+
+
 async def _parse_reconstruct_multipart(
     request: Request,
 ) -> _ReconstructPayload:
@@ -575,6 +585,7 @@ async def _parse_reconstruct_multipart(
     push_bg_behind = _parse_bool_field(
         form.get("push_bg_behind"), "push_bg_behind", True
     )
+    bg_model = _parse_bg_model(form.get("bg_model"))
     mask_upload = form.get("mask")
     mask_bytes: bytes | None = None
     if mask_upload is not None and hasattr(mask_upload, "read"):
@@ -589,6 +600,7 @@ async def _parse_reconstruct_multipart(
         edge_feather=edge_feather,
         inpaint_bg=inpaint_bg,
         push_bg_behind=push_bg_behind,
+        bg_model=bg_model,
         mask_bytes=mask_bytes,
     )
 
@@ -622,6 +634,7 @@ async def _parse_reconstruct_body(request: Request) -> _ReconstructPayload:
         push_bg_behind=_parse_bool_field(
             payload.get("push_bg_behind"), "push_bg_behind", True
         ),
+        bg_model=_parse_bg_model(payload.get("bg_model")),
     )
 
 
@@ -663,6 +676,7 @@ async def reconstruct_endpoint(identifier: str, request: Request):
             edge_feather=parsed.edge_feather,
             inpaint_bg=parsed.inpaint_bg,
             push_bg_behind=parsed.push_bg_behind,
+            bg_model=parsed.bg_model,
         )
         coro = reconstruct_job(
             _ReconstructTask(state, job, source, mask_path, settings)

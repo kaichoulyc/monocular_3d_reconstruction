@@ -105,6 +105,7 @@ function dispatchMaskState() {
       edgeFeather: selected.edgeFeather ?? 1,
       inpaintBg: selected.inpaintBg ?? true,
       pushBgBehind: selected.pushBgBehind ?? true,
+      bgModel: selected.bgModel ?? "moge",
       canUndo: maskEditor?.canUndo() ?? false,
       dirty: maskEditor?.isDirty() ?? false,
       noSubjectDetected: Boolean(selected.maskMeta?.no_subject_detected),
@@ -470,6 +471,7 @@ async function run(entry) {
         entry.edgeFeather = 1;
         entry.inpaintBg = true;
         entry.pushBgBehind = true;
+        entry.bgModel = "moge";
         entry.maskState = undefined;
         entry.progress = undefined;
         entry.message = "Review the subject mask, then click Reconstruct 3D.";
@@ -526,6 +528,7 @@ async function reconstructEntry(entry, targetMode) {
       form.append("edge_feather", String(entry.edgeFeather ?? 1));
       form.append("inpaint_bg", String(entry.inpaintBg ?? true));
       form.append("push_bg_behind", String(entry.pushBgBehind ?? true));
+      form.append("bg_model", entry.bgModel ?? "moge");
       form.append("mask", maskBlob, "mask.png");
       response = await fetch(`/api/jobs/${entry.jobId}/reconstruct`, {
         method: "POST",
@@ -541,6 +544,7 @@ async function reconstructEntry(entry, targetMode) {
           edge_feather: entry.edgeFeather ?? 1,
           inpaint_bg: entry.inpaintBg ?? true,
           push_bg_behind: entry.pushBgBehind ?? true,
+          bg_model: entry.bgModel ?? "moge",
         }),
       });
     }
@@ -649,6 +653,9 @@ document.addEventListener("sharp:mask-action", ({ detail }) => {
     dispatchMaskState();
   } else if (action === "pushBgBehind") {
     selected.pushBgBehind = Boolean(value);
+    dispatchMaskState();
+  } else if (action === "bgModel") {
+    selected.bgModel = value === "sharp" ? "sharp" : "moge";
     dispatchMaskState();
   } else if (action === "undo") {
     maskEditor?.undo();

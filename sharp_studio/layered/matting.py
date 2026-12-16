@@ -39,12 +39,14 @@ class MaskSettings:
         inpaint_bg: Whether to run LaMa inpainting on the subject hole.
         push_bg_behind: Whether to push close background splats behind the
             subject and serialize background before foreground.
+        bg_model: Background 3D model (``"moge"`` or ``"sharp"``).
     """
 
     edge_grow: int = 0
     edge_feather: int = 1
     inpaint_bg: bool = True
     push_bg_behind: bool = True
+    bg_model: str = "moge"
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -53,6 +55,8 @@ class MaskSettings:
         object.__setattr__(
             self, "edge_feather", _clamp_int(self.edge_feather, 0, 10)
         )
+        if self.bg_model not in {"moge", "sharp"}:
+            raise ValueError("bg_model must be 'moge' or 'sharp'.")
 
 
 def _apply_morph(

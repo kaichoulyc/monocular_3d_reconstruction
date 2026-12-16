@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `9e89365`
+Verified against: `7242a43`
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -66,3 +66,7 @@ Verified against: `9e89365`
 ## Optional Inpaint & Background Depth Toggles
 - Added `Inpaint | No inpaint` (`inpaint_bg`) and `BG behind | BG original` (`push_bg_behind`) toggles to the Mask Preview toolbar (`frontend/src/main.jsx`, `web/app.js`) and backend (`MaskSettings`, `LayeredRunner`, `/reconstruct`), defaulting both to enabled.
 - When `inpaint_bg=False`, `_blackout_subject` blacks out the subject cutout before ML-SHARP background inference and `filter_bg_outside_mask` removes background splats projecting inside the cutout.
+
+## Edge Trail Fix & MoGe-2 Background Option
+- Added `clean_foreground_edge_depth` and `INTER_NEAREST` depth/normal downsampling in `foreground.py` to eliminate flying rim pixels behind subject silhouettes.
+- Added `bg_model` (`"moge"` default | `"sharp"`) across `MaskSettings`, `LayeredRunner`, `/reconstruct`, and the `BG: MoGe-2 | BG: SHARP` Mask Preview toggle.

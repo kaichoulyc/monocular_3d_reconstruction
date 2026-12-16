@@ -419,9 +419,19 @@ def test_reconstruct_passes_inpaint_and_bg_depth_flags(
         )
         assert bad_bool.status_code == 400
 
+        bad_bg = client.post(
+            f"/api/jobs/{job_id}/reconstruct",
+            json={"bg_model": "invalid"},
+        )
+        assert bad_bg.status_code == 400
+
         ok = client.post(
             f"/api/jobs/{job_id}/reconstruct",
-            json={"inpaint_bg": False, "push_bg_behind": False},
+            json={
+                "inpaint_bg": False,
+                "push_bg_behind": False,
+                "bg_model": "sharp",
+            },
         )
         assert ok.status_code == 202
         _poll_until(client, job_id, {"ready"})
@@ -430,3 +440,4 @@ def test_reconstruct_passes_inpaint_and_bg_depth_flags(
     settings = seen_settings[0]
     assert settings.inpaint_bg is False
     assert settings.push_bg_behind is False
+    assert settings.bg_model == "sharp"

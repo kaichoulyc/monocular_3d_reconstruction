@@ -11,6 +11,7 @@ import cv2
 import numpy as np
 import numpy.typing as npt
 import torch
+from scipy.ndimage import distance_transform_edt
 
 from sharp_studio.model import model_sources
 
@@ -100,6 +101,61 @@ def _compute_depth_scale(
     ratios = bg_depth_map[ring_valid] / fg_z[ring_valid]
     raw_scale = float(np.percentile(ratios, 25))
     return max(_SCALE_MIN, min(_SCALE_MAX, raw_scale))
+
+
+def _reliable_interior_mask(
+    z: npt.NDArray[np.float32],
+    alpha: npt.NDArray[np.float32],
+) -> npt.NDArray[np.bool_]:
+    """Return eroded, outlier-free solid interior foreground mask."""
+    solid = (alpha >= 0.85) & np.isfinite(z) & (z > _MIN_DEPTH)
+    if not np.any(solid):
+        return solid
+    height, width = alpha.shape[:2]
+    radius = max(1, min(4, round(max(height, width) * 0.002)))
+    kernel = cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1)
+    )
+    eroded = cv2.erode(solid.astype(np.uint8), kernel, iterations=1) > 0
+    if not np.any(eroded):
+        eroded = solid
+    vals = z[eroded]
+    med_z = float(np.median(vals))
+    iqr = float(np.percentile(vals, 75) - np.percentile(vals, 25))
+    tol = max(0.35 * med_z, 3.0 * max(iqr, 0.05 * med_z))
+    reliable = eroded & (np.abs(z - med_z) <= tol)
+    return reliable if np.any(reliable) else eroded
+
+
+def clean_foreground_edge_depth(
+    points_3d: npt.NDArray[np.float32],
+    normals: npt.NDArray[np.float32],
+    alpha: npt.NDArray[np.float32],
+) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32]]:
+    """Snap flying rim/edge depths to the nearest reliable interior FG pixel."""
+    pts = np.asarray(points_3d, dtype=np.float32).copy()
+    nrm = np.asarray(normals, dtype=np.float32).copy()
+    z = pts[..., 2]
+    reliable = _reliable_interior_mask(z, alpha)
+    if not np.any(reliable):
+        return pts, nrm
+
+    fg_rim = (alpha >= 0.02) & (~reliable)
+    if not np.any(fg_rim):
+        return pts, nrm
+
+    _, idx = distance_transform_edt(~reliable, return_indices=True)
+    ny = idx[0, fg_rim]
+    nx = idx[1, fg_rim]
+    target_z = z[ny, nx]
+    src_z = z[fg_rim]
+    valid_src = np.isfinite(src_z) & (src_z > _MIN_DEPTH)
+    scale = np.where(valid_src, target_z / np.maximum(src_z, _MIN_DEPTH), 1.0)
+    pts[fg_rim] = np.where(
+        valid_src[..., None], pts[fg_rim] * scale[..., None], pts[ny, nx]
+    )
+    nrm[fg_rim] = nrm[ny, nx]
+    return pts, nrm
 
 
 def align_foreground_depth(
@@ -238,12 +294,12 @@ def _downsample_inputs(inputs: ForegroundLiftInput) -> ForegroundLiftInput:
         dtype=np.float32,
     )
     pts_ds = np.asarray(
-        cv2.resize(inputs.points_3d, size, interpolation=cv2.INTER_LINEAR),
+        cv2.resize(inputs.points_3d, size, interpolation=cv2.INTER_NEAREST),
         dtype=np.float32,
     )
     nrm_ds = _normalize_vectors(
         np.asarray(
-            cv2.resize(inputs.normals, size, interpolation=cv2.INTER_LINEAR),
+            cv2.resize(inputs.normals, size, interpolation=cv2.INTER_NEAREST),
             dtype=np.float32,
         )
     )

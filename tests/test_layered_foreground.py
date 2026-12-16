@@ -14,6 +14,7 @@ from sharp_studio.layered.foreground import (
     ForegroundGeometryModel,
     ForegroundLiftInput,
     align_foreground_depth,
+    clean_foreground_edge_depth,
     decontaminate_edge_colors,
     lift_foreground_gaussians,
     normals_to_quaternions,
@@ -73,6 +74,37 @@ def test_align_foreground_depth_stays_rigid_with_close_bg_outlier() -> None:
     fg_z = aligned[alpha > 0.02, 2]
     assert np.allclose(fg_z, fg_z[0], atol=1e-5)
     assert float(fg_z[0]) > 2.0
+
+
+def test_clean_foreground_edge_depth_snaps_flying_rim_pixels() -> None:
+    """Verify flying rim depths snap to nearest reliable interior FG depth."""
+    height, width = 32, 32
+    pts = np.zeros((height, width, 3), dtype=np.float32)
+    pts[..., 0] = 0.2
+    pts[..., 1] = -0.1
+    pts[..., 2] = 10.0
+
+    alpha = np.zeros((height, width), dtype=np.float32)
+    alpha[8:24, 8:24] = 1.0
+    # Soft rim at y=7..8 and x=7..8 with flying background depth 25.0 m.
+    alpha[7, 8:24] = 0.2
+    pts[7:9, 8:24, 2] = 25.0
+    pts[7:9, 8:24, 0] = 0.5
+    pts[7:9, 8:24, 1] = -0.25
+
+    normals = np.zeros((height, width, 3), dtype=np.float32)
+    normals[..., 2] = 1.0
+    normals[7:9, 8:24] = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+
+    clean_pts, clean_nrm = clean_foreground_edge_depth(pts, normals, alpha)
+    # Rim pixels must snap back to 10.0 m while preserving ray (x/z, y/z).
+    assert np.allclose(clean_pts[7:9, 8:24, 2], 10.0, atol=1e-4)
+    assert np.allclose(
+        clean_pts[7:9, 8:24, 0] / clean_pts[7:9, 8:24, 2],
+        0.5 / 25.0,
+        atol=1e-5,
+    )
+    assert np.allclose(clean_nrm[7:9, 8:24], [0.0, 0.0, 1.0], atol=1e-5)
 
 
 def test_normals_to_quaternions_unit_and_aligned() -> None:
