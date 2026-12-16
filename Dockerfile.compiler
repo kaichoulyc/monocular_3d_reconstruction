@@ -1,0 +1,39 @@
+# syntax=docker/dockerfile:1
+FROM python:3.11-slim-bookworm
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl libgomp1 libgl1 libglib2.0-0 && rm -rf /var/lib/apt/lists/*
+RUN <<'SH'
+set -eu
+revision=2c723177a94fac65cbc036d722907ddbc91980cf
+source="https://raw.githubusercontent.com/airockchip/rknn-toolkit2/$revision"
+temporary=$(mktemp -d)
+trap 'rm -rf "$temporary"' EXIT
+arch=$(uname -m)
+case "$arch" in
+  x86_64)
+    packages=x86_64
+    set -- 'torch==2.4.0+cpu' 'torchvision==0.19.0+cpu'
+    ;;
+  aarch64)
+    packages=arm64
+    set -- 'torch==2.2.0'
+    ;;
+  *) printf 'Unsupported compiler architecture: %s\n' "$arch" >&2; exit 2 ;;
+esac
+wheel="rknn_toolkit2-2.5.0-cp311-cp311-manylinux_2_17_${arch}.manylinux2014_${arch}.whl"
+base="$source/rknn-toolkit2/packages/$packages"
+curl -fsSL --retry 2 "$base/$wheel" -o "$temporary/$wheel"
+curl -fsSL --retry 2 "$base/sha256sum.txt" -o "$temporary/sha256sum.txt"
+(
+  cd "$temporary"
+  awk -v wheel="$wheel" '$2 == wheel { print; found=1 } END { if (!found) exit 1 }' sha256sum.txt > selected.sha256
+  sha256sum -c selected.sha256
+)
+# The RKNN compiler uses a different PyTorch version from the app.
+python -m pip install --no-cache-dir \
+  --extra-index-url https://download.pytorch.org/whl/cpu \
+  "$@" 'setuptools<80.1.0' 'numpy==1.26.4' 'onnx==1.18.0' \
+  'onnxruntime==1.20.1' 'protobuf==4.25.4' 'scipy==1.14.1' \
+  'ruamel.yaml==0.18.6' 'opencv-python==4.11.0.86' "$temporary/$wheel"
+SH
+WORKDIR /work
+ENTRYPOINT ["python", "-m", "tools.compile_rknn"]
