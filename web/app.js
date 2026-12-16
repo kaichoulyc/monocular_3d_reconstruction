@@ -640,7 +640,7 @@ downloadVideo.addEventListener("click", async () => {
   entry.exportingVideo = true;
   entry.videoProgress = 0;
   updateControls();
-  announce("Recording looping 3D video…");
+  announce("Exporting looping MP4 video…");
   let error;
   try {
     const { recordLoopVideo } = await import("./video_export.js");
@@ -666,7 +666,7 @@ downloadVideo.addEventListener("click", async () => {
     entry.exportingVideo = false;
     entry.videoProgress = 0;
     updateControls();
-    if (entry === selected) announce(error?.message ?? "Looping video download started.", Boolean(error));
+    if (entry === selected) announce(error?.message ?? "Looping MP4 download started.", Boolean(error));
   }
 });
 

@@ -5,19 +5,40 @@ import {
   exportVideoSize,
   loopOrbitAngles,
   pickVideoMimeType,
+  pickWebCodecsConfig,
+  recordLoopVideo,
 } from "../web/video_export.js";
 
-test("pickVideoMimeType prefers MP4, falls back to WebM, and handles none", () => {
-  const mp4 = pickVideoMimeType(
+test("pickVideoMimeType prefers MP4 H.264 levels, falls back to WebM, and handles none", () => {
+  const highMp4 = pickVideoMimeType(
+    type => type === "video/mp4;codecs=avc1.640028" || type === "video/webm;codecs=vp9",
+  );
+  assert.deepEqual(highMp4, { mimeType: "video/mp4;codecs=avc1.640028", ext: "mp4" });
+
+  const baseMp4 = pickVideoMimeType(
     type => type === "video/mp4;codecs=avc1.42E01E" || type === "video/webm;codecs=vp9",
   );
-  assert.deepEqual(mp4, { mimeType: "video/mp4;codecs=avc1.42E01E", ext: "mp4" });
+  assert.deepEqual(baseMp4, { mimeType: "video/mp4;codecs=avc1.42E01E", ext: "mp4" });
 
   const webm = pickVideoMimeType(type => type === "video/webm;codecs=vp8");
   assert.deepEqual(webm, { mimeType: "video/webm;codecs=vp8", ext: "webm" });
 
   const none = pickVideoMimeType(() => false);
   assert.deepEqual(none, { mimeType: "", ext: "webm" });
+});
+
+test("pickWebCodecsConfig returns first supported H.264 config or null", async () => {
+  const supported = await pickWebCodecsConfig(1280, 720, 30, 8_000_000, async cfg => ({
+    supported: cfg.codec === "avc1.420028",
+    config: { ...cfg },
+  }));
+  assert.equal(supported?.codec, "avc1.420028");
+  assert.equal(supported?.avc?.format, "avc");
+
+  const none = await pickWebCodecsConfig(1280, 720, 30, 8_000_000, async () => ({
+    supported: false,
+  }));
+  assert.equal(none, null);
 });
 
 test("exportVideoSize enforces even dimensions and caps maxEdge without upscaling", () => {
@@ -54,4 +75,147 @@ test("loopOrbitAngles is periodic, bounded by maxAngle, and has 2D parallax", ()
   }
   assert.ok(maxAbsYaw > 0.1);
   assert.ok(maxAbsPitch > 0.05);
+});
+
+test("recordLoopVideo encodes exact frames via WebCodecs and closes VideoFrames", async () => {
+  let encodedFrames = 0;
+  let closedFrames = 0;
+  let finalized = false;
+  let exportEnded = false;
+  const anglesLog = [];
+
+  class FakeVideoFrame {
+    constructor(_canvas, init) {
+      this.timestamp = init.timestamp;
+    }
+    close() {
+      closedFrames += 1;
+    }
+  }
+
+  class FakeVideoEncoder {
+    static async isConfigSupported(cfg) {
+      return { supported: cfg.codec === "avc1.42E01F", config: cfg };
+    }
+    constructor({ output }) {
+      this.output = output;
+      this.state = "unconfigured";
+      this.encodeQueueSize = 0;
+    }
+    configure() {
+      this.state = "configured";
+    }
+    encode(frame) {
+      encodedFrames += 1;
+      this.output({ byteLength: 4 }, {});
+      assert.ok(Number.isFinite(frame.timestamp));
+    }
+    async flush() {}
+    close() {
+      this.state = "closed";
+    }
+  }
+
+  class FakeMuxer {
+    constructor({ target }) {
+      this.target = target;
+      this.chunks = 0;
+    }
+    addVideoChunk() {
+      this.chunks += 1;
+    }
+    finalize() {
+      finalized = true;
+      this.target.buffer = new Uint8Array([0, 0, 0, 24, 102, 116, 121, 112]).buffer;
+    }
+  }
+
+  class FakeArrayBufferTarget {
+    constructor() {
+      this.buffer = new ArrayBuffer(0);
+    }
+  }
+
+  const viewer = {
+    scene: { width: 800, height: 600 },
+    canvas: {},
+    maxTiltForSize: () => Math.PI / 20,
+    beginExport: () => {},
+    setExportAngles: angles => anglesLog.push(angles),
+    endExport: () => {
+      exportEnded = true;
+    },
+  };
+
+  const result = await recordLoopVideo(viewer, {
+    durationMs: 1000,
+    fps: 10,
+    VideoEncoderCtor: FakeVideoEncoder,
+    VideoFrameCtor: FakeVideoFrame,
+    loadMuxer: async () => ({ Muxer: FakeMuxer, ArrayBufferTarget: FakeArrayBufferTarget }),
+  });
+
+  assert.equal(encodedFrames, 10);
+  assert.equal(closedFrames, 10);
+  assert.equal(anglesLog.length, 10);
+  assert.equal(finalized, true);
+  assert.equal(exportEnded, true);
+  assert.equal(result.ext, "mp4");
+  assert.equal(result.mimeType, "video/mp4");
+  assert.equal(result.blob.size, 8);
+});
+
+test("recordLoopVideo transcodes WebM MediaRecorder output to MP4 via server fallback", async () => {
+  const prevRaf = globalThis.requestAnimationFrame;
+  globalThis.requestAnimationFrame = cb => setTimeout(() => cb(performance.now() + 5000), 0);
+
+  class FakeMediaRecorder {
+    static isTypeSupported(type) {
+      return type === "video/webm;codecs=vp9";
+    }
+    constructor() {
+      this.state = "inactive";
+      this.mimeType = "video/webm;codecs=vp9";
+    }
+    start() {
+      this.state = "recording";
+    }
+    stop() {
+      this.state = "inactive";
+      this.ondataavailable?.({ data: new Blob(["webm-data"], { type: "video/webm" }) });
+      this.onstop?.();
+    }
+  }
+
+  const viewer = {
+    scene: { width: 800, height: 600 },
+    canvas: { captureStream: () => ({ getTracks: () => [{ stop: () => {} }] }) },
+    maxTiltForSize: () => Math.PI / 20,
+    beginExport: () => {},
+    setExportAngles: () => {},
+    endExport: () => {},
+  };
+
+  let transcodedType = "";
+  try {
+    const result = await recordLoopVideo(viewer, {
+      durationMs: 100,
+      VideoEncoderCtor: undefined,
+      MediaRecorderCtor: FakeMediaRecorder,
+      transcodeToMp4Impl: async blob => {
+        transcodedType = blob.type;
+        return {
+          blob: new Blob(["mp4-data"], { type: "video/mp4" }),
+          ext: "mp4",
+          mimeType: "video/mp4",
+        };
+      },
+    });
+    assert.equal(transcodedType, "video/webm;codecs=vp9");
+    assert.equal(result.ext, "mp4");
+    assert.equal(result.mimeType, "video/mp4");
+    assert.equal(await result.blob.text(), "mp4-data");
+  } finally {
+    globalThis.requestAnimationFrame = prevRaf;
+  }
 });

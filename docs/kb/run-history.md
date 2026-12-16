@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `93187bf`
+Verified against: `10d97b8`
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -101,3 +101,8 @@ Verified against: `93187bf`
 - Replaced `INTER_NEAREST` `(X, Y)` coordinate downsampling in `foreground.py` with uniform pinhole `_pinhole_points_from_depth` + `INTER_AREA` normal downsampling (eliminating non-integer stride square waffle blocks) and smoothed `decontaminate_edge_colors` with alpha-weighted blending.
 - Added `_resolve_fg_budget` (`merge.py`) and `_budget_fg_config` (`pipeline.py`), raised default `SHARP_VIEW_SPLATS` to `1_000_000` (`server.py`), updated `_DEFAULT_FG_CONFIG` (`max_long_edge=4096`, `alpha_threshold=0.08`, `radius_factor=1.25`, `max_grazing_stretch=3.0`, `opacity_overlap=2.5`) and MoGe BG `max_grazing_stretch=12.0`, and tightened `web/viewer.js` low-pass variance (`+ 0.3` -> `+ 0.1`) and DPR cap (`1.5` -> `2`), rebuilding `web/ui/` + `web/index.html`.
 - **Verification**: `ruff format --check`, `ruff check`, `mypy` (16 source files) passed; `pytest -v` 62 passed, 1 skipped (`test_layered_e2e.py`); `node --test` 10/10 passed; verified visually on `DSC_1256-2.jpg` (`991,160` splats total, `791,212` native FG splats, floor MAE `4.346`, clean 4x face zoom and pixel-exact base-zoom silhouette).
+
+## Guaranteed H.264 MP4 Looping Video Export
+- Added `mp4-muxer` to `frontend/package.json` with a Vite alias in `frontend/vite.config.js` and updated `web/video_export.js` (`pickWebCodecsConfig`, `recordWithWebCodecs`, `transcodeToMp4`) + `web/app.js` to export guaranteed `video/mp4` across all browsers (WebCodecs `VideoEncoder` + `mp4-muxer` primary, native `MediaRecorder` MP4 fallback, or `POST /api/video/mp4` server transcode fallback).
+- Added `sharp_studio/layered/video.py` (`transcode_to_mp4` via `ffmpeg` `libx264` + `yuv420p` + `+faststart`) and `POST /api/video/mp4` in `sharp_studio/server.py`, plus rebuilt the UI bundle (`run.ps1 -SetupOnly`).
+- **Verification**: Added `tests/test_video_mp4.py` and expanded `tests/video_export.test.mjs`; verified `ruff`, strict `mypy` (18 source files), `pytest`, and `node --test` passed.
