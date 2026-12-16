@@ -13,6 +13,7 @@ from PIL import Image
 
 from sharp_studio.layered.matting import MaskSettings
 from sharp_studio.layered.merge import (
+    filter_bg_outside_mask,
     merge_gaussians,
     pack_layered_scene,
     push_bg_behind_foreground,
@@ -281,10 +282,25 @@ def test_pack_layered_scene_draws_background_before_foreground(
     assert math.isclose(float(z_values[1]), 2.0, rel_tol=1e-5)
 
 
+def test_filter_bg_outside_mask_drops_cutout_splats() -> None:
+    """Verify splats projecting inside cutout_mask are removed."""
+    bg = _make_gaussians(2, z_value=2.0)
+    bg.mean_vectors[0, 0] = torch.tensor([0.0, 0.0, 2.0], dtype=torch.float32)
+    bg.mean_vectors[0, 1] = torch.tensor([-1.8, -1.8, 2.0], dtype=torch.float32)
+
+    cutout = np.zeros((32, 32), dtype=np.uint8)
+    cutout[10:22, 10:22] = 255
+    filtered = filter_bg_outside_mask(bg, cutout)
+    assert filtered.mean_vectors.shape[1] == 1
+    assert np.allclose(
+        filtered.mean_vectors[0, 0].numpy(), [-1.8, -1.8, 2.0], atol=1e-5
+    )
+
+
 def test_layered_runner_respects_no_inpaint_and_original_bg(
     tmp_path: Path,
 ) -> None:
-    """Verify inpaint_bg=False skips LaMa and push_bg_behind=False keeps BG Z."""
+    """Verify inpaint_bg=False blacks out subject and filters cutout BG."""
     src = tmp_path / "src.png"
     mask = tmp_path / "mask.png"
     Image.new("RGB", (64, 64), color=(100, 110, 120)).save(src)
@@ -294,6 +310,11 @@ def test_layered_runner_respects_no_inpaint_and_original_bg(
 
     inpainter = MagicMock()
     bg_gaussians = _make_gaussians(4, z_value=1.5)
+    # First 2 splats project inside center cutout; last 2 outside at (-0.9, -0.9) NDC.
+    bg_gaussians.mean_vectors[0, 0] = torch.tensor([0.0, 0.0, 1.5])
+    bg_gaussians.mean_vectors[0, 1] = torch.tensor([0.1, 0.1, 1.5])
+    bg_gaussians.mean_vectors[0, 2] = torch.tensor([-1.35, -1.35, 1.5])
+    bg_gaussians.mean_vectors[0, 3] = torch.tensor([1.35, 1.35, 1.5])
     sharp_predictor = MagicMock(return_value=bg_gaussians)
 
     pts = np.zeros((64, 64, 3), dtype=np.float32)
@@ -326,8 +347,13 @@ def test_layered_runner_respects_no_inpaint_and_original_bg(
 
     inpainter.inpaint.assert_not_called()
     assert meta["timings"]["inpaint"] == 0.0
+    sharp_tensor = sharp_predictor.call_args.args[0]
+    # Center of sharp_tensor (inside subject cutout) must be blacked out.
+    center_val = float(sharp_tensor[0, :, 768, 768].abs().max())
+    assert center_val == 0.0
     saved = torch.load(
         splat_out.with_suffix(".pt"), map_location="cpu", weights_only=True
     )
-    # Last 4 splats are BG; original Z=1.5 should be preserved (not pushed).
-    assert np.allclose(saved[0][0, -4:, 2].numpy(), 1.5, atol=1e-4)
+    # 2 in-cutout BG splats were removed; 2 outside BG splats keep original Z=1.5.
+    assert meta["bg_splats"] == 2
+    assert np.allclose(saved[0][0, -2:, 2].numpy(), 1.5, atol=1e-4)
