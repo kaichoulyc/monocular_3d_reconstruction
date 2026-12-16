@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
+import cv2
 import numpy as np
 import numpy.typing as npt
 import torch
@@ -16,6 +17,7 @@ from PIL import Image
 from sharp_studio.layered.foreground import (
     ForegroundConfig,
     ForegroundGeometryModel,
+    ForegroundLiftInput,
     align_foreground_depth,
     decontaminate_edge_colors,
     lift_foreground_gaussians,
@@ -48,7 +50,7 @@ class ReconstructRequest:
         mask_path: Path to the 8-bit grayscale subject mask PNG.
         splat_out: Destination path for the packed ``.splat`` file.
         settings: Morphological grow and feather settings.
-        sharp_predictor: Loaded ML-SHARP predictor module.
+        predictor_loader: Deferred loader returning ``(predictor, device)``.
         device: Target PyTorch device for inference.
         limit: Maximum splat count in the packed ``.splat`` preview.
         publish: Callback receiving ``(phase, percent)`` status updates.
@@ -59,7 +61,7 @@ class ReconstructRequest:
     mask_path: Path
     splat_out: Path
     settings: MaskSettings
-    sharp_predictor: Any  # ML-SHARP predictor lacks type stubs.
+    predictor_loader: Callable[[], tuple[Any, torch.device]]
     device: torch.device
     limit: int
     publish: Callable[[str, int], None]
@@ -75,10 +77,19 @@ class _SceneInputs:
     focal: float
 
 
-def _load_mask(mask_path: Path) -> npt.NDArray[np.uint8]:
-    """Load an 8-bit grayscale mask image from disk."""
+def _load_mask(
+    mask_path: Path, target_hw: tuple[int, int]
+) -> npt.NDArray[np.uint8]:
+    """Load an 8-bit grayscale mask image from disk, resizing if needed."""
     with Image.open(mask_path) as img:
-        return np.asarray(img.convert("L"), dtype=np.uint8)
+        arr = np.asarray(img.convert("L"), dtype=np.uint8)
+    height, width = target_hw
+    if arr.shape[:2] != (height, width):
+        arr = np.asarray(
+            cv2.resize(arr, (width, height), interpolation=cv2.INTER_LINEAR),
+            dtype=np.uint8,
+        )
+    return arr
 
 
 def _estimate_bg_depth_map(
@@ -93,13 +104,15 @@ def _estimate_bg_depth_map(
         return np.full((height, width), _DEFAULT_DEPTH_M, dtype=np.float32)
 
     pts = pos[valid]
+    x_ndc = pts[:, 0] / pts[:, 2]
+    y_ndc = pts[:, 1] / pts[:, 2]
     px = np.clip(
-        np.rint((pts[:, 0] + 1.0) * 0.5 * max(width - 1, 1)),
+        np.rint((x_ndc + 1.0) * 0.5 * max(width - 1, 1)),
         0,
         width - 1,
     ).astype(np.intp)
     py = np.clip(
-        np.rint((pts[:, 1] + 1.0) * 0.5 * max(height - 1, 1)),
+        np.rint((y_ndc + 1.0) * 0.5 * max(height - 1, 1)),
         0,
         height - 1,
     ).astype(np.intp)
@@ -209,23 +222,21 @@ class LayeredRunner:
         request.publish("predicting_bg", 35)
         start = time.perf_counter()
         width = bg_rgb.shape[1]
-        predictor = request.sharp_predictor
+        predictor, dev = request.predictor_loader()
         if hasattr(predictor, "to"):
-            predictor.to(request.device)
+            predictor.to(dev)
 
         try:
             with torch.inference_mode():
-                tensor = input_tensor(bg_rgb, request.device)
+                tensor = input_tensor(bg_rgb, dev)
                 factor = torch.tensor(
-                    [focal / width],
-                    dtype=torch.float32,
-                    device=request.device,
+                    [focal / width], dtype=torch.float32, device=dev
                 )
                 bg_gaussians = cast("Gaussians3D", predictor(tensor, factor))
-                _sync_device(request.device)
+                _sync_device(dev)
             bg_cpu = bg_gaussians.to(torch.device("cpu"))
         finally:
-            _offload_sharp(predictor, request.device)
+            _offload_sharp(predictor, dev)
 
         return bg_cpu, round(time.perf_counter() - start, 3)
 
@@ -252,12 +263,14 @@ class LayeredRunner:
         aligned = align_foreground_depth(points_3d, scene.alpha, bg_depth)
         fg_rgb = decontaminate_edge_colors(scene.rgb, scene.alpha)
         fg_gaussians = lift_foreground_gaussians(
-            fg_rgb,
-            scene.alpha,
-            aligned,
-            normals,
-            scene.focal,
-            self._fg_config,
+            ForegroundLiftInput(
+                rgb=fg_rgb,
+                alpha=scene.alpha,
+                points_3d=aligned,
+                normals=normals,
+                focal_px=scene.focal,
+                config=self._fg_config,
+            )
         )
         return fg_gaussians, round(time.perf_counter() - start, 3)
 
@@ -295,7 +308,7 @@ class LayeredRunner:
 
         Args:
             request: Parameter object containing paths, mask settings,
-                predictor, device, splat budget, and progress callbacks.
+                predictor loader, device, splat budget, and callbacks.
 
         Returns:
             Reconstruction metadata including splat counts, dimensions,
@@ -305,17 +318,23 @@ class LayeredRunner:
         rgb = np.asarray(rgb_raw, dtype=np.uint8)
         height, width = rgb.shape[:2]
         alpha = postprocess_mask(
-            _load_mask(request.mask_path), request.settings
+            _load_mask(request.mask_path, (height, width)), request.settings
         )
         scene = _SceneInputs(rgb=rgb, alpha=alpha, focal=focal)
-
         bg_rgb, t_inpaint = self._run_inpaint(scene, request)
-        bg_gaussians, t_bg = self._run_bg(bg_rgb, focal, request)
-        fg_gaussians, t_fg = self._run_fg(scene, bg_gaussians, request)
+        bg_g, t_bg = self._run_bg(bg_rgb, focal, request)
+        fg_g, t_fg = self._run_fg(scene, bg_g, request)
         pack_meta, t_merge, t_pack = self._run_merge_and_pack(
-            fg_gaussians, bg_gaussians, (width, height, focal), request
+            fg_g, bg_g, (width, height, focal), request
         )
-
+        timings = {
+            "inpaint": t_inpaint,
+            "predict_bg": t_bg,
+            "predict_fg": t_fg,
+            "predict": round(t_inpaint + t_bg + t_fg, 3),
+            "merge": t_merge,
+            "pack": t_pack,
+        }
         return {
             **pack_meta,
             "width": width,
@@ -323,11 +342,5 @@ class LayeredRunner:
             "focal": focal,
             "backend": request.device.type,
             "mode": "layered",
-            "timings": {
-                "inpaint": t_inpaint,
-                "predict_bg": t_bg,
-                "predict_fg": t_fg,
-                "merge": t_merge,
-                "pack": t_pack,
-            },
+            "timings": timings,
         }

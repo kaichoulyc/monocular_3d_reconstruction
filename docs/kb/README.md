@@ -1,6 +1,6 @@
 # System Knowledge Base
 
-Verified against: `66f2952`
+Verified against: `c1b62a3`
 
 This knowledge base documents the architecture, tooling, standing decisions, and verified run history for **SHARP Studio** (Windows port of [`Hanzo-Huang/sharp-studio-rk3588`](https://github.com/Hanzo-Huang/sharp-studio-rk3588), tracked in [`kaichoulyc/monocular_gausian_splatting`](https://github.com/kaichoulyc/monocular_gausian_splatting)).
 

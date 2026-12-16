@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -11,11 +12,13 @@ import torch
 from sharp_studio.layered.foreground import (
     ForegroundConfig,
     ForegroundGeometryModel,
+    ForegroundLiftInput,
     align_foreground_depth,
     decontaminate_edge_colors,
     lift_foreground_gaussians,
     normals_to_quaternions,
 )
+from sharp_studio.model import model_sources
 
 
 def _quat_rotate_z(quats: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]:
@@ -124,7 +127,14 @@ def test_lift_foreground_gaussians_ndc_and_color() -> None:
 
     config = ForegroundConfig(alpha_threshold=0.02)
     gaussians = lift_foreground_gaussians(
-        rgb, alpha, points_3d, normals, focal_px, config
+        ForegroundLiftInput(
+            rgb=rgb,
+            alpha=alpha,
+            points_3d=points_3d,
+            normals=normals,
+            focal_px=focal_px,
+            config=config,
+        )
     )
 
     n_valid = 2
@@ -134,17 +144,17 @@ def test_lift_foreground_gaussians_ndc_and_color() -> None:
     assert gaussians.colors.shape == (1, n_valid, 3)
     assert gaussians.opacities.shape == (1, n_valid)
 
-    # Check NDC-scaled coordinates: (X*2*focal/(Z*W), Y*2*focal/(Z*H), Z)
+    # Check NDC-scaled coordinates: (X*2*focal/W, Y*2*focal/H, Z)
     expected_pos = np.array(
         [
             [
-                0.3 * 2.0 * focal_px / (2.0 * width),
-                -0.2 * 2.0 * focal_px / (2.0 * height),
+                0.3 * 2.0 * focal_px / width,
+                -0.2 * 2.0 * focal_px / height,
                 2.0,
             ],
             [
-                -0.1 * 2.0 * focal_px / (4.0 * width),
-                0.4 * 2.0 * focal_px / (4.0 * height),
+                -0.1 * 2.0 * focal_px / width,
+                0.4 * 2.0 * focal_px / height,
                 4.0,
             ],
         ],
@@ -201,3 +211,60 @@ def test_foreground_geometry_model_predict_and_unload() -> None:
     assert points.shape == (8, 12, 3)
     assert normals.shape == (8, 12, 3)
     model.unload()
+
+
+def test_lift_roundtrip_unproject_and_finite_ply(tmp_path: Path) -> None:
+    """Verify unproject_gaussians recovers metric XYZ/scales and finite PLY."""
+    height, width = 12, 24
+    focal_px = 40.0
+    rgb = np.full((height, width, 3), 200, dtype=np.uint8)
+    alpha = np.zeros((height, width), dtype=np.float32)
+    alpha[3, 5] = 1.0  # Test opaque alpha == 1.0 clamping for PLY export.
+
+    points_3d = np.zeros((height, width, 3), dtype=np.float32)
+    points_3d[3, 5] = [0.45, -0.25, 2.5]
+
+    normals = np.zeros((height, width, 3), dtype=np.float32)
+    normals[3, 5] = np.array([1.0, 1.0, 2.0], dtype=np.float32) / np.sqrt(6.0)
+
+    cfg = ForegroundConfig(radius_factor=1.1, normal_thickness=0.15)
+    gaussians_ndc = lift_foreground_gaussians(
+        ForegroundLiftInput(
+            rgb=rgb,
+            alpha=alpha,
+            points_3d=points_3d,
+            normals=normals,
+            focal_px=focal_px,
+            config=cfg,
+        )
+    )
+
+    with model_sources():
+        from sharp.utils.gaussians import save_ply, unproject_gaussians
+
+    extrinsics = torch.eye(4, dtype=torch.float32)
+    intrinsics = torch.tensor(
+        [
+            [focal_px, 0.0, width * 0.5, 0.0],
+            [0.0, focal_px, height * 0.5, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        dtype=torch.float32,
+    )
+    unprojected = unproject_gaussians(
+        gaussians_ndc, extrinsics, intrinsics, (width, height)
+    )
+    assert np.allclose(
+        unprojected.mean_vectors[0, 0].numpy(), [0.45, -0.25, 2.5], atol=1e-4
+    )
+    r_xy = (2.5 / (2.0 * focal_px)) * cfg.radius_factor
+    r_z = r_xy * cfg.normal_thickness
+    expected_scales = np.array([r_xy, r_xy, r_z], dtype=np.float32)
+    got_scales = np.sort(unprojected.singular_values[0, 0].numpy())[::-1]
+    assert np.allclose(got_scales, expected_scales, rtol=1e-4)
+
+    ply_path = tmp_path / "fg.ply"
+    ply_data = save_ply(gaussians_ndc, focal_px, (height, width), ply_path)
+    opacity_logits = np.asarray(ply_data["vertex"]["opacity"], dtype=np.float32)
+    assert np.all(np.isfinite(opacity_logits))

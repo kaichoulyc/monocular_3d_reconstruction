@@ -105,7 +105,8 @@ export class MaskEditor {
     this.brushSize = 24;
     this.view = "overlay";
     this.edgeGrow = 0;
-    this.edgeFeather = 0;
+    this.edgeFeather = 1;
+    this.cachedImageData = null;
     this.dirty = false;
     this.drawing = false;
     this.lastPt = null;
@@ -177,6 +178,7 @@ export class MaskEditor {
     this.lastPt = null;
     this.canvas.width = width;
     this.canvas.height = height;
+    this.cachedImageData = null;
     this.render();
     this.onChange();
   }
@@ -214,6 +216,7 @@ export class MaskEditor {
     this.brushSize = state.brushSize;
     this.canvas.width = state.width;
     this.canvas.height = state.height;
+    this.cachedImageData = null;
     this.render();
     this.onChange();
   }
@@ -230,6 +233,7 @@ export class MaskEditor {
 
   setView(view) {
     this.view = view === "cutout" ? "cutout" : "overlay";
+    this.cachedImageData = null;
     this.render();
   }
 
@@ -237,6 +241,7 @@ export class MaskEditor {
     const clamped = clampEdgeParams(grow, feather);
     this.edgeGrow = clamped.grow;
     this.edgeFeather = clamped.feather;
+    this.cachedImageData = null;
     this.render();
   }
 
@@ -262,6 +267,7 @@ export class MaskEditor {
     this.lastPt = { x, y };
     this.#paintAt(x, y);
     this.dirty = true;
+    this.cachedImageData = null;
     this.render();
     this.onChange();
   }
@@ -280,6 +286,7 @@ export class MaskEditor {
       this.#paintAt(prev.x + dx * t, prev.y + dy * t);
     }
     this.lastPt = { x, y };
+    this.cachedImageData = null;
     this.render();
   }
 
@@ -292,6 +299,7 @@ export class MaskEditor {
     if (this.undoStack.length === 0) return false;
     this.workingAlpha = this.undoStack.pop();
     this.dirty = this.undoStack.length > 0 || !this.#buffersEqual(this.workingAlpha, this.initialAlpha);
+    this.cachedImageData = null;
     this.render();
     this.onChange();
     return true;
@@ -302,6 +310,7 @@ export class MaskEditor {
     this.workingAlpha = new Uint8ClampedArray(this.initialAlpha);
     this.undoStack = [];
     this.dirty = false;
+    this.cachedImageData = null;
     this.render();
     this.onChange();
   }
@@ -333,44 +342,47 @@ export class MaskEditor {
 
   render() {
     if (!this.photoRgba || !this.workingAlpha || !this.width || !this.height) return;
-    const displayAlpha = applyEdgePreview(
-      this.workingAlpha,
-      this.width,
-      this.height,
-      this.edgeGrow,
-      this.edgeFeather,
-    );
-    const imgData = this.ctx.createImageData(this.width, this.height);
-    const out = imgData.data;
-    const src = this.photoRgba;
+    if (!this.cachedImageData) {
+      const displayAlpha = applyEdgePreview(
+        this.workingAlpha,
+        this.width,
+        this.height,
+        this.edgeGrow,
+        this.edgeFeather,
+      );
+      const imgData = this.ctx.createImageData(this.width, this.height);
+      const out = imgData.data;
+      const src = this.photoRgba;
 
-    if (this.view === "cutout") {
-      for (let y = 0; y < this.height; y += 1) {
-        for (let x = 0; x < this.width; x += 1) {
-          const i = y * this.width + x;
+      if (this.view === "cutout") {
+        for (let y = 0; y < this.height; y += 1) {
+          for (let x = 0; x < this.width; x += 1) {
+            const i = y * this.width + x;
+            const o = i * 4;
+            const a = displayAlpha[i] / 255;
+            const checker = ((x >> 4) + (y >> 4)) & 1 ? 36 : 52;
+            out[o] = Math.round(src[o] * a + checker * (1 - a));
+            out[o + 1] = Math.round(src[o + 1] * a + checker * (1 - a));
+            out[o + 2] = Math.round(src[o + 2] * a + checker * (1 - a));
+            out[o + 3] = 255;
+          }
+        }
+      } else {
+        for (let i = 0; i < displayAlpha.length; i += 1) {
           const o = i * 4;
           const a = displayAlpha[i] / 255;
-          const checker = ((x >> 4) + (y >> 4)) & 1 ? 36 : 52;
-          out[o] = Math.round(src[o] * a + checker * (1 - a));
-          out[o + 1] = Math.round(src[o + 1] * a + checker * (1 - a));
-          out[o + 2] = Math.round(src[o + 2] * a + checker * (1 - a));
+          const tint = (1 - a) * 0.58;
+          const keep = 1 - tint;
+          out[o] = Math.round(src[o] * keep + 165 * tint);
+          out[o + 1] = Math.round(src[o + 1] * keep + 28 * tint);
+          out[o + 2] = Math.round(src[o + 2] * keep + 46 * tint);
           out[o + 3] = 255;
         }
       }
-    } else {
-      for (let i = 0; i < displayAlpha.length; i += 1) {
-        const o = i * 4;
-        const a = displayAlpha[i] / 255;
-        const tint = (1 - a) * 0.58;
-        const keep = 1 - tint;
-        out[o] = Math.round(src[o] * keep + 165 * tint);
-        out[o + 1] = Math.round(src[o + 1] * keep + 28 * tint);
-        out[o + 2] = Math.round(src[o + 2] * keep + 46 * tint);
-        out[o + 3] = 255;
-      }
+      this.cachedImageData = imgData;
     }
 
-    this.ctx.putImageData(imgData, 0, 0);
+    this.ctx.putImageData(this.cachedImageData, 0, 0);
 
     if (this.hoverPt) {
       this.ctx.save();

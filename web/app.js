@@ -36,6 +36,7 @@ const sources = new Map([[example.id, example]]);
 let selected = example;
 let nextSourceId = 0;
 let selectionVersion = 0;
+let maskEditorEntryId = null;
 let viewer;
 let maskEditor;
 let currentScene;
@@ -54,10 +55,22 @@ function reportProgress(value) {
   document.dispatchEvent(new CustomEvent("sharp:progress", { detail: { value } }));
 }
 
+function predictSeconds(scene) {
+  const direct = scene?.timings?.predict;
+  if (Number.isFinite(direct)) return direct;
+  const t = scene?.timings;
+  if (!t) return null;
+  const parts = [t.inpaint, t.predict_bg, t.predict_fg];
+  if (parts.some(Number.isFinite)) {
+    return parts.reduce((sum, v) => sum + (Number.isFinite(v) ? v : 0), 0);
+  }
+  return null;
+}
+
 function setMetrics(scene) {
   element("metric-preview").textContent = scene?.splats?.toLocaleString() ?? "—";
   element("metric-predicted").textContent = scene?.predicted?.toLocaleString() ?? "—";
-  const inference = scene?.timings?.predict;
+  const inference = predictSeconds(scene);
   element("metric-inference").textContent = Number.isFinite(inference) ? `${inference.toFixed(1)} s` : "—";
   element("scene-info").textContent = scene
     ? `${scene.width.toLocaleString()} × ${scene.height.toLocaleString()} source image`
@@ -89,7 +102,7 @@ function dispatchMaskState() {
       tool: maskEditor?.tool ?? "add",
       brushSize: maskEditor?.brushSize ?? 24,
       edgeGrow: selected.edgeGrow ?? 0,
-      edgeFeather: selected.edgeFeather ?? 0,
+      edgeFeather: selected.edgeFeather ?? 1,
       canUndo: maskEditor?.canUndo() ?? false,
       dirty: maskEditor?.isDirty() ?? false,
       noSubjectDetected: Boolean(selected.maskMeta?.no_subject_detected),
@@ -254,6 +267,7 @@ function ensureMaskEditor() {
 
 async function loadMaskForEntry(entry) {
   const version = selectionVersion;
+  maskEditorEntryId = null;
   const editor = ensureMaskEditor();
   try {
     if (entry.maskState) {
@@ -266,10 +280,13 @@ async function loadMaskForEntry(entry) {
       if (version !== selectionVersion || selected !== entry) return;
       editor.load(photoImg, maskImg);
     }
-    editor.setEdgeParams(entry.edgeGrow ?? 0, entry.edgeFeather ?? 0);
+    if (version !== selectionVersion || selected !== entry) return;
+    maskEditorEntryId = entry.id;
+    editor.setEdgeParams(entry.edgeGrow ?? 0, entry.edgeFeather ?? 1);
     mode(false);
     dispatchMaskState();
   } catch (error) {
+    maskEditorEntryId = null;
     if (version === selectionVersion && selected === entry) {
       announce(error.message, true);
     }
@@ -277,9 +294,16 @@ async function loadMaskForEntry(entry) {
 }
 
 function selectSource(entry, loadExample = true) {
-  if (selected && selected !== entry && selected.phase === "awaiting_mask" && maskEditor) {
+  if (
+    selected &&
+    selected !== entry &&
+    selected.phase === "awaiting_mask" &&
+    maskEditor &&
+    maskEditorEntryId === selected.id
+  ) {
     selected.maskState = maskEditor.exportState();
   }
+  maskEditorEntryId = null;
   selected = entry;
   selectionVersion += 1;
   photo.src = entry.url;
@@ -403,7 +427,9 @@ async function finalizeScene(entry, scene, builtIn) {
     ...seconds, preview: (performance.now() - previewStart) / 1000,
   } };
   const name = scene.backend === "rk3588-hybrid" ? "RK3588 hybrid" : scene.backend.toUpperCase();
-  entry.message = builtIn ? "Example scene ready." : `Scene ready. ${scene.timings.predict.toFixed(1)} s inference on ${name}.`;
+  const inference = predictSeconds(scene);
+  const timeText = Number.isFinite(inference) ? `${inference.toFixed(1)} s inference on ${name}` : `Ready on ${name}`;
+  entry.message = builtIn ? "Example scene ready." : `Scene ready. ${timeText}.`;
   if (entry === selected) setMetrics(scene);
 }
 
@@ -439,7 +465,7 @@ async function run(entry) {
         entry.maskUrl = job.mask_url;
         entry.maskMeta = job.mask_meta ?? {};
         entry.edgeGrow = 0;
-        entry.edgeFeather = 0;
+        entry.edgeFeather = 1;
         entry.maskState = undefined;
         entry.progress = undefined;
         entry.message = "Review the subject mask, then click Reconstruct 3D.";
@@ -493,7 +519,7 @@ async function reconstructEntry(entry, targetMode) {
       const form = new FormData();
       form.append("mode", "layered");
       form.append("edge_grow", String(entry.edgeGrow ?? 0));
-      form.append("edge_feather", String(entry.edgeFeather ?? 0));
+      form.append("edge_feather", String(entry.edgeFeather ?? 1));
       form.append("mask", maskBlob, "mask.png");
       response = await fetch(`/api/jobs/${entry.jobId}/reconstruct`, {
         method: "POST",
@@ -506,7 +532,7 @@ async function reconstructEntry(entry, targetMode) {
         body: JSON.stringify({
           mode: "layered",
           edge_grow: entry.edgeGrow ?? 0,
-          edge_feather: entry.edgeFeather ?? 0,
+          edge_feather: entry.edgeFeather ?? 1,
         }),
       });
     }
@@ -601,9 +627,9 @@ document.addEventListener("sharp:mask-action", ({ detail }) => {
     maskEditor?.setBrushSize(value);
     dispatchMaskState();
   } else if (action === "edgeGrow") {
-    const clamped = clampEdgeParams(value, selected.edgeFeather ?? 0);
+    const clamped = clampEdgeParams(value, selected.edgeFeather ?? 1);
     selected.edgeGrow = clamped.grow;
-    maskEditor?.setEdgeParams(selected.edgeGrow, selected.edgeFeather ?? 0);
+    maskEditor?.setEdgeParams(selected.edgeGrow, selected.edgeFeather ?? 1);
     dispatchMaskState();
   } else if (action === "edgeFeather") {
     const clamped = clampEdgeParams(selected.edgeGrow ?? 0, value);
@@ -614,8 +640,8 @@ document.addEventListener("sharp:mask-action", ({ detail }) => {
     maskEditor?.undo();
   } else if (action === "reset") {
     selected.edgeGrow = 0;
-    selected.edgeFeather = 0;
-    maskEditor?.setEdgeParams(0, 0);
+    selected.edgeFeather = 1;
+    maskEditor?.setEdgeParams(0, 1);
     maskEditor?.reset();
   } else if (action === "switchFull") {
     void reconstructEntry(selected, "full");

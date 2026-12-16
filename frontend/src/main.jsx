@@ -34,7 +34,7 @@ function Dashboard() {
     tool: "add",
     brushSize: 24,
     edgeGrow: 0,
-    edgeFeather: 0,
+    edgeFeather: 1,
     canUndo: false,
     dirty: false,
     noSubjectDetected: false,

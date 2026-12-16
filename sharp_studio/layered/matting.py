@@ -21,7 +21,9 @@ def _clamp_int(value: int, low: int, high: int) -> int:
 
 def _to_float_mask(mask: npt.NDArray[np.generic]) -> npt.NDArray[np.float32]:
     arr = np.asarray(mask, dtype=np.float32)
-    if arr.size > 0 and float(arr.max()) > 1.0:
+    if np.issubdtype(mask.dtype, np.integer) or (
+        arr.size > 0 and float(arr.max()) > 1.0
+    ):
         arr = arr / 255.0
     return np.clip(arr, 0.0, 1.0).astype(np.float32)
 
