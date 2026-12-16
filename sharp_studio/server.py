@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -860,6 +860,33 @@ async def ply_file(identifier: str, request: Request):
         raise HTTPException(409, "Prepare the PLY before downloading.")
     return FileResponse(destination, media_type="application/octet-stream",
                         headers={"Cache-Control": "private, no-store"})
+
+
+@app.post("/api/video/mp4")
+async def convert_video_mp4(request: Request):
+    from sharp_studio.layered.video import (
+        MAX_VIDEO_BYTES,
+        FfmpegUnavailableError,
+        VideoTranscodeError,
+        transcode_to_mp4,
+    )
+
+    payload = await request.body()
+    if not payload:
+        raise HTTPException(400, "Video payload is empty.")
+    if len(payload) > MAX_VIDEO_BYTES:
+        raise HTTPException(413, "Video payload exceeds the 64 MB limit.")
+    try:
+        mp4_bytes = await asyncio.to_thread(transcode_to_mp4, payload)
+    except FfmpegUnavailableError as exc:
+        raise HTTPException(503, str(exc)) from exc
+    except VideoTranscodeError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return Response(
+        content=mp4_bytes,
+        media_type="video/mp4",
+        headers={"Cache-Control": "private, no-store"},
+    )
 
 
 app.mount("/", StaticFiles(directory=WEB, html=True), name="studio")
