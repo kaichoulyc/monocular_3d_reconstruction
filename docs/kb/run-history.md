@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `c1b62a3`
+Verified against: `4d9c0f8`
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -47,3 +47,8 @@ Verified against: `c1b62a3`
   - `.\run.ps1 -SetupOnly` — downloaded `models/big-lama.pt` (196.2 MB) and rebuilt Vite frontend (`web/index.html`, `web/ui/`).
   - `ruff format --check sharp_studio/layered tests`, `ruff check sharp_studio/layered tests`, `mypy sharp_studio/layered tests` — passed (13 source files).
   - `uv run --no-sync pytest -v` — 28/28 tests passed.
+
+## `4d9c0f8` & Live GPU E2E Verification — Layered Subject Reconstruction
+- **Fixes**: Added `kornia>=0.7,<1` for `BiRefNet`, updated `MOGE_MODEL_ID` to `microsoft/moge-2-vitl-normal`, clamped `merge_gaussians` opacities to `[1e-5, 1.0 - 1e-4]` for finite `.ply` logits, and added `tests/test_layered_e2e.py` (`make test-e2e`).
+- **Live GPU E2E (`SHARP_RUN_E2E=1 uv run --no-sync pytest tests/test_layered_e2e.py -v -s`, input `web/assets/example.webp`)**:
+  - `POST /api/jobs?mode=layered` -> `awaiting_mask` -> `GET /api/jobs/{id}/mask` -> `POST /api/jobs/{id}/reconstruct` -> `ready` -> `.splat` + finite `.ply` (1,322,098 vertices) -> `POST /api/jobs?mode=full` -> `ready`: **1/1 passed in 143.05s**.

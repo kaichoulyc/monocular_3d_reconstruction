@@ -17,7 +17,7 @@ from sharp_studio.model import model_sources
 if TYPE_CHECKING:
     from sharp.utils.gaussians import Gaussians3D
 
-MOGE_MODEL_ID = "Ruicheng/moge-2-vitl-normal"
+MOGE_MODEL_ID = "microsoft/moge-2-vitl-normal"
 _MIN_DEPTH = 1e-4
 _SCALE_MIN = 0.5
 _SCALE_MAX = 2.0

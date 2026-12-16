@@ -133,7 +133,9 @@ def merge_gaussians(fg: Gaussians3D, bg: Gaussians3D) -> Gaussians3D:
         ),
         quaternions=torch.cat([fg.quaternions, bg_dev.quaternions], dim=1),
         colors=torch.cat([fg.colors, bg_dev.colors], dim=1),
-        opacities=torch.cat([fg.opacities, bg_dev.opacities], dim=1),
+        opacities=torch.cat([fg.opacities, bg_dev.opacities], dim=1).clamp(
+            1e-5, 1.0 - 1e-4
+        ),
     )
 
 

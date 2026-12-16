@@ -207,7 +207,7 @@ def test_foreground_geometry_model_predict_and_unload() -> None:
             rgb, focal_px=24.0, device=torch.device("cpu")
         )
 
-    mock_load.assert_called_once_with("Ruicheng/moge-2-vitl-normal")
+    mock_load.assert_called_once_with("microsoft/moge-2-vitl-normal")
     assert points.shape == (8, 12, 3)
     assert normals.shape == (8, 12, 3)
     model.unload()
