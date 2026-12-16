@@ -1,0 +1,78 @@
+[project]
+name = "sharp-studio"
+version = "0.1.0"
+description = "Local 3D Gaussian Splatting studio powered by Apple ML-SHARP"
+readme = "README.md"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "fastapi>=0.115,<1",
+    "huggingface-hub>=1.0,<3",
+    "numpy>=1.26,<3",
+    "onnx==1.18.0",
+    "pillow>=10,<13",
+    "plyfile>=1.1,<2",
+    "scipy>=1.11,<2",
+    "timm==1.0.20",
+    "uvicorn>=0.34,<1",
+]
+
+[project.optional-dependencies]
+cu128 = [
+    "torch==2.8.0",
+    "torchvision==0.23.0",
+]
+cpu = [
+    "torch==2.8.0",
+    "torchvision==0.23.0",
+]
+
+[dependency-groups]
+dev = [
+    "httpx>=0.28,<1",
+    "mypy>=1.14,<2",
+    "pytest>=8,<9",
+    "ruff>=0.9,<1",
+]
+
+[tool.uv]
+conflicts = [
+    [{ extra = "cpu" }, { extra = "cu128" }],
+]
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cu128", extra = "cu128" },
+    { index = "pytorch-cpu", extra = "cpu" },
+]
+torchvision = [
+    { index = "pytorch-cu128", extra = "cu128" },
+    { index = "pytorch-cpu", extra = "cpu" },
+]
+
+[tool.ruff]
+line-length = 80
+target-version = "py312"
+exclude = ["third_party"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+exclude = ["third_party"]
+
+[[tool.mypy.overrides]]
+module = ["sharp_studio.*", "sharp.*"]
+ignore_errors = true
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+pythonpath = ["."]

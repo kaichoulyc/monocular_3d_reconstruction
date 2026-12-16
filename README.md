@@ -10,6 +10,18 @@
 
 ![Animated horse scene demonstrating the background shift in the 3D viewer](docs/horse-demo.gif)
 
+## Quick start on Windows
+
+Use Windows 10/11 with [`uv`](https://docs.astral.sh/uv/) and [Node.js 22 or newer](https://nodejs.org/en/download). An NVIDIA GPU with CUDA support is used automatically when `nvidia-smi` is available; otherwise the launcher falls back to CPU PyTorch. The first run downloads the Apple ML-SHARP checkpoint (`sharp_2572gikvuh.pt`, about **2.6 GB**) after you review the [Apple research model terms](LICENSE_MODEL).
+
+```powershell
+git clone https://github.com/kaichoulyc/monocular_gausian_splatting.git
+cd monocular_gausian_splatting
+.\run.ps1
+```
+
+You can also double-click or run `run.bat`, or force CPU-only mode with `.\run.ps1 -Cpu`. Open `http://127.0.0.1:8765/` in a WebGL 2 browser.
+
 ## Quick start on RK3588
 
 Use an ARM64 RK3588 board with a working RKNPU driver, Python 3.11 or 3.12 with venv support, and [Node.js 22 or newer](https://nodejs.org/en/download). The first run downloads about **1.47 GB** of model files from [Hugging Face](https://huggingface.co/HanzoHuang/sharp-studio-rk3588). Review the [Apple research model terms](LICENSE_MODEL) before running the script.

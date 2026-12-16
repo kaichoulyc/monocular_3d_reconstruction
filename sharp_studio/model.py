@@ -87,6 +87,18 @@ def device_for(backend: str) -> torch.device:
     return torch.device("cpu")
 
 
+def _load_weights(checkpoint: Path) -> dict[str, torch.Tensor]:
+    """Load checkpoint weights with mmap, falling back if mmap fails."""
+    try:
+        return torch.load(
+            checkpoint, map_location="cpu", mmap=True, weights_only=True
+        )
+    except (OSError, RuntimeError):
+        return torch.load(
+            checkpoint, map_location="cpu", mmap=False, weights_only=True
+        )
+
+
 def load_predictor(checkpoint: Path, device: torch.device, bundle: Path | None = None,
                    core: str = "all"):
     torch.set_num_threads(int(os.environ.get("SHARP_CPU_THREADS", min(4, os.cpu_count() or 1))))
@@ -96,7 +108,7 @@ def load_predictor(checkpoint: Path, device: torch.device, bundle: Path | None =
         # Construct without allocating the original parameters, then assign mmap-backed weights.
         with empty_weights():
             predictor = create_predictor(PredictorParams())
-        weights = torch.load(checkpoint, map_location="cpu", mmap=True, weights_only=True)
+        weights = _load_weights(checkpoint)
         if bundle is None:
             predictor.load_state_dict(weights, assign=True)
         else:

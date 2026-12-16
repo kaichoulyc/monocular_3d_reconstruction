@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import mimetypes
 import os
 import tempfile
 import time
@@ -27,6 +28,11 @@ MAX_ACTIVE = 3
 MAX_FINISHED = 8
 TTL = 3600
 LOG = logging.getLogger("sharp")
+
+# Windows registry can map .js to text/plain, breaking ES module imports.
+mimetypes.add_type("application/javascript", ".js")
+mimetypes.add_type("application/javascript", ".mjs")
+mimetypes.add_type("text/css", ".css")
 
 if BACKEND not in {"torch", "rknn"}:
     raise ValueError("SHARP_BACKEND must be torch or rknn.")
@@ -138,7 +144,9 @@ class Runner:
 
 @asynccontextmanager
 async def lifespan(app):
-    with tempfile.TemporaryDirectory(prefix="sharp-studio-") as storage:
+    with tempfile.TemporaryDirectory(
+        prefix="sharp-studio-", ignore_cleanup_errors=True
+    ) as storage:
         app.state.storage = Path(storage)
         app.state.pool = ThreadPoolExecutor(max_workers=1)
         app.state.runner = Runner()
@@ -228,13 +236,27 @@ async def process_job(state, job, source):
         prune(state)
 
 
+def runtime_device() -> str:
+    """Return the active compute device name for status reporting."""
+    if BACKEND == "rknn":
+        return "npu"
+    from sharp_studio.model import device_for
+
+    return device_for(BACKEND).type
+
+
 @app.get("/api/status")
 async def status():
     error = availability()
     return {
-        "ready": error is None, "backend": BACKEND, "detail": error,
-        "npu_core": CORE if BACKEND == "rknn" else None, "decoder_mode": DECODER_MODE,
-        "example": (WEB / "assets/example.json").is_file(), "max_bytes": MAX_UPLOAD,
+        "ready": error is None,
+        "backend": BACKEND,
+        "device": runtime_device(),
+        "detail": error,
+        "npu_core": CORE if BACKEND == "rknn" else None,
+        "decoder_mode": DECODER_MODE,
+        "example": (WEB / "assets/example.json").is_file(),
+        "max_bytes": MAX_UPLOAD,
     }
 
 
