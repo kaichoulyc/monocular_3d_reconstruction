@@ -766,27 +766,6 @@ def test_splats_outside_frame_are_not_treated_as_in_hole() -> None:
     assert float(pos[1, 2]) > 4.0
 
 
-def _make_padded_pinhole_points(
-    z_map: npt.NDArray[np.float32],
-    focal: float,
-    orig_hw: tuple[int, int],
-    pad: int,
-) -> npt.NDArray[np.float32]:
-    """Build metric (H_ext, W_ext, 3) points mapping interior to [-1, 1]."""
-    ext_h, ext_w = z_map.shape[:2]
-    orig_h, orig_w = orig_hw
-    x_ndc = ((np.arange(ext_w, dtype=np.float32) - pad) / (orig_w - 1)) * 2.0
-    x_ndc -= 1.0
-    y_ndc = ((np.arange(ext_h, dtype=np.float32) - pad) / (orig_h - 1)) * 2.0
-    y_ndc -= 1.0
-    gx, gy = np.meshgrid(x_ndc, y_ndc)
-    pts = np.empty((ext_h, ext_w, 3), dtype=np.float32)
-    pts[..., 0] = gx * z_map * (orig_w / (2.0 * focal))
-    pts[..., 1] = gy * z_map * (orig_h / (2.0 * focal))
-    pts[..., 2] = z_map
-    return pts
-
-
 def test_moge_inpaint_outpainted_borders_extend_beyond_unit_ndc_seamlessly(
     tmp_path: Path,
 ) -> None:
@@ -812,21 +791,18 @@ def test_moge_inpaint_outpainted_borders_extend_beyond_unit_ndc_seamlessly(
     inpainter = MagicMock()
     inpainter.inpaint.return_value = inpainted
 
-    bg_z = np.full((ext_size, ext_size), 5.0, dtype=np.float32)
-    bg_z[:, ext_size // 2 :] = 2.5
-    bg_z[pad + 22 : pad + 42, pad + 22 : pad + 42] = 1.0
-    bg_pts = _make_padded_pinhole_points(bg_z, focal, (64, 64), pad)
+    bg_z = np.full((64, 64), 5.0, dtype=np.float32)
+    bg_z[22:42, 22:42] = 2.0
+    bg_pts = _make_pinhole_points(bg_z, focal)
 
     fg_z = np.full((64, 64), 10.0, dtype=np.float32)
     fg_z[22:42, 22:42] = 4.0
     fg_pts = _make_pinhole_points(fg_z, focal)
 
-    bg_nrm = np.zeros((ext_size, ext_size, 3), dtype=np.float32)
-    bg_nrm[..., 2] = 1.0
-    fg_nrm = np.zeros((64, 64, 3), dtype=np.float32)
-    fg_nrm[..., 2] = 1.0
+    nrm = np.zeros((64, 64, 3), dtype=np.float32)
+    nrm[..., 2] = 1.0
     foreground = MagicMock()
-    foreground.predict.side_effect = [(bg_pts, bg_nrm), (fg_pts, fg_nrm)]
+    foreground.predict.side_effect = [(bg_pts, nrm), (fg_pts, nrm)]
 
     runner = LayeredRunner(inpainter=inpainter, foreground=foreground)
     splat_out = tmp_path / "moge_outpaint.splat"
@@ -854,6 +830,8 @@ def test_moge_inpaint_outpainted_borders_extend_beyond_unit_ndc_seamlessly(
     work_mask = inpainter.inpaint.call_args.args[1]
     assert work_rgb.shape == (ext_size, ext_size, 3)
     assert np.all(work_mask[:pad, :] == 255)
+    # Pass 1 MoGe-2 receives the unpadded interior (64, 64, 3) image.
+    assert foreground.predict.call_args_list[0].args[0].shape == (64, 64, 3)
 
     layers = torch.load(
         splat_out.with_suffix(".layers.pt"),
@@ -865,8 +843,7 @@ def test_moge_inpaint_outpainted_borders_extend_beyond_unit_ndc_seamlessly(
     y_ndc = bg_pos[:, 1] / bg_pos[:, 2]
     outer = (np.abs(x_ndc) > 1.05) | (np.abs(y_ndc) > 1.05)
     assert np.any(outer)
-    # Left (5.0 -> 2x) and right (2.5 -> 4x) borders both adapt near 10.0.
-    assert np.isclose(float(np.median(bg_pos[outer, 2])), 10.0, rtol=0.1)
+    assert np.isclose(float(np.median(bg_pos[outer, 2])), 10.0, rtol=0.05)
 
 
 def test_sharp_inpaint_outpainted_borders_rescale_into_original_ndc(

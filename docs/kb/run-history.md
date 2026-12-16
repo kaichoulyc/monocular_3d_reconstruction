@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `d3b20ba`
+Verified against: `d92c767`
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -88,3 +88,7 @@ Verified against: `d3b20ba`
 
 ## Tilt-Aware Border Pre-Outpainting
 - Added `compute_tilt_border_pad` and `pad_for_outpaint` (`inpaint.py`) sized to the viewer's `9°` max tilt / `0.2` coverage, `ndc_size` lifting (`foreground.py`), `rescale_ndc_gaussians` + out-of-frame `_splats_in_mask` guard (`merge.py`), smooth border depth scale propagation in `pipeline.py`, and full-scene PyTorch border outpainting in `server.py`.
+
+## Hybrid MoGe-2 Inpainted Depth Alignment (`bg_align.py`)
+- **Spec**: `docs/superpowers/specs/2026-12-16-moge-inpainted-depth-alignment-design.md`.
+- Added `sharp_studio/layered/bg_align.py` (`align_moge_background`) and wired `LayeredRunner._run_moge_bg_and_fg` to run Pass 1 MoGe-2 on the unpadded interior inpainted image, solve damped Poisson `1/Z` stitching inside `hole_mask` (clamped to surrounding real bounds), extrapolate damped `1/Z` edge slopes across the four outer borders, and recompute unit surface normals in filled regions (`tests/test_layered_bg_align.py`).

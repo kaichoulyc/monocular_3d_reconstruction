@@ -14,8 +14,11 @@ import numpy as np
 import numpy.typing as npt
 import torch
 from PIL import Image
-from scipy.ndimage import distance_transform_edt
 
+from sharp_studio.layered.bg_align import (
+    MogeBgAlignInput,
+    align_moge_background,
+)
 from sharp_studio.layered.foreground import (
     ForegroundConfig,
     ForegroundGeometryModel,
@@ -208,123 +211,6 @@ def _infer_border_pad(
     if dh > 0 and dh == dw and dh % 2 == 0:
         return dh // 2
     return 0
-
-
-def _smooth_border_scale_map(
-    inner_bg_z: npt.NDArray[np.float32],
-    fg_z: npt.NDArray[np.float32],
-    hole_mask: npt.NDArray[np.uint8],
-    pad: int,
-) -> npt.NDArray[np.float32] | None:
-    """Build smooth per-pixel FG/BG scale map for padded outpaint grids."""
-    height, width = hole_mask.shape[:2]
-    valid_inner = (
-        (hole_mask == 0)
-        & np.isfinite(inner_bg_z)
-        & (inner_bg_z > _MIN_DEPTH)
-        & np.isfinite(fg_z)
-        & (fg_z > _MIN_DEPTH)
-    )
-    if not np.any(valid_inner):
-        return None
-
-    ext_h = height + 2 * pad
-    ext_w = width + 2 * pad
-    ref_ext = np.zeros((ext_h, ext_w), dtype=bool)
-    ref_ext[pad : pad + height, pad : pad + width] = valid_inner
-
-    ratio_ext = np.ones((ext_h, ext_w), dtype=np.float32)
-    ratios = np.clip(fg_z[valid_inner] / inner_bg_z[valid_inner], 0.25, 4.0)
-    ratio_ext[pad : pad + height, pad : pad + width][valid_inner] = ratios
-
-    _, idx = distance_transform_edt(~ref_ext, return_indices=True)
-    propagated = np.asarray(ratio_ext[idx[0], idx[1]], dtype=np.float32)
-    sigma = max(4.0, pad * 0.25)
-    smoothed = cv2.GaussianBlur(propagated, (0, 0), sigmaX=sigma)
-    return np.asarray(
-        np.clip(np.asarray(smoothed, dtype=np.float32), 0.25, 4.0),
-        dtype=np.float32,
-    )
-
-
-def _ring_bg_scale(
-    bg_z: npt.NDArray[np.float32],
-    fg_z: npt.NDArray[np.float32],
-    hole_mask: npt.NDArray[np.uint8],
-) -> float | None:
-    """Compute scalar FG/BG depth ratio on an unmasked boundary ring."""
-    height, width = hole_mask.shape[:2]
-    radius = max(4, round(max(height, width) * 0.03))
-    ksize = 2 * radius + 1
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize))
-    ring = (cv2.dilate(hole_mask, kernel, iterations=1) > 0) & (hole_mask == 0)
-    valid = (
-        np.isfinite(bg_z)
-        & (bg_z > _MIN_DEPTH)
-        & np.isfinite(fg_z)
-        & (fg_z > _MIN_DEPTH)
-    )
-    ref = ring & valid
-    if int(np.count_nonzero(ref)) < 16:
-        ref = (hole_mask == 0) & valid
-    if not np.any(ref):
-        return None
-    return max(0.25, min(4.0, float(np.median(fg_z[ref] / bg_z[ref]))))
-
-
-def _align_moge_bg_to_fg(
-    bg_pts: npt.NDArray[np.float32],
-    fg_pts: npt.NDArray[np.float32],
-    hole_mask: npt.NDArray[np.uint8],
-    pad: int = 0,
-) -> npt.NDArray[np.float32]:
-    """Align MoGe-2 BG scale to FG and composite Pass 2 outside hole."""
-    height, width = hole_mask.shape[:2]
-    fg_z = fg_pts[..., 2]
-    if pad > 0:
-        inner_bg_z = bg_pts[pad : pad + height, pad : pad + width, 2]
-        scale_map = _smooth_border_scale_map(inner_bg_z, fg_z, hole_mask, pad)
-        if scale_map is None:
-            return bg_pts
-        aligned = (
-            np.asarray(bg_pts, dtype=np.float32) * scale_map[..., None]
-        ).astype(np.float32)
-    else:
-        scale = _ring_bg_scale(bg_pts[..., 2], fg_z, hole_mask)
-        if scale is None:
-            return bg_pts
-        aligned = (np.asarray(bg_pts, dtype=np.float32) * scale).astype(
-            np.float32
-        )
-
-    use_fg = (
-        (hole_mask == 0)
-        & np.isfinite(fg_pts).all(axis=-1)
-        & (fg_z > _MIN_DEPTH)
-    )
-    out = aligned.copy()
-    sub = out[pad : pad + height, pad : pad + width]
-    out[pad : pad + height, pad : pad + width] = np.where(
-        use_fg[..., None], fg_pts, sub
-    )
-    return out
-
-
-def _merge_moge_outside_normals(
-    bg_nrm: npt.NDArray[np.float32],
-    fg_nrm: npt.NDArray[np.float32],
-    hole_mask: npt.NDArray[np.uint8],
-    pad: int = 0,
-) -> npt.NDArray[np.float32]:
-    """Use single-pass FG normals outside the inpainted hole mask."""
-    height, width = hole_mask.shape[:2]
-    use_fg = (hole_mask == 0) & np.isfinite(fg_nrm).all(axis=-1)
-    out = np.asarray(bg_nrm, dtype=np.float32).copy()
-    sub = out[pad : pad + height, pad : pad + width]
-    out[pad : pad + height, pad : pad + width] = np.where(
-        use_fg[..., None], fg_nrm, sub
-    )
-    return out
 
 
 def _finalize_bg_layer(
@@ -543,8 +429,13 @@ class LayeredRunner:
                 request.step("predict_bg")
                 request.publish("predicting_bg", 40)
                 t0 = time.perf_counter()
-                bg_pts, bg_nrm = self._foreground.predict(
-                    bg_rgb, scene.focal, request.device
+                bg_rgb_inner = (
+                    bg_rgb[pad : pad + height, pad : pad + width]
+                    if pad > 0
+                    else bg_rgb
+                )
+                bg_pts_inner, _ = self._foreground.predict(
+                    bg_rgb_inner, scene.focal, request.device
                 )
                 t_bg = round(time.perf_counter() - t0, 3)
                 request.step("predict_fg")
@@ -553,9 +444,15 @@ class LayeredRunner:
                 fg_pts, fg_nrm = self._foreground.predict(
                     scene.rgb, scene.focal, request.device
                 )
-                bg_pts = _align_moge_bg_to_fg(bg_pts, fg_pts, hole_mask, pad)
-                bg_nrm = _merge_moge_outside_normals(
-                    bg_nrm, fg_nrm, hole_mask, pad
+                bg_pts, bg_nrm = align_moge_background(
+                    MogeBgAlignInput(
+                        bg_pts=bg_pts_inner,
+                        fg_pts=fg_pts,
+                        fg_nrm=fg_nrm,
+                        hole_mask=hole_mask,
+                        focal_px=scene.focal,
+                        pad=pad,
+                    )
                 )
                 bg_alpha = np.ones(bg_rgb.shape[:2], dtype=np.float32)
             else:
