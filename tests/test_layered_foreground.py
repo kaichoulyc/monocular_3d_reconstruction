@@ -297,3 +297,64 @@ def test_lift_roundtrip_unproject_and_finite_ply(tmp_path: Path) -> None:
     ply_data = save_ply(gaussians_ndc, focal_px, (height, width), ply_path)
     opacity_logits = np.asarray(ply_data["vertex"]["opacity"], dtype=np.float32)
     assert np.all(np.isfinite(opacity_logits))
+
+
+def test_lift_foreground_gaussians_respects_custom_ndc_size() -> None:
+    """Verify ndc_size lifts padded grids into original (W, H) NDC space."""
+    orig_w, orig_h, pad = 20, 16, 4
+    ext_w, ext_h = orig_w + 2 * pad, orig_h + 2 * pad
+    focal_px = 40.0
+
+    rgb = np.full((ext_h, ext_w, 3), 180, dtype=np.uint8)
+    alpha = np.zeros((ext_h, ext_w), dtype=np.float32)
+    # Interior right edge (x = pad + orig_w - 1) and outer right border.
+    alpha[pad, pad + orig_w - 1] = 1.0
+    alpha[pad, ext_w - 1] = 1.0
+
+    points_3d = np.zeros((ext_h, ext_w, 3), dtype=np.float32)
+    z = 2.0
+    x_edge = 1.0 * z * orig_w / (2.0 * focal_px)
+    x_border = 1.3 * z * orig_w / (2.0 * focal_px)
+    points_3d[pad, pad + orig_w - 1] = [x_edge, 0.0, z]
+    points_3d[pad, ext_w - 1] = [x_border, 0.0, z]
+
+    normals = np.zeros((ext_h, ext_w, 3), dtype=np.float32)
+    normals[..., 2] = 1.0
+
+    gaussians_ndc = lift_foreground_gaussians(
+        ForegroundLiftInput(
+            rgb=rgb,
+            alpha=alpha,
+            points_3d=points_3d,
+            normals=normals,
+            focal_px=focal_px,
+            config=ForegroundConfig(alpha_threshold=0.5),
+            ndc_size=(float(orig_w), float(orig_h)),
+        )
+    )
+    pos = gaussians_ndc.mean_vectors[0].numpy()
+    assert pos.shape == (2, 3)
+    assert np.isclose(pos[0, 0] / pos[0, 2], 1.0, atol=1e-5)
+    assert np.isclose(pos[1, 0] / pos[1, 2], 1.3, atol=1e-5)
+
+    with model_sources():
+        from sharp.utils.gaussians import unproject_gaussians
+
+    intrinsics = torch.tensor(
+        [
+            [focal_px, 0.0, orig_w * 0.5, 0.0],
+            [0.0, focal_px, orig_h * 0.5, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        dtype=torch.float32,
+    )
+    unproj = unproject_gaussians(
+        gaussians_ndc,
+        torch.eye(4, dtype=torch.float32),
+        intrinsics,
+        (orig_w, orig_h),
+    )
+    assert np.allclose(
+        unproj.mean_vectors[0, 1].numpy(), [x_border, 0.0, z], atol=1e-4
+    )

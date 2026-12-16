@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `f6e5c91`
+Verified against: `d3b20ba`
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -85,3 +85,6 @@ Verified against: `f6e5c91`
 ## 3D Photo Backdrop Removal & Looping Video Export
 - Removed the 2D `<img id="photo">` backdrop behind the 3D scene (`#stage[data-scene] img { display: none; }` in `frontend/src/styles.css`, `photo.hidden = showing` in `web/app.js`, and removed unused `--scene-scale`/`--scene-pan-*` assignments in `web/viewer.js`).
 - Added client-side looping 3D orbit video export (`web/video_export.js`, `Download loop video` button in `frontend/src/main.jsx` + `web/app.js`, export hooks in `web/viewer.js`, and unit tests in `tests/video_export.test.mjs`), rebuilt the Vite UI bundle via `run.ps1 -SetupOnly`.
+
+## Tilt-Aware Border Pre-Outpainting
+- Added `compute_tilt_border_pad` and `pad_for_outpaint` (`inpaint.py`) sized to the viewer's `9°` max tilt / `0.2` coverage, `ndc_size` lifting (`foreground.py`), `rescale_ndc_gaussians` + out-of-frame `_splats_in_mask` guard (`merge.py`), smooth border depth scale propagation in `pipeline.py`, and full-scene PyTorch border outpainting in `server.py`.

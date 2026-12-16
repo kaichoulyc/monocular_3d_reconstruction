@@ -1,6 +1,6 @@
 # Tools & Architecture
 
-Verified against: `f6e5c91`
+Verified against: `d3b20ba`
 
 ## Windows Launcher (`run.ps1`, `run.bat`)
 
@@ -23,7 +23,7 @@ Preserved upstream Linux ARM64 launcher for Rockchip RK3588 boards (`SHARP_BACKE
 
 ## Backend Server (`sharp_studio/server.py`)
 
-- **Framework**: FastAPI + Uvicorn with single-worker `ThreadPoolExecutor` (`max_workers=1`) and `tempfile.TemporaryDirectory(prefix="sharp-studio-", ignore_cleanup_errors=True)`.
+- **Backend Server (`sharp_studio/server.py`)**: FastAPI + Uvicorn with single-worker `ThreadPoolExecutor` (`max_workers=1`) and `tempfile.TemporaryDirectory`, pre-outpainting full-scene PyTorch inputs (`_outpaint_full_scene`) via LaMa when `big-lama.pt` is present and rescaling predictions back into original NDC space.
 - **MIME registration**: Registers `.js` and `.mjs` as `application/javascript` and `.css` as `text/css` at import time to prevent Windows registry `text/plain` mismatches.
 - **Endpoints**:
   - `GET /api/status`: Returns `ready`, `backend`, `device` (`"npu"` or `device_for(BACKEND).type`), `detail`, `npu_core`, `decoder_mode`, `example`, and `max_bytes`.
@@ -51,9 +51,9 @@ Preserved upstream Linux ARM64 launcher for Rockchip RK3588 boards (`SHARP_BACKE
 ## Layered Subject Reconstruction (`sharp_studio/layered/`)
 
 - **Matting (`matting.py`)**: `SubjectMattingModel` runs BiRefNet (`ZhengPeng7/BiRefNet`, requiring `kornia`) on GPU/CPU to produce an 8-bit grayscale subject alpha mask (`compute_coverage`, `is_no_subject`), plus `postprocess_mask` (morphological grow/erode + Gaussian feather) and `dilate_inpaint_mask`.
-- **Inpainting (`inpaint.py`)**: `BackgroundInpainter` runs LaMa TorchScript (`models/big-lama.pt`) to fill the occluded background hole before background 3D reconstruction.
-- **Foreground (`foreground.py`)**: `ForegroundGeometryModel` runs MoGe-2 (`microsoft/moge-2-vitl-normal`) for metric depth + surface normals, `clean_foreground_edge_depth` snaps flying silhouette rim pixels to the reliable solid interior depth, `align_foreground_depth` aligns foreground depth rigidly to background depth, `decontaminate_edge_colors` reduces edge bleed, and `lift_foreground_gaussians` creates pixel-aligned, SVD-oriented `Gaussians3D` in ML-SHARP NDC space (using `INTER_NEAREST` downsampling for depth/normals).
-- **Merge & Pipeline (`merge.py`, `pipeline.py`)**: Supports both `bg_model="moge"` (default, unified metric frame via MoGe-2, compositing Pass 2 geometry/normals outside `hole_mask` and aligning inpainted-hole scale on a boundary ring) and `bg_model="sharp"` (ML-SHARP), `push_in_hole_bg_behind_fg` ensures inpainted cut-out background splats never precede the foreground in Z or radial camera distance even when `BG original` (`push_bg_behind=False`) is active, `push_bg_behind_foreground` / `push_bg_behind_depth` pushes all close background splats behind `fg_far_bounds`, `retain_layered_state` / `repack_layered_scene` enables post-generation `BG behind | BG original` toggling without re-running GPU inference, `filter_bg_outside_mask` removes cutout-region splats when `inpaint_bg=False`, `merge_gaussians` concatenates background and foreground `Gaussians3D` in ML-SHARP NDC space, `pack_layered_scene` serializes `.splat` in strict background-then-foreground order (and `pack_budgeted_scene` orders BG before FG on equal-distance ties) within `SHARP_VIEW_SPLATS`, and `LayeredRunner` executes all stages sequentially with model offloading and `torch.cuda.empty_cache()` between stages to stay under 12 GB VRAM.
+- **Inpainting (`inpaint.py`)**: `BackgroundInpainter` runs LaMa TorchScript (`models/big-lama.pt`) to fill the occluded background hole and outpaint symmetric borders (`compute_tilt_border_pad`, `pad_for_outpaint`) matched to the viewer's maximum 9° tilt angle.
+- **Foreground (`foreground.py`)**: `ForegroundGeometryModel` runs MoGe-2 (`microsoft/moge-2-vitl-normal`) for metric depth + surface normals, `clean_foreground_edge_depth` snaps flying silhouette rim pixels to the reliable solid interior depth, `align_foreground_depth` aligns foreground depth rigidly to background depth, `decontaminate_edge_colors` reduces edge bleed, and `lift_foreground_gaussians` creates pixel-aligned, SVD-oriented `Gaussians3D` in ML-SHARP NDC space (supporting optional `ndc_size` for extended outpainted grids and using `INTER_NEAREST` downsampling for depth/normals).
+- **Merge & Pipeline (`merge.py`, `pipeline.py`)**: Supports both `bg_model="moge"` (default, unified metric frame via MoGe-2, smoothly aligning outpainted borders via `_smooth_border_scale_map`, compositing Pass 2 geometry/normals outside `hole_mask`, and lifting into original NDC space) and `bg_model="sharp"` (ML-SHARP + `rescale_ndc_gaussians`), `push_in_hole_bg_behind_fg` ensures inpainted cut-out background splats never precede the foreground in Z or radial camera distance even when `BG original` (`push_bg_behind=False`) is active (ignoring outpainted `|NDC| > 1` border splats), `push_bg_behind_foreground` / `push_bg_behind_depth` pushes all close background splats behind `fg_far_bounds`, `retain_layered_state` / `repack_layered_scene` enables post-generation `BG behind | BG original` toggling without re-running GPU inference, `filter_bg_outside_mask` removes cutout-region splats when `inpaint_bg=False`, `merge_gaussians` concatenates background and foreground `Gaussians3D` in ML-SHARP NDC space, `pack_layered_scene` serializes `.splat` in strict background-then-foreground order (and `pack_budgeted_scene` orders BG before FG on equal-distance ties) within `SHARP_VIEW_SPLATS`, and `LayeredRunner` executes all stages sequentially with model offloading and `torch.cuda.empty_cache()` between stages to stay under 12 GB VRAM.
 
 ## Web UI (`frontend/`, `web/`)
 

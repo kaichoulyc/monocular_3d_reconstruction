@@ -54,6 +54,38 @@ def availability():
     return None
 
 
+def _outpaint_full_scene(image, focal: float, device):
+    """Extend image borders with LaMa for full-scene viewer tilt coverage."""
+    if BACKEND != "torch":
+        return image, (image.shape[1], image.shape[0])
+
+    from sharp_studio.layered.inpaint import (
+        LAMA_CHECKPOINT,
+        BackgroundInpainter,
+        compute_tilt_border_pad,
+        pad_for_outpaint,
+    )
+
+    if not LAMA_CHECKPOINT.is_file():
+        return image, (image.shape[1], image.shape[0])
+
+    height, width = image.shape[:2]
+    pad = compute_tilt_border_pad(width, height, focal)
+    if pad <= 0:
+        return image, (width, height)
+
+    import numpy as np
+
+    zero_mask = np.zeros((height, width), dtype=np.uint8)
+    work_rgb, work_mask = pad_for_outpaint(image, zero_mask, pad)
+    inpainter = BackgroundInpainter()
+    try:
+        outpainted = inpainter.inpaint(work_rgb, work_mask, device)
+    finally:
+        inpainter.unload()
+    return outpainted, (outpainted.shape[1], outpainted.shape[0])
+
+
 class Runner:
     predictor = None
     device = None
@@ -108,6 +140,9 @@ class Runner:
         except (OSError, ValueError, SyntaxError) as exc:
             raise ValueError("Choose a readable JPEG, PNG, or WebP under 32 megapixels.") from exc
         height, width = image.shape[:2]
+        pred_image, (pred_w, pred_h) = _outpaint_full_scene(
+            image, focal, self.device
+        )
 
         step("prepare")
         publish("predicting", 44)
@@ -134,10 +169,10 @@ class Runner:
             encoder.image_encoder.on_tile = finish_image
         try:
             with torch.inference_mode():
-                tensor = input_tensor(image, self.device)
+                tensor = input_tensor(pred_image, self.device)
                 if DECODER_MODE != "torch" and self.device.type == "cpu":
                     tensor = tensor.contiguous(memory_format=torch.channels_last)
-                factor = torch.tensor([focal / width], dtype=torch.float32, device=self.device)
+                factor = torch.tensor([focal / pred_w], dtype=torch.float32, device=self.device)
                 if encoder is None:
                     step("predict")
                 result = self.predictor(tensor, factor)
@@ -151,6 +186,12 @@ class Runner:
                 encoder.patch_encoder.on_tile = None
                 encoder.image_encoder.on_start = None
                 encoder.image_encoder.on_tile = None
+        if (pred_w, pred_h) != (width, height) and hasattr(
+            result, "mean_vectors"
+        ):
+            from sharp_studio.layered.merge import rescale_ndc_gaussians
+
+            result = rescale_ndc_gaussians(result, pred_w / width, pred_h / height)
         timings["predict"] = round(time.perf_counter() - start, 3)
         if encoder is not None:
             timings["rknn"] = round(encoder.patch_encoder.last_elapsed + encoder.image_encoder.last_elapsed, 3)

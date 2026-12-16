@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from unittest.mock import patch
 
@@ -11,6 +12,8 @@ import torch
 
 from sharp_studio.layered.inpaint import (
     BackgroundInpainter,
+    compute_tilt_border_pad,
+    pad_for_outpaint,
     pad_to_multiple,
     unpad_image,
 )
@@ -81,3 +84,40 @@ def test_background_inpainter_preserves_unmasked_pixels(
     expected_fill = np.full_like(result[hole_mask > 0], 128)
     assert np.allclose(result[hole_mask > 0], expected_fill, atol=1)
     inpainter.unload()
+
+
+def test_compute_tilt_border_pad_matches_viewer_bounds() -> None:
+    """Verify border pad scales with tilt/focal and handles invalid inputs."""
+    assert compute_tilt_border_pad(0, 512, 500.0) == 0
+    assert compute_tilt_border_pad(512, 512, 0.0) == 0
+
+    std_pad = compute_tilt_border_pad(512, 512, 500.0)
+    assert 60 <= std_pad <= round(512 * 0.28)
+
+    wide_pad = compute_tilt_border_pad(512, 512, 200.0)
+    tele_pad = compute_tilt_border_pad(512, 512, 2000.0)
+    assert 0 < wide_pad < std_pad < tele_pad <= round(512 * 0.28)
+    assert tele_pad == math.ceil(512 * 0.2 * 1.15)
+
+
+def test_pad_for_outpaint_masks_outer_border_and_preserves_interior() -> None:
+    """Verify pad_for_outpaint masks all 4 borders and keeps interior intact."""
+    rng = np.random.default_rng(7)
+    rgb = rng.integers(0, 256, size=(20, 30, 3), dtype=np.uint8)
+    hole = np.zeros((20, 30), dtype=np.uint8)
+    hole[6:14, 10:20] = 255
+
+    no_pad_rgb, no_pad_mask = pad_for_outpaint(rgb, hole, 0)
+    assert np.array_equal(no_pad_rgb, rgb)
+    assert np.array_equal(no_pad_mask, hole)
+
+    pad = 6
+    ext_rgb, ext_mask = pad_for_outpaint(rgb, hole, pad)
+    assert ext_rgb.shape == (32, 42, 3)
+    assert ext_mask.shape == (32, 42)
+    assert np.array_equal(ext_rgb[pad:-pad, pad:-pad], rgb)
+    assert np.array_equal(ext_mask[pad:-pad, pad:-pad], hole)
+    assert np.all(ext_mask[:pad, :] == 255)
+    assert np.all(ext_mask[-pad:, :] == 255)
+    assert np.all(ext_mask[:, :pad] == 255)
+    assert np.all(ext_mask[:, -pad:] == 255)
