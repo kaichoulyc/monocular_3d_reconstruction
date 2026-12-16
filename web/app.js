@@ -142,6 +142,19 @@ function updateControls() {
   } }));
   dispatchMode();
   dispatchMaskState();
+  dispatchSceneBgState();
+}
+
+function dispatchSceneBgState() {
+  const scene = selected.result?.scene;
+  const available = Boolean(scene?.bg_depth_url);
+  document.dispatchEvent(new CustomEvent("sharp:scene-bg", {
+    detail: {
+      available,
+      pushBgBehind: scene?.push_bg_behind ?? true,
+      busy: Boolean(selected.repacking),
+    },
+  }));
 }
 
 function presentStatus() {
@@ -670,6 +683,44 @@ document.addEventListener("sharp:mask-action", ({ detail }) => {
     void reconstructEntry(selected, "layered");
   }
 });
+document.addEventListener("sharp:scene-bg-toggle", ({ detail }) => {
+  void toggleSceneBgDepth(selected, Boolean(detail.pushBgBehind));
+});
+async function toggleSceneBgDepth(entry, pushBgBehind) {
+  const scene = entry?.result?.scene;
+  if (!scene?.bg_depth_url || entry.repacking || scene.push_bg_behind === pushBgBehind) return;
+  entry.repacking = true;
+  dispatchSceneBgState();
+  announce(pushBgBehind ? "Moving background behind subject…" : "Restoring original background depth…");
+  try {
+    const response = await fetch(scene.bg_depth_url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ push_bg_behind: pushBgBehind }),
+    }).then(jsonResponse);
+    const updatedScene = response.scene;
+    const splatResponse = await fetch(updatedScene.url);
+    if (!splatResponse.ok) throw new Error("The repacked scene could not be loaded.");
+    const blob = await splatResponse.blob();
+    if (!Number.isSafeInteger(updatedScene.splats) || updatedScene.splats <= 0 || blob.size !== updatedScene.splats * 32) {
+      throw new Error("The repacked scene data is incomplete.");
+    }
+    if (entry.result?.url) URL.revokeObjectURL(entry.result.url);
+    entry.result = { scene: updatedScene, blob, url: URL.createObjectURL(blob) };
+    if (entry === selected) {
+      setMetrics(updatedScene);
+      updateControls();
+      await showResult(entry);
+      announce(pushBgBehind ? "Background moved behind subject." : "Original background depth restored.");
+    }
+  } catch (error) {
+    if (entry === selected) announce(error.message, true);
+  } finally {
+    entry.repacking = false;
+    dispatchSceneBgState();
+  }
+}
+
 photoMode.addEventListener("click", () => mode(false));
 sceneMode.addEventListener("click", () => mode(true));
 reset.addEventListener("click", () => viewer?.reset());

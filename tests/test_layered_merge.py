@@ -13,10 +13,13 @@ from PIL import Image
 
 from sharp_studio.layered.matting import MaskSettings
 from sharp_studio.layered.merge import (
+    RepackConfig,
     filter_bg_outside_mask,
     merge_gaussians,
     pack_layered_scene,
     push_bg_behind_foreground,
+    repack_layered_scene,
+    retain_layered_state,
 )
 from sharp_studio.layered.pipeline import (
     LayeredRunner,
@@ -409,3 +412,97 @@ def test_layered_runner_moge_bg_skips_sharp_predictor(
     foreground.unload.assert_called_once()
     assert meta["fg_splats"] > 0
     assert meta["bg_splats"] > 0
+
+
+def test_repack_layered_scene_toggles_bg_depth(tmp_path: Path) -> None:
+    """Verify retain_layered_state + repack_layered_scene toggles BG Z."""
+    fg = _make_gaussians(2, z_value=5.0)
+    raw_bg = _make_gaussians(2, z_value=2.0)
+    layers_path = tmp_path / "scene.layers.pt"
+    splat_out = tmp_path / "scene.splat"
+    stale_ply = splat_out.with_suffix(".ply")
+    stale_ply.write_bytes(b"stale")
+
+    retain_layered_state(fg, raw_bg, far_z=8.0, path=layers_path)
+
+    meta_behind = repack_layered_scene(
+        layers_path,
+        splat_out,
+        RepackConfig(dims=(64, 64, 50.0), limit=100, push_bg_behind=True),
+    )
+    assert meta_behind["push_bg_behind"] is True
+    assert not stale_ply.exists()
+    pt_behind = torch.load(
+        splat_out.with_suffix(".pt"), map_location="cpu", weights_only=True
+    )
+    assert np.allclose(pt_behind[0][0, -2:, 2].numpy(), 8.0, atol=1e-4)
+
+    meta_orig = repack_layered_scene(
+        layers_path,
+        splat_out,
+        RepackConfig(dims=(64, 64, 50.0), limit=100, push_bg_behind=False),
+    )
+    assert meta_orig["push_bg_behind"] is False
+    pt_orig = torch.load(
+        splat_out.with_suffix(".pt"), map_location="cpu", weights_only=True
+    )
+    assert np.allclose(pt_orig[0][0, -2:, 2].numpy(), 2.0, atol=1e-4)
+
+
+def test_layered_runner_moge_inpaint_aligns_bg_scale_to_fg(
+    tmp_path: Path,
+) -> None:
+    """Verify two-pass MoGe-2 BG aligns to FG's metric scale on shared BG."""
+    src = tmp_path / "src.png"
+    mask = tmp_path / "mask.png"
+    Image.new("RGB", (64, 64), color=(100, 110, 120)).save(src)
+    mask_arr = np.zeros((64, 64), dtype=np.uint8)
+    mask_arr[20:44, 20:44] = 255
+    Image.fromarray(mask_arr, mode="L").save(mask)
+
+    inpainter = MagicMock()
+    inpainter.inpaint.return_value = np.full((64, 64, 3), 90, dtype=np.uint8)
+
+    # Pass 1 (bg_rgb) returns 0.5x scale (Z=5.0); Pass 2 (scene.rgb) returns Z=10.0 on BG, 4.0 on FG.
+    bg_pts = np.zeros((64, 64, 3), dtype=np.float32)
+    bg_pts[..., 2] = 5.0
+    fg_pts = np.zeros((64, 64, 3), dtype=np.float32)
+    fg_pts[..., 2] = 10.0
+    fg_pts[20:44, 20:44, 2] = 4.0
+    nrm = np.zeros((64, 64, 3), dtype=np.float32)
+    nrm[..., 2] = 1.0
+
+    foreground = MagicMock()
+    foreground.predict.side_effect = [(bg_pts, nrm), (fg_pts, nrm)]
+
+    runner = LayeredRunner(inpainter=inpainter, foreground=foreground)
+    splat_out = tmp_path / "aligned.splat"
+    meta = runner.reconstruct(
+        ReconstructRequest(
+            source=src,
+            mask_path=mask,
+            splat_out=splat_out,
+            settings=MaskSettings(
+                edge_grow=0,
+                edge_feather=0,
+                inpaint_bg=True,
+                push_bg_behind=False,
+                bg_model="moge",
+            ),
+            predictor_loader=MagicMock(),
+            device=torch.device("cpu"),
+            limit=500,
+            publish=lambda *_: None,
+            step=lambda *_: None,
+        )
+    )
+
+    layers = torch.load(
+        splat_out.with_suffix(".layers.pt"),
+        map_location="cpu",
+        weights_only=True,
+    )
+    bg_z = layers["bg"][0][0, :, 2].numpy()
+    # Unmasked BG was 5.0 in pass 1 and 10.0 in pass 2 -> scaled 2.0x to 10.0!
+    assert np.allclose(bg_z, 10.0, atol=1e-4)
+    assert meta["push_bg_behind"] is False

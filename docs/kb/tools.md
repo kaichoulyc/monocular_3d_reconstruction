@@ -1,6 +1,6 @@
 # Tools & Architecture
 
-Verified against: `7242a43`
+Verified against: `8d0a007`
 
 ## Windows Launcher (`run.ps1`, `run.bat`)
 
@@ -31,6 +31,7 @@ Preserved upstream Linux ARM64 launcher for Rockchip RK3588 boards (`SHARP_BACKE
   - `GET /api/jobs/{identifier}`: Returns job `phase` (`queued`, `segmenting`, `awaiting_mask`, `inpainting`, `predicting_bg`, `predicting_fg`, `merging`, `packing`, `ready`, `error`), `progress`, `workflow` stage timings, `mask_url` / `mask_meta` when paused, and `scene` metadata when ready.
   - `GET /api/jobs/{identifier}/mask`: Streams the 8-bit grayscale subject mask PNG (`Cache-Control: private, no-store`).
   - `POST /api/jobs/{identifier}/reconstruct`: Resumes a paused `awaiting_mask` job into Phase 2 `layered` (accepting multipart edited `mask`, `edge_grow`, `edge_feather`, `inpaint_bg`, `push_bg_behind`, `bg_model` or JSON) or switches to `full` mode (`202 Accepted`).
+  - `POST /api/jobs/{identifier}/bg-depth`: Repacks a ready layered scene on CPU using retained `{id}.layers.pt` with updated `push_bg_behind` (`true` | `false`), returning updated `scene` metadata and cache-busted `.splat` URL.
   - `DELETE /api/jobs/{identifier}`: Cancels or removes a paused (`awaiting_mask`) or finished (`ready`/`error`) job and deletes its temporary files.
   - `GET /api/jobs/{identifier}/scene`: Streams the 32-byte-per-splat `.splat` preview file.
   - `POST /api/jobs/{identifier}/scene.ply`: Generates the full metric `.ply` scene from retained `.pt` Gaussians on demand.
@@ -52,11 +53,11 @@ Preserved upstream Linux ARM64 launcher for Rockchip RK3588 boards (`SHARP_BACKE
 - **Matting (`matting.py`)**: `SubjectMattingModel` runs BiRefNet (`ZhengPeng7/BiRefNet`, requiring `kornia`) on GPU/CPU to produce an 8-bit grayscale subject alpha mask (`compute_coverage`, `is_no_subject`), plus `postprocess_mask` (morphological grow/erode + Gaussian feather) and `dilate_inpaint_mask`.
 - **Inpainting (`inpaint.py`)**: `BackgroundInpainter` runs LaMa TorchScript (`models/big-lama.pt`) to fill the occluded background hole before background 3D reconstruction.
 - **Foreground (`foreground.py`)**: `ForegroundGeometryModel` runs MoGe-2 (`microsoft/moge-2-vitl-normal`) for metric depth + surface normals, `clean_foreground_edge_depth` snaps flying silhouette rim pixels to the reliable solid interior depth, `align_foreground_depth` aligns foreground depth rigidly to background depth, `decontaminate_edge_colors` reduces edge bleed, and `lift_foreground_gaussians` creates pixel-aligned, SVD-oriented `Gaussians3D` in ML-SHARP NDC space (using `INTER_NEAREST` downsampling for depth/normals).
-- **Merge & Pipeline (`merge.py`, `pipeline.py`)**: Supports both `bg_model="moge"` (default, unified metric frame via MoGe-2) and `bg_model="sharp"` (ML-SHARP), `push_bg_behind_foreground` pushes any close background splats behind the subject's far depth (`99th percentile * 1.05`), `filter_bg_outside_mask` removes cutout-region splats when `inpaint_bg=False`, `merge_gaussians` concatenates background and foreground `Gaussians3D` in ML-SHARP NDC space, `pack_layered_scene` serializes `.splat` in strict background-then-foreground order within `SHARP_VIEW_SPLATS`, and `LayeredRunner` executes all stages sequentially with model offloading and `torch.cuda.empty_cache()` between stages to stay under 12 GB VRAM.
+- **Merge & Pipeline (`merge.py`, `pipeline.py`)**: Supports both `bg_model="moge"` (default, unified metric frame via MoGe-2) and `bg_model="sharp"` (ML-SHARP), `push_bg_behind_foreground` / `push_bg_behind_depth` pushes any close background splats behind the subject's far depth (`99th percentile * 1.05`), `retain_layered_state` / `repack_layered_scene` enables post-generation `BG behind | BG original` toggling without re-running GPU inference, `filter_bg_outside_mask` removes cutout-region splats when `inpaint_bg=False`, `merge_gaussians` concatenates background and foreground `Gaussians3D` in ML-SHARP NDC space, `pack_layered_scene` serializes `.splat` in strict background-then-foreground order within `SHARP_VIEW_SPLATS`, and `LayeredRunner` executes all stages sequentially with model offloading and `torch.cuda.empty_cache()` between stages to stay under 12 GB VRAM.
 
 ## Web UI (`frontend/`, `web/`)
 
-- **Dashboard**: `frontend/src/main.jsx` (React 19 + Tailwind CSS v4 + shadcn/ui + Vite 6) with `Subject Focus` / `Full Scene` reconstruction mode toggle and interactive Mask Preview toolbar (`Inpaint` / `No inpaint`, `BG behind` / `BG original`, `BG: MoGe-2` / `BG: SHARP`).
+- **Dashboard**: `frontend/src/main.jsx` (React 19 + Tailwind CSS v4 + shadcn/ui + Vite 6) with `Subject Focus` / `Full Scene` reconstruction mode toggle, interactive Mask Preview toolbar (`Inpaint` / `No inpaint`, `BG behind` / `BG original`, `BG: MoGe-2` / `BG: SHARP`), and a live `BG behind` / `BG original` toggle in the 3D scene footer.
 - **Controller**: `web/app.js` manages uploads, two-phase job polling (`awaiting_mask` pause/resume), per-photo paused mask state, PLY export, and runtime status display (`PyTorch (CUDA)` / `PyTorch (CPU)` / `RK3588 hybrid`).
 - **Mask Editor**: `web/mask_editor.js` (`MaskEditor`) provides a 2D canvas editor with `Overlay`/`Cutout` views, `Add`/`Erase` brush + size, `Undo` stack, `Reset`, live `Edge grow` (`[-10, 10]`) and `Edge softness` (`[0, 10]`) preview, and `exportMaskBlob()`.
 - **Workflow**: `web/workflow.js` renders backend- and mode-appropriate pipeline stages (`upload`, `queue`, `load`, `segment`, `inpaint`, `predict_bg`, `predict_fg`, `merge`, `pack`, `preview` for layered; `load`, `prepare`, `predict`, `pack`, `preview` for full PyTorch).

@@ -441,3 +441,66 @@ def test_reconstruct_passes_inpaint_and_bg_depth_flags(
     assert settings.inpaint_bg is False
     assert settings.push_bg_behind is False
     assert settings.bg_model == "sharp"
+
+
+def test_bg_depth_endpoint_repacks_ready_layered_scene(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify POST /api/jobs/{id}/bg-depth repacks ready layered scenes."""
+    monkeypatch.setattr(server, "BACKEND", "torch")
+    monkeypatch.setattr(server, "availability", lambda: None)
+    monkeypatch.setattr(LayeredRunner, "segment", staticmethod(_mock_segment))
+
+    def fake_reconstruct(
+        self: object, req: ReconstructRequest
+    ) -> dict[str, Any]:
+        req.splat_out.write_bytes(b"\x00" * 32)
+        req.splat_out.with_suffix(".layers.pt").write_bytes(b"layers")
+        return {
+            "splats": 1,
+            "predicted": 2,
+            "depth": 5.0,
+            "width": 16,
+            "height": 16,
+            "focal": 20.0,
+            "backend": "cpu",
+            "push_bg_behind": True,
+            "timings": {"predict": 0.1},
+        }
+
+    monkeypatch.setattr(
+        "sharp_studio.layered.pipeline.LayeredRunner.reconstruct",
+        fake_reconstruct,
+    )
+    monkeypatch.setattr(
+        "sharp_studio.layered.merge.repack_layered_scene",
+        lambda layers, splat, cfg: (
+            splat.write_bytes(b"\x01" * 64),
+            {
+                "splats": 2,
+                "predicted": 2,
+                "depth": 5.0,
+                "fg_splats": 1,
+                "bg_splats": 1,
+                "push_bg_behind": cfg.push_bg_behind,
+            },
+        )[1],
+    )
+
+    with TestClient(server.app) as client:
+        res = client.post("/api/jobs?mode=layered", content=_png_bytes())
+        job_id = res.json()["id"]
+        _poll_until(client, job_id, {"awaiting_mask"})
+        client.post(f"/api/jobs/{job_id}/reconstruct", json={"mode": "layered"})
+        ready = _poll_until(client, job_id, {"ready"})
+        bg_url = ready["scene"]["bg_depth_url"]
+
+        bad = client.post(bg_url, json={"push_bg_behind": "nope"})
+        assert bad.status_code == 400
+
+        updated = client.post(bg_url, json={"push_bg_behind": False})
+        assert updated.status_code == 200
+        scene = updated.json()["scene"]
+        assert scene["push_bg_behind"] is False
+        assert scene["splats"] == 2
+        assert "?v=" in scene["url"]
