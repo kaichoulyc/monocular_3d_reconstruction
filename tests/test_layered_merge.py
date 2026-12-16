@@ -12,6 +12,7 @@ import numpy.typing as npt
 import torch
 from PIL import Image
 
+from sharp_studio.layered.inpaint import compute_tilt_border_pad
 from sharp_studio.layered.matting import MaskSettings
 from sharp_studio.layered.merge import (
     RepackConfig,
@@ -22,6 +23,7 @@ from sharp_studio.layered.merge import (
     push_bg_behind_foreground,
     push_in_hole_bg_behind_fg,
     repack_layered_scene,
+    rescale_ndc_gaussians,
     retain_layered_state,
 )
 from sharp_studio.layered.pipeline import (
@@ -723,3 +725,210 @@ def test_pack_budgeted_scene_draws_fg_on_top_on_distance_tie(
     # Background (blue) must be serialized first, foreground (red) second.
     assert rgba[0, 2] > 200 and rgba[0, 0] < 50
     assert rgba[1, 0] > 200 and rgba[1, 2] < 50
+
+
+def test_rescale_ndc_gaussians_scales_means_and_covariances() -> None:
+    """Verify rescale_ndc_gaussians maps extended NDC splats into base NDC."""
+    g = _make_gaussians(2, z_value=2.0, scale_xy=0.1)
+    g.mean_vectors[0, 0] = torch.tensor([1.0, 0.5, 2.0], dtype=torch.float32)
+    g.mean_vectors[0, 1] = torch.tensor([-2.0, -1.0, 2.0], dtype=torch.float32)
+
+    same = rescale_ndc_gaussians(g, 1.0, 1.0)
+    assert same is g
+
+    scaled = rescale_ndc_gaussians(g, 1.25, 1.5)
+    pos = scaled.mean_vectors[0].numpy()
+    assert np.allclose(pos[0], [1.25, 0.75, 2.0], atol=1e-5)
+    assert np.allclose(pos[1], [-2.5, -1.5, 2.0], atol=1e-5)
+    scales = scaled.singular_values[0].numpy()
+    assert np.allclose(
+        np.sort(scales[0])[::-1], [0.15, 0.125, 0.015], atol=1e-5
+    )
+
+
+def test_splats_outside_frame_are_not_treated_as_in_hole() -> None:
+    """Verify outpainted border splats stay untouched even if hole hits edge."""
+    fg = _make_gaussians(1, z_value=4.0)
+    fg.mean_vectors[0, 0] = torch.tensor([0.0, 0.0, 4.0], dtype=torch.float32)
+
+    bg = _make_gaussians(2, z_value=2.0)
+    # Splat 0 is outpainted beyond bottom edge (y_ndc=1.25) at Z=2.0.
+    bg.mean_vectors[0, 0] = torch.tensor([0.0, 2.5, 2.0], dtype=torch.float32)
+    # Splat 1 is inside the frame touching the bottom hole edge at Z=2.0.
+    bg.mean_vectors[0, 1] = torch.tensor([0.0, 2.0, 2.0], dtype=torch.float32)
+
+    hole_mask = np.zeros((32, 32), dtype=np.uint8)
+    hole_mask[-4:, :] = 255
+
+    pushed = push_in_hole_bg_behind_fg(bg, fg, hole_mask, (1.0, 1.0))
+    pos = pushed.mean_vectors[0].numpy()
+    assert math.isclose(float(pos[0, 2]), 2.0, abs_tol=1e-5)
+    assert float(pos[1, 2]) > 4.0
+
+
+def _make_padded_pinhole_points(
+    z_map: npt.NDArray[np.float32],
+    focal: float,
+    orig_hw: tuple[int, int],
+    pad: int,
+) -> npt.NDArray[np.float32]:
+    """Build metric (H_ext, W_ext, 3) points mapping interior to [-1, 1]."""
+    ext_h, ext_w = z_map.shape[:2]
+    orig_h, orig_w = orig_hw
+    x_ndc = ((np.arange(ext_w, dtype=np.float32) - pad) / (orig_w - 1)) * 2.0
+    x_ndc -= 1.0
+    y_ndc = ((np.arange(ext_h, dtype=np.float32) - pad) / (orig_h - 1)) * 2.0
+    y_ndc -= 1.0
+    gx, gy = np.meshgrid(x_ndc, y_ndc)
+    pts = np.empty((ext_h, ext_w, 3), dtype=np.float32)
+    pts[..., 0] = gx * z_map * (orig_w / (2.0 * focal))
+    pts[..., 1] = gy * z_map * (orig_h / (2.0 * focal))
+    pts[..., 2] = z_map
+    return pts
+
+
+def test_moge_inpaint_outpainted_borders_extend_beyond_unit_ndc_seamlessly(
+    tmp_path: Path,
+) -> None:
+    """Verify MoGe-2 outpainted borders sit at |NDC|>1 and blend smoothly."""
+    src = tmp_path / "src.png"
+    mask = tmp_path / "mask.png"
+    img = np.zeros((64, 64, 3), dtype=np.uint8)
+    img[:, :] = (0, 0, 255)
+    img[22:42, 22:42] = (255, 0, 0)
+    Image.fromarray(img, mode="RGB").save(src)
+
+    mask_arr = np.zeros((64, 64), dtype=np.uint8)
+    mask_arr[22:42, 22:42] = 255
+    Image.fromarray(mask_arr, mode="L").save(mask)
+
+    _, focal = read_image(src)
+    pad = compute_tilt_border_pad(64, 64, focal)
+    assert pad > 0
+    ext_size = 64 + 2 * pad
+
+    inpainted = np.full((ext_size, ext_size, 3), (0, 255, 0), dtype=np.uint8)
+    inpainted[pad : pad + 64, pad : pad + 64] = img
+    inpainter = MagicMock()
+    inpainter.inpaint.return_value = inpainted
+
+    bg_z = np.full((ext_size, ext_size), 5.0, dtype=np.float32)
+    bg_z[:, ext_size // 2 :] = 2.5
+    bg_z[pad + 22 : pad + 42, pad + 22 : pad + 42] = 1.0
+    bg_pts = _make_padded_pinhole_points(bg_z, focal, (64, 64), pad)
+
+    fg_z = np.full((64, 64), 10.0, dtype=np.float32)
+    fg_z[22:42, 22:42] = 4.0
+    fg_pts = _make_pinhole_points(fg_z, focal)
+
+    bg_nrm = np.zeros((ext_size, ext_size, 3), dtype=np.float32)
+    bg_nrm[..., 2] = 1.0
+    fg_nrm = np.zeros((64, 64, 3), dtype=np.float32)
+    fg_nrm[..., 2] = 1.0
+    foreground = MagicMock()
+    foreground.predict.side_effect = [(bg_pts, bg_nrm), (fg_pts, fg_nrm)]
+
+    runner = LayeredRunner(inpainter=inpainter, foreground=foreground)
+    splat_out = tmp_path / "moge_outpaint.splat"
+    runner.reconstruct(
+        ReconstructRequest(
+            source=src,
+            mask_path=mask,
+            splat_out=splat_out,
+            settings=MaskSettings(
+                edge_grow=0,
+                edge_feather=0,
+                inpaint_bg=True,
+                push_bg_behind=False,
+                bg_model="moge",
+            ),
+            predictor_loader=MagicMock(),
+            device=torch.device("cpu"),
+            limit=20_000,
+            publish=lambda *_: None,
+            step=lambda *_: None,
+        )
+    )
+
+    work_rgb = inpainter.inpaint.call_args.args[0]
+    work_mask = inpainter.inpaint.call_args.args[1]
+    assert work_rgb.shape == (ext_size, ext_size, 3)
+    assert np.all(work_mask[:pad, :] == 255)
+
+    layers = torch.load(
+        splat_out.with_suffix(".layers.pt"),
+        map_location="cpu",
+        weights_only=True,
+    )
+    bg_pos = layers["bg"][0][0].numpy()
+    x_ndc = bg_pos[:, 0] / bg_pos[:, 2]
+    y_ndc = bg_pos[:, 1] / bg_pos[:, 2]
+    outer = (np.abs(x_ndc) > 1.05) | (np.abs(y_ndc) > 1.05)
+    assert np.any(outer)
+    # Left (5.0 -> 2x) and right (2.5 -> 4x) borders both adapt near 10.0.
+    assert np.isclose(float(np.median(bg_pos[outer, 2])), 10.0, rtol=0.1)
+
+
+def test_sharp_inpaint_outpainted_borders_rescale_into_original_ndc(
+    tmp_path: Path,
+) -> None:
+    """Verify ML-SHARP BG outpainted canvas rescales into original NDC."""
+    src = tmp_path / "src.png"
+    mask = tmp_path / "mask.png"
+    Image.new("RGB", (64, 64), color=(255, 0, 0)).save(src)
+    mask_arr = np.zeros((64, 64), dtype=np.uint8)
+    mask_arr[20:44, 20:44] = 255
+    Image.fromarray(mask_arr, mode="L").save(mask)
+
+    _, focal = read_image(src)
+    pad = compute_tilt_border_pad(64, 64, focal)
+    ext_size = 64 + 2 * pad
+    scale = ext_size / 64.0
+
+    inpainter = MagicMock()
+    inpainter.inpaint.return_value = np.full(
+        (ext_size, ext_size, 3), 80, dtype=np.uint8
+    )
+
+    bg_gaussians = _make_gaussians(2, z_value=8.0, color_rgb=(0.0, 0.0, 1.0))
+    bg_gaussians.mean_vectors[0, 0] = torch.tensor([8.0, 0.0, 8.0])
+    bg_gaussians.mean_vectors[0, 1] = torch.tensor([-8.0, 0.0, 8.0])
+    sharp_predictor = MagicMock(return_value=bg_gaussians)
+
+    pts = np.zeros((64, 64, 3), dtype=np.float32)
+    pts[..., 2] = 4.0
+    nrm = np.zeros((64, 64, 3), dtype=np.float32)
+    nrm[..., 2] = 1.0
+    foreground = MagicMock()
+    foreground.predict.return_value = (pts, nrm)
+
+    runner = LayeredRunner(inpainter=inpainter, foreground=foreground)
+    splat_out = tmp_path / "sharp_outpaint.splat"
+    runner.reconstruct(
+        ReconstructRequest(
+            source=src,
+            mask_path=mask,
+            splat_out=splat_out,
+            settings=MaskSettings(
+                edge_grow=0,
+                edge_feather=0,
+                inpaint_bg=True,
+                push_bg_behind=False,
+                bg_model="sharp",
+            ),
+            predictor_loader=lambda: (sharp_predictor, torch.device("cpu")),
+            device=torch.device("cpu"),
+            limit=5000,
+            publish=lambda *_: None,
+            step=lambda *_: None,
+        )
+    )
+
+    layers = torch.load(
+        splat_out.with_suffix(".layers.pt"),
+        map_location="cpu",
+        weights_only=True,
+    )
+    bg_pos = layers["bg"][0][0].numpy()
+    assert np.isclose(bg_pos[0, 0] / bg_pos[0, 2], scale, atol=1e-4)
+    assert np.isclose(bg_pos[1, 0] / bg_pos[1, 2], -scale, atol=1e-4)

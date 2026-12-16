@@ -61,6 +61,7 @@ class ForegroundLiftInput:
     normals: npt.NDArray[np.float32]
     focal_px: float
     config: ForegroundConfig = ForegroundConfig()
+    ndc_size: tuple[float, float] | None = None
 
 
 def _boundary_ring_mask(
@@ -303,6 +304,11 @@ def _downsample_inputs(inputs: ForegroundLiftInput) -> ForegroundLiftInput:
             dtype=np.float32,
         )
     )
+    ndc_ds = (
+        (inputs.ndc_size[0] * scale, inputs.ndc_size[1] * scale)
+        if inputs.ndc_size is not None
+        else None
+    )
     return ForegroundLiftInput(
         rgb=rgb_ds,
         alpha=alpha_ds,
@@ -310,13 +316,14 @@ def _downsample_inputs(inputs: ForegroundLiftInput) -> ForegroundLiftInput:
         normals=nrm_ds,
         focal_px=inputs.focal_px * scale,
         config=inputs.config,
+        ndc_size=ndc_ds,
     )
 
 
 def _ndc_scales_and_quats(
     normals: npt.NDArray[np.float32],
     z: npt.NDArray[np.float32],
-    dims: tuple[float, int, int],
+    dims: tuple[float, float, float],
     cfg: ForegroundConfig,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Transform metric disk covariance S @ R_cam @ diag(r) into NDC SVD."""
@@ -358,6 +365,11 @@ def lift_foreground_gaussians(inputs: ForegroundLiftInput) -> Gaussians3D:
     work = _downsample_inputs(inputs)
     cfg = work.config
     height, width = work.rgb.shape[:2]
+    ndc_w, ndc_h = (
+        work.ndc_size
+        if work.ndc_size is not None
+        else (float(width), float(height))
+    )
     valid = (
         (work.alpha >= cfg.alpha_threshold)
         & np.isfinite(work.points_3d).all(axis=-1)
@@ -369,14 +381,14 @@ def lift_foreground_gaussians(inputs: ForegroundLiftInput) -> Gaussians3D:
     z = pts[:, 2]
     mean_ndc = np.stack(
         [
-            pts[:, 0] * (2.0 * work.focal_px) / width,
-            pts[:, 1] * (2.0 * work.focal_px) / height,
+            pts[:, 0] * (2.0 * work.focal_px) / ndc_w,
+            pts[:, 1] * (2.0 * work.focal_px) / ndc_h,
             z,
         ],
         axis=-1,
     ).astype(np.float32)
     scales, quats = _ndc_scales_and_quats(
-        work.normals[valid], z, (work.focal_px, width, height), cfg
+        work.normals[valid], z, (work.focal_px, ndc_w, ndc_h), cfg
     )
     colors_lin = _srgb_to_linear(work.rgb[valid].astype(np.float32) / 255.0)
     opacities = np.clip(work.alpha[valid], 0.0, _MAX_OPACITY).astype(np.float32)

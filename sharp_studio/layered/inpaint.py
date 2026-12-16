@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import TypeVar, cast
 
@@ -13,7 +14,61 @@ import torch
 ROOT = Path(__file__).resolve().parents[2]
 LAMA_CHECKPOINT = ROOT / "models/big-lama.pt"
 MAX_INPAINT_DIM = 1536
+VIEWER_MAX_TILT_RAD = math.pi / 20.0
+VIEWER_TILT_COVERAGE = 0.2
+_BORDER_PAD_SAFETY = 1.15
+_MAX_PAD_RATIO = 0.28
 _DTypeT = TypeVar("_DTypeT", np.uint8, np.float32)
+
+
+def compute_tilt_border_pad(width: int, height: int, focal_px: float) -> int:
+    """Compute symmetric pixel border padding matching max viewer tilt.
+
+    Args:
+        width: Original image width in pixels.
+        height: Original image height in pixels.
+        focal_px: Camera focal length in pixels.
+
+    Returns:
+        Symmetric border padding in pixels on each side.
+    """
+    short_edge = min(width, height)
+    if short_edge <= 0 or focal_px <= 0.0:
+        return 0
+    coverage = math.atan(VIEWER_TILT_COVERAGE * short_edge / focal_px)
+    max_tilt = min(VIEWER_MAX_TILT_RAD, coverage)
+    raw_pad = math.ceil(focal_px * math.tan(max_tilt) * _BORDER_PAD_SAFETY)
+    max_pad = max(1, round(short_edge * _MAX_PAD_RATIO))
+    return max(0, min(raw_pad, max_pad))
+
+
+def pad_for_outpaint(
+    rgb: npt.NDArray[np.uint8],
+    hole_mask: npt.NDArray[np.uint8],
+    pad: int,
+) -> tuple[npt.NDArray[np.uint8], npt.NDArray[np.uint8]]:
+    """Pad image and mask symmetrically so LaMa outpaints all four borders.
+
+    Args:
+        rgb: Original ``(H, W, 3)`` uint8 RGB image.
+        hole_mask: Interior ``(H, W)`` uint8 mask where ``> 0`` is inpainted.
+        pad: Symmetric border padding width in pixels.
+
+    Returns:
+        Tuple of padded ``(rgb, hole_mask)`` ready for LaMa inpainting.
+    """
+    if pad <= 0:
+        return rgb, hole_mask
+    padded_rgb = cv2.copyMakeBorder(
+        rgb, pad, pad, pad, pad, cv2.BORDER_REPLICATE
+    )
+    padded_mask = cv2.copyMakeBorder(
+        hole_mask, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=255
+    )
+    return (
+        np.asarray(padded_rgb, dtype=np.uint8),
+        np.asarray(padded_mask, dtype=np.uint8),
+    )
 
 
 def pad_to_multiple(  # noqa: UP047

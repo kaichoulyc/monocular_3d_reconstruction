@@ -162,13 +162,55 @@ def _splats_in_mask(
     y_ndc = np.zeros_like(z)
     x_ndc[valid] = pos[valid, 0] / z[valid]
     y_ndc[valid] = pos[valid, 1] / z[valid]
+    in_frame = (
+        valid
+        & (x_ndc >= -1.0)
+        & (x_ndc <= 1.0)
+        & (y_ndc >= -1.0)
+        & (y_ndc <= 1.0)
+    )
     u = np.clip(
         np.rint((x_ndc + 1.0) * 0.5 * max(width - 1, 1)), 0, width - 1
     ).astype(np.intp)
     v = np.clip(
         np.rint((y_ndc + 1.0) * 0.5 * max(height - 1, 1)), 0, height - 1
     ).astype(np.intp)
-    return np.asarray(valid & (mask[v, u] > 0), dtype=np.bool_)
+    return np.asarray(in_frame & (mask[v, u] > 0), dtype=np.bool_)
+
+
+def rescale_ndc_gaussians(
+    gaussians: Gaussians3D,
+    scale_x: float,
+    scale_y: float,
+) -> Gaussians3D:
+    """Rescale extended-canvas NDC Gaussians into the original NDC frame.
+
+    Args:
+        gaussians: ``Gaussians3D`` predicted on an extended canvas.
+        scale_x: Ratio of extended width to original width (``W_ext / W``).
+        scale_y: Ratio of extended height to original height (``H_ext / H``).
+
+    Returns:
+        Transformed ``Gaussians3D`` in the original ``(W, H)`` NDC space.
+    """
+    if math.isclose(scale_x, 1.0, rel_tol=1e-6) and math.isclose(
+        scale_y, 1.0, rel_tol=1e-6
+    ):
+        return gaussians
+
+    with model_sources():
+        from sharp.utils.gaussians import apply_transform
+
+    transform = torch.tensor(
+        [
+            [scale_x, 0.0, 0.0, 0.0],
+            [0.0, scale_y, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ],
+        device=gaussians.mean_vectors.device,
+        dtype=torch.float32,
+    )
+    return cast("Gaussians3D", apply_transform(gaussians, transform))
 
 
 def fg_far_bounds(
