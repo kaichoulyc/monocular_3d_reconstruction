@@ -1,6 +1,6 @@
 # Tools & Architecture
 
-Verified against: `c1b62a3`
+Verified against: `4d9c0f8`
 
 ## Windows Launcher (`run.ps1`, `run.bat`)
 
@@ -49,9 +49,9 @@ Preserved upstream Linux ARM64 launcher for Rockchip RK3588 boards (`SHARP_BACKE
 
 ## Layered Subject Reconstruction (`sharp_studio/layered/`)
 
-- **Matting (`matting.py`)**: `SubjectMattingModel` runs BiRefNet (`ZhengPeng7/BiRefNet`) on GPU/CPU to produce an 8-bit grayscale subject alpha mask (`compute_coverage`, `is_no_subject`), plus `postprocess_mask` (morphological grow/erode + Gaussian feather) and `dilate_inpaint_mask`.
+- **Matting (`matting.py`)**: `SubjectMattingModel` runs BiRefNet (`ZhengPeng7/BiRefNet`, requiring `kornia`) on GPU/CPU to produce an 8-bit grayscale subject alpha mask (`compute_coverage`, `is_no_subject`), plus `postprocess_mask` (morphological grow/erode + Gaussian feather) and `dilate_inpaint_mask`.
 - **Inpainting (`inpaint.py`)**: `BackgroundInpainter` runs LaMa TorchScript (`models/big-lama.pt`) to fill the occluded background hole before background 3D reconstruction.
-- **Foreground (`foreground.py`)**: `ForegroundGeometryModel` runs MoGe-2 (`Ruicheng/moge-2-vitl-normal`) for metric depth + surface normals, aligns foreground depth to background depth (`align_foreground_depth`), decontaminates edge colors (`decontaminate_edge_colors`), and lifts pixel-aligned 3D Gaussians (`lift_foreground_gaussians`).
+- **Foreground (`foreground.py`)**: `ForegroundGeometryModel` runs MoGe-2 (`microsoft/moge-2-vitl-normal`) for metric depth + surface normals, aligns foreground depth to background depth (`align_foreground_depth`), decontaminates edge colors (`decontaminate_edge_colors`), and lifts pixel-aligned 3D Gaussians (`lift_foreground_gaussians`).
 - **Merge & Pipeline (`merge.py`, `pipeline.py`)**: `merge_gaussians` concatenates background and foreground `Gaussians3D` in ML-SHARP NDC space, `pack_layered_scene` packs the `.splat` preview within the splat budget (`SHARP_VIEW_SPLATS`), and `LayeredRunner` executes all stages sequentially with model offloading and `torch.cuda.empty_cache()` between stages to stay under 12 GB VRAM.
 
 ## Web UI (`frontend/`, `web/`)
@@ -72,10 +72,10 @@ Preserved upstream Linux ARM64 launcher for Rockchip RK3588 boards (`SHARP_BACKE
 ## Python Quality Tooling & Automation (`pyproject.toml`, `Makefile`, `tests/`, `.agents/`)
 
 - **Package & environment**: `pyproject.toml` configures `uv` with Python `>=3.11,<3.13`, `cu128` and `cpu` extras, and `dev` group (`ruff`, `mypy`, `pytest`, `httpx`).
-- **Quality gates**: `Makefile` defines `fmt`, `fmt-check`, `lint`, `mypy`, `typecheck`, `test`, `quality`, and `ci` targeting `sharp_studio/layered` and `tests`.
+- **Quality gates**: `Makefile` defines `fmt`, `fmt-check`, `lint`, `mypy`, `typecheck`, `test`, `test-e2e`, `quality`, and `ci` targeting `sharp_studio/layered` and `tests`.
 - **Tests**:
   - `tests/test_windows_compat.py` verifies `.js` MIME type, `SHARP_TORCH_DEVICE=cpu`, `/api/status` device reporting, `read_image` + `pack_scene`, and `export_retained_ply`.
-  - `tests/test_layered_*.py` (`test_layered_matting.py`, `test_layered_inpaint.py`, `test_layered_foreground.py`, `test_layered_merge.py`, `test_layered_api.py`) verifies the layered reconstruction modules and two-phase server endpoints.
+  - `tests/test_layered_*.py` (`test_layered_matting.py`, `test_layered_inpaint.py`, `test_layered_foreground.py`, `test_layered_merge.py`, `test_layered_api.py`, and `SHARP_RUN_E2E=1` live GPU `test_layered_e2e.py`) verifies the layered reconstruction modules and two-phase server endpoints.
   - `tests/viewer_zoom.test.mjs` (`node --test`) verifies `clampZoom`, `clampPan`, and cursor-anchored `zoomAroundPoint`.
   - `tests/mask_editor.test.mjs` (`node --test`) verifies `clampEdgeParams`, `applyBrushStroke`, `MaskEditor` undo, and `reset()`.
   - `tests/test_docs_sync_hook.py` verifies `.agents/scripts/check_docs_sync.py`.
