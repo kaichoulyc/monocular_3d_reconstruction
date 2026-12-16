@@ -1,6 +1,6 @@
 .PHONY: fmt fmt-check lint mypy typecheck test quality ci
 
-PY_TARGETS = tests
+PY_TARGETS = tests sharp_studio/layered
 
 fmt:
 	uv run ruff format $(PY_TARGETS)
