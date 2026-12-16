@@ -358,3 +358,96 @@ def test_lift_foreground_gaussians_respects_custom_ndc_size() -> None:
     assert np.allclose(
         unproj.mean_vectors[0, 1].numpy(), [x_border, 0.0, z], atol=1e-4
     )
+
+
+def test_lift_grazing_surface_stretches_disk_along_slope_only() -> None:
+    """Verify grazing-angle disks stretch along slope while head-on stay 1x."""
+    height, width = 8, 8
+    focal_px = 40.0
+    rgb = np.full((height, width, 3), 200, dtype=np.uint8)
+    alpha = np.zeros((height, width), dtype=np.float32)
+    alpha[2, 2] = 1.0  # Grazing floor pixel
+    alpha[5, 5] = 1.0  # Head-on wall pixel
+
+    points_3d = np.zeros((height, width, 3), dtype=np.float32)
+    points_3d[2, 2] = [0.0, 0.5, 2.0]
+    points_3d[5, 5] = [0.0, 0.0, 2.0]
+
+    normals = np.zeros((height, width, 3), dtype=np.float32)
+    normals[2, 2] = [0.0, -1.0, 0.0]
+    normals[5, 5] = [0.0, 0.0, -1.0]
+
+    cfg = ForegroundConfig(
+        radius_factor=1.3,
+        normal_thickness=0.15,
+        max_grazing_stretch=4.0,
+    )
+    gaussians_ndc = lift_foreground_gaussians(
+        ForegroundLiftInput(
+            rgb=rgb,
+            alpha=alpha,
+            points_3d=points_3d,
+            normals=normals,
+            focal_px=focal_px,
+            config=cfg,
+        )
+    )
+
+    with model_sources():
+        from sharp.utils.gaussians import unproject_gaussians
+
+    intrinsics = torch.tensor(
+        [
+            [focal_px, 0.0, width * 0.5, 0.0],
+            [0.0, focal_px, height * 0.5, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        dtype=torch.float32,
+    )
+    unproj = unproject_gaussians(
+        gaussians_ndc,
+        torch.eye(4, dtype=torch.float32),
+        intrinsics,
+        (width, height),
+    )
+    r_xy = (2.0 / (2.0 * focal_px)) * cfg.radius_factor
+    r_z = r_xy * cfg.normal_thickness
+
+    floor_scales = np.sort(unproj.singular_values[0, 0].numpy())[::-1]
+    wall_scales = np.sort(unproj.singular_values[0, 1].numpy())[::-1]
+    assert np.allclose(floor_scales, [4.0 * r_xy, r_xy, r_z], rtol=1e-4)
+    assert np.allclose(wall_scales, [r_xy, r_xy, r_z], rtol=1e-4)
+
+
+def test_lift_opacity_overlap_compensates_soft_edges_without_dimming_solid() -> (
+    None
+):
+    """Verify opacity_overlap thins soft edges while keeping solid >= 0.95."""
+    height, width = 8, 8
+    rgb = np.full((height, width, 3), 200, dtype=np.uint8)
+    alpha = np.zeros((height, width), dtype=np.float32)
+    alpha[1, 1] = 0.25
+    alpha[4, 4] = 1.0
+
+    points_3d = np.zeros((height, width, 3), dtype=np.float32)
+    points_3d[..., 2] = 2.0
+    normals = np.zeros((height, width, 3), dtype=np.float32)
+    normals[..., 2] = -1.0
+
+    cfg = ForegroundConfig(opacity_overlap=2.5)
+    gaussians = lift_foreground_gaussians(
+        ForegroundLiftInput(
+            rgb=rgb,
+            alpha=alpha,
+            points_3d=points_3d,
+            normals=normals,
+            focal_px=40.0,
+            config=cfg,
+        )
+    )
+    opac = gaussians.opacities[0].numpy()
+    expected_soft = 1.0 - (1.0 - 0.25) ** (1.0 / 2.5)
+    assert np.isclose(opac[0], expected_soft, atol=1e-5)
+    assert opac[0] < 0.25
+    assert opac[1] > 0.95

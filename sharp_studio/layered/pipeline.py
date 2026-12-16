@@ -187,6 +187,7 @@ def _lift_moge_background(
         alpha_threshold=0.5,
         radius_factor=1.3,
         normal_thickness=0.15,
+        max_grazing_stretch=4.0,
     )
     return lift_foreground_gaussians(
         ForegroundLiftInput(
@@ -253,6 +254,16 @@ def _offload_sharp(predictor: Any, device: torch.device) -> None:
     torch.cuda.empty_cache()
 
 
+_DEFAULT_FG_CONFIG = ForegroundConfig(
+    max_long_edge=1536,
+    alpha_threshold=0.05,
+    radius_factor=0.85,
+    normal_thickness=0.15,
+    max_grazing_stretch=1.0,
+    opacity_overlap=2.5,
+)
+
+
 class LayeredRunner:
     """Sequential orchestrator for layered subject reconstruction."""
 
@@ -267,7 +278,7 @@ class LayeredRunner:
         self._matting = matting or SubjectMattingModel()
         self._inpainter = inpainter or BackgroundInpainter()
         self._foreground = foreground or ForegroundGeometryModel()
-        self._fg_config = fg_config or ForegroundConfig()
+        self._fg_config = fg_config or _DEFAULT_FG_CONFIG
 
     def segment(
         self,
