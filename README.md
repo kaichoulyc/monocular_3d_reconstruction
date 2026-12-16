@@ -1,6 +1,6 @@
-# SHARP Studio for RK3588
+# SHARP Studio (Windows & RK3588)
 
-**[Apple ML-SHARP](https://github.com/apple-aiml-research/ml-sharp)** is a research model that reconstructs a 3D Gaussian scene from a single photo. It uses that scene to render nearby viewpoints. This project brings ML-SHARP to Rockchip RK3588, with FP16 encoders on the NPU, a CPU decoder, and an interactive browser preview.
+**[Apple ML-SHARP](https://github.com/apple-aiml-research/ml-sharp)** is a research model that reconstructs a 3D Gaussian scene from a single photo. It uses that scene to render nearby viewpoints. This repository provides an interactive local studio and browser preview for **Windows** (PyTorch with automatic NVIDIA CUDA 12.8 or CPU fallback via `uv`) and **Rockchip RK3588** (FP16 NPU encoders + CPU decoder).
 
 ## Horse scene demo
 
@@ -12,15 +12,30 @@
 
 ## Quick start on Windows
 
-Use Windows 10/11 with [`uv`](https://docs.astral.sh/uv/) and [Node.js 22 or newer](https://nodejs.org/en/download). An NVIDIA GPU with CUDA support is used automatically when `nvidia-smi` is available; otherwise the launcher falls back to CPU PyTorch. The first run downloads the Apple ML-SHARP checkpoint (`sharp_2572gikvuh.pt`, about **2.6 GB**) after you review the [Apple research model terms](LICENSE_MODEL).
+Use Windows 10/11 with [`uv`](https://docs.astral.sh/uv/), [Node.js 22 or newer](https://nodejs.org/en/download), and Git. An NVIDIA GPU with CUDA support is detected automatically via `nvidia-smi` (installing PyTorch `cu128` wheels); otherwise the launcher falls back to CPU PyTorch. Review the [Apple research model terms](LICENSE_MODEL) before running, as the first launch downloads the Apple ML-SHARP checkpoint (`models/sharp_2572gikvuh.pt`, about **2.6 GB**).
 
 ```powershell
 git clone https://github.com/kaichoulyc/monocular_gausian_splatting.git
 cd monocular_gausian_splatting
-.\run.ps1
+.\run.bat
 ```
 
-You can also double-click or run `run.bat`, or force CPU-only mode with `.\run.ps1 -Cpu`. Open `http://127.0.0.1:8765/` in a WebGL 2 browser.
+Or invoke PowerShell directly:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\run.ps1
+```
+
+On first run, the launcher installs Python 3.12 and dependencies into `.venv` via `uv`, downloads `models/sharp_2572gikvuh.pt`, builds the web UI (`web/index.html` and `web/ui/`), and starts the server. Subsequent runs reuse the cached environment and checkpoint, rebuilding the UI only when frontend sources change.
+
+Open `http://127.0.0.1:8765/` in a WebGL 2 browser. Upload a JPEG, PNG, or WebP image, click **Generate scene**, drag to explore depth, and use **Download preview (.splat)** or **Download PLY** to export.
+
+### Windows launcher options
+
+- Force CPU-only mode: `.\run.bat -Cpu`
+- Prepare environment, checkpoint, and UI without starting the server: `.\run.bat -SetupOnly`
+- Custom bind address and port: `.\run.bat -BindHost 0.0.0.0 -Port 8765`
+- Supported environment variables: `SHARP_HOST`, `SHARP_PORT`, `SHARP_TORCH_DEVICE` (`auto`, `cuda`, `cpu`), and `SHARP_CHECKPOINT`.
 
 ## Quick start on RK3588
 
