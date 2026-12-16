@@ -105,6 +105,25 @@ if (-not (Test-Path $checkpoint -PathType Leaf) -or (Get-Item $checkpoint).Lengt
     Move-Item -Force $partFile $checkpoint
 }
 
+$lamaCheckpoint = Join-Path $Root "models\big-lama.pt"
+if (-not (Test-Path $lamaCheckpoint -PathType Leaf) -or (Get-Item $lamaCheckpoint).Length -eq 0) {
+    $lamaDir = Split-Path -Parent $lamaCheckpoint
+    New-Item -ItemType Directory -Force -Path $lamaDir | Out-Null
+    $lamaPart = "$lamaCheckpoint.part"
+    $lamaUrl = "https://github.com/enesmsahin/simple-lama-inpainting/releases/download/v0.1.0/big-lama.pt"
+    Write-Host "Downloading LaMa inpainting checkpoint to $lamaCheckpoint..."
+    if (Get-Command "curl.exe" -ErrorAction SilentlyContinue) {
+        & curl.exe -fL --retry 2 -C - $lamaUrl -o $lamaPart
+        if ($LASTEXITCODE -ne 0) {
+            throw "LaMa checkpoint download failed with exit code $LASTEXITCODE."
+        }
+    } else {
+        $ProgressPreference = "SilentlyContinue"
+        Invoke-WebRequest -Uri $lamaUrl -OutFile $lamaPart -UseBasicParsing
+    }
+    Move-Item -Force $lamaPart $lamaCheckpoint
+}
+
 $cacheDir = Join-Path $Root ".cache\sharp-studio"
 New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
 $frontendStamp = Join-Path $cacheDir "frontend.sha256"
