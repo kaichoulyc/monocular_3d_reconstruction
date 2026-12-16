@@ -55,8 +55,8 @@ def test_align_foreground_depth_distant_sky_guard() -> None:
     assert np.all(fg_z >= 0.75)
 
 
-def test_align_foreground_depth_in_front_of_background() -> None:
-    """Verify aligned foreground Z is strictly <= bg_depth_map at fg pixels."""
+def test_align_foreground_depth_stays_rigid_with_close_bg_outlier() -> None:
+    """Verify close inpainted background spikes do not warp foreground Z."""
     height, width = 48, 48
     fg_points = np.zeros((height, width, 3), dtype=np.float32)
     fg_points[..., 0] = 0.2
@@ -65,17 +65,14 @@ def test_align_foreground_depth_in_front_of_background() -> None:
 
     alpha = np.zeros((height, width), dtype=np.float32)
     alpha[12:36, 12:36] = 1.0
-    # Foreground boundary overlaps slightly behind bg_depth_map (2.0 > 1.7).
-    bg_depth = np.full((height, width), 2.0, dtype=np.float32)
-    bg_depth[12:18, 12:36] = 1.7
+    bg_depth = np.full((height, width), 2.4, dtype=np.float32)
+    # Hallucinated close pillar inside foreground silhouette must not pull FG.
+    bg_depth[16:28, 16:28] = 0.5
 
     aligned = align_foreground_depth(fg_points, alpha, bg_depth)
-    fg_mask = alpha > 0.02
-    assert np.all(aligned[fg_mask, 2] <= bg_depth[fg_mask])
-    # Ray direction X/Z should be preserved where Z was clamped.
-    orig_ray_x = fg_points[fg_mask, 0] / fg_points[fg_mask, 2]
-    new_ray_x = aligned[fg_mask, 0] / aligned[fg_mask, 2]
-    assert np.allclose(new_ray_x, orig_ray_x, atol=1e-5)
+    fg_z = aligned[alpha > 0.02, 2]
+    assert np.allclose(fg_z, fg_z[0], atol=1e-5)
+    assert float(fg_z[0]) > 2.0
 
 
 def test_normals_to_quaternions_unit_and_aligned() -> None:

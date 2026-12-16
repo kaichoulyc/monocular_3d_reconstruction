@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `4d9c0f8`
+Verified against: `4985b0f`
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -52,3 +52,7 @@ Verified against: `4d9c0f8`
 - **Fixes**: Added `kornia>=0.7,<1` for `BiRefNet`, updated `MOGE_MODEL_ID` to `microsoft/moge-2-vitl-normal`, clamped `merge_gaussians` opacities to `[1e-5, 1.0 - 1e-4]` for finite `.ply` logits, and added `tests/test_layered_e2e.py` (`make test-e2e`).
 - **Live GPU E2E (`SHARP_RUN_E2E=1 uv run --no-sync pytest tests/test_layered_e2e.py -v -s`, input `web/assets/example.webp`)**:
   - `POST /api/jobs?mode=layered` -> `awaiting_mask` -> `GET /api/jobs/{id}/mask` -> `POST /api/jobs/{id}/reconstruct` -> `ready` -> `.splat` + finite `.ply` (1,322,098 vertices) -> `POST /api/jobs?mode=full` -> `ready`: **1/1 passed in 143.05s**.
+
+## Rigid Foreground Alignment & In-Hole Background Push (`DSC_1515.jpg` Fix)
+- Removed per-pixel `_clamp_behind_background` in `foreground.py`, added `push_bg_behind_foreground` in `merge.py`, and computed `_estimate_bg_depth_map` on a `<= 384` px grid in `pipeline.py`.
+- Verified on `DSC_1515.jpg`: `Aligned FG Z` spans `9.75–9.90 m` rigidly with `0` background splats in front of the subject.

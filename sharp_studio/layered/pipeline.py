@@ -31,7 +31,11 @@ from sharp_studio.layered.matting import (
     is_no_subject,
     postprocess_mask,
 )
-from sharp_studio.layered.merge import merge_gaussians, pack_layered_scene
+from sharp_studio.layered.merge import (
+    merge_gaussians,
+    pack_layered_scene,
+    push_bg_behind_foreground,
+)
 from sharp_studio.model import input_tensor, read_image, retain_gaussians
 
 if TYPE_CHECKING:
@@ -92,6 +96,9 @@ def _load_mask(
     return arr
 
 
+_MAX_BG_DEPTH_EDGE = 384
+
+
 def _estimate_bg_depth_map(
     bg_gaussians: Gaussians3D,
     height: int,
@@ -103,26 +110,30 @@ def _estimate_bg_depth_map(
     if not np.any(valid):
         return np.full((height, width), _DEFAULT_DEPTH_M, dtype=np.float32)
 
+    scale = min(1.0, _MAX_BG_DEPTH_EDGE / max(height, width, 1))
+    gh = max(1, round(height * scale))
+    gw = max(1, round(width * scale))
     pts = pos[valid]
     x_ndc = pts[:, 0] / pts[:, 2]
     y_ndc = pts[:, 1] / pts[:, 2]
     px = np.clip(
-        np.rint((x_ndc + 1.0) * 0.5 * max(width - 1, 1)),
-        0,
-        width - 1,
+        np.rint((x_ndc + 1.0) * 0.5 * max(gw - 1, 1)), 0, gw - 1
     ).astype(np.intp)
     py = np.clip(
-        np.rint((y_ndc + 1.0) * 0.5 * max(height - 1, 1)),
-        0,
-        height - 1,
+        np.rint((y_ndc + 1.0) * 0.5 * max(gh - 1, 1)), 0, gh - 1
     ).astype(np.intp)
 
-    depth_map = np.full((height, width), np.inf, dtype=np.float32)
-    np.minimum.at(depth_map, (py, px), pts[:, 2])
-    finite = np.isfinite(depth_map)
-    fill = float(np.median(depth_map[finite])) if np.any(finite) else 2.0
-    depth_map[~finite] = fill
-    return depth_map
+    depth_grid = np.full((gh, gw), np.inf, dtype=np.float32)
+    np.minimum.at(depth_grid, (py, px), pts[:, 2])
+    finite = np.isfinite(depth_grid)
+    fill = float(np.median(depth_grid[finite])) if np.any(finite) else 2.0
+    depth_grid[~finite] = fill
+    if (gh, gw) == (height, width):
+        return depth_grid
+    return np.asarray(
+        cv2.resize(depth_grid, (width, height), interpolation=cv2.INTER_LINEAR),
+        dtype=np.float32,
+    )
 
 
 def _sync_device(device: torch.device) -> None:
@@ -245,7 +256,7 @@ class LayeredRunner:
         scene: _SceneInputs,
         bg_gaussians: Gaussians3D,
         request: ReconstructRequest,
-    ) -> tuple[Gaussians3D, float]:
+    ) -> tuple[Gaussians3D, Gaussians3D, float]:
         """Estimate MoGe-2 foreground geometry, align depth, and lift 3DGS."""
         request.step("predict_fg")
         request.publish("predicting_fg", 60)
@@ -261,6 +272,8 @@ class LayeredRunner:
 
         bg_depth = _estimate_bg_depth_map(bg_gaussians, height, width)
         aligned = align_foreground_depth(points_3d, scene.alpha, bg_depth)
+        hole_mask = dilate_inpaint_mask(scene.alpha)
+        pushed_bg = push_bg_behind_foreground(bg_gaussians, aligned, hole_mask)
         fg_rgb = decontaminate_edge_colors(scene.rgb, scene.alpha)
         fg_gaussians = lift_foreground_gaussians(
             ForegroundLiftInput(
@@ -272,7 +285,7 @@ class LayeredRunner:
                 config=self._fg_config,
             )
         )
-        return fg_gaussians, round(time.perf_counter() - start, 3)
+        return fg_gaussians, pushed_bg, round(time.perf_counter() - start, 3)
 
     def _run_merge_and_pack(
         self,
@@ -323,7 +336,7 @@ class LayeredRunner:
         scene = _SceneInputs(rgb=rgb, alpha=alpha, focal=focal)
         bg_rgb, t_inpaint = self._run_inpaint(scene, request)
         bg_g, t_bg = self._run_bg(bg_rgb, focal, request)
-        fg_g, t_fg = self._run_fg(scene, bg_g, request)
+        fg_g, bg_g, t_fg = self._run_fg(scene, bg_g, request)
         pack_meta, t_merge, t_pack = self._run_merge_and_pack(
             fg_g, bg_g, (width, height, focal), request
         )

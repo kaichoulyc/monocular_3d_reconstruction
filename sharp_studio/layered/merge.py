@@ -112,6 +112,81 @@ def _select_bg_subset(
     return _slice_gaussians(bg, selected), bg_total, bg_kept
 
 
+def _hole_far_depth(
+    fg_points: npt.NDArray[np.float32],
+    hole_mask: npt.NDArray[np.uint8],
+) -> float | None:
+    """Return a safe Z depth just behind the foreground inside hole_mask."""
+    fg_z = fg_points[..., 2]
+    in_hole = (hole_mask > 0) & np.isfinite(fg_z) & (fg_z > 1e-4)
+    samples = fg_z[in_hole]
+    if samples.size == 0:
+        valid = np.isfinite(fg_z) & (fg_z > 1e-4)
+        samples = fg_z[valid]
+    if samples.size == 0:
+        return None
+    return float(np.percentile(samples, 95)) * 1.05
+
+
+def push_bg_behind_foreground(
+    bg: Gaussians3D,
+    fg_points: npt.NDArray[np.float32],
+    hole_mask: npt.NDArray[np.uint8],
+) -> Gaussians3D:
+    """Push inpainted-hole background splats behind the foreground depth.
+
+    Prevents LaMa inpainting smears (e.g. from foreground-adjacent barriers)
+    from projecting in front of the subject when ML-SHARP reconstructs the
+    background. Scales ``mean_vectors`` and ``singular_values`` uniformly so
+    screen rays and projected sizes stay unchanged.
+
+    Args:
+        bg: Background ``Gaussians3D`` in ML-SHARP NDC-scaled space.
+        fg_points: Aligned foreground ``(H, W, 3)`` metric points.
+        hole_mask: Binary ``(H, W)`` uint8 inpainted hole mask.
+
+    Returns:
+        Updated ``Gaussians3D`` with in-hole close splats pushed behind FG.
+    """
+    with model_sources():
+        from sharp.utils.gaussians import Gaussians3D
+
+    far_z = _hole_far_depth(fg_points, hole_mask)
+    if far_z is None:
+        return bg
+
+    pos = bg.mean_vectors[0].detach().float().cpu().numpy()
+    height, width = hole_mask.shape[:2]
+    z = pos[:, 2]
+    valid = np.isfinite(pos).all(axis=1) & (z > 1e-4)
+    x_ndc = np.zeros_like(z)
+    y_ndc = np.zeros_like(z)
+    x_ndc[valid] = pos[valid, 0] / z[valid]
+    y_ndc[valid] = pos[valid, 1] / z[valid]
+    u = np.clip(np.rint((x_ndc + 1.0) * 0.5 * max(width - 1, 1)), 0, width - 1)
+    v = np.clip(
+        np.rint((y_ndc + 1.0) * 0.5 * max(height - 1, 1)), 0, height - 1
+    )
+    in_hole = valid & (hole_mask[v.astype(np.intp), u.astype(np.intp)] > 0)
+    needs_push = in_hole & (z < far_z)
+    if not np.any(needs_push):
+        return bg
+
+    factors = np.ones_like(z, dtype=np.float32)
+    factors[needs_push] = far_z / z[needs_push]
+    scale_t = torch.from_numpy(factors).to(
+        device=bg.mean_vectors.device, dtype=bg.mean_vectors.dtype
+    )
+    scale_3d = scale_t.view(1, -1, 1)
+    return Gaussians3D(
+        mean_vectors=bg.mean_vectors * scale_3d,
+        singular_values=bg.singular_values * scale_3d,
+        quaternions=bg.quaternions,
+        colors=bg.colors,
+        opacities=bg.opacities,
+    )
+
+
 def merge_gaussians(fg: Gaussians3D, bg: Gaussians3D) -> Gaussians3D:
     """Concatenate foreground and background Gaussians3D along splat dim.
 

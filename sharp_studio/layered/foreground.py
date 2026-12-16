@@ -21,7 +21,6 @@ MOGE_MODEL_ID = "microsoft/moge-2-vitl-normal"
 _MIN_DEPTH = 1e-4
 _SCALE_MIN = 0.5
 _SCALE_MAX = 2.0
-_IN_FRONT_MARGIN = 0.995
 _MAX_OPACITY = 1.0 - 1e-4
 
 
@@ -103,40 +102,17 @@ def _compute_depth_scale(
     return max(_SCALE_MIN, min(_SCALE_MAX, raw_scale))
 
 
-def _clamp_behind_background(
-    aligned: npt.NDArray[np.float32],
-    alpha: npt.NDArray[np.float32],
-    bg_depth_map: npt.NDArray[np.float32],
-) -> npt.NDArray[np.float32]:
-    """Pull foreground pixels sitting behind bg_depth_map in front."""
-    height, width = alpha.shape[:2]
-    fg_mask = (
-        (alpha > 0.02)
-        & np.isfinite(bg_depth_map)
-        & (bg_depth_map > _MIN_DEPTH)
-        & np.isfinite(aligned[..., 2])
-        & (aligned[..., 2] > _MIN_DEPTH)
-    )
-    max_z = np.maximum(bg_depth_map * _IN_FRONT_MARGIN, _MIN_DEPTH)
-    needs_clamp = fg_mask & (aligned[..., 2] > max_z)
-    if np.any(needs_clamp):
-        ratio = np.ones((height, width), dtype=np.float32)
-        ratio[needs_clamp] = max_z[needs_clamp] / aligned[needs_clamp, 2]
-        aligned *= ratio[..., None]
-    return aligned.astype(np.float32)
-
-
 def align_foreground_depth(
     fg_points: npt.NDArray[np.float32],
     alpha: npt.NDArray[np.float32],
     bg_depth_map: npt.NDArray[np.float32],
 ) -> npt.NDArray[np.float32]:
-    """Align MoGe-2 foreground 3D points to the background depth scale.
+    """Align MoGe-2 foreground 3D points rigidly to the background depth scale.
 
     Uses the 25th-percentile depth ratio on a boundary ring around the
     foreground, clamped to ``[0.5, 2.0]`` to guard against distant sky
-    pixels, and pulls any foreground pixel sitting behind ``bg_depth_map``
-    in front while preserving its ray direction.
+    pixels. Scales all points uniformly so hallucinated inpainted background
+    depth inside the silhouette cannot warp or tear the subject.
 
     Args:
         fg_points: Metric ``(H, W, 3)`` XYZ points from MoGe-2.
@@ -147,8 +123,7 @@ def align_foreground_depth(
         Aligned ``(H, W, 3)`` float32 point map.
     """
     scale = _compute_depth_scale(fg_points[..., 2], alpha, bg_depth_map)
-    aligned = np.asarray(fg_points, dtype=np.float32).copy() * scale
-    return _clamp_behind_background(aligned, alpha, bg_depth_map)
+    return (np.asarray(fg_points, dtype=np.float32) * scale).astype(np.float32)
 
 
 def decontaminate_edge_colors(
