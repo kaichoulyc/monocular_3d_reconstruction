@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `8d0a007`
+Verified against: `4287da0`
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -74,3 +74,7 @@ Verified against: `8d0a007`
 ## Live Post-Generation BG Depth Toggle
 - Retained raw FG/BG layers in `{id}.layers.pt` (`retain_layered_state`) and added `POST /api/jobs/{id}/bg-depth` (`repack_layered_scene`) plus a live `BG behind | BG original` toggle in the 3D scene footer (`frontend/src/main.jsx`, `web/app.js`).
 - Added `_align_moge_bg_to_fg` in `pipeline.py` to align two-pass MoGe-2 inpainted background scale to the foreground pass on shared unmasked background pixels so `BG original` never obstructs the subject.
+
+## In-Hole Background Occlusion Fix (`BG original`)
+- Added `fg_far_bounds` and `push_in_hole_bg_behind_fg` (`merge.py`) so reconstructed background splats inside the inpainted cut-out `hole_mask` are always pushed behind the lifted foreground in both `Z` and radial distance `R` (preserving outside-hole original background depths), and updated `pack_budgeted_scene` to serialize BG before FG so FG wins equal-distance ties.
+- Updated `_align_moge_bg_to_fg` and `_merge_moge_outside_normals` (`pipeline.py`) to align Pass 1 MoGe-2 scale on a boundary ring around `hole_mask` and composite Pass 2 geometry/normals outside `hole_mask`.

@@ -8,6 +8,7 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import numpy as np
+import numpy.typing as npt
 import torch
 from PIL import Image
 
@@ -16,8 +17,10 @@ from sharp_studio.layered.merge import (
     RepackConfig,
     filter_bg_outside_mask,
     merge_gaussians,
+    pack_budgeted_scene,
     pack_layered_scene,
     push_bg_behind_foreground,
+    push_in_hole_bg_behind_fg,
     repack_layered_scene,
     retain_layered_state,
 )
@@ -26,7 +29,7 @@ from sharp_studio.layered.pipeline import (
     ReconstructRequest,
     _estimate_bg_depth_map,
 )
-from sharp_studio.model import model_sources
+from sharp_studio.model import model_sources, read_image
 
 
 def _make_gaussians(
@@ -506,3 +509,217 @@ def test_layered_runner_moge_inpaint_aligns_bg_scale_to_fg(
     # Unmasked BG was 5.0 in pass 1 and 10.0 in pass 2 -> scaled 2.0x to 10.0!
     assert np.allclose(bg_z, 10.0, atol=1e-4)
     assert meta["push_bg_behind"] is False
+
+
+def _make_pinhole_points(
+    z_map: npt.NDArray[np.float32],
+    focal: float,
+) -> npt.NDArray[np.float32]:
+    """Build metric (H, W, 3) pinhole points projecting back to pixels."""
+    height, width = z_map.shape[:2]
+    x_ndc = np.linspace(-1.0, 1.0, width, dtype=np.float32)
+    y_ndc = np.linspace(-1.0, 1.0, height, dtype=np.float32)
+    gx, gy = np.meshgrid(x_ndc, y_ndc)
+    pts = np.empty((height, width, 3), dtype=np.float32)
+    pts[..., 0] = gx * z_map * (width / (2.0 * focal))
+    pts[..., 1] = gy * z_map * (height / (2.0 * focal))
+    pts[..., 2] = z_map
+    return pts
+
+
+def test_push_in_hole_bg_behind_fg_only_pushes_close_in_hole_splats() -> None:
+    """Verify in-hole BG splats move behind FG (Z, R) while outside stay."""
+    fg = _make_gaussians(2, z_value=4.0)
+    fg.mean_vectors[0, 0] = torch.tensor([0.0, 0.0, 4.0], dtype=torch.float32)
+    fg.mean_vectors[0, 1] = torch.tensor([2.0, 0.0, 4.0], dtype=torch.float32)
+    cam_xy = (1.0, 1.0)
+    expected_far_r = math.hypot(2.0, 4.0) * 1.05
+
+    bg = _make_gaussians(4, z_value=2.0)
+    bg.mean_vectors[0, 0] = torch.tensor([0.2, -0.1, 2.0], dtype=torch.float32)
+    bg.mean_vectors[0, 1] = torch.tensor([0.0, 0.0, 4.3], dtype=torch.float32)
+    bg.mean_vectors[0, 2] = torch.tensor([0.0, 0.0, 10.0], dtype=torch.float32)
+    bg.mean_vectors[0, 3] = torch.tensor([-1.8, -1.8, 1.5])
+
+    hole_mask = np.zeros((32, 32), dtype=np.uint8)
+    hole_mask[10:22, 10:22] = 255
+
+    pushed = push_in_hole_bg_behind_fg(bg, fg, hole_mask, cam_xy)
+    pos = pushed.mean_vectors[0].numpy()
+
+    r_pos = np.sqrt(pos[:, 0] ** 2 + pos[:, 1] ** 2 + pos[:, 2] ** 2)
+    assert pos[0, 2] >= 4.2 - 1e-4
+    assert r_pos[0] >= expected_far_r - 1e-4
+    assert math.isclose(pos[0, 0] / pos[0, 2], 0.1, rel_tol=1e-5)
+    assert math.isclose(pos[0, 1] / pos[0, 2], -0.05, rel_tol=1e-5)
+    assert pos[1, 2] >= expected_far_r - 1e-4
+    assert r_pos[1] >= expected_far_r - 1e-4
+    assert np.allclose(pos[2], [0.0, 0.0, 10.0], atol=1e-5)
+    assert np.allclose(pos[3], [-1.8, -1.8, 1.5], atol=1e-5)
+
+
+def test_moge_inpaint_original_bg_never_obstructs_fg_while_keeping_outside_bg(
+    tmp_path: Path,
+) -> None:
+    """Verify BG original pushes in-hole MoGe BG behind FG but keeps outside."""
+    src = tmp_path / "src.png"
+    mask = tmp_path / "mask.png"
+    img = np.zeros((64, 64, 3), dtype=np.uint8)
+    img[:, :] = (0, 0, 255)
+    img[20:44, 20:44] = (255, 0, 0)
+    Image.fromarray(img, mode="RGB").save(src)
+
+    mask_arr = np.zeros((64, 64), dtype=np.uint8)
+    mask_arr[20:44, 20:44] = 255
+    Image.fromarray(mask_arr, mode="L").save(mask)
+
+    _, focal = read_image(src)
+    inpaint_img = img.copy()
+    inpaint_img[12:52, 12:52] = (0, 255, 0)
+    inpainter = MagicMock()
+    inpainter.inpaint.return_value = inpaint_img
+
+    bg_z_map = np.full((64, 64), 5.0, dtype=np.float32)
+    bg_z_map[20:44, 20:44] = 1.0
+    bg_pts = _make_pinhole_points(bg_z_map, focal)
+
+    fg_z_map = np.full((64, 64), 10.0, dtype=np.float32)
+    fg_z_map[:8, :] = 2.0
+    fg_z_map[20:44, 20:44] = 4.0
+    fg_pts = _make_pinhole_points(fg_z_map, focal)
+
+    nrm = np.zeros((64, 64, 3), dtype=np.float32)
+    nrm[..., 2] = 1.0
+    foreground = MagicMock()
+    foreground.predict.side_effect = [(bg_pts, nrm), (fg_pts, nrm)]
+
+    runner = LayeredRunner(inpainter=inpainter, foreground=foreground)
+    splat_out = tmp_path / "moge_orig.splat"
+    meta = runner.reconstruct(
+        ReconstructRequest(
+            source=src,
+            mask_path=mask,
+            splat_out=splat_out,
+            settings=MaskSettings(
+                edge_grow=0,
+                edge_feather=0,
+                inpaint_bg=True,
+                push_bg_behind=False,
+                bg_model="moge",
+            ),
+            predictor_loader=MagicMock(),
+            device=torch.device("cpu"),
+            limit=10_000,
+            publish=lambda *_: None,
+            step=lambda *_: None,
+        )
+    )
+    assert meta["push_bg_behind"] is False
+
+    raw = np.frombuffer(splat_out.read_bytes(), dtype=np.uint8).reshape(-1, 32)
+    pos = raw[:, :24].view("<f4").reshape(-1, 6)[:, :3]
+    rgba = raw[:, 24:28]
+    red_fg = (rgba[:, 0] > 200) & (rgba[:, 1] < 50) & (rgba[:, 2] < 50)
+    green_hole_bg = (rgba[:, 1] > 200) & (rgba[:, 0] < 50) & (rgba[:, 2] < 50)
+    blue_out_bg = (rgba[:, 2] > 200) & (rgba[:, 0] < 50) & (rgba[:, 1] < 50)
+
+    assert np.any(red_fg)
+    assert np.any(green_hole_bg)
+    assert np.any(blue_out_bg)
+    # In-hole BG splats must sit behind FG and draw strictly before FG.
+    assert float(pos[green_hole_bg, 2].min()) > 4.0
+    assert int(np.flatnonzero(green_hole_bg).max()) < int(
+        np.flatnonzero(red_fg).min()
+    )
+    # Close outside-hole BG splats retain their original Z=2.0.
+    assert math.isclose(float(pos[blue_out_bg, 2].min()), 2.0, rel_tol=1e-3)
+
+
+def test_sharp_inpaint_original_bg_pushes_close_in_hole_splats_behind_fg(
+    tmp_path: Path,
+) -> None:
+    """Verify BG original pushes close in-hole ML-SHARP BG behind FG."""
+    src = tmp_path / "src.png"
+    mask = tmp_path / "mask.png"
+    Image.new("RGB", (64, 64), color=(255, 0, 0)).save(src)
+    mask_arr = np.zeros((64, 64), dtype=np.uint8)
+    mask_arr[20:44, 20:44] = 255
+    Image.fromarray(mask_arr, mode="L").save(mask)
+
+    inpainter = MagicMock()
+    inpainter.inpaint.return_value = np.full((64, 64, 3), 80, dtype=np.uint8)
+
+    bg_gaussians = _make_gaussians(30, z_value=8.0, color_rgb=(0.0, 0.0, 1.0))
+    # Splat 0: close in-hole reconstruction (green); Splat 1: close outside BG.
+    bg_gaussians.mean_vectors[0, 0] = torch.tensor([0.0, 0.0, 1.0])
+    bg_gaussians.colors[0, 0] = torch.tensor([0.0, 1.0, 0.0])
+    bg_gaussians.mean_vectors[0, 1] = torch.tensor([-1.8, -1.8, 1.5])
+    for idx in range(2, 30):
+        bg_gaussians.mean_vectors[0, idx] = torch.tensor([1.5, 1.5, 8.0])
+    sharp_predictor = MagicMock(return_value=bg_gaussians)
+
+    pts = np.zeros((64, 64, 3), dtype=np.float32)
+    pts[..., 2] = 4.0
+    nrm = np.zeros((64, 64, 3), dtype=np.float32)
+    nrm[..., 2] = 1.0
+    foreground = MagicMock()
+    foreground.predict.return_value = (pts, nrm)
+
+    runner = LayeredRunner(inpainter=inpainter, foreground=foreground)
+    splat_out = tmp_path / "sharp_orig.splat"
+    runner.reconstruct(
+        ReconstructRequest(
+            source=src,
+            mask_path=mask,
+            splat_out=splat_out,
+            settings=MaskSettings(
+                edge_grow=0,
+                edge_feather=0,
+                inpaint_bg=True,
+                push_bg_behind=False,
+                bg_model="sharp",
+            ),
+            predictor_loader=lambda: (sharp_predictor, torch.device("cpu")),
+            device=torch.device("cpu"),
+            limit=5000,
+            publish=lambda *_: None,
+            step=lambda *_: None,
+        )
+    )
+
+    layers = torch.load(
+        splat_out.with_suffix(".layers.pt"),
+        map_location="cpu",
+        weights_only=True,
+    )
+    raw_bg_z = layers["bg"][0][0, :, 2].numpy()
+    fg_z_max = float(layers["fg"][0][0, :, 2].max())
+    assert float(raw_bg_z[0]) > fg_z_max
+    assert math.isclose(float(raw_bg_z[1]), 1.5, abs_tol=1e-4)
+
+    raw = np.frombuffer(splat_out.read_bytes(), dtype=np.uint8).reshape(-1, 32)
+    rgba = raw[:, 24:28]
+    green_hole = (rgba[:, 1] > 200) & (rgba[:, 0] < 50) & (rgba[:, 2] < 50)
+    red_fg = (rgba[:, 0] > 200) & (rgba[:, 1] < 50) & (rgba[:, 2] < 50)
+    assert int(np.flatnonzero(green_hole).max()) < int(
+        np.flatnonzero(red_fg).min()
+    )
+
+
+def test_pack_budgeted_scene_draws_fg_on_top_on_distance_tie(
+    tmp_path: Path,
+) -> None:
+    """Verify pack_budgeted_scene places BG before FG on equal-distance ties."""
+    fg = _make_gaussians(1, z_value=2.0, color_rgb=(1.0, 0.0, 0.0))
+    fg.mean_vectors[0, 0] = torch.tensor([0.0, 0.0, 2.0], dtype=torch.float32)
+    bg = _make_gaussians(1, z_value=2.0, color_rgb=(0.0, 0.0, 1.0))
+    bg.mean_vectors[0, 0] = torch.tensor([0.0, 0.0, 2.0], dtype=torch.float32)
+
+    out_path = tmp_path / "tie.splat"
+    pack_budgeted_scene(fg, bg, out_path, limit=10, camera_xy=(1.0, 1.0))
+
+    raw = np.frombuffer(out_path.read_bytes(), dtype=np.uint8).reshape(-1, 32)
+    rgba = raw[:, 24:28]
+    # Background (blue) must be serialized first, foreground (red) second.
+    assert rgba[0, 2] > 200 and rgba[0, 0] < 50
+    assert rgba[1, 0] > 200 and rgba[1, 2] < 50
