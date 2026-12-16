@@ -1,6 +1,6 @@
 # Tools & Architecture
 
-Verified against: `146902d`
+Verified against: `66f2952`
 
 ## Windows Launcher (`run.ps1`, `run.bat`)
 
@@ -13,7 +13,7 @@ Verified against: `146902d`
   - `-Port <int>`: Override bind port (default `8765`, or `SHARP_PORT`).
 - **Device selection**: Selects `cu128` when `nvidia-smi` succeeds and `-Cpu` / `SHARP_TORCH_DEVICE=cpu` are not set; otherwise selects `cpu`.
 - **Environment sync**: Runs `uv sync --python 3.12 --extra <cu128|cpu>`.
-- **Checkpoint download**: Downloads `https://ml-site.cdn-apple.com/models/sharp/sharp_2572gikvuh.pt` to `models/sharp_2572gikvuh.pt` (via `curl.exe -fL --retry 2 -C -` with `Invoke-WebRequest` fallback) if missing or empty.
+- **Checkpoint download**: Downloads `https://ml-site.cdn-apple.com/models/sharp/sharp_2572gikvuh.pt` to `models/sharp_2572gikvuh.pt` and `https://github.com/enesmsahin/simple-lama-inpainting/releases/download/v0.1.0/big-lama.pt` to `models/big-lama.pt` (via `curl.exe -fL --retry 2 -C -` with `Invoke-WebRequest` fallback) if missing or empty.
 - **Frontend build cache**: Computes a SHA-256 digest over `frontend/package.json`, `frontend/package-lock.json`, `frontend/index.html`, `frontend/vite.config.js`, `frontend/src/**/*`, and `web/*.js`, stored in `.cache/sharp-studio/frontend.sha256`. Rebuilds with `npm --prefix frontend ci --no-audit --no-fund` and `npm --prefix frontend run build`, copying `frontend/dist/ui/*` to `web/ui/` and `frontend/dist/index.html` to `web/index.html`.
 - **Server launch**: Sets `SHARP_BACKEND=torch` and `SHARP_CHECKPOINT`, then runs `uv run --no-sync python -m uvicorn sharp_studio.server:app`.
 
@@ -27,12 +27,15 @@ Preserved upstream Linux ARM64 launcher for Rockchip RK3588 boards (`SHARP_BACKE
 - **MIME registration**: Registers `.js` and `.mjs` as `application/javascript` and `.css` as `text/css` at import time to prevent Windows registry `text/plain` mismatches.
 - **Endpoints**:
   - `GET /api/status`: Returns `ready`, `backend`, `device` (`"npu"` or `device_for(BACKEND).type`), `detail`, `npu_core`, `decoder_mode`, `example`, and `max_bytes`.
-  - `POST /api/jobs`: Accepts JPEG/PNG/WebP upload up to `MAX_UPLOAD` (20 MB) and queues inference (`202 Accepted`).
-  - `GET /api/jobs/{identifier}`: Returns job `phase`, `progress`, `workflow` stage timings, and `scene` metadata when ready.
+  - `POST /api/jobs`: Accepts JPEG/PNG/WebP upload up to `MAX_UPLOAD` (20 MB) with optional `?mode=layered|full` (RKNN forces `full`) and queues Phase 1 segmentation (`layered`) or full-scene inference (`full`) (`202 Accepted`).
+  - `GET /api/jobs/{identifier}`: Returns job `phase` (`queued`, `segmenting`, `awaiting_mask`, `inpainting`, `predicting_bg`, `predicting_fg`, `merging`, `packing`, `ready`, `error`), `progress`, `workflow` stage timings, `mask_url` / `mask_meta` when paused, and `scene` metadata when ready.
+  - `GET /api/jobs/{identifier}/mask`: Streams the 8-bit grayscale subject mask PNG (`Cache-Control: private, no-store`).
+  - `POST /api/jobs/{identifier}/reconstruct`: Resumes a paused `awaiting_mask` job into Phase 2 `layered` (accepting multipart edited `mask`, `edge_grow`, `edge_feather` or JSON) or switches to `full` mode (`202 Accepted`).
+  - `DELETE /api/jobs/{identifier}`: Cancels or removes a paused (`awaiting_mask`) or finished (`ready`/`error`) job and deletes its temporary files.
   - `GET /api/jobs/{identifier}/scene`: Streams the 32-byte-per-splat `.splat` preview file.
   - `POST /api/jobs/{identifier}/scene.ply`: Generates the full metric `.ply` scene from retained `.pt` Gaussians on demand.
   - `GET /api/jobs/{identifier}/scene.ply`: Downloads the generated `.ply` file.
-- **Limits**: `MAX_UPLOAD = 20 * 1024 * 1024`, `MAX_ACTIVE = 3`, `MAX_FINISHED = 8`, `TTL = 3600` seconds.
+- **Limits**: `MAX_UPLOAD = 20 * 1024 * 1024`, `MAX_ACTIVE = 3`, `MAX_PAUSED = 3`, `MAX_FINISHED = 8`, `TTL = 3600` seconds, `PAUSED_TTL = 1800` seconds.
 - **Environment variables**: `SHARP_BACKEND` (`torch` | `rknn`), `SHARP_CHECKPOINT`, `SHARP_RKNN_BUNDLE`, `SHARP_TORCH_DEVICE` (`auto` | `cuda` | `cpu` | `mps`), `SHARP_NPU_CORE`, `SHARP_DECODER_MODE`, `SHARP_VIEW_SPLATS` (default `600000`), `SHARP_CPU_THREADS`, `SHARP_HOST`, `SHARP_PORT`.
 
 ## Inference & Scene Export (`sharp_studio/model.py`)
@@ -44,11 +47,19 @@ Preserved upstream Linux ARM64 launcher for Rockchip RK3588 boards (`SHARP_BACKE
 - `pack_scene(...)`: Filters finite positive-depth/positive-scale splats with `opacity >= 1/255`, selects top `limit` by opacity, sorts back-to-front by squared distance, and writes 32 bytes per splat (`xyz` f32, `scales` f32, `rgba` u8, `quaternion` u8).
 - `retain_gaussians(...)` / `export_retained_ply(...)`: Saves raw `Gaussians3D` tensors to `.pt` and unprojects to metric `.ply` via `sharp.utils.gaussians.unproject_gaussians` and `save_ply` on demand.
 
+## Layered Subject Reconstruction (`sharp_studio/layered/`)
+
+- **Matting (`matting.py`)**: `SubjectMattingModel` runs BiRefNet (`ZhengPeng7/BiRefNet`) on GPU/CPU to produce an 8-bit grayscale subject alpha mask (`compute_coverage`, `is_no_subject`), plus `postprocess_mask` (morphological grow/erode + Gaussian feather) and `dilate_inpaint_mask`.
+- **Inpainting (`inpaint.py`)**: `BackgroundInpainter` runs LaMa TorchScript (`models/big-lama.pt`) to fill the occluded background hole before background 3D reconstruction.
+- **Foreground (`foreground.py`)**: `ForegroundGeometryModel` runs MoGe-2 (`Ruicheng/moge-2-vitl-normal`) for metric depth + surface normals, aligns foreground depth to background depth (`align_foreground_depth`), decontaminates edge colors (`decontaminate_edge_colors`), and lifts pixel-aligned 3D Gaussians (`lift_foreground_gaussians`).
+- **Merge & Pipeline (`merge.py`, `pipeline.py`)**: `merge_gaussians` concatenates background and foreground `Gaussians3D` in ML-SHARP NDC space, `pack_layered_scene` packs the `.splat` preview within the splat budget (`SHARP_VIEW_SPLATS`), and `LayeredRunner` executes all stages sequentially with model offloading and `torch.cuda.empty_cache()` between stages to stay under 12 GB VRAM.
+
 ## Web UI (`frontend/`, `web/`)
 
-- **Dashboard**: `frontend/src/main.jsx` (React 19 + Tailwind CSS v4 + shadcn/ui + Vite 6).
-- **Controller**: `web/app.js` manages uploads, job polling, PLY export, and runtime status display (`PyTorch (CUDA)` / `PyTorch (CPU)` / `RK3588 hybrid`).
-- **Workflow**: `web/workflow.js` renders backend-appropriate pipeline stages (`upload`, `queue`, `load`, `prepare`, `predict`, `pack`, `preview` for PyTorch).
+- **Dashboard**: `frontend/src/main.jsx` (React 19 + Tailwind CSS v4 + shadcn/ui + Vite 6) with `Subject Focus` / `Full Scene` reconstruction mode toggle and interactive Mask Preview toolbar.
+- **Controller**: `web/app.js` manages uploads, two-phase job polling (`awaiting_mask` pause/resume), per-photo paused mask state, PLY export, and runtime status display (`PyTorch (CUDA)` / `PyTorch (CPU)` / `RK3588 hybrid`).
+- **Mask Editor**: `web/mask_editor.js` (`MaskEditor`) provides a 2D canvas editor with `Overlay`/`Cutout` views, `Add`/`Erase` brush + size, `Undo` stack, `Reset`, live `Edge grow` (`[-10, 10]`) and `Edge softness` (`[0, 10]`) preview, and `exportMaskBlob()`.
+- **Workflow**: `web/workflow.js` renders backend- and mode-appropriate pipeline stages (`upload`, `queue`, `segment`, `inpaint`, `predict_bg`, `predict_fg`, `merge`, `pack`, `preview` for layered; `load`, `prepare`, `predict`, `pack`, `preview` for full PyTorch).
 - **Viewer**: `web/viewer.js` renders the `.splat` preview in WebGL 2 with:
   - **Zoom (`0.5x`–`4.0x`, default `1.0x`)**: Cursor-anchored mouse-wheel zoom (`zoomAroundPoint`), `+`/`-`/`=` keyboard shortcuts, two-finger pinch-to-zoom, and preview footer `-` / `100%` / `+` buttons (`frontend/src/main.jsx`, `web/app.js`).
   - **Pan**: Right-drag, middle-drag, `Shift`+left-drag, or two-finger touch drag, clamped proportionally to zoom (`clampPan`) while preserving left-drag 3D depth parallax.
@@ -61,9 +72,11 @@ Preserved upstream Linux ARM64 launcher for Rockchip RK3588 boards (`SHARP_BACKE
 ## Python Quality Tooling & Automation (`pyproject.toml`, `Makefile`, `tests/`, `.agents/`)
 
 - **Package & environment**: `pyproject.toml` configures `uv` with Python `>=3.11,<3.13`, `cu128` and `cpu` extras, and `dev` group (`ruff`, `mypy`, `pytest`, `httpx`).
-- **Quality gates**: `Makefile` defines `fmt`, `fmt-check`, `lint`, `mypy`, `typecheck`, `test`, `quality`, and `ci` targeting `tests`.
+- **Quality gates**: `Makefile` defines `fmt`, `fmt-check`, `lint`, `mypy`, `typecheck`, `test`, `quality`, and `ci` targeting `sharp_studio/layered` and `tests`.
 - **Tests**:
   - `tests/test_windows_compat.py` verifies `.js` MIME type, `SHARP_TORCH_DEVICE=cpu`, `/api/status` device reporting, `read_image` + `pack_scene`, and `export_retained_ply`.
+  - `tests/layered/` (`test_matting.py`, `test_inpaint.py`, `test_foreground.py`, `test_merge.py`, `test_pipeline.py`, `test_server_layered.py`) verifies the layered reconstruction modules and two-phase server endpoints.
   - `tests/viewer_zoom.test.mjs` (`node --test`) verifies `clampZoom`, `clampPan`, and cursor-anchored `zoomAroundPoint`.
+  - `tests/mask_editor.test.mjs` (`node --test`) verifies `clampEdgeParams`, `applyBrushStroke`, `MaskEditor` undo, and `reset()`.
   - `tests/test_docs_sync_hook.py` verifies `.agents/scripts/check_docs_sync.py`.
 - **Doc-sync hook**: `.agents/hooks.json` runs `.agents/scripts/check_docs_sync.py` on `PreToolUse` (`run_command`) and `Stop` to enforce updating `docs/kb/` or `README.md` alongside code/test changes per `AGENTS.md`.

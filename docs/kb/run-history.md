@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `146902d`
+Verified against: `66f2952`
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -36,3 +36,14 @@ Verified against: `146902d`
   - `node --test tests/viewer_zoom.test.mjs` — 3/3 tests passed.
   - `.\run.ps1 -SetupOnly` — rebuilt Vite frontend (`web/index.html`, `web/ui/`).
   - `ruff format --check`, `ruff check`, `mypy`, `pytest -v` — 5/5 tests passed.
+
+## `b4521d4`..`66f2952` & UI — Layered Subject Reconstruction (`Subject Focus` Mode)
+- **Spec**: `docs/superpowers/specs/2026-12-16-layered-subject-reconstruction-design.md`.
+- **Implementation**:
+  - `b4521d4`..`66f2952`: Added `sharp_studio/layered/` (`matting.py`, `inpaint.py`, `foreground.py`, `merge.py`, `pipeline.py`), `big-lama.pt` download in `run.ps1`, and two-phase `/api/jobs` + `/mask` + `/reconstruct` + `DELETE /api/jobs/{id}` server endpoints.
+  - UI & Mask Editor: Added `Subject Focus` / `Full Scene` mode toggle, `web/mask_editor.js` 2D Mask Preview canvas (`Overlay`/`Cutout`, `Add`/`Erase`, brush size, `Undo`/`Reset`, `Edge grow`/`Edge softness`, `Switch to Full Scene`, `Reconstruct 3D`), and layered workflow stages in `web/workflow.js`.
+- **Verification**:
+  - `node --test tests/viewer_zoom.test.mjs tests/mask_editor.test.mjs` — 6/6 JS tests passed.
+  - `.\run.ps1 -SetupOnly` — downloaded `models/big-lama.pt` (196.2 MB) and rebuilt Vite frontend (`web/index.html`, `web/ui/`).
+  - `ruff format --check sharp_studio/layered tests`, `ruff check sharp_studio/layered tests`, `mypy sharp_studio/layered tests` — passed (13 source files).
+  - `uv run --no-sync pytest -v` — 28/28 tests passed.

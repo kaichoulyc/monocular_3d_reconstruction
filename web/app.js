@@ -1,3 +1,4 @@
+import { MaskEditor, clampEdgeParams } from "./mask_editor.js";
 import { Workflow } from "./workflow.js";
 
 const element = id => document.getElementById(id);
@@ -5,6 +6,7 @@ const input = element("file");
 const photo = element("photo");
 const stage = element("stage");
 const canvas = element("canvas");
+const maskCanvas = element("mask-canvas");
 const generate = element("generate");
 const download = element("download-scene");
 const downloadPly = element("download-ply");
@@ -35,9 +37,11 @@ let selected = example;
 let nextSourceId = 0;
 let selectionVersion = 0;
 let viewer;
+let maskEditor;
 let currentScene;
 let activeGeneration;
 let motionSession;
+let selectedMode = "layered";
 
 function announce(text, error = false) {
   if (notice.textContent !== text) notice.textContent = text;
@@ -66,8 +70,36 @@ async function jsonResponse(response) {
   return data;
 }
 
+function dispatchMode() {
+  const rknnOnly = server.backend === "rknn";
+  const modeValue = rknnOnly ? "full" : selectedMode;
+  const locked = Boolean(activeGeneration) || Boolean(selected.pending) ||
+    selected.phase === "awaiting_mask" || Boolean(selected.result);
+  document.dispatchEvent(new CustomEvent("sharp:mode", {
+    detail: { mode: modeValue, rknnOnly, locked },
+  }));
+}
+
+function dispatchMaskState() {
+  const active = selected.phase === "awaiting_mask" && !selected.pending;
+  document.dispatchEvent(new CustomEvent("sharp:mask", {
+    detail: {
+      active,
+      view: maskEditor?.view ?? "overlay",
+      tool: maskEditor?.tool ?? "add",
+      brushSize: maskEditor?.brushSize ?? 24,
+      edgeGrow: selected.edgeGrow ?? 0,
+      edgeFeather: selected.edgeFeather ?? 0,
+      canUndo: maskEditor?.canUndo() ?? false,
+      dirty: maskEditor?.isDirty() ?? false,
+      noSubjectDetected: Boolean(selected.maskMeta?.no_subject_detected),
+    },
+  }));
+}
+
 function updateControls() {
-  generate.disabled = !selected.file || !server.ready || Boolean(activeGeneration) || Boolean(selected.result);
+  generate.disabled = !selected.file || !server.ready || Boolean(activeGeneration) ||
+    Boolean(selected.result) || selected.phase === "awaiting_mask";
   const plyURL = selected.result?.scene.ply_url;
   downloadPly.hidden = !plyURL;
   download.hidden = !selected.result;
@@ -85,21 +117,29 @@ function updateControls() {
     exampleAvailable: Boolean(server.example || server.ready || example.result),
     photos: [...sources.values()].filter(entry => entry.file).map(entry => ({
       id: entry.id, name: entry.name, url: entry.url, pending: Boolean(entry.pending),
-      status: entry.result ? "Scene ready" : entry.pending ? "Processing" : entry.error ? "Failed" : "Photo",
+      status: entry.result ? "Scene ready"
+        : entry.pending ? "Processing"
+        : entry.phase === "awaiting_mask" ? "Mask preview"
+        : entry.error ? "Failed"
+        : "Photo",
     })),
   } }));
+  dispatchMode();
+  dispatchMaskState();
 }
 
 function presentStatus() {
   reportProgress(selected.pending ? selected.progress : undefined);
   const summary = selected.error ? "Processing stopped."
     : selected.result || selected.pending ? ""
+    : selected.phase === "awaiting_mask" ? "Review the subject mask, then click Reconstruct 3D."
     : selected.file ? "Generate a scene to measure each stage." : "Upload an image to measure each stage.";
   workflow.update(selected.workflow ?? emptyWorkflow, summary);
   announce(selected.exporting ? "Preparing the full PLY scene…" : selected.error || selected.message || (!server.ready ? server.detail : ""), Boolean(selected.error || (!server.ready && server.detail)));
   if (!currentScene) {
     sceneHelp.textContent = selected.result ? "Loading the saved 3D scene…"
       : selected.pending ? "Generating a spatial scene…"
+      : selected.phase === "awaiting_mask" ? "Paint to refine the subject mask, then click Reconstruct 3D."
       : selected.file ? (activeGeneration ? "Another photo is being processed." : "Ready to generate.")
       : "Choose the built-in example or upload photos.";
   }
@@ -165,9 +205,10 @@ async function toggleMotion() {
 
 function mode(scene) {
   const showing = Boolean(scene && currentScene);
+  const masking = selected.phase === "awaiting_mask" && !selected.pending && !showing;
   canvas.hidden = !showing;
   stage.toggleAttribute("data-scene", showing);
-  if (showing) photo.setAttribute("aria-hidden", "true");
+  if (showing || masking) photo.setAttribute("aria-hidden", "true");
   else photo.removeAttribute("aria-hidden");
   reset.hidden = !showing;
   zoomControls.hidden = !showing;
@@ -177,7 +218,9 @@ function mode(scene) {
   document.dispatchEvent(new CustomEvent("sharp:view", {
     detail: { mode: showing ? "scene" : "photo", sceneReady: Boolean(currentScene) },
   }));
-  element("view-tag").textContent = showing ? "Live 3D scene" : selected.file ? "Source photo" : "Example photo";
+  element("view-tag").textContent = showing ? "Live 3D scene"
+    : masking ? "Mask preview"
+    : selected.file ? "Source photo" : "Example photo";
   if (showing) viewer.invalidate();
 }
 
@@ -190,7 +233,53 @@ function fitPhoto() {
 photo.addEventListener("load", fitPhoto);
 if (photo.complete) fitPhoto();
 
+function loadImageElement(url) {
+  return new Promise((resolve, reject) => {
+    const img = new window.Image();
+    img.crossOrigin = "anonymous";
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error("The mask image could not be loaded."));
+    img.src = url;
+  });
+}
+
+function ensureMaskEditor() {
+  if (!maskEditor) {
+    maskEditor = new MaskEditor(maskCanvas, {
+      onChange: () => dispatchMaskState(),
+    });
+  }
+  return maskEditor;
+}
+
+async function loadMaskForEntry(entry) {
+  const version = selectionVersion;
+  const editor = ensureMaskEditor();
+  try {
+    if (entry.maskState) {
+      editor.restoreState(entry.maskState);
+    } else {
+      const [photoImg, maskImg] = await Promise.all([
+        loadImageElement(entry.url),
+        loadImageElement(entry.maskUrl),
+      ]);
+      if (version !== selectionVersion || selected !== entry) return;
+      editor.load(photoImg, maskImg);
+    }
+    editor.setEdgeParams(entry.edgeGrow ?? 0, entry.edgeFeather ?? 0);
+    mode(false);
+    dispatchMaskState();
+  } catch (error) {
+    if (version === selectionVersion && selected === entry) {
+      announce(error.message, true);
+    }
+  }
+}
+
 function selectSource(entry, loadExample = true) {
+  if (selected && selected !== entry && selected.phase === "awaiting_mask" && maskEditor) {
+    selected.maskState = maskEditor.exportState();
+  }
   selected = entry;
   selectionVersion += 1;
   photo.src = entry.url;
@@ -198,11 +287,14 @@ function selectSource(entry, loadExample = true) {
   element("source-current").textContent = entry.name;
   currentScene = undefined;
   setMetrics(entry.result?.scene);
+  const activeMode = entry.mode ?? (entry === example ? "full" : selectedMode);
+  workflow.configure(server.backend, activeMode);
   mode(false);
   updateControls();
   presentStatus();
 
   if (entry.result) void showResult(entry);
+  else if (entry.phase === "awaiting_mask") void loadMaskForEntry(entry);
   else if (entry === example && loadExample) void run(entry);
 }
 
@@ -226,6 +318,9 @@ function choose(files) {
 
 function removeSource(entry) {
   if (!entry.file || entry.pending) return;
+  if (entry.jobId && entry.phase === "awaiting_mask") {
+    fetch(`/api/jobs/${entry.jobId}`, { method: "DELETE" }).catch(() => {});
+  }
   sources.delete(entry.id);
   URL.revokeObjectURL(entry.url);
   if (entry.result) URL.revokeObjectURL(entry.result.url);
@@ -264,20 +359,19 @@ async function showResult(entry) {
 const stages = {
   queued: "Waiting for the processor…",
   loading: "Loading SHARP for the first run…",
+  segmenting: "Segmenting subject…",
+  inpainting: "Inpainting background…",
   predicting: "Estimating depth and scene geometry…",
+  predicting_bg: "Reconstructing background 3D…",
+  predicting_fg: "Reconstructing foreground 3D…",
+  merging: "Merging foreground and background…",
   decoding: "Decoding the Gaussian scene…",
   packing: "Preparing the interactive preview…",
 };
 
-async function generateScene(entry) {
-  let body = entry.file;
-  if (!body) {
-    const response = await fetch(sample);
-    if (!response.ok) throw new Error("The example photo could not be loaded.");
-    body = await response.blob();
-  }
-  let job = await fetch("/api/jobs", { method: "POST", body }).then(jsonResponse);
-  while (job.phase !== "ready" && job.phase !== "error") {
+async function pollJob(entry, initialJob) {
+  let job = initialJob;
+  while (job.phase !== "ready" && job.phase !== "error" && job.phase !== "awaiting_mask") {
     entry.workflow = job.workflow ?? entry.workflow;
     entry.progress = job.progress;
     entry.message = stages[job.phase] ?? entry.message;
@@ -287,45 +381,140 @@ async function generateScene(entry) {
   }
   entry.workflow = job.workflow ?? emptyWorkflow;
   if (job.phase === "error") throw new Error(job.detail);
-  return job.scene;
+  return job;
+}
+
+async function finalizeScene(entry, scene, builtIn) {
+  const seconds = (builtIn ? scene.workflow : entry.workflow)?.seconds ?? {};
+  entry.progress = builtIn ? null : 94;
+  entry.message = "Loading the 3D scene…";
+  entry.workflow = { current: "preview", seconds };
+  if (entry === selected) presentStatus();
+  const previewStart = performance.now();
+  const response = await fetch(scene.url);
+  if (!response.ok) throw new Error("The scene file could not be loaded.");
+  const blob = await response.blob();
+  if (!Number.isSafeInteger(scene.splats) || scene.splats <= 0 || blob.size !== scene.splats * 32) {
+    throw new Error("The scene data is incomplete.");
+  }
+  entry.phase = "ready";
+  entry.result = { scene, blob, url: URL.createObjectURL(blob) };
+  entry.workflow = { current: null, seconds: {
+    ...seconds, preview: (performance.now() - previewStart) / 1000,
+  } };
+  const name = scene.backend === "rk3588-hybrid" ? "RK3588 hybrid" : scene.backend.toUpperCase();
+  entry.message = builtIn ? "Example scene ready." : `Scene ready. ${scene.timings.predict.toFixed(1)} s inference on ${name}.`;
+  if (entry === selected) setMetrics(scene);
 }
 
 async function run(entry) {
   const builtIn = entry === example && server.example;
-  if (entry.pending || entry.result || (!builtIn && (!server.ready || activeGeneration))) return;
+  if (entry.pending || entry.result || entry.phase === "awaiting_mask" || (!builtIn && (!server.ready || activeGeneration))) return;
+  const runMode = builtIn || server.backend === "rknn" ? "full" : selectedMode;
   if (!builtIn) activeGeneration = entry;
+  entry.mode = runMode;
   entry.pending = true;
+  entry.phase = "uploading";
   entry.error = "";
   entry.progress = null;
   entry.message = builtIn ? "Loading the example scene…" : "Uploading image…";
   entry.workflow = builtIn ? emptyWorkflow : { current: "upload", seconds: {} };
+  if (!builtIn) workflow.configure(server.backend, runMode);
   updateControls();
   if (entry === selected) presentStatus();
 
   try {
-    const scene = builtIn
-      ? await fetch("/assets/example.json", { cache: "no-cache" }).then(jsonResponse)
-      : await generateScene(entry);
-    const seconds = (builtIn ? scene.workflow : entry.workflow)?.seconds ?? {};
-    entry.progress = builtIn ? null : 94;
-    entry.message = "Loading the 3D scene…";
-    entry.workflow = { current: "preview", seconds };
-    if (entry === selected) presentStatus();
-    const previewStart = performance.now();
-    const response = await fetch(scene.url);
-    if (!response.ok) throw new Error("The scene file could not be loaded.");
-    const blob = await response.blob();
-    if (!Number.isSafeInteger(scene.splats) || scene.splats <= 0 || blob.size !== scene.splats * 32) {
-      throw new Error("The scene data is incomplete.");
+    if (builtIn) {
+      const scene = await fetch("/assets/example.json", { cache: "no-cache" }).then(jsonResponse);
+      await finalizeScene(entry, scene, true);
+    } else {
+      const initialJob = await fetch(`/api/jobs?mode=${encodeURIComponent(runMode)}`, {
+        method: "POST",
+        body: entry.file,
+      }).then(jsonResponse);
+      entry.jobId = initialJob.id;
+      const job = await pollJob(entry, initialJob);
+      if (job.phase === "awaiting_mask") {
+        entry.phase = "awaiting_mask";
+        entry.maskUrl = job.mask_url;
+        entry.maskMeta = job.mask_meta ?? {};
+        entry.edgeGrow = 0;
+        entry.edgeFeather = 0;
+        entry.maskState = undefined;
+        entry.progress = undefined;
+        entry.message = "Review the subject mask, then click Reconstruct 3D.";
+        if (entry === selected) void loadMaskForEntry(entry);
+        return;
+      }
+      await finalizeScene(entry, job.scene, false);
     }
-    entry.result = { scene, blob, url: URL.createObjectURL(blob) };
-    entry.workflow = { current: null, seconds: {
-      ...seconds, preview: (performance.now() - previewStart) / 1000,
-    } };
-    const name = scene.backend === "rk3588-hybrid" ? "RK3588 hybrid" : scene.backend.toUpperCase();
-    entry.message = builtIn ? "Example scene ready." : `Scene ready. ${scene.timings.predict.toFixed(1)} s inference on ${name}.`;
-    if (entry === selected) setMetrics(scene);
   } catch (error) {
+    entry.phase = "error";
+    entry.workflow = { ...entry.workflow, current: null };
+    entry.error = error.message;
+  } finally {
+    entry.pending = false;
+    if (activeGeneration === entry) activeGeneration = undefined;
+    updateControls();
+    if (entry === selected || !selected.pending) presentStatus();
+    if (entry === selected && entry.result) void showResult(entry);
+  }
+}
+
+async function reconstructEntry(entry, targetMode) {
+  if (!entry?.jobId || entry.phase !== "awaiting_mask" || entry.pending || activeGeneration) return;
+  if (selected === entry && maskEditor) {
+    entry.maskState = maskEditor.exportState();
+  }
+  activeGeneration = entry;
+  entry.mode = targetMode;
+  entry.pending = true;
+  entry.phase = "queued";
+  entry.error = "";
+  entry.progress = 12;
+  entry.message = "Starting 3D reconstruction…";
+  workflow.configure(server.backend, targetMode);
+  updateControls();
+  if (entry === selected) {
+    mode(false);
+    presentStatus();
+  }
+
+  try {
+    let response;
+    if (targetMode === "full") {
+      response = await fetch(`/api/jobs/${entry.jobId}/reconstruct`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: "full" }),
+      });
+    } else if (maskEditor && maskEditor.isDirty()) {
+      const maskBlob = await maskEditor.exportMaskBlob();
+      const form = new FormData();
+      form.append("mode", "layered");
+      form.append("edge_grow", String(entry.edgeGrow ?? 0));
+      form.append("edge_feather", String(entry.edgeFeather ?? 0));
+      form.append("mask", maskBlob, "mask.png");
+      response = await fetch(`/api/jobs/${entry.jobId}/reconstruct`, {
+        method: "POST",
+        body: form,
+      });
+    } else {
+      response = await fetch(`/api/jobs/${entry.jobId}/reconstruct`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mode: "layered",
+          edge_grow: entry.edgeGrow ?? 0,
+          edge_feather: entry.edgeFeather ?? 0,
+        }),
+      });
+    }
+    const initialJob = await jsonResponse(response);
+    const job = await pollJob(entry, initialJob);
+    await finalizeScene(entry, job.scene, false);
+  } catch (error) {
+    entry.phase = "error";
     entry.workflow = { ...entry.workflow, current: null };
     entry.error = error.message;
   } finally {
@@ -391,6 +580,49 @@ document.addEventListener("sharp:source-action", ({ detail }) => {
   if (detail.action === "select") selectSource(entry);
   if (detail.action === "remove") removeSource(entry);
 });
+document.addEventListener("sharp:mode-select", ({ detail }) => {
+  if (server.backend === "rknn") return;
+  selectedMode = detail.mode === "full" ? "full" : "layered";
+  if (!selected.result && !selected.pending && selected.phase !== "awaiting_mask") {
+    workflow.configure(server.backend, selectedMode);
+  }
+  dispatchMode();
+});
+document.addEventListener("sharp:mask-action", ({ detail }) => {
+  if (selected.phase !== "awaiting_mask") return;
+  const { action, value } = detail;
+  if (action === "view") {
+    maskEditor?.setView(value);
+    dispatchMaskState();
+  } else if (action === "tool") {
+    maskEditor?.setTool(value);
+    dispatchMaskState();
+  } else if (action === "brushSize") {
+    maskEditor?.setBrushSize(value);
+    dispatchMaskState();
+  } else if (action === "edgeGrow") {
+    const clamped = clampEdgeParams(value, selected.edgeFeather ?? 0);
+    selected.edgeGrow = clamped.grow;
+    maskEditor?.setEdgeParams(selected.edgeGrow, selected.edgeFeather ?? 0);
+    dispatchMaskState();
+  } else if (action === "edgeFeather") {
+    const clamped = clampEdgeParams(selected.edgeGrow ?? 0, value);
+    selected.edgeFeather = clamped.feather;
+    maskEditor?.setEdgeParams(selected.edgeGrow ?? 0, selected.edgeFeather);
+    dispatchMaskState();
+  } else if (action === "undo") {
+    maskEditor?.undo();
+  } else if (action === "reset") {
+    selected.edgeGrow = 0;
+    selected.edgeFeather = 0;
+    maskEditor?.setEdgeParams(0, 0);
+    maskEditor?.reset();
+  } else if (action === "switchFull") {
+    void reconstructEntry(selected, "full");
+  } else if (action === "reconstruct") {
+    void reconstructEntry(selected, "layered");
+  }
+});
 photoMode.addEventListener("click", () => mode(false));
 sceneMode.addEventListener("click", () => mode(true));
 reset.addEventListener("click", () => viewer?.reset());
@@ -418,7 +650,8 @@ if (document.fullscreenEnabled && preview.requestFullscreen) {
 async function checkProcessor() {
   try {
     server = await fetch("/api/status", { cache: "no-store" }).then(jsonResponse);
-    workflow.configure(server.backend);
+    if (server.backend === "rknn") selectedMode = "full";
+    workflow.configure(server.backend, selectedMode);
     if (server.ready) {
       if (server.backend === "rknn") {
         element("processor-rknn").hidden = false;
