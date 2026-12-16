@@ -451,3 +451,54 @@ def test_lift_opacity_overlap_compensates_soft_edges_without_dimming_solid() -> 
     assert np.isclose(opac[0], expected_soft, atol=1e-5)
     assert opac[0] < 0.25
     assert opac[1] > 0.95
+
+
+def test_downsample_inputs_reconstructs_uniform_pinhole_grid() -> None:
+    """Verify non-integer downsampling produces uniform projected spacing."""
+    height, width = 293, 195
+    focal_px = 600.0
+    rgb = np.full((height, width, 3), 180, dtype=np.uint8)
+    alpha = np.zeros((height, width), dtype=np.float32)
+    alpha[80:220, 60:140] = 1.0
+
+    x_ray = (np.arange(width, dtype=np.float32) + 0.5 - width * 0.5) / focal_px
+    y_ray = (
+        np.arange(height, dtype=np.float32) + 0.5 - height * 0.5
+    ) / focal_px
+    z_val = np.full((height, width), 2.0, dtype=np.float32)
+    pts = np.stack(
+        [z_val * x_ray[None, :], z_val * y_ray[:, None], z_val], axis=-1
+    ).astype(np.float32)
+    nrm = np.zeros((height, width, 3), dtype=np.float32)
+    nrm[..., 2] = 1.0
+
+    gaussians = lift_foreground_gaussians(
+        ForegroundLiftInput(
+            rgb=rgb,
+            alpha=alpha,
+            points_3d=pts,
+            normals=nrm,
+            focal_px=focal_px,
+            config=ForegroundConfig(max_long_edge=153),
+        )
+    )
+    pos = gaussians.mean_vectors[0].numpy()
+    x_ndc = np.unique(np.round(pos[:, 0] / pos[:, 2], 5))
+    y_ndc = np.unique(np.round(pos[:, 1] / pos[:, 2], 5))
+    assert float(np.std(np.diff(x_ndc))) < 1e-4
+    assert float(np.std(np.diff(y_ndc))) < 1e-4
+
+
+def test_decontaminate_edge_colors_blends_by_alpha() -> None:
+    """Verify edge decontamination weights color replacement by edge alpha."""
+    rgb = np.zeros((16, 16, 3), dtype=np.uint8)
+    rgb[5:11, 5:11] = [200, 100, 50]
+    alpha = np.zeros((16, 16), dtype=np.float32)
+    alpha[5:11, 5:11] = 1.0
+    alpha[4, 6:10] = 0.8
+    alpha[3, 6:10] = 0.1
+
+    cleaned = decontaminate_edge_colors(rgb, alpha)
+    assert np.array_equal(cleaned[5:11, 5:11], rgb[5:11, 5:11])
+    assert int(cleaned[4, 8, 0]) > 120
+    assert int(cleaned[3, 8, 0]) < 40

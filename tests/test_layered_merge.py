@@ -12,6 +12,7 @@ import numpy.typing as npt
 import torch
 from PIL import Image
 
+from sharp_studio.layered.foreground import ForegroundConfig
 from sharp_studio.layered.inpaint import compute_tilt_border_pad
 from sharp_studio.layered.matting import MaskSettings
 from sharp_studio.layered.merge import (
@@ -29,6 +30,7 @@ from sharp_studio.layered.merge import (
 from sharp_studio.layered.pipeline import (
     LayeredRunner,
     ReconstructRequest,
+    _budget_fg_config,
     _estimate_bg_depth_map,
 )
 from sharp_studio.model import model_sources, read_image
@@ -909,3 +911,34 @@ def test_sharp_inpaint_outpainted_borders_rescale_into_original_ndc(
     bg_pos = layers["bg"][0][0].numpy()
     assert np.isclose(bg_pos[0, 0] / bg_pos[0, 2], scale, atol=1e-4)
     assert np.isclose(bg_pos[1, 0] / bg_pos[1, 2], -scale, atol=1e-4)
+
+
+def test_pack_gives_unused_bg_budget_to_fg(tmp_path: Path) -> None:
+    """Verify unused background splat slots are reassigned to foreground."""
+    fg = _make_gaussians(900, z_value=1.5, color_rgb=(1.0, 0.0, 0.0))
+    bg = _make_gaussians(200, z_value=3.0, color_rgb=(0.0, 0.0, 1.0))
+
+    meta_layered = pack_layered_scene(
+        fg, bg, tmp_path / "layered.splat", limit=1000, camera_xy=(1.0, 1.0)
+    )
+    meta_budgeted = pack_budgeted_scene(
+        fg, bg, tmp_path / "budgeted.splat", limit=1000, camera_xy=(1.0, 1.0)
+    )
+
+    for meta in (meta_layered, meta_budgeted):
+        assert meta["fg_splats"] == 800
+        assert meta["bg_splats"] == 200
+        assert meta["splats"] == 1000
+
+
+def test_budget_fg_config_adapts_to_masked_subject_area() -> None:
+    """Verify FG lifting stays native when subject fits budget and scales."""
+    alpha = np.zeros((200, 100), dtype=np.float32)
+    alpha[80:120, 30:70] = 1.0  # 1,600 masked foreground pixels
+    base_cfg = ForegroundConfig(max_long_edge=4096, alpha_threshold=0.08)
+
+    native_cfg = _budget_fg_config(base_cfg, alpha, fg_budget=2000)
+    assert native_cfg.max_long_edge == 200
+
+    scaled_cfg = _budget_fg_config(base_cfg, alpha, fg_budget=400)
+    assert 90 <= scaled_cfg.max_long_edge <= 100

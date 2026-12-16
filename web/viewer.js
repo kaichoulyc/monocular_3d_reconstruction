@@ -36,9 +36,9 @@ void main() {
   vec3 px = ((dx * worldToCamera) * ndcToCamera) * rotation * scale;
   vec3 py = ((dy * worldToCamera) * ndcToCamera) * rotation * scale;
 
-  float a = dot(px, px) + .3;
+  float a = dot(px, px) + .1;
   float b = dot(px, py);
-  float d = dot(py, py) + .3;
+  float d = dot(py, py) + .1;
   float halfTrace = .5 * (a+d);
   float radius = length(vec2(.5*(a-d), b));
   float major = halfTrace + radius;
@@ -422,7 +422,7 @@ export class SplatViewer {
     const exportState = this.exporting;
     if (!scene || (!exportState && (canvas.hidden || !canvas.clientWidth))) return;
     const gl = this.gl;
-    const ratio = Math.min(window.devicePixelRatio, 1.5);
+    const ratio = Math.min(window.devicePixelRatio, 2);
     const width = exportState ? exportState.width : Math.max(1, Math.round(canvas.clientWidth * ratio));
     const height = exportState ? exportState.height : Math.max(1, Math.round(canvas.clientHeight * ratio));
     if (canvas.width !== width || canvas.height !== height) {

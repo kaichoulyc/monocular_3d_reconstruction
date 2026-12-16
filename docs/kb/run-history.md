@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `dbfeae6`
+Verified against: `93187bf`
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -95,3 +95,9 @@ Verified against: `dbfeae6`
 
 ## Grazing-Angle Gap Fix & Slimmer Foreground Edges
 - Added anisotropic grazing-angle slope stretching (`max_grazing_stretch=4.0` in `_lift_moge_background`) and overlap-compensated soft-edge opacity (`opacity_overlap=2.5`, `radius_factor=0.85`, `alpha_threshold=0.05` in `_DEFAULT_FG_CONFIG`) across `foreground.py` and `pipeline.py`, eliminating floor/slanted-surface lines and bulky subject silhouettes (`tests/test_layered_foreground.py`).
+
+## Native Foreground Sharpness, Waffle-Grid Fix & Anti-Bloat Viewer
+- **Spec**: `docs/superpowers/specs/2026-12-16-fg-sharpness-and-block-fix-design.md`.
+- Replaced `INTER_NEAREST` `(X, Y)` coordinate downsampling in `foreground.py` with uniform pinhole `_pinhole_points_from_depth` + `INTER_AREA` normal downsampling (eliminating non-integer stride square waffle blocks) and smoothed `decontaminate_edge_colors` with alpha-weighted blending.
+- Added `_resolve_fg_budget` (`merge.py`) and `_budget_fg_config` (`pipeline.py`), raised default `SHARP_VIEW_SPLATS` to `1_000_000` (`server.py`), updated `_DEFAULT_FG_CONFIG` (`max_long_edge=4096`, `alpha_threshold=0.08`, `radius_factor=1.25`, `max_grazing_stretch=3.0`, `opacity_overlap=2.5`) and MoGe BG `max_grazing_stretch=12.0`, and tightened `web/viewer.js` low-pass variance (`+ 0.3` -> `+ 0.1`) and DPR cap (`1.5` -> `2`), rebuilding `web/ui/` + `web/index.html`.
+- **Verification**: `ruff format --check`, `ruff check`, `mypy` (16 source files) passed; `pytest -v` 62 passed, 1 skipped (`test_layered_e2e.py`); `node --test` 10/10 passed; verified visually on `DSC_1256-2.jpg` (`991,160` splats total, `791,212` native FG splats, floor MAE `4.346`, clean 4x face zoom and pixel-exact base-zoom silhouette).

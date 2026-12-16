@@ -218,7 +218,10 @@ def decontaminate_edge_colors(
         rgb_f,
     )
     edge_mask = (alpha < 0.95) & valid_est
-    out = np.where(edge_mask[..., None], fg_est, rgb_f)
+    blend = np.where(edge_mask, np.clip(alpha / 0.95, 0.0, 1.0), 0.0).astype(
+        np.float32
+    )
+    out = rgb_f * (1.0 - blend[..., None]) + fg_est * blend[..., None]
     return np.asarray(np.clip(out, 0.0, 255.0).round(), dtype=np.uint8)
 
 
@@ -281,6 +284,24 @@ def _normalize_vectors(
     ).astype(np.float32)
 
 
+def _pinhole_points_from_depth(
+    z_ds: npt.NDArray[np.float32],
+    orig_hw: tuple[int, int],
+    focal_px: float,
+) -> npt.NDArray[np.float32]:
+    """Reconstruct uniform pinhole XYZ coordinates from downsampled depth."""
+    orig_h, orig_w = orig_hw
+    h_ds, w_ds = z_ds.shape[:2]
+    denom = max(focal_px, 1e-3)
+    x_px = (np.arange(w_ds, dtype=np.float32) + 0.5) * (orig_w / w_ds)
+    y_px = (np.arange(h_ds, dtype=np.float32) + 0.5) * (orig_h / h_ds)
+    x_ray = (x_px - orig_w * 0.5) / denom
+    y_ray = (y_px - orig_h * 0.5) / denom
+    return np.stack(
+        [z_ds * x_ray[None, :], z_ds * y_ray[:, None], z_ds], axis=-1
+    ).astype(np.float32)
+
+
 def _downsample_inputs(inputs: ForegroundLiftInput) -> ForegroundLiftInput:
     """Downsample foreground inputs if their long edge exceeds limit."""
     height, width = inputs.rgb.shape[:2]
@@ -298,21 +319,25 @@ def _downsample_inputs(inputs: ForegroundLiftInput) -> ForegroundLiftInput:
         cv2.resize(inputs.alpha, size, interpolation=cv2.INTER_AREA),
         dtype=np.float32,
     )
-    pts_ds = np.asarray(
-        cv2.resize(inputs.points_3d, size, interpolation=cv2.INTER_NEAREST),
+    z_ds = np.asarray(
+        cv2.resize(
+            inputs.points_3d[..., 2], size, interpolation=cv2.INTER_NEAREST
+        ),
         dtype=np.float32,
     )
+    pts_ds = _pinhole_points_from_depth(z_ds, (height, width), inputs.focal_px)
     nrm_ds = _normalize_vectors(
         np.asarray(
-            cv2.resize(inputs.normals, size, interpolation=cv2.INTER_NEAREST),
+            cv2.resize(inputs.normals, size, interpolation=cv2.INTER_AREA),
             dtype=np.float32,
         )
     )
-    ndc_ds = (
-        (inputs.ndc_size[0] * scale, inputs.ndc_size[1] * scale)
+    base_ndc = (
+        inputs.ndc_size
         if inputs.ndc_size is not None
-        else None
+        else (float(width), float(height))
     )
+    ndc_ds = (base_ndc[0] * scale, base_ndc[1] * scale)
     return ForegroundLiftInput(
         rgb=rgb_ds,
         alpha=alpha_ds,
