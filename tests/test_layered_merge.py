@@ -1,0 +1,209 @@
+"""Tests for layered Gaussian merging, budget packing, and pipeline."""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+from typing import Any
+from unittest.mock import MagicMock
+
+import numpy as np
+import torch
+from PIL import Image
+
+from sharp_studio.layered.matting import MaskSettings
+from sharp_studio.layered.merge import merge_gaussians, pack_layered_scene
+from sharp_studio.layered.pipeline import LayeredRunner, ReconstructRequest
+from sharp_studio.model import model_sources
+
+
+def _make_gaussians(
+    count: int,
+    *,
+    z_value: float = 2.0,
+    scale_xy: float = 0.01,
+    color_rgb: tuple[float, float, float] = (1.0, 0.0, 0.0),
+    opacities: torch.Tensor | None = None,
+) -> Any:
+    """Create a synthetic Gaussians3D instance on CPU."""
+    with model_sources():
+        from sharp.utils.gaussians import Gaussians3D
+
+    mean_vectors = torch.zeros((1, count, 3), dtype=torch.float32)
+    mean_vectors[0, :, 0] = torch.linspace(-0.5, 0.5, count)
+    mean_vectors[0, :, 2] = z_value
+
+    singular_values = torch.full((1, count, 3), scale_xy, dtype=torch.float32)
+    singular_values[0, :, 2] = scale_xy * 0.15
+
+    quaternions = torch.zeros((1, count, 4), dtype=torch.float32)
+    quaternions[0, :, 0] = 1.0
+
+    colors = torch.zeros((1, count, 3), dtype=torch.float32)
+    colors[0, :, 0] = color_rgb[0]
+    colors[0, :, 1] = color_rgb[1]
+    colors[0, :, 2] = color_rgb[2]
+
+    if opacities is None:
+        opacities_t = torch.full((1, count), 0.9, dtype=torch.float32)
+    else:
+        opacities_t = opacities.reshape(1, count).to(torch.float32)
+
+    return Gaussians3D(
+        mean_vectors=mean_vectors,
+        singular_values=singular_values,
+        quaternions=quaternions,
+        colors=colors,
+        opacities=opacities_t,
+    )
+
+
+def test_merge_gaussians_concatenates_for_ply() -> None:
+    """Verify merge_gaussians concatenates all 5 Gaussians3D tensors."""
+    fg = _make_gaussians(12, color_rgb=(1.0, 0.0, 0.0))
+    bg = _make_gaussians(20, color_rgb=(0.0, 0.0, 1.0))
+
+    merged = merge_gaussians(fg, bg)
+
+    assert merged.mean_vectors.shape == (1, 32, 3)
+    assert merged.singular_values.shape == (1, 32, 3)
+    assert merged.quaternions.shape == (1, 32, 4)
+    assert merged.colors.shape == (1, 32, 3)
+    assert merged.opacities.shape == (1, 32)
+    assert torch.allclose(merged.colors[0, :12], fg.colors[0])
+    assert torch.allclose(merged.colors[0, 12:], bg.colors[0])
+
+
+def test_pack_layered_scene_reserves_fg_budget_and_scales_radii(
+    tmp_path: Path,
+) -> None:
+    """Verify 67% FG budget, spatial striding of hair splats, and scale."""
+    fg_opacities = torch.full((1000,), 0.9, dtype=torch.float32)
+    fg_opacities[:200] = 0.1
+    fg = _make_gaussians(
+        1000,
+        z_value=1.5,
+        scale_xy=0.01,
+        color_rgb=(1.0, 0.0, 0.0),
+        opacities=fg_opacities,
+    )
+    bg = _make_gaussians(
+        1000,
+        z_value=3.0,
+        scale_xy=0.02,
+        color_rgb=(0.0, 0.0, 1.0),
+        opacities=torch.full((1000,), 0.95, dtype=torch.float32),
+    )
+
+    out_path = tmp_path / "scene.splat"
+    meta = pack_layered_scene(
+        fg,
+        bg,
+        out_path,
+        limit=600,
+        camera_xy=(1.0, 1.0),
+    )
+
+    assert meta["splats"] == 600
+    assert out_path.is_file()
+
+    raw = np.fromfile(out_path, dtype=np.uint8).reshape(-1, 32)
+    assert len(raw) == 600
+
+    floats = raw[:, :24].view("<f4").reshape(-1, 6)
+    rgba = raw[:, 24:28]
+
+    # Foreground splats are pure red (R > 200, B < 50).
+    fg_mask = (rgba[:, 0] > 200) & (rgba[:, 2] < 50)
+    expected_fg = round(600 * 0.67)
+    assert int(fg_mask.sum()) == expected_fg
+
+    # Low-opacity 0.1 hair splats (~26 uint8) must be retained via stride.
+    fg_alphas = rgba[fg_mask, 3]
+    assert np.any(fg_alphas <= 30)
+
+    # In-plane scales (sx, sy) must be multiplied by sqrt(1000 / 402).
+    expected_scale = 0.01 * math.sqrt(1000 / expected_fg)
+    fg_scales_xy = floats[fg_mask, 3:5]
+    assert np.allclose(fg_scales_xy, expected_scale, rtol=1e-4)
+
+
+def test_layered_runner_reconstruct_calls_stages_in_order(
+    tmp_path: Path,
+) -> None:
+    """Verify LayeredRunner runs stages in order and writes .splat and .pt."""
+    source = tmp_path / "photo.png"
+    rgb = np.full((64, 64, 3), 128, dtype=np.uint8)
+    Image.fromarray(rgb, mode="RGB").save(source)
+
+    mask_path = tmp_path / "photo.mask.png"
+    mask_arr = np.zeros((64, 64), dtype=np.uint8)
+    mask_arr[16:48, 16:48] = 255
+    Image.fromarray(mask_arr, mode="L").save(mask_path)
+
+    matting = MagicMock()
+    matting.predict.return_value = mask_arr
+
+    inpainter = MagicMock()
+    inpainter.inpaint.return_value = rgb.copy()
+
+    foreground = MagicMock()
+    pts = np.zeros((64, 64, 3), dtype=np.float32)
+    pts[..., 2] = 1.5
+    nrm = np.zeros((64, 64, 3), dtype=np.float32)
+    nrm[..., 2] = 1.0
+    foreground.predict.return_value = (pts, nrm)
+
+    bg_gaussians = _make_gaussians(50, z_value=2.5, color_rgb=(0.0, 0.0, 1.0))
+    sharp_predictor = MagicMock(return_value=bg_gaussians)
+
+    runner = LayeredRunner(
+        matting=matting,
+        inpainter=inpainter,
+        foreground=foreground,
+    )
+
+    seg_meta = runner.segment(
+        source, tmp_path / "seg.mask.png", torch.device("cpu")
+    )
+    assert seg_meta["width"] == 64
+    assert seg_meta["height"] == 64
+    assert seg_meta["no_subject_detected"] is False
+    matting.unload.assert_called_once()
+
+    steps: list[str] = []
+    phases: list[tuple[str, int]] = []
+    splat_out = tmp_path / "scene.splat"
+    request = ReconstructRequest(
+        source=source,
+        mask_path=mask_path,
+        splat_out=splat_out,
+        settings=MaskSettings(edge_grow=0, edge_feather=0),
+        sharp_predictor=sharp_predictor,
+        device=torch.device("cpu"),
+        limit=500,
+        publish=lambda phase, pct: phases.append((phase, pct)),
+        step=steps.append,
+    )
+    meta = runner.reconstruct(request)
+
+    assert steps == ["inpaint", "predict_bg", "predict_fg", "merge", "pack"]
+    inpainter.inpaint.assert_called_once()
+    inpainter.unload.assert_called_once()
+    sharp_predictor.assert_called_once()
+    foreground.predict.assert_called_once()
+    foreground.unload.assert_called_once()
+
+    assert splat_out.is_file()
+    assert splat_out.with_suffix(".pt").is_file()
+    assert meta["width"] == 64
+    assert meta["height"] == 64
+    assert meta["mode"] == "layered"
+    assert meta["splats"] > 0
+    assert set(meta["timings"].keys()) == {
+        "inpaint",
+        "predict_bg",
+        "predict_fg",
+        "merge",
+        "pack",
+    }

@@ -1,0 +1,175 @@
+"""Layer merging and reserved-budget splat packing."""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, cast
+
+import numpy as np
+import numpy.typing as npt
+import torch
+
+from sharp_studio.model import model_sources, pack_scene
+
+if TYPE_CHECKING:
+    from sharp.utils.gaussians import Gaussians3D
+
+FG_BUDGET_FRACTION = 0.67
+
+
+def _valid_splat_indices(
+    gaussians: Gaussians3D,
+) -> tuple[npt.NDArray[np.intp], npt.NDArray[np.float32]]:
+    """Return valid splat indices and flattened opacity array."""
+    pos, scales, quaternion, colors, opacity = (
+        value[0].detach().float().cpu().numpy() for value in gaussians
+    )
+    flat_opacity = np.asarray(opacity, dtype=np.float32).reshape(-1)
+    valid = (
+        np.isfinite(pos).all(axis=1)
+        & np.isfinite(scales).all(axis=1)
+        & np.isfinite(quaternion).all(axis=1)
+        & np.isfinite(colors).all(axis=1)
+        & np.isfinite(flat_opacity)
+        & (pos[:, 2] > 0)
+        & (scales > 0).all(axis=1)
+        & (flat_opacity >= 1.0 / 255.0)
+    )
+    return np.flatnonzero(valid), flat_opacity
+
+
+def _slice_gaussians(
+    gaussians: Gaussians3D,
+    indices: npt.NDArray[np.intp],
+    scale_xy: float = 1.0,
+) -> Gaussians3D:
+    """Subset a Gaussians3D object on CPU and optionally scale (sx, sy)."""
+    with model_sources():
+        from sharp.utils.gaussians import Gaussians3D
+
+    idx_t = torch.from_numpy(indices).to(dtype=torch.long)
+    singular = gaussians.singular_values.detach().cpu()[:, idx_t]
+    if scale_xy != 1.0:
+        singular = singular.clone()
+        singular[:, :, :2] *= scale_xy
+
+    return Gaussians3D(
+        mean_vectors=gaussians.mean_vectors.detach().cpu()[:, idx_t],
+        singular_values=singular,
+        quaternions=gaussians.quaternions.detach().cpu()[:, idx_t],
+        colors=gaussians.colors.detach().cpu()[:, idx_t],
+        opacities=gaussians.opacities.detach().cpu()[:, idx_t],
+    )
+
+
+def _select_fg_subset(
+    fg: Gaussians3D,
+    fg_budget: int,
+) -> tuple[Gaussians3D, int, int]:
+    """Select up to fg_budget foreground splats via uniform spatial stride."""
+    valid_idx, _ = _valid_splat_indices(fg)
+    fg_total = int(fg.mean_vectors.shape[1])
+    fg_valid = len(valid_idx)
+    fg_kept = min(fg_valid, fg_budget)
+    if fg_kept == 0:
+        return _slice_gaussians(fg, valid_idx[:0]), fg_total, 0
+
+    if fg_valid > fg_kept:
+        stride_pos = np.linspace(0, fg_valid - 1, num=fg_kept, dtype=np.intp)
+        selected = valid_idx[stride_pos]
+        scale_xy = math.sqrt(fg_valid / fg_kept)
+    else:
+        selected = valid_idx
+        scale_xy = 1.0
+
+    return (
+        _slice_gaussians(fg, selected, scale_xy=scale_xy),
+        fg_total,
+        fg_kept,
+    )
+
+
+def _select_bg_subset(
+    bg: Gaussians3D,
+    bg_budget: int,
+) -> tuple[Gaussians3D, int, int]:
+    """Select up to bg_budget background splats by highest opacity."""
+    valid_idx, opacity = _valid_splat_indices(bg)
+    bg_total = int(bg.mean_vectors.shape[1])
+    bg_valid = len(valid_idx)
+    bg_kept = min(bg_valid, bg_budget)
+    if bg_kept == 0:
+        return _slice_gaussians(bg, valid_idx[:0]), bg_total, 0
+
+    if bg_valid > bg_kept:
+        alpha = opacity[valid_idx]
+        top_pos = np.argpartition(alpha, -bg_kept)[-bg_kept:]
+        selected = valid_idx[top_pos]
+    else:
+        selected = valid_idx
+
+    return _slice_gaussians(bg, selected), bg_total, bg_kept
+
+
+def merge_gaussians(fg: Gaussians3D, bg: Gaussians3D) -> Gaussians3D:
+    """Concatenate foreground and background Gaussians3D along splat dim.
+
+    Args:
+        fg: Foreground ``Gaussians3D`` in NDC-scaled space.
+        bg: Background ``Gaussians3D`` in NDC-scaled space.
+
+    Returns:
+        Combined ``Gaussians3D`` on ``fg``'s device.
+    """
+    with model_sources():
+        from sharp.utils.gaussians import Gaussians3D
+
+    bg_dev = bg.to(fg.mean_vectors.device)
+    return Gaussians3D(
+        mean_vectors=torch.cat([fg.mean_vectors, bg_dev.mean_vectors], dim=1),
+        singular_values=torch.cat(
+            [fg.singular_values, bg_dev.singular_values], dim=1
+        ),
+        quaternions=torch.cat([fg.quaternions, bg_dev.quaternions], dim=1),
+        colors=torch.cat([fg.colors, bg_dev.colors], dim=1),
+        opacities=torch.cat([fg.opacities, bg_dev.opacities], dim=1),
+    )
+
+
+def pack_layered_scene(
+    fg: Gaussians3D,
+    bg: Gaussians3D,
+    output: Path,
+    limit: int,
+    camera_xy: tuple[float, float],
+) -> dict[str, Any]:
+    """Pack foreground and background Gaussians with reserved FG budget.
+
+    Allocates up to ``round(limit * 0.67)`` splats to the foreground via
+    uniform spatial striding (preserving low-opacity hair/edge splats) and
+    scales foreground in-plane radii ``(sx, sy)`` by
+    ``sqrt(fg_valid / fg_kept)``. Fills remaining budget with highest-opacity
+    background splats and delegates sorting/serialization to ``pack_scene``.
+
+    Args:
+        fg: Foreground ``Gaussians3D``.
+        bg: Background ``Gaussians3D``.
+        output: Destination ``.splat`` file path.
+        limit: Maximum total splat count in the packed ``.splat`` file.
+        camera_xy: Normalized focal ratio ``(width / (2*f), height / (2*f))``.
+
+    Returns:
+        Packing metadata dictionary with splat counts and median depth.
+    """
+    fg_budget = max(0, round(limit * FG_BUDGET_FRACTION))
+    fg_sub, fg_total, fg_kept = _select_fg_subset(fg, fg_budget)
+    bg_budget = max(0, limit - fg_kept)
+    bg_sub, bg_total, bg_kept = _select_bg_subset(bg, bg_budget)
+
+    combined = merge_gaussians(fg_sub, bg_sub)
+    meta = cast(dict[str, Any], pack_scene(combined, output, limit, camera_xy))
+    meta["predicted"] = fg_total + bg_total
+    meta["fg_splats"] = fg_kept
+    meta["bg_splats"] = bg_kept
+    return meta

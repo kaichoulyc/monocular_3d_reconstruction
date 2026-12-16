@@ -1,0 +1,333 @@
+"""Sequential layered reconstruction pipeline orchestrator."""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, cast
+
+import numpy as np
+import numpy.typing as npt
+import torch
+from PIL import Image
+
+from sharp_studio.layered.foreground import (
+    ForegroundConfig,
+    ForegroundGeometryModel,
+    align_foreground_depth,
+    decontaminate_edge_colors,
+    lift_foreground_gaussians,
+)
+from sharp_studio.layered.inpaint import BackgroundInpainter
+from sharp_studio.layered.matting import (
+    MaskSettings,
+    SubjectMattingModel,
+    compute_coverage,
+    dilate_inpaint_mask,
+    is_no_subject,
+    postprocess_mask,
+)
+from sharp_studio.layered.merge import merge_gaussians, pack_layered_scene
+from sharp_studio.model import input_tensor, read_image, retain_gaussians
+
+if TYPE_CHECKING:
+    from sharp.utils.gaussians import Gaussians3D
+
+_DEFAULT_DEPTH_M = 2.0
+_MIN_DEPTH = 1e-4
+
+
+@dataclass(frozen=True)
+class ReconstructRequest:
+    """Parameter object for ``LayeredRunner.reconstruct``.
+
+    Attributes:
+        source: Path to the original uploaded image.
+        mask_path: Path to the 8-bit grayscale subject mask PNG.
+        splat_out: Destination path for the packed ``.splat`` file.
+        settings: Morphological grow and feather settings.
+        sharp_predictor: Loaded ML-SHARP predictor module.
+        device: Target PyTorch device for inference.
+        limit: Maximum splat count in the packed ``.splat`` preview.
+        publish: Callback receiving ``(phase, percent)`` status updates.
+        step: Callback receiving the current stage name.
+    """
+
+    source: Path
+    mask_path: Path
+    splat_out: Path
+    settings: MaskSettings
+    sharp_predictor: Any  # ML-SHARP predictor lacks type stubs.
+    device: torch.device
+    limit: int
+    publish: Callable[[str, int], None]
+    step: Callable[[str], None]
+
+
+@dataclass(frozen=True)
+class _SceneInputs:
+    """Internal bundle of image, alpha matte, and focal length."""
+
+    rgb: npt.NDArray[np.uint8]
+    alpha: npt.NDArray[np.float32]
+    focal: float
+
+
+def _load_mask(mask_path: Path) -> npt.NDArray[np.uint8]:
+    """Load an 8-bit grayscale mask image from disk."""
+    with Image.open(mask_path) as img:
+        return np.asarray(img.convert("L"), dtype=np.uint8)
+
+
+def _estimate_bg_depth_map(
+    bg_gaussians: Gaussians3D,
+    height: int,
+    width: int,
+) -> npt.NDArray[np.float32]:
+    """Project background NDC Gaussians into an (H, W) metric depth map."""
+    pos = bg_gaussians.mean_vectors[0].detach().float().cpu().numpy()
+    valid = np.isfinite(pos).all(axis=1) & (pos[:, 2] > _MIN_DEPTH)
+    if not np.any(valid):
+        return np.full((height, width), _DEFAULT_DEPTH_M, dtype=np.float32)
+
+    pts = pos[valid]
+    px = np.clip(
+        np.rint((pts[:, 0] + 1.0) * 0.5 * max(width - 1, 1)),
+        0,
+        width - 1,
+    ).astype(np.intp)
+    py = np.clip(
+        np.rint((pts[:, 1] + 1.0) * 0.5 * max(height - 1, 1)),
+        0,
+        height - 1,
+    ).astype(np.intp)
+
+    depth_map = np.full((height, width), np.inf, dtype=np.float32)
+    np.minimum.at(depth_map, (py, px), pts[:, 2])
+    finite = np.isfinite(depth_map)
+    fill = float(np.median(depth_map[finite])) if np.any(finite) else 2.0
+    depth_map[~finite] = fill
+    return depth_map
+
+
+def _sync_device(device: torch.device) -> None:
+    """Synchronize accelerator stream when applicable."""
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+    elif device.type == "mps":
+        torch.mps.synchronize()
+
+
+def _offload_sharp(predictor: Any, device: torch.device) -> None:
+    """Offload ML-SHARP predictor to CPU and clear CUDA cache."""
+    if device.type != "cuda":
+        return
+    if hasattr(predictor, "to"):
+        predictor.to("cpu")
+    torch.cuda.empty_cache()
+
+
+class LayeredRunner:
+    """Sequential orchestrator for layered subject reconstruction."""
+
+    def __init__(
+        self,
+        matting: SubjectMattingModel | None = None,
+        inpainter: BackgroundInpainter | None = None,
+        foreground: ForegroundGeometryModel | None = None,
+        fg_config: ForegroundConfig | None = None,
+    ) -> None:
+        """Initialize the layered runner with lazy-loading stage models."""
+        self._matting = matting or SubjectMattingModel()
+        self._inpainter = inpainter or BackgroundInpainter()
+        self._foreground = foreground or ForegroundGeometryModel()
+        self._fg_config = fg_config or ForegroundConfig()
+
+    def segment(
+        self,
+        source: Path,
+        mask_out: Path,
+        device: torch.device,
+    ) -> dict[str, Any]:
+        """Run Phase 1 subject matting and write the initial mask PNG.
+
+        Args:
+            source: Path to the uploaded RGB image.
+            mask_out: Destination path for the 8-bit grayscale mask PNG.
+            device: Target PyTorch device for BiRefNet inference.
+
+        Returns:
+            Dictionary with ``width``, ``height``, ``focal``, ``coverage``,
+            and ``no_subject_detected``.
+        """
+        rgb_raw, focal = read_image(source)
+        rgb = np.asarray(rgb_raw, dtype=np.uint8)
+        height, width = rgb.shape[:2]
+
+        try:
+            mask = self._matting.predict(rgb, device)
+        finally:
+            self._matting.unload()
+
+        Image.fromarray(mask, mode="L").save(mask_out)
+        return {
+            "width": width,
+            "height": height,
+            "focal": focal,
+            "coverage": compute_coverage(mask),
+            "no_subject_detected": is_no_subject(mask),
+        }
+
+    def _run_inpaint(
+        self,
+        scene: _SceneInputs,
+        request: ReconstructRequest,
+    ) -> tuple[npt.NDArray[np.uint8], float]:
+        """Inpaint occluded background hole behind the foreground mask."""
+        request.step("inpaint")
+        request.publish("inpainting", 15)
+        start = time.perf_counter()
+        hole_mask = dilate_inpaint_mask(scene.alpha)
+        try:
+            bg_rgb = self._inpainter.inpaint(
+                scene.rgb, hole_mask, request.device
+            )
+        finally:
+            self._inpainter.unload()
+        return bg_rgb, round(time.perf_counter() - start, 3)
+
+    def _run_bg(
+        self,
+        bg_rgb: npt.NDArray[np.uint8],
+        focal: float,
+        request: ReconstructRequest,
+    ) -> tuple[Gaussians3D, float]:
+        """Reconstruct the inpainted background with ML-SHARP."""
+        request.step("predict_bg")
+        request.publish("predicting_bg", 35)
+        start = time.perf_counter()
+        width = bg_rgb.shape[1]
+        predictor = request.sharp_predictor
+        if hasattr(predictor, "to"):
+            predictor.to(request.device)
+
+        try:
+            with torch.inference_mode():
+                tensor = input_tensor(bg_rgb, request.device)
+                factor = torch.tensor(
+                    [focal / width],
+                    dtype=torch.float32,
+                    device=request.device,
+                )
+                bg_gaussians = cast("Gaussians3D", predictor(tensor, factor))
+                _sync_device(request.device)
+            bg_cpu = bg_gaussians.to(torch.device("cpu"))
+        finally:
+            _offload_sharp(predictor, request.device)
+
+        return bg_cpu, round(time.perf_counter() - start, 3)
+
+    def _run_fg(
+        self,
+        scene: _SceneInputs,
+        bg_gaussians: Gaussians3D,
+        request: ReconstructRequest,
+    ) -> tuple[Gaussians3D, float]:
+        """Estimate MoGe-2 foreground geometry, align depth, and lift 3DGS."""
+        request.step("predict_fg")
+        request.publish("predicting_fg", 60)
+        start = time.perf_counter()
+        height, width = scene.rgb.shape[:2]
+
+        try:
+            points_3d, normals = self._foreground.predict(
+                scene.rgb, scene.focal, request.device
+            )
+        finally:
+            self._foreground.unload()
+
+        bg_depth = _estimate_bg_depth_map(bg_gaussians, height, width)
+        aligned = align_foreground_depth(points_3d, scene.alpha, bg_depth)
+        fg_rgb = decontaminate_edge_colors(scene.rgb, scene.alpha)
+        fg_gaussians = lift_foreground_gaussians(
+            fg_rgb,
+            scene.alpha,
+            aligned,
+            normals,
+            scene.focal,
+            self._fg_config,
+        )
+        return fg_gaussians, round(time.perf_counter() - start, 3)
+
+    def _run_merge_and_pack(
+        self,
+        fg: Gaussians3D,
+        bg: Gaussians3D,
+        dims: tuple[int, int, float],
+        request: ReconstructRequest,
+    ) -> tuple[dict[str, Any], float, float]:
+        """Merge Gaussians for .pt/.ply export and pack budgeted .splat."""
+        width, height, focal = dims
+        request.step("merge")
+        request.publish("merging", 80)
+        merge_start = time.perf_counter()
+        merged = merge_gaussians(fg, bg)
+        retain_gaussians(merged, request.splat_out.with_suffix(".pt"))
+        merge_elapsed = round(time.perf_counter() - merge_start, 3)
+
+        request.step("pack")
+        request.publish("packing", 90)
+        pack_start = time.perf_counter()
+        camera_xy = (width / (2.0 * focal), height / (2.0 * focal))
+        pack_meta = pack_layered_scene(
+            fg, bg, request.splat_out, request.limit, camera_xy
+        )
+        pack_elapsed = round(time.perf_counter() - pack_start, 3)
+        return pack_meta, merge_elapsed, pack_elapsed
+
+    def reconstruct(self, request: ReconstructRequest) -> dict[str, Any]:
+        """Run Phase 2 sequential layered reconstruction.
+
+        Executes ``inpaint -> predict_bg -> predict_fg -> merge -> pack``,
+        offloading each model between stages to stay within the VRAM budget.
+
+        Args:
+            request: Parameter object containing paths, mask settings,
+                predictor, device, splat budget, and progress callbacks.
+
+        Returns:
+            Reconstruction metadata including splat counts, dimensions,
+            focal length, backend, and per-stage timings.
+        """
+        rgb_raw, focal = read_image(request.source)
+        rgb = np.asarray(rgb_raw, dtype=np.uint8)
+        height, width = rgb.shape[:2]
+        alpha = postprocess_mask(
+            _load_mask(request.mask_path), request.settings
+        )
+        scene = _SceneInputs(rgb=rgb, alpha=alpha, focal=focal)
+
+        bg_rgb, t_inpaint = self._run_inpaint(scene, request)
+        bg_gaussians, t_bg = self._run_bg(bg_rgb, focal, request)
+        fg_gaussians, t_fg = self._run_fg(scene, bg_gaussians, request)
+        pack_meta, t_merge, t_pack = self._run_merge_and_pack(
+            fg_gaussians, bg_gaussians, (width, height, focal), request
+        )
+
+        return {
+            **pack_meta,
+            "width": width,
+            "height": height,
+            "focal": focal,
+            "backend": request.device.type,
+            "mode": "layered",
+            "timings": {
+                "inpaint": t_inpaint,
+                "predict_bg": t_bg,
+                "predict_fg": t_fg,
+                "merge": t_merge,
+                "pack": t_pack,
+            },
+        }
