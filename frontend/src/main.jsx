@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { Activity, AlertTriangle, ArrowDownToLine, ArrowUpRight, Box, Brush, Cpu, Eraser, Focus, Image, Layers3, Maximize2, Moon, RotateCcw, Smartphone, Sun, Trash2, Undo2, Upload, ZoomIn, ZoomOut } from "lucide-react";
+import { Activity, AlertTriangle, ArrowDownToLine, ArrowUpRight, Box, Brush, Cpu, Eraser, Film, Focus, Image, Layers3, Maximize2, Moon, RotateCcw, Smartphone, Sun, Trash2, Undo2, Upload, ZoomIn, ZoomOut } from "lucide-react";
 import "@fontsource-variable/geist";
 import "./styles.css";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -180,6 +180,9 @@ function Dashboard() {
               </Button>
               <Button id="download-ply" variant="outline" className="w-full" type="button" hidden>
                 <ArrowDownToLine data-icon="inline-start" aria-hidden="true" /><span id="download-ply-label">Download PLY</span>
+              </Button>
+              <Button id="download-video" variant="outline" className="w-full" type="button" hidden>
+                <Film data-icon="inline-start" aria-hidden="true" /><span id="download-video-label">Download loop video</span>
               </Button>
               {progress !== undefined && <Progress value={progress} aria-label="Scene processing progress" />}
               <Alert id="notice-panel" role="status" hidden><AlertDescription id="notice" /></Alert>

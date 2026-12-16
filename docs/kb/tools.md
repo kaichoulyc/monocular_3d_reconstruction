@@ -1,6 +1,6 @@
 # Tools & Architecture
 
-Verified against: `ac81bc0`
+Verified against: `f6e5c91`
 
 ## Windows Launcher (`run.ps1`, `run.bat`)
 
@@ -57,12 +57,13 @@ Preserved upstream Linux ARM64 launcher for Rockchip RK3588 boards (`SHARP_BACKE
 
 ## Web UI (`frontend/`, `web/`)
 
-- **Dashboard**: `frontend/src/main.jsx` (React 19 + Tailwind CSS v4 + shadcn/ui + Vite 6) with `Subject Focus` / `Full Scene` reconstruction mode toggle, interactive Mask Preview toolbar (`Inpaint` / `No inpaint`, `BG behind` / `BG original`, `BG: MoGe-2` / `BG: SHARP`), and a live `BG behind` / `BG original` toggle in the 3D scene footer.
-- **Controller**: `web/app.js` manages uploads, two-phase job polling (`awaiting_mask` pause/resume), per-photo paused mask state, PLY export, and runtime status display (`PyTorch (CUDA)` / `PyTorch (CPU)` / `RK3588 hybrid`).
+- **Dashboard**: `frontend/src/main.jsx` (React 19 + Tailwind CSS v4 + shadcn/ui + Vite 6) with `Subject Focus` / `Full Scene` reconstruction mode toggle, interactive Mask Preview toolbar (`Inpaint` / `No inpaint`, `BG behind` / `BG original`, `BG: MoGe-2` / `BG: SHARP`), a live `BG behind` / `BG original` toggle in the 3D scene footer, and a `Download loop video` export button.
+- **Controller**: `web/app.js` manages uploads, two-phase job polling (`awaiting_mask` pause/resume), per-photo paused mask state, `.splat` / `.ply` / looping video export, hides the 2D `<img id="photo">` backdrop whenever the 3D scene is active, and displays runtime status (`PyTorch (CUDA)` / `PyTorch (CPU)` / `RK3588 hybrid`).
+- **Looping Video Export**: `web/video_export.js` (`recordLoopVideo`, `pickVideoMimeType`, `exportVideoSize`, `loopOrbitAngles`) records a seamless 4-second 3D elliptical orbit directly from `SplatViewer` via `canvas.captureStream` + `MediaRecorder` (MP4/H.264 preferred with WebM VP9/VP8 fallback, solid dark background clear color, even encoder dimensions capped at `1280px`).
 - **Mask Editor**: `web/mask_editor.js` (`MaskEditor`) provides a 2D canvas editor with `Overlay`/`Cutout` views, `Add`/`Erase` brush + size, `Undo` stack, `Reset`, live `Edge grow` (`[-10, 10]`) and `Edge softness` (`[0, 10]`) preview, and `exportMaskBlob()`.
 - **Workflow**: `web/workflow.js` renders backend- and mode-appropriate pipeline stages (`upload`, `queue`, `load`, `segment`, `inpaint`, `predict_bg`, `predict_fg`, `merge`, `pack`, `preview` for layered; `load`, `prepare`, `predict`, `pack`, `preview` for full PyTorch).
-- **Viewer**: `web/viewer.js` renders the `.splat` preview in WebGL 2 with:
-  - **Tilt / Rotation (`9°` max, `TILT_COVERAGE = 0.2`)**: `clampTilt` shares a radial angular budget across yaw and pitch, capped by `Math.min(MAX_TILT, atan(TILT_COVERAGE * min(w, h) / focal))`.
+- **Viewer**: `web/viewer.js` renders the `.splat` preview in WebGL 2 with no underlying 2D image backdrop:
+  - **Tilt / Rotation (`9°` max, `TILT_COVERAGE = 0.2`)**: `clampTilt` and `maxTiltAngle` share a radial angular budget across yaw and pitch, capped by `Math.min(MAX_TILT, atan(TILT_COVERAGE * min(w, h) / focal))`, plus `beginExport` / `setExportAngles` / `endExport` / `maxTiltForSize` hooks for deterministic video rendering.
   - **Zoom (`0.5x`–`4.0x`, default `1.0x`)**: Cursor-anchored mouse-wheel zoom (`zoomAroundPoint`), `+`/`-`/`=` keyboard shortcuts, two-finger pinch-to-zoom, and preview footer `-` / `100%` / `+` buttons (`frontend/src/main.jsx`, `web/app.js`).
   - **Pan**: Right-drag, middle-drag, `Shift`+left-drag, or two-finger touch drag, clamped proportionally to zoom (`clampPan`) while preserving left-drag 3D depth parallax.
 
@@ -80,5 +81,6 @@ Preserved upstream Linux ARM64 launcher for Rockchip RK3588 boards (`SHARP_BACKE
   - `tests/test_layered_*.py` (`test_layered_matting.py`, `test_layered_inpaint.py`, `test_layered_foreground.py`, `test_layered_merge.py`, `test_layered_api.py`, and `SHARP_RUN_E2E=1` live GPU `test_layered_e2e.py`) verifies the layered reconstruction modules and two-phase server endpoints.
   - `tests/viewer_zoom.test.mjs` (`node --test`) verifies `clampZoom`, `clampPan`, `zoomAroundPoint`, and `clampTilt`.
   - `tests/mask_editor.test.mjs` (`node --test`) verifies `clampEdgeParams`, `applyBrushStroke`, `MaskEditor` undo, and `reset()`.
+  - `tests/video_export.test.mjs` (`node --test`) verifies `pickVideoMimeType`, `exportVideoSize`, and `loopOrbitAngles`.
   - `tests/test_docs_sync_hook.py` verifies `.agents/scripts/check_docs_sync.py`.
 - **Doc-sync hook**: `.agents/hooks.json` runs `.agents/scripts/check_docs_sync.py` on `PreToolUse` (`run_command`) and `Stop` to enforce updating `docs/kb/` or `README.md` alongside code/test changes per `AGENTS.md`.

@@ -10,6 +10,8 @@ const maskCanvas = element("mask-canvas");
 const generate = element("generate");
 const download = element("download-scene");
 const downloadPly = element("download-ply");
+const downloadVideo = element("download-video");
+const downloadVideoLabel = element("download-video-label");
 const photoMode = element("view-photo");
 const sceneMode = element("view-scene");
 const notice = element("notice");
@@ -118,6 +120,7 @@ function updateControls() {
     Boolean(selected.result) || selected.phase === "awaiting_mask";
   const plyURL = selected.result?.scene.ply_url;
   downloadPly.hidden = !plyURL;
+  downloadVideo.hidden = !selected.result;
   download.hidden = !selected.result;
   if (selected.result) {
     download.href = selected.result.url;
@@ -128,6 +131,10 @@ function updateControls() {
   }
   downloadPly.disabled = Boolean(selected.exporting);
   element("download-ply-label").textContent = selected.exporting ? "Preparing PLY…" : "Download PLY";
+  downloadVideo.disabled = Boolean(selected.exportingVideo || selected.repacking);
+  downloadVideoLabel.textContent = selected.exportingVideo
+    ? `Exporting video… ${Math.round((selected.videoProgress ?? 0) * 100)}%`
+    : "Download loop video";
   document.dispatchEvent(new CustomEvent("sharp:sources", { detail: {
     selected: selected.id,
     exampleAvailable: Boolean(server.example || server.ready || example.result),
@@ -152,7 +159,7 @@ function dispatchSceneBgState() {
     detail: {
       available,
       pushBgBehind: scene?.push_bg_behind ?? true,
-      busy: Boolean(selected.repacking),
+      busy: Boolean(selected.repacking || selected.exportingVideo),
     },
   }));
 }
@@ -235,6 +242,7 @@ async function toggleMotion() {
 function mode(scene) {
   const showing = Boolean(scene && currentScene);
   const masking = selected.phase === "awaiting_mask" && !selected.pending && !showing;
+  photo.hidden = showing;
   canvas.hidden = !showing;
   stage.toggleAttribute("data-scene", showing);
   if (showing || masking) photo.setAttribute("aria-hidden", "true");
@@ -621,6 +629,44 @@ downloadPly.addEventListener("click", async () => {
     entry.exporting = false;
     updateControls();
     if (entry === selected) announce(error?.message ?? "PLY download started.", Boolean(error));
+  }
+});
+
+downloadVideo.addEventListener("click", async () => {
+  const entry = selected;
+  if (!entry?.result || entry.exportingVideo || entry.repacking) return;
+  if (canvas.hidden) mode(true);
+  if (!viewer?.scene) return;
+  entry.exportingVideo = true;
+  entry.videoProgress = 0;
+  updateControls();
+  announce("Recording looping 3D video…");
+  let error;
+  try {
+    const { recordLoopVideo } = await import("./video_export.js");
+    const { blob, ext } = await recordLoopVideo(viewer, {
+      onProgress: progress => {
+        entry.videoProgress = progress;
+        if (entry === selected) {
+          downloadVideoLabel.textContent = `Exporting video… ${Math.round(progress * 100)}%`;
+        }
+      },
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `${entry.name.replace(/\.[^.]+$/, "") || "scene"}-loop.${ext}`;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch (failure) {
+    error = failure;
+  } finally {
+    entry.exportingVideo = false;
+    entry.videoProgress = 0;
+    updateControls();
+    if (entry === selected) announce(error?.message ?? "Looping video download started.", Boolean(error));
   }
 });
 

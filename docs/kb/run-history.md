@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `ac81bc0`
+Verified against: `f6e5c91`
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -81,3 +81,7 @@ Verified against: `ac81bc0`
 
 ## Viewer Tilt Angle Increase (`web/viewer.js`)
 - Doubled maximum 3D scene tilt from `Math.PI / 40` (4.5°) to `Math.PI / 20` (9°) and increased `TILT_COVERAGE` from `0.095` to `0.2`, extracted into `clampTilt`, rebuilt the Vite UI bundle, and added `clampTilt` coverage in `tests/viewer_zoom.test.mjs`.
+
+## 3D Photo Backdrop Removal & Looping Video Export
+- Removed the 2D `<img id="photo">` backdrop behind the 3D scene (`#stage[data-scene] img { display: none; }` in `frontend/src/styles.css`, `photo.hidden = showing` in `web/app.js`, and removed unused `--scene-scale`/`--scene-pan-*` assignments in `web/viewer.js`).
+- Added client-side looping 3D orbit video export (`web/video_export.js`, `Download loop video` button in `frontend/src/main.jsx` + `web/app.js`, export hooks in `web/viewer.js`, and unit tests in `tests/video_export.test.mjs`), rebuilt the Vite UI bundle via `run.ps1 -SetupOnly`.
