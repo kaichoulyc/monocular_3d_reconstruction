@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `3bb1354`
+Verified against: `74e8d9a`
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -111,3 +111,7 @@ Verified against: `3bb1354`
 - Removed Apple ML-SHARP (`third_party/ml-sharp/`, `LICENSE_MODEL`, checkpoints/runners), RK3588/RKNN code and tooling (`tools/`, `sharp_studio/rknn*.py`, `Dockerfile.compiler`, `run.sh`, `requirements.txt`, `onnx` dep), legacy demo assets (`docs/horse-*.jpg/gif`), and the `push_bg_behind` ("move background to back") UI/API option.
 - Migrated all code and tests into `splat_studio/` with self-contained Gaussian/PLY math (`splat_studio/gaussians.py`) and added single-pass MoGe-2 `LayeredRunner.reconstruct_full` with tilt-aware LaMa border outpainting (`splat_studio/layered/pipeline.py`).
 - Renamed branding, env vars (`SPLAT_*`), theme key (`splat-theme`), and DOM events (`splat:*`), replaced `README.md` with no images, synced `docs/kb/`, synced `uv` env, rebuilt `web/`, and verified all Python/JS quality gates.
+
+## WebCodecs Missing `decoderConfig` Fallback Fix (`web/video_export.js`)
+- Guarded `recordWithWebCodecs` to verify `chunksReceived > 0` and non-empty `meta.decoderConfig.description` before calling `muxer.finalize()`, and caught WebCodecs errors in `recordLoopVideo` to fall back cleanly to `MediaRecorder` + `POST /api/video/mp4` (`ffmpeg`) on browsers where `VideoEncoder` omits AVC decoder metadata (e.g., Firefox).
+- Added regression test in `tests/video_export.test.mjs` and rebuilt UI bundle via `run.ps1 -SetupOnly`.

@@ -107,7 +107,11 @@ test("recordLoopVideo encodes exact frames via WebCodecs and closes VideoFrames"
     }
     encode(frame) {
       encodedFrames += 1;
-      this.output({ byteLength: 4 }, {});
+      const meta =
+        encodedFrames === 1
+          ? { decoderConfig: { codec: "avc1.42E01F", description: new Uint8Array([1, 66, 0, 31]) } }
+          : {};
+      this.output({ byteLength: 4 }, meta);
       assert.ok(Number.isFinite(frame.timestamp));
     }
     async flush() {}
@@ -215,6 +219,102 @@ test("recordLoopVideo transcodes WebM MediaRecorder output to MP4 via server fal
     assert.equal(result.ext, "mp4");
     assert.equal(result.mimeType, "video/mp4");
     assert.equal(await result.blob.text(), "mp4-data");
+  } finally {
+    globalThis.requestAnimationFrame = prevRaf;
+  }
+});
+
+test("recordLoopVideo falls back to MediaRecorder + MP4 transcode when WebCodecs omits decoderConfig", async () => {
+  const prevRaf = globalThis.requestAnimationFrame;
+  globalThis.requestAnimationFrame = cb => setTimeout(() => cb(performance.now() + 5000), 0);
+  let finalizeCalled = false;
+
+  class FakeVideoFrame {
+    constructor(_canvas, init) {
+      this.timestamp = init.timestamp;
+    }
+    close() {}
+  }
+
+  class NullDecoderConfigEncoder {
+    static async isConfigSupported(cfg) {
+      return { supported: cfg.codec === "avc1.42E01F", config: cfg };
+    }
+    constructor({ output }) {
+      this.output = output;
+      this.state = "unconfigured";
+      this.encodeQueueSize = 0;
+    }
+    configure() {
+      this.state = "configured";
+    }
+    encode() {
+      this.output({ byteLength: 4 }, {});
+    }
+    async flush() {}
+    close() {
+      this.state = "closed";
+    }
+  }
+
+  class FakeMuxer {
+    addVideoChunk() {}
+    finalize() {
+      finalizeCalled = true;
+    }
+  }
+
+  class FakeArrayBufferTarget {
+    constructor() {
+      this.buffer = new ArrayBuffer(0);
+    }
+  }
+
+  class FakeMediaRecorder {
+    static isTypeSupported(type) {
+      return type === "video/webm;codecs=vp9";
+    }
+    constructor() {
+      this.state = "inactive";
+      this.mimeType = "video/webm;codecs=vp9";
+    }
+    start() {
+      this.state = "recording";
+    }
+    stop() {
+      this.state = "inactive";
+      this.ondataavailable?.({ data: new Blob(["webm-fallback"], { type: "video/webm" }) });
+      this.onstop?.();
+    }
+  }
+
+  const viewer = {
+    scene: { width: 800, height: 600 },
+    canvas: { captureStream: () => ({ getTracks: () => [{ stop: () => {} }] }) },
+    maxTiltForSize: () => Math.PI / 20,
+    beginExport: () => {},
+    setExportAngles: () => {},
+    endExport: () => {},
+  };
+
+  try {
+    const result = await recordLoopVideo(viewer, {
+      durationMs: 100,
+      fps: 10,
+      VideoEncoderCtor: NullDecoderConfigEncoder,
+      VideoFrameCtor: FakeVideoFrame,
+      MediaRecorderCtor: FakeMediaRecorder,
+      loadMuxer: async () => ({ Muxer: FakeMuxer, ArrayBufferTarget: FakeArrayBufferTarget }),
+      transcodeToMp4Impl: async () => ({
+        blob: new Blob(["mp4-from-fallback"], { type: "video/mp4" }),
+        ext: "mp4",
+        mimeType: "video/mp4",
+      }),
+    });
+    assert.equal(finalizeCalled, false);
+    assert.equal(result.ext, "mp4");
+    assert.equal(result.mimeType, "video/mp4");
+    assert.equal(await result.blob.text(), "mp4-from-fallback");
   } finally {
     globalThis.requestAnimationFrame = prevRaf;
   }
