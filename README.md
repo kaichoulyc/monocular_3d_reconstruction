@@ -165,6 +165,8 @@ A separate browser verification packed the 19.2 MB preview in **0.5 s** after in
 
 ## Credits and terms
 
+This repository is forked from and adds Windows support to [Hanzo-Huang/sharp-studio-rk3588](https://github.com/Hanzo-Huang/sharp-studio-rk3588).
+
 This independent research port uses Apple's [ML-SHARP](https://github.com/apple-aiml-research/ml-sharp) model. Apple Machine Learning Research Model is licensed under the Apple Machine Learning Research Model License Agreement. The RKNN artifacts you build are model derivatives for research use. Changes include partitioning the patch and image transformers and compiling their weights and operators to FP16 for RK3588. See [the model license](LICENSE_MODEL) for the terms.
 
 The bundled ML-SHARP source is unchanged from [Apple’s pinned revision](https://github.com/apple-aiml-research/ml-sharp/tree/aed6527499ef91cba3b54c18d49a870f25947190). Its [software license](third_party/ml-sharp/LICENSE) and [third-party notices](third_party/ml-sharp/ACKNOWLEDGEMENTS) are included.
