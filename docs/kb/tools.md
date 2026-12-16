@@ -1,6 +1,6 @@
 # Tools & Architecture
 
-Verified against: `4287da0`
+Verified against: `ac81bc0`
 
 ## Windows Launcher (`run.ps1`, `run.bat`)
 
@@ -62,6 +62,7 @@ Preserved upstream Linux ARM64 launcher for Rockchip RK3588 boards (`SHARP_BACKE
 - **Mask Editor**: `web/mask_editor.js` (`MaskEditor`) provides a 2D canvas editor with `Overlay`/`Cutout` views, `Add`/`Erase` brush + size, `Undo` stack, `Reset`, live `Edge grow` (`[-10, 10]`) and `Edge softness` (`[0, 10]`) preview, and `exportMaskBlob()`.
 - **Workflow**: `web/workflow.js` renders backend- and mode-appropriate pipeline stages (`upload`, `queue`, `load`, `segment`, `inpaint`, `predict_bg`, `predict_fg`, `merge`, `pack`, `preview` for layered; `load`, `prepare`, `predict`, `pack`, `preview` for full PyTorch).
 - **Viewer**: `web/viewer.js` renders the `.splat` preview in WebGL 2 with:
+  - **Tilt / Rotation (`9°` max, `TILT_COVERAGE = 0.2`)**: `clampTilt` shares a radial angular budget across yaw and pitch, capped by `Math.min(MAX_TILT, atan(TILT_COVERAGE * min(w, h) / focal))`.
   - **Zoom (`0.5x`–`4.0x`, default `1.0x`)**: Cursor-anchored mouse-wheel zoom (`zoomAroundPoint`), `+`/`-`/`=` keyboard shortcuts, two-finger pinch-to-zoom, and preview footer `-` / `100%` / `+` buttons (`frontend/src/main.jsx`, `web/app.js`).
   - **Pan**: Right-drag, middle-drag, `Shift`+left-drag, or two-finger touch drag, clamped proportionally to zoom (`clampPan`) while preserving left-drag 3D depth parallax.
 
@@ -77,7 +78,7 @@ Preserved upstream Linux ARM64 launcher for Rockchip RK3588 boards (`SHARP_BACKE
 - **Tests**:
   - `tests/test_windows_compat.py` verifies `.js` MIME type, `SHARP_TORCH_DEVICE=cpu`, `/api/status` device reporting, `read_image` + `pack_scene`, and `export_retained_ply`.
   - `tests/test_layered_*.py` (`test_layered_matting.py`, `test_layered_inpaint.py`, `test_layered_foreground.py`, `test_layered_merge.py`, `test_layered_api.py`, and `SHARP_RUN_E2E=1` live GPU `test_layered_e2e.py`) verifies the layered reconstruction modules and two-phase server endpoints.
-  - `tests/viewer_zoom.test.mjs` (`node --test`) verifies `clampZoom`, `clampPan`, and cursor-anchored `zoomAroundPoint`.
+  - `tests/viewer_zoom.test.mjs` (`node --test`) verifies `clampZoom`, `clampPan`, `zoomAroundPoint`, and `clampTilt`.
   - `tests/mask_editor.test.mjs` (`node --test`) verifies `clampEdgeParams`, `applyBrushStroke`, `MaskEditor` undo, and `reset()`.
   - `tests/test_docs_sync_hook.py` verifies `.agents/scripts/check_docs_sync.py`.
 - **Doc-sync hook**: `.agents/hooks.json` runs `.agents/scripts/check_docs_sync.py` on `PreToolUse` (`run_command`) and `Stop` to enforce updating `docs/kb/` or `README.md` alongside code/test changes per `AGENTS.md`.
