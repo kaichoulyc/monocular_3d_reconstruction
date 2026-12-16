@@ -1,6 +1,6 @@
 # Standing Decisions
 
-Verified against: `4d9c0f8`
+Verified against: `4985b0f`
 
 1. **Git remote layout**:
    - `origin` points to `https://github.com/kaichoulyc/monocular_gausian_splatting.git`.

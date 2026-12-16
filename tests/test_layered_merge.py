@@ -12,7 +12,11 @@ import torch
 from PIL import Image
 
 from sharp_studio.layered.matting import MaskSettings
-from sharp_studio.layered.merge import merge_gaussians, pack_layered_scene
+from sharp_studio.layered.merge import (
+    merge_gaussians,
+    pack_layered_scene,
+    push_bg_behind_foreground,
+)
 from sharp_studio.layered.pipeline import (
     LayeredRunner,
     ReconstructRequest,
@@ -225,3 +229,26 @@ def test_estimate_bg_depth_map_applies_perspective_divide() -> None:
     depth_map = _estimate_bg_depth_map(bg, height=11, width=11)
     assert depth_map[2, 8] == 4.0
     assert depth_map[10, 10] != 4.0 or float(np.median(depth_map)) == 4.0
+
+
+def test_push_bg_behind_foreground_moves_hole_splats_back() -> None:
+    """Verify in-hole close BG splats move behind FG along same screen ray."""
+    bg = _make_gaussians(2, z_value=2.0)
+    # Splat 0 projects to center (hole_mask=255) at Z=2.0; Splat 1 to top-left (hole=0).
+    bg.mean_vectors[0, 0] = torch.tensor([0.5, -0.2, 2.0], dtype=torch.float32)
+    bg.mean_vectors[0, 1] = torch.tensor([-1.8, -1.8, 2.0], dtype=torch.float32)
+
+    fg_points = np.zeros((32, 32, 3), dtype=np.float32)
+    fg_points[..., 2] = 10.0
+    hole_mask = np.zeros((32, 32), dtype=np.uint8)
+    hole_mask[10:22, 10:22] = 255
+
+    pushed = push_bg_behind_foreground(bg, fg_points, hole_mask)
+    p0 = pushed.mean_vectors[0, 0].numpy()
+    p1 = pushed.mean_vectors[0, 1].numpy()
+    # Splat 0 pushed behind 10.0 * 1.05 = 10.5 while preserving ray (x/z, y/z).
+    assert p0[2] >= 10.5 - 1e-4
+    assert math.isclose(p0[0] / p0[2], 0.5 / 2.0, rel_tol=1e-5)
+    assert math.isclose(p0[1] / p0[2], -0.2 / 2.0, rel_tol=1e-5)
+    # Splat 1 outside hole_mask remains untouched.
+    assert np.allclose(p1, [-1.8, -1.8, 2.0], atol=1e-5)
