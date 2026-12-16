@@ -30,16 +30,21 @@ def _to_float_mask(mask: npt.NDArray[np.generic]) -> npt.NDArray[np.float32]:
 
 @dataclass(frozen=True)
 class MaskSettings:
-    """User-adjustable mask refinement parameters.
+    """User-adjustable mask refinement and layering parameters.
 
     Attributes:
         edge_grow: Morphological dilation (>0) or erosion (<0) in pixels,
             clamped to [-10, 10].
         edge_feather: Gaussian blur radius in pixels, clamped to [0, 10].
+        inpaint_bg: Whether to run LaMa inpainting on the subject hole.
+        push_bg_behind: Whether to push close background splats behind the
+            subject and serialize background before foreground.
     """
 
     edge_grow: int = 0
     edge_feather: int = 1
+    inpaint_bg: bool = True
+    push_bg_behind: bool = True
 
     def __post_init__(self) -> None:
         object.__setattr__(

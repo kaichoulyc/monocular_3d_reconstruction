@@ -523,6 +523,16 @@ async def mask_file(identifier: str, request: Request):
     )
 
 
+@dataclass(frozen=True)
+class _ReconstructPayload:
+    mode: str | None = None
+    edge_grow: int = 0
+    edge_feather: int = 1
+    inpaint_bg: bool = True
+    push_bg_behind: bool = True
+    mask_bytes: bytes | None = None
+
+
 def _parse_int_field(value: object, name: str, default: int) -> int:
     """Parse an integer form/JSON field, rejecting booleans and non-ints."""
     if value is None:
@@ -537,15 +547,34 @@ def _parse_int_field(value: object, name: str, default: int) -> int:
         raise HTTPException(400, f"{name} must be an integer.") from exc
 
 
+def _parse_bool_field(value: object, name: str, default: bool) -> bool:
+    """Parse a boolean form/JSON field."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm in {"true", "1"}:
+            return True
+        if norm in {"false", "0"}:
+            return False
+    raise HTTPException(400, f"{name} must be a boolean.")
+
+
 async def _parse_reconstruct_multipart(
     request: Request,
-) -> tuple[str | None, int, int, bytes | None]:
+) -> _ReconstructPayload:
     """Parse multipart/form-data payload for POST /reconstruct."""
     form = await request.form()
     raw_mode = form.get("mode")
     req_mode = str(raw_mode) if raw_mode is not None else None
     edge_grow = _parse_int_field(form.get("edge_grow"), "edge_grow", 0)
     edge_feather = _parse_int_field(form.get("edge_feather"), "edge_feather", 1)
+    inpaint_bg = _parse_bool_field(form.get("inpaint_bg"), "inpaint_bg", True)
+    push_bg_behind = _parse_bool_field(
+        form.get("push_bg_behind"), "push_bg_behind", True
+    )
     mask_upload = form.get("mask")
     mask_bytes: bytes | None = None
     if mask_upload is not None and hasattr(mask_upload, "read"):
@@ -554,12 +583,17 @@ async def _parse_reconstruct_multipart(
             raise HTTPException(413, "Mask file exceeds 20 MB.")
         if data:
             mask_bytes = data
-    return req_mode, edge_grow, edge_feather, mask_bytes
+    return _ReconstructPayload(
+        mode=req_mode,
+        edge_grow=edge_grow,
+        edge_feather=edge_feather,
+        inpaint_bg=inpaint_bg,
+        push_bg_behind=push_bg_behind,
+        mask_bytes=mask_bytes,
+    )
 
 
-async def _parse_reconstruct_body(
-    request: Request,
-) -> tuple[str | None, int, int, bytes | None]:
+async def _parse_reconstruct_body(request: Request) -> _ReconstructPayload:
     """Parse multipart or JSON payload for POST /reconstruct."""
     content_type = request.headers.get("content-type", "")
     if "multipart/form-data" in content_type:
@@ -567,7 +601,7 @@ async def _parse_reconstruct_body(
 
     raw_body = await request.body()
     if not raw_body:
-        return None, 0, 1, None
+        return _ReconstructPayload()
     try:
         payload = json.loads(raw_body)
     except json.JSONDecodeError as exc:
@@ -576,11 +610,19 @@ async def _parse_reconstruct_body(
         raise HTTPException(400, "JSON payload must be an object.")
     raw_mode = payload.get("mode")
     req_mode = str(raw_mode) if raw_mode is not None else None
-    edge_grow = _parse_int_field(payload.get("edge_grow"), "edge_grow", 0)
-    edge_feather = _parse_int_field(
-        payload.get("edge_feather"), "edge_feather", 1
+    return _ReconstructPayload(
+        mode=req_mode,
+        edge_grow=_parse_int_field(payload.get("edge_grow"), "edge_grow", 0),
+        edge_feather=_parse_int_field(
+            payload.get("edge_feather"), "edge_feather", 1
+        ),
+        inpaint_bg=_parse_bool_field(
+            payload.get("inpaint_bg"), "inpaint_bg", True
+        ),
+        push_bg_behind=_parse_bool_field(
+            payload.get("push_bg_behind"), "push_bg_behind", True
+        ),
     )
-    return req_mode, edge_grow, edge_feather, None
 
 
 @app.post("/api/jobs/{identifier}/reconstruct", status_code=202)
@@ -598,16 +640,14 @@ async def reconstruct_endpoint(identifier: str, request: Request):
     if _active_count(state.jobs) >= MAX_ACTIVE:
         raise HTTPException(429, "The processor is busy. Try again when a job completes.")
 
-    req_mode, edge_grow, edge_feather, mask_bytes = (
-        await _parse_reconstruct_body(request)
-    )
-    resolved_mode = resolve_mode(req_mode)
+    parsed = await _parse_reconstruct_body(request)
+    resolved_mode = resolve_mode(parsed.mode)
     source = state.storage / f"{identifier}.upload"
     if not source.is_file():
         raise HTTPException(404, "Uploaded source image is missing.")
     mask_path = state.storage / f"{identifier}.mask.png"
-    if resolved_mode == "layered" and mask_bytes is not None:
-        mask_path.write_bytes(mask_bytes)
+    if resolved_mode == "layered" and parsed.mask_bytes is not None:
+        mask_path.write_bytes(parsed.mask_bytes)
     if resolved_mode == "layered" and not mask_path.is_file():
         raise HTTPException(404, "Mask file is missing.")
 
@@ -618,7 +658,12 @@ async def reconstruct_endpoint(identifier: str, request: Request):
         mask_path.unlink(missing_ok=True)
         coro = process_job(state, job, source)
     else:
-        settings = MaskSettings(edge_grow=edge_grow, edge_feather=edge_feather)
+        settings = MaskSettings(
+            edge_grow=parsed.edge_grow,
+            edge_feather=parsed.edge_feather,
+            inpaint_bg=parsed.inpaint_bg,
+            push_bg_behind=parsed.push_bg_behind,
+        )
         coro = reconstruct_job(
             _ReconstructTask(state, job, source, mask_path, settings)
         )

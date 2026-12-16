@@ -279,3 +279,55 @@ def test_pack_layered_scene_draws_background_before_foreground(
     # Background (Z=2.1) must be drawn first, then foreground (Z=2.0).
     assert math.isclose(float(z_values[0]), 2.1, rel_tol=1e-5)
     assert math.isclose(float(z_values[1]), 2.0, rel_tol=1e-5)
+
+
+def test_layered_runner_respects_no_inpaint_and_original_bg(
+    tmp_path: Path,
+) -> None:
+    """Verify inpaint_bg=False skips LaMa and push_bg_behind=False keeps BG Z."""
+    src = tmp_path / "src.png"
+    mask = tmp_path / "mask.png"
+    Image.new("RGB", (64, 64), color=(100, 110, 120)).save(src)
+    mask_arr = np.zeros((64, 64), dtype=np.uint8)
+    mask_arr[16:48, 16:48] = 255
+    Image.fromarray(mask_arr, mode="L").save(mask)
+
+    inpainter = MagicMock()
+    bg_gaussians = _make_gaussians(4, z_value=1.5)
+    sharp_predictor = MagicMock(return_value=bg_gaussians)
+
+    pts = np.zeros((64, 64, 3), dtype=np.float32)
+    pts[..., 2] = 5.0
+    normals = np.zeros((64, 64, 3), dtype=np.float32)
+    normals[..., 2] = 1.0
+    foreground = MagicMock()
+    foreground.predict.return_value = (pts, normals)
+
+    runner = LayeredRunner(inpainter=inpainter, foreground=foreground)
+    splat_out = tmp_path / "out.splat"
+    meta = runner.reconstruct(
+        ReconstructRequest(
+            source=src,
+            mask_path=mask,
+            splat_out=splat_out,
+            settings=MaskSettings(
+                edge_grow=0,
+                edge_feather=0,
+                inpaint_bg=False,
+                push_bg_behind=False,
+            ),
+            predictor_loader=lambda: (sharp_predictor, torch.device("cpu")),
+            device=torch.device("cpu"),
+            limit=500,
+            publish=lambda *_: None,
+            step=lambda *_: None,
+        )
+    )
+
+    inpainter.inpaint.assert_not_called()
+    assert meta["timings"]["inpaint"] == 0.0
+    saved = torch.load(
+        splat_out.with_suffix(".pt"), map_location="cpu", weights_only=True
+    )
+    # Last 4 splats are BG; original Z=1.5 should be preserved (not pushed).
+    assert np.allclose(saved[0][0, -4:, 2].numpy(), 1.5, atol=1e-4)

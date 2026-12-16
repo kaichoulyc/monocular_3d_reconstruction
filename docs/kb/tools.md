@@ -1,6 +1,6 @@
 # Tools & Architecture
 
-Verified against: `062dbd0`
+Verified against: `d009938`
 
 ## Windows Launcher (`run.ps1`, `run.bat`)
 
@@ -30,7 +30,7 @@ Preserved upstream Linux ARM64 launcher for Rockchip RK3588 boards (`SHARP_BACKE
   - `POST /api/jobs`: Accepts JPEG/PNG/WebP upload up to `MAX_UPLOAD` (20 MB) with optional `?mode=layered|full` (RKNN forces `full`) and queues Phase 1 segmentation (`layered`) or full-scene inference (`full`) (`202 Accepted`).
   - `GET /api/jobs/{identifier}`: Returns job `phase` (`queued`, `segmenting`, `awaiting_mask`, `inpainting`, `predicting_bg`, `predicting_fg`, `merging`, `packing`, `ready`, `error`), `progress`, `workflow` stage timings, `mask_url` / `mask_meta` when paused, and `scene` metadata when ready.
   - `GET /api/jobs/{identifier}/mask`: Streams the 8-bit grayscale subject mask PNG (`Cache-Control: private, no-store`).
-  - `POST /api/jobs/{identifier}/reconstruct`: Resumes a paused `awaiting_mask` job into Phase 2 `layered` (accepting multipart edited `mask`, `edge_grow`, `edge_feather` or JSON) or switches to `full` mode (`202 Accepted`).
+  - `POST /api/jobs/{identifier}/reconstruct`: Resumes a paused `awaiting_mask` job into Phase 2 `layered` (accepting multipart edited `mask`, `edge_grow`, `edge_feather`, `inpaint_bg`, `push_bg_behind` or JSON) or switches to `full` mode (`202 Accepted`).
   - `DELETE /api/jobs/{identifier}`: Cancels or removes a paused (`awaiting_mask`) or finished (`ready`/`error`) job and deletes its temporary files.
   - `GET /api/jobs/{identifier}/scene`: Streams the 32-byte-per-splat `.splat` preview file.
   - `POST /api/jobs/{identifier}/scene.ply`: Generates the full metric `.ply` scene from retained `.pt` Gaussians on demand.
@@ -56,7 +56,7 @@ Preserved upstream Linux ARM64 launcher for Rockchip RK3588 boards (`SHARP_BACKE
 
 ## Web UI (`frontend/`, `web/`)
 
-- **Dashboard**: `frontend/src/main.jsx` (React 19 + Tailwind CSS v4 + shadcn/ui + Vite 6) with `Subject Focus` / `Full Scene` reconstruction mode toggle and interactive Mask Preview toolbar.
+- **Dashboard**: `frontend/src/main.jsx` (React 19 + Tailwind CSS v4 + shadcn/ui + Vite 6) with `Subject Focus` / `Full Scene` reconstruction mode toggle and interactive Mask Preview toolbar (`Inpaint` / `No inpaint`, `BG behind` / `BG original`).
 - **Controller**: `web/app.js` manages uploads, two-phase job polling (`awaiting_mask` pause/resume), per-photo paused mask state, PLY export, and runtime status display (`PyTorch (CUDA)` / `PyTorch (CPU)` / `RK3588 hybrid`).
 - **Mask Editor**: `web/mask_editor.js` (`MaskEditor`) provides a 2D canvas editor with `Overlay`/`Cutout` views, `Add`/`Erase` brush + size, `Undo` stack, `Reset`, live `Edge grow` (`[-10, 10]`) and `Edge softness` (`[0, 10]`) preview, and `exportMaskBlob()`.
 - **Workflow**: `web/workflow.js` renders backend- and mode-appropriate pipeline stages (`upload`, `queue`, `load`, `segment`, `inpaint`, `predict_bg`, `predict_fg`, `merge`, `pack`, `preview` for layered; `load`, `prepare`, `predict`, `pack`, `preview` for full PyTorch).
