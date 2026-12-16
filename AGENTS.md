@@ -6,6 +6,19 @@ against HEAD before relying on it.
 
 Every major change should be commited.
 
+## Documentation Sync Policy
+
+- Any commit that modifies code, UI, launchers, dependencies, or tests
+  (`sharp_studio/`, `web/`, `frontend/`, `run.ps1`, `run.bat`, `run.sh`,
+  `pyproject.toml`, `Makefile`, `tests/`) MUST update the relevant files in
+  `docs/kb/` (`tools.md`, `decisions.md`, `run-history.md`, `README.md`) and
+  `README.md` (when user-facing) in the same commit.
+- Refresh the `Verified against: <commit>` line in updated `docs/kb/*.md`
+  files.
+- `.agents/hooks.json` enforces this automatically on `git commit` and before
+  completing a turn with uncommitted code changes (for purely internal
+  refactors with no doc impact, pass `DOCS_SYNC_SKIP=1`).
+
 ## Token-Saving Search Rules & Tool Constraints
 
 - Use `glob` for file discovery, `grep` for lexical search, and `read` with

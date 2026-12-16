@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `91b5d8c`
+Verified against: `146902d`
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -26,3 +26,13 @@ Verified against: `91b5d8c`
   - `POST /api/jobs` + polling: `load: 6.748 s`, `predict: 1.652 s`, `pack: 0.263 s`, `splats: 600000`.
   - `GET /api/jobs/{id}/scene`: `200 OK`, `19,200,000` bytes (`600000 * 32`).
   - `POST` + `GET /api/jobs/{id}/scene.ply`: `200 OK`, `66,061,086` bytes.
+
+## `d63ceee` / `19ec856` — Windows Quick Start & Credits in `README.md`
+- Expanded Windows quick start instructions (`run.bat`, `run.ps1` flags, environment variables) and added credit link to `Hanzo-Huang/sharp-studio-rk3588`.
+
+## `146902d` — 3D Viewer Zoom (`0.5x`–`4.0x`), Cursor-Anchored Pan & UI Controls
+- **Spec**: `docs/superpowers/specs/2026-12-16-3d-zoom-and-pan-design.md`.
+- **Verification**:
+  - `node --test tests/viewer_zoom.test.mjs` — 3/3 tests passed.
+  - `.\run.ps1 -SetupOnly` — rebuilt Vite frontend (`web/index.html`, `web/ui/`).
+  - `ruff format --check`, `ruff check`, `mypy`, `pytest -v` — 5/5 tests passed.

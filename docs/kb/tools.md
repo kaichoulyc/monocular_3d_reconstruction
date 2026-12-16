@@ -1,6 +1,6 @@
 # Tools & Architecture
 
-Verified against: `91b5d8c`
+Verified against: `146902d`
 
 ## Windows Launcher (`run.ps1`, `run.bat`)
 
@@ -49,15 +49,21 @@ Preserved upstream Linux ARM64 launcher for Rockchip RK3588 boards (`SHARP_BACKE
 - **Dashboard**: `frontend/src/main.jsx` (React 19 + Tailwind CSS v4 + shadcn/ui + Vite 6).
 - **Controller**: `web/app.js` manages uploads, job polling, PLY export, and runtime status display (`PyTorch (CUDA)` / `PyTorch (CPU)` / `RK3588 hybrid`).
 - **Workflow**: `web/workflow.js` renders backend-appropriate pipeline stages (`upload`, `queue`, `load`, `prepare`, `predict`, `pack`, `preview` for PyTorch).
-- **Viewer**: `web/viewer.js` renders the `.splat` preview in WebGL 2.
+- **Viewer**: `web/viewer.js` renders the `.splat` preview in WebGL 2 with:
+  - **Zoom (`0.5x`–`4.0x`, default `1.0x`)**: Cursor-anchored mouse-wheel zoom (`zoomAroundPoint`), `+`/`-`/`=` keyboard shortcuts, two-finger pinch-to-zoom, and preview footer `-` / `100%` / `+` buttons (`frontend/src/main.jsx`, `web/app.js`).
+  - **Pan**: Right-drag, middle-drag, `Shift`+left-drag, or two-finger touch drag, clamped proportionally to zoom (`clampPan`) while preserving left-drag 3D depth parallax.
 
 ## Upstream Model Tools (`tools/`, `third_party/ml-sharp/`)
 
 - `tools/export_onnx.py`, `tools/pack_runtime.py`, `tools/compile_rknn.py`: Upstream RK3588 ONNX/RKNN build pipeline.
 - `third_party/ml-sharp/`: Pinned Apple ML-SHARP source (`aed6527499ef91cba3b54c18d49a870f25947190`).
 
-## Python Quality Tooling (`pyproject.toml`, `Makefile`, `tests/`)
+## Python Quality Tooling & Automation (`pyproject.toml`, `Makefile`, `tests/`, `.agents/`)
 
 - **Package & environment**: `pyproject.toml` configures `uv` with Python `>=3.11,<3.13`, `cu128` and `cpu` extras, and `dev` group (`ruff`, `mypy`, `pytest`, `httpx`).
 - **Quality gates**: `Makefile` defines `fmt`, `fmt-check`, `lint`, `mypy`, `typecheck`, `test`, `quality`, and `ci` targeting `tests`.
-- **Tests**: `tests/test_windows_compat.py` verifies `.js` MIME type, `SHARP_TORCH_DEVICE=cpu`, `/api/status` device reporting, `read_image` + `pack_scene`, and `export_retained_ply`.
+- **Tests**:
+  - `tests/test_windows_compat.py` verifies `.js` MIME type, `SHARP_TORCH_DEVICE=cpu`, `/api/status` device reporting, `read_image` + `pack_scene`, and `export_retained_ply`.
+  - `tests/viewer_zoom.test.mjs` (`node --test`) verifies `clampZoom`, `clampPan`, and cursor-anchored `zoomAroundPoint`.
+  - `tests/test_docs_sync_hook.py` verifies `.agents/scripts/check_docs_sync.py`.
+- **Doc-sync hook**: `.agents/hooks.json` runs `.agents/scripts/check_docs_sync.py` on `PreToolUse` (`run_command`) and `Stop` to enforce updating `docs/kb/` or `README.md` alongside code/test changes per `AGENTS.md`.
