@@ -129,11 +129,15 @@ export function zoomAroundPoint(panX, panY, zoom, factor, anchorX = 0, anchorY =
   return { zoom: nextZoom, pan: clampPan(nextPanX, nextPanY, nextZoom) };
 }
 
-export function clampTilt(yaw, pitch, width, height, focal) {
+export function maxTiltAngle(width, height, focal) {
   const coverage = Math.atan((TILT_COVERAGE * Math.min(width, height)) / focal);
+  return Math.min(MAX_TILT, coverage);
+}
+
+export function clampTilt(yaw, pitch, width, height, focal) {
   // Share one angular budget across both axes so a diagonal drag keeps the corners covered.
   const length = Math.hypot(yaw, pitch);
-  const maximum = Math.min(MAX_TILT, coverage);
+  const maximum = maxTiltAngle(width, height, focal);
   const ratio = length > maximum ? maximum / length : 1;
   return [yaw * ratio, pitch * ratio];
 }
@@ -186,8 +190,9 @@ export class SplatViewer {
     this.pan = [0, 0];
     this.pointers = new Map();
     this.pinch = undefined;
+    this.exporting = null;
     new ResizeObserver(() => {
-      if (this.scene && canvas.clientWidth && canvas.clientHeight) this.look(...this.angles);
+      if (!this.exporting && this.scene && canvas.clientWidth && canvas.clientHeight) this.look(...this.angles);
     }).observe(canvas);
     canvas.addEventListener("webglcontextlost", event => {
       event.preventDefault();
@@ -196,6 +201,7 @@ export class SplatViewer {
     canvas.addEventListener("contextmenu", event => event.preventDefault());
 
     canvas.addEventListener("pointerdown", event => {
+      if (this.exporting) return;
       this.pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
       canvas.setPointerCapture(event.pointerId);
       if (this.pointers.size === 2) {
@@ -216,6 +222,7 @@ export class SplatViewer {
       }
     });
     canvas.addEventListener("pointermove", event => {
+      if (this.exporting) return;
       if (this.pointers.has(event.pointerId)) {
         this.pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
       }
@@ -266,7 +273,7 @@ export class SplatViewer {
     canvas.addEventListener("pointercancel", endPointer);
     canvas.addEventListener("lostpointercapture", endPointer);
     canvas.addEventListener("wheel", event => {
-      if (!this.scene) return;
+      if (!this.scene || this.exporting) return;
       event.preventDefault();
       const rect = canvas.getBoundingClientRect();
       const anchorX = rect.width ? (event.clientX - rect.left) / rect.width - 0.5 : 0;
@@ -274,7 +281,7 @@ export class SplatViewer {
       this.magnify(Math.exp(-event.deltaY * .001), anchorX, anchorY);
     }, { passive: false });
     canvas.addEventListener("keydown", event => {
-      if (!this.scene) return;
+      if (!this.scene || this.exporting) return;
       const step = Math.PI / 90;
       switch (event.key) {
         case "ArrowLeft": this.look(this.angles[0] - step, this.angles[1]); break;
@@ -312,7 +319,7 @@ export class SplatViewer {
   }
 
   applyDeviceTilt(beta, gamma, screenAngle) {
-    if (!this.scene || this.drag || this.canvas.hidden) return;
+    if (!this.scene || this.drag || this.canvas.hidden || this.exporting) return;
     const reference = this.motionReference;
     if (!reference || reference.screenAngle !== screenAngle) {
       this.motionReference = { beta, gamma, screenAngle, angles: [...this.angles] };
@@ -332,9 +339,6 @@ export class SplatViewer {
   }
 
   applyView() {
-    this.frame.style.setProperty("--scene-scale", String(this.zoom));
-    this.frame.style.setProperty("--scene-pan-x", String(this.pan[0]));
-    this.frame.style.setProperty("--scene-pan-y", String(this.pan[1]));
     this.onViewChange({
       zoom: this.zoom,
       pan: [...this.pan],
@@ -378,6 +382,32 @@ export class SplatViewer {
     this.applyView();
   }
 
+  maxTiltForSize(width, height) {
+    if (!this.scene) return MAX_TILT;
+    const focal = this.scene.focal * fitScale(this.scene, width, height);
+    return maxTiltAngle(width, height, focal);
+  }
+
+  beginExport(width, height, clearColor = [0.063, 0.078, 0.071, 1]) {
+    if (this.pending) {
+      cancelAnimationFrame(this.pending);
+      this.pending = 0;
+    }
+    this.exporting = { width, height, clearColor, savedAngles: [...this.angles] };
+  }
+
+  setExportAngles(angles) {
+    this.angles = [...angles];
+    this.draw();
+  }
+
+  endExport() {
+    if (!this.exporting) return;
+    this.angles = this.exporting.savedAngles;
+    this.exporting = null;
+    this.draw();
+  }
+
   invalidate() {
     if (this.pending) return;
     this.pending = requestAnimationFrame(() => {
@@ -389,11 +419,12 @@ export class SplatViewer {
   draw() {
     const scene = this.scene;
     const canvas = this.canvas;
-    if (!scene || canvas.hidden || !canvas.clientWidth) return;
+    const exportState = this.exporting;
+    if (!scene || (!exportState && (canvas.hidden || !canvas.clientWidth))) return;
     const gl = this.gl;
     const ratio = Math.min(window.devicePixelRatio, 1.5);
-    const width = Math.max(1, Math.round(canvas.clientWidth * ratio));
-    const height = Math.max(1, Math.round(canvas.clientHeight * ratio));
+    const width = exportState ? exportState.width : Math.max(1, Math.round(canvas.clientWidth * ratio));
+    const height = exportState ? exportState.height : Math.max(1, Math.round(canvas.clientHeight * ratio));
     if (canvas.width !== width || canvas.height !== height) {
       canvas.width = width;
       canvas.height = height;
@@ -401,7 +432,8 @@ export class SplatViewer {
     const fit = fitScale(scene, width, height);
     const u = this.uniforms;
     gl.viewport(0, 0, width, height);
-    gl.clearColor(0, 0, 0, 0);
+    const bg = exportState ? exportState.clearColor : [0, 0, 0, 0];
+    gl.clearColor(bg[0], bg[1], bg[2], bg[3]);
     gl.clear(gl.COLOR_BUFFER_BIT);
     gl.uniform2f(u.frame, width, height);
     gl.uniform2f(u.pan, this.pan[0] * width, this.pan[1] * height);
