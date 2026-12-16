@@ -87,7 +87,7 @@ ignore_errors = true
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
-module = ["moge.*", "cv2.*", "transformers.*", "plyfile.*"]
+module = ["moge.*", "cv2.*", "transformers.*", "plyfile.*", "scipy.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

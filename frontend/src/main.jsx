@@ -37,6 +37,7 @@ function Dashboard() {
     edgeFeather: 1,
     inpaintBg: true,
     pushBgBehind: true,
+    bgModel: "moge",
     canUndo: false,
     dirty: false,
     noSubjectDetected: false,
@@ -232,6 +233,11 @@ function Dashboard() {
                         onValueChange={(value) => value && maskAction("pushBgBehind", value === "behind")}>
                         <ToggleGroupItem id="mask-bg-behind" value="behind">BG behind</ToggleGroupItem>
                         <ToggleGroupItem id="mask-bg-original" value="original">BG original</ToggleGroupItem>
+                      </ToggleGroup>
+                      <ToggleGroup type="single" value={maskState.bgModel} aria-label="Background model" variant="outline" size="sm"
+                        onValueChange={(value) => value && maskAction("bgModel", value)}>
+                        <ToggleGroupItem id="mask-bg-moge" value="moge">BG: MoGe-2</ToggleGroupItem>
+                        <ToggleGroupItem id="mask-bg-sharp" value="sharp">BG: SHARP</ToggleGroupItem>
                       </ToggleGroup>
                       <Button id="mask-undo" variant="outline" size="sm" type="button" disabled={!maskState.canUndo}
                         onClick={() => maskAction("undo")}>

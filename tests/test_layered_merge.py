@@ -187,7 +187,7 @@ def test_layered_runner_reconstruct_calls_stages_in_order(
         source=source,
         mask_path=mask_path,
         splat_out=splat_out,
-        settings=MaskSettings(edge_grow=0, edge_feather=0),
+        settings=MaskSettings(edge_grow=0, edge_feather=0, bg_model="sharp"),
         predictor_loader=lambda: (sharp_predictor, torch.device("cpu")),
         device=torch.device("cpu"),
         limit=500,
@@ -336,6 +336,7 @@ def test_layered_runner_respects_no_inpaint_and_original_bg(
                 edge_feather=0,
                 inpaint_bg=False,
                 push_bg_behind=False,
+                bg_model="sharp",
             ),
             predictor_loader=lambda: (sharp_predictor, torch.device("cpu")),
             device=torch.device("cpu"),
@@ -357,3 +358,54 @@ def test_layered_runner_respects_no_inpaint_and_original_bg(
     # 2 in-cutout BG splats were removed; 2 outside BG splats keep original Z=1.5.
     assert meta["bg_splats"] == 2
     assert np.allclose(saved[0][0, -2:, 2].numpy(), 1.5, atol=1e-4)
+
+
+def test_layered_runner_moge_bg_skips_sharp_predictor(
+    tmp_path: Path,
+) -> None:
+    """Verify bg_model='moge' skips ML-SHARP and uses 1 MoGe pass if no inpaint."""
+    src = tmp_path / "src.png"
+    mask = tmp_path / "mask.png"
+    Image.new("RGB", (64, 64), color=(100, 110, 120)).save(src)
+    mask_arr = np.zeros((64, 64), dtype=np.uint8)
+    mask_arr[16:48, 16:48] = 255
+    Image.fromarray(mask_arr, mode="L").save(mask)
+
+    inpainter = MagicMock()
+    predictor_loader = MagicMock()
+    pts = np.zeros((64, 64, 3), dtype=np.float32)
+    pts[..., 2] = 5.0
+    pts[:16, :, 2] = 12.0
+    normals = np.zeros((64, 64, 3), dtype=np.float32)
+    normals[..., 2] = 1.0
+    foreground = MagicMock()
+    foreground.predict.return_value = (pts, normals)
+
+    runner = LayeredRunner(inpainter=inpainter, foreground=foreground)
+    splat_out = tmp_path / "moge_bg.splat"
+    meta = runner.reconstruct(
+        ReconstructRequest(
+            source=src,
+            mask_path=mask,
+            splat_out=splat_out,
+            settings=MaskSettings(
+                edge_grow=0,
+                edge_feather=0,
+                inpaint_bg=False,
+                push_bg_behind=True,
+                bg_model="moge",
+            ),
+            predictor_loader=predictor_loader,
+            device=torch.device("cpu"),
+            limit=500,
+            publish=lambda *_: None,
+            step=lambda *_: None,
+        )
+    )
+
+    predictor_loader.assert_not_called()
+    inpainter.inpaint.assert_not_called()
+    foreground.predict.assert_called_once()
+    foreground.unload.assert_called_once()
+    assert meta["fg_splats"] > 0
+    assert meta["bg_splats"] > 0
