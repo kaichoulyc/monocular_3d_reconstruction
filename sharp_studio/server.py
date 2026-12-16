@@ -25,8 +25,10 @@ DECODER_MODE = os.environ.get("SHARP_DECODER_MODE", "channels_last" if BACKEND =
 LIMIT = int(os.environ.get("SHARP_VIEW_SPLATS", 600_000))
 MAX_UPLOAD = 20 * 1024 * 1024
 MAX_ACTIVE = 3
+MAX_PAUSED = 8
 MAX_FINISHED = 8
 TTL = 3600
+PAUSED_TTL = 1800
 LOG = logging.getLogger("sharp")
 
 # Windows registry can map .js to text/plain, breaking ES module imports.
@@ -54,13 +56,45 @@ class Runner:
     predictor = None
     device = None
 
-    def process(self, source: Path, destination: Path, publish, step=lambda _: None):
-        if self.predictor is None:
-            step("load")
-            publish("loading", 24)
+    def ensure_predictor(self, publish, step):
+        """Load and cache the SHARP predictor and target device if needed."""
+        if self.predictor is not None:
+            return self.predictor, self.device
         import torch
 
-        from sharp_studio.model import device_for, input_tensor, load_predictor, pack_scene, read_image, retain_gaussians
+        from sharp_studio.model import device_for, load_predictor
+
+        step("load")
+        publish("loading", 24)
+        device = device_for(BACKEND)
+        predictor = load_predictor(
+            CHECKPOINT,
+            device,
+            BUNDLE if BACKEND == "rknn" else None,
+            CORE,
+        )
+        if DECODER_MODE != "torch" and device.type == "cpu":
+            torch.nn.utils.convert_conv2d_weight_memory_format(
+                predictor, torch.channels_last
+            )
+        self.predictor, self.device = predictor, device
+        return predictor, device
+
+    def process(self, source: Path, destination: Path, publish, step=lambda _: None):
+        import torch
+
+        from sharp_studio.model import (
+            input_tensor,
+            pack_scene,
+            read_image,
+            retain_gaussians,
+        )
+
+        timings = {}
+        if self.predictor is None:
+            start = time.perf_counter()
+            self.ensure_predictor(publish, step)
+            timings["load"] = round(time.perf_counter() - start, 3)
 
         step("prepare")
         try:
@@ -68,17 +102,6 @@ class Runner:
         except (OSError, ValueError, SyntaxError) as exc:
             raise ValueError("Choose a readable JPEG, PNG, or WebP under 32 megapixels.") from exc
         height, width = image.shape[:2]
-        timings = {}
-        if self.predictor is None:
-            step("load")
-            publish("loading", 24)
-            start = time.perf_counter()
-            device = device_for(BACKEND)
-            predictor = load_predictor(CHECKPOINT, device, BUNDLE if BACKEND == "rknn" else None, CORE)
-            if DECODER_MODE != "torch" and device.type == "cpu":
-                torch.nn.utils.convert_conv2d_weight_memory_format(predictor, torch.channels_last)
-            self.predictor, self.device = predictor, device
-            timings["load"] = round(time.perf_counter() - start, 3)
 
         step("prepare")
         publish("predicting", 44)
@@ -144,12 +167,15 @@ class Runner:
 
 @asynccontextmanager
 async def lifespan(app):
+    from sharp_studio.layered.pipeline import LayeredRunner
+
     with tempfile.TemporaryDirectory(
         prefix="sharp-studio-", ignore_cleanup_errors=True
     ) as storage:
         app.state.storage = Path(storage)
         app.state.pool = ThreadPoolExecutor(max_workers=1)
         app.state.runner = Runner()
+        app.state.layered_runner = LayeredRunner()
         app.state.jobs = {}
         app.state.tasks = set()
         try:
@@ -198,11 +224,51 @@ def prune(state):
             delete_scene_files(state.storage / f"{key}.splat")
             del state.jobs[key]
 
+    paused = [
+        (key, job["_paused_at"])
+        for key, job in state.jobs.items()
+        if job.get("phase") == "awaiting_mask" and "_paused_at" in job
+    ]
+    for index, (key, timestamp) in enumerate(
+        sorted(paused, key=lambda item: item[1], reverse=True)
+    ):
+        if index >= MAX_PAUSED or now - timestamp > PAUSED_TTL:
+            delete_scene_files(state.storage / f"{key}.splat")
+            del state.jobs[key]
+
 
 def delete_scene_files(target: Path):
     target.unlink(missing_ok=True)
     target.with_suffix(".ply").unlink(missing_ok=True)
     target.with_suffix(".pt").unlink(missing_ok=True)
+    target.with_suffix(".upload").unlink(missing_ok=True)
+    target.with_suffix(".mask.png").unlink(missing_ok=True)
+
+
+def _active_count(jobs: dict) -> int:
+    """Count jobs currently queued or executing (excluding paused/finished)."""
+    return sum(
+        "finished" not in job and job.get("phase") != "awaiting_mask"
+        for job in jobs.values()
+    )
+
+
+def _paused_count(jobs: dict) -> int:
+    """Count jobs paused at awaiting_mask."""
+    return sum(
+        job.get("phase") == "awaiting_mask" for job in jobs.values()
+    )
+
+
+def resolve_mode(raw_mode: str | None) -> str:
+    """Resolve reconstruction mode, forcing full on RKNN."""
+    if BACKEND == "rknn":
+        return "full"
+    if raw_mode is None:
+        return "layered"
+    if raw_mode not in {"layered", "full"}:
+        raise HTTPException(400, "Mode must be layered or full.")
+    return raw_mode
 
 
 async def process_job(state, job, source):
@@ -231,6 +297,129 @@ async def process_job(state, job, source):
         job.update(phase="error", detail="SHARP could not process this image. Check the server log.")
     finally:
         source.unlink(missing_ok=True)
+        source.with_suffix(".mask.png").unlink(missing_ok=True)
+        job["finished"] = time.monotonic()
+        advance(job, None, job["finished"])
+        prune(state)
+
+
+def _run_segment(state, source: Path, mask_path: Path, publish, step):
+    """Execute Phase 1 BiRefNet segmentation in the worker thread."""
+    from sharp_studio.model import device_for
+
+    step("segment")
+    publish("segmenting", 20)
+    device = device_for(BACKEND)
+    return state.layered_runner.segment(source, mask_path, device)
+
+
+async def segment_job(state, job, source: Path) -> None:
+    """Run Phase 1 segmentation and pause the job at awaiting_mask."""
+    loop = asyncio.get_running_loop()
+    target = state.storage / f"{job['id']}.splat"
+    mask_path = state.storage / f"{job['id']}.mask.png"
+
+    def publish(phase, percent):
+        loop.call_soon_threadsafe(job.update, {"phase": phase, "progress": percent})
+
+    def step(name):
+        loop.call_soon_threadsafe(advance, job, name, time.monotonic())
+
+    try:
+        meta = await loop.run_in_executor(
+            state.pool, _run_segment, state, source, mask_path, publish, step
+        )
+        now = time.monotonic()
+        advance(job, None, now)
+        job.update(
+            phase="awaiting_mask",
+            progress=100,
+            _paused_at=now,
+            mask_url=f"/api/jobs/{job['id']}/mask",
+            mask_meta=meta,
+        )
+        prune(state)
+    except ValueError as exc:
+        delete_scene_files(target)
+        job.update(phase="error", detail=str(exc))
+        job["finished"] = time.monotonic()
+        advance(job, None, job["finished"])
+        prune(state)
+    except Exception:
+        LOG.exception("Layered segmentation failed")
+        delete_scene_files(target)
+        job.update(
+            phase="error",
+            detail="Subject segmentation failed. Check the server log.",
+        )
+        job["finished"] = time.monotonic()
+        advance(job, None, job["finished"])
+        prune(state)
+
+
+def _run_reconstruct(
+    state, source: Path, mask_path: Path, target: Path, settings, publish, step
+):
+    """Execute Phase 2 layered reconstruction in the worker thread."""
+    from sharp_studio.layered.pipeline import ReconstructRequest
+
+    predictor, device = state.runner.ensure_predictor(publish, step)
+    req = ReconstructRequest(
+        source=source,
+        mask_path=mask_path,
+        splat_out=target,
+        settings=settings,
+        sharp_predictor=predictor,
+        device=device,
+        limit=LIMIT,
+        publish=publish,
+        step=step,
+    )
+    return state.layered_runner.reconstruct(req)
+
+
+async def reconstruct_job(
+    state, job, source: Path, mask_path: Path, settings
+) -> None:
+    """Run Phase 2 layered reconstruction to produce .splat and .pt."""
+    loop = asyncio.get_running_loop()
+    target = state.storage / f"{job['id']}.splat"
+
+    def publish(phase, percent):
+        loop.call_soon_threadsafe(job.update, {"phase": phase, "progress": percent})
+
+    def step(name):
+        loop.call_soon_threadsafe(advance, job, name, time.monotonic())
+
+    try:
+        scene = await loop.run_in_executor(
+            state.pool,
+            _run_reconstruct,
+            state,
+            source,
+            mask_path,
+            target,
+            settings,
+            publish,
+            step,
+        )
+        scene["url"] = f"/api/jobs/{job['id']}/scene"
+        scene["ply_url"] = f"/api/jobs/{job['id']}/scene.ply"
+        scene["prepare_ply_url"] = scene["ply_url"]
+        job.update(phase="ready", progress=100, scene=scene)
+    except ValueError as exc:
+        delete_scene_files(target)
+        job.update(phase="error", detail=str(exc))
+    except Exception:
+        LOG.exception("Layered reconstruction failed")
+        delete_scene_files(target)
+        job.update(
+            phase="error",
+            detail="Layered reconstruction failed. Check the server log.",
+        )
+    finally:
+        source.unlink(missing_ok=True)
+        mask_path.unlink(missing_ok=True)
         job["finished"] = time.monotonic()
         advance(job, None, job["finished"])
         prune(state)
@@ -261,17 +450,22 @@ async def status():
 
 
 @app.post("/api/jobs", status_code=202)
-async def create_job(request: Request):
+async def create_job(request: Request, mode: str | None = None):
     if error := availability():
         raise HTTPException(503, error)
+    resolved_mode = resolve_mode(mode)
     state = request.app.state
     prune(state)
-    if sum("finished" not in job for job in state.jobs.values()) >= MAX_ACTIVE:
+    if _active_count(state.jobs) >= MAX_ACTIVE:
         raise HTTPException(429, "The processor is busy. Try again when a job completes.")
+    if resolved_mode == "layered" and _paused_count(state.jobs) >= MAX_PAUSED:
+        raise HTTPException(
+            429, "Too many paused jobs awaiting mask review. Finish or cancel one first."
+        )
 
     identifier = uuid.uuid4().hex
     job = {
-        "id": identifier, "phase": "uploading", "progress": 0,
+        "id": identifier, "phase": "uploading", "progress": 0, "mode": resolved_mode,
         "_step": "upload", "_since": time.monotonic(), "_seconds": {},
     }
     state.jobs[identifier] = job
@@ -294,10 +488,121 @@ async def create_job(request: Request):
 
     advance(job, "queue", time.monotonic())
     job.update(phase="queued", progress=12)
-    task = asyncio.create_task(process_job(state, job, source))
+    coro = (
+        segment_job(state, job, source)
+        if resolved_mode == "layered"
+        else process_job(state, job, source)
+    )
+    task = asyncio.create_task(coro)
     state.tasks.add(task)
     task.add_done_callback(state.tasks.discard)
     return public(job)
+
+
+@app.get("/api/jobs/{identifier}/mask")
+async def mask_file(identifier: str, request: Request):
+    """Serve the 8-bit grayscale subject mask PNG for a job."""
+    state = request.app.state
+    prune(state)
+    job = state.jobs.get(identifier)
+    mask_path = state.storage / f"{identifier}.mask.png"
+    if job is None or job.get("phase") == "error" or not mask_path.is_file():
+        raise HTTPException(404, "This mask is unavailable.")
+    return FileResponse(
+        mask_path,
+        media_type="image/png",
+        headers={"Cache-Control": "private, no-store"},
+    )
+
+
+async def _parse_reconstruct_body(
+    request: Request, mask_path: Path
+) -> tuple[str | None, int, int]:
+    """Parse multipart or JSON payload for POST /reconstruct."""
+    content_type = request.headers.get("content-type", "")
+    if "multipart/form-data" in content_type:
+        form = await request.form()
+        raw_mode = form.get("mode")
+        req_mode = str(raw_mode) if raw_mode is not None else None
+        edge_grow = int(form.get("edge_grow", 0))
+        edge_feather = int(form.get("edge_feather", 0))
+        mask_upload = form.get("mask")
+        if mask_upload is not None and hasattr(mask_upload, "read"):
+            data = await mask_upload.read()
+            if len(data) > MAX_UPLOAD:
+                raise HTTPException(413, "Mask file exceeds 20 MB.")
+            if data:
+                mask_path.write_bytes(data)
+        return req_mode, edge_grow, edge_feather
+
+    raw_body = await request.body()
+    if not raw_body:
+        return None, 0, 0
+    payload = await request.json()
+    raw_mode = payload.get("mode")
+    req_mode = str(raw_mode) if raw_mode is not None else None
+    return (
+        req_mode,
+        int(payload.get("edge_grow", 0)),
+        int(payload.get("edge_feather", 0)),
+    )
+
+
+@app.post("/api/jobs/{identifier}/reconstruct", status_code=202)
+async def reconstruct_endpoint(identifier: str, request: Request):
+    """Resume a paused job into Phase 2 layered or full-scene reconstruction."""
+    from sharp_studio.layered.matting import MaskSettings
+
+    state = request.app.state
+    prune(state)
+    job = state.jobs.get(identifier)
+    if job is None:
+        raise HTTPException(404, "This job has expired. Upload the image again.")
+    if job.get("phase") != "awaiting_mask":
+        raise HTTPException(409, "Job is not awaiting mask confirmation.")
+    if _active_count(state.jobs) >= MAX_ACTIVE:
+        raise HTTPException(429, "The processor is busy. Try again when a job completes.")
+
+    mask_path = state.storage / f"{identifier}.mask.png"
+    req_mode, edge_grow, edge_feather = await _parse_reconstruct_body(
+        request, mask_path
+    )
+    resolved_mode = resolve_mode(req_mode)
+    source = state.storage / f"{identifier}.upload"
+    if not source.is_file():
+        raise HTTPException(404, "Uploaded source image is missing.")
+    if resolved_mode == "layered" and not mask_path.is_file():
+        raise HTTPException(404, "Mask file is missing.")
+
+    job.pop("_paused_at", None)
+    advance(job, "queue", time.monotonic())
+    job.update(phase="queued", progress=12, mode=resolved_mode)
+
+    if resolved_mode == "full":
+        mask_path.unlink(missing_ok=True)
+        coro = process_job(state, job, source)
+    else:
+        settings = MaskSettings(edge_grow=edge_grow, edge_feather=edge_feather)
+        coro = reconstruct_job(state, job, source, mask_path, settings)
+
+    task = asyncio.create_task(coro)
+    state.tasks.add(task)
+    task.add_done_callback(state.tasks.discard)
+    return public(job)
+
+
+@app.delete("/api/jobs/{identifier}")
+async def delete_job(identifier: str, request: Request):
+    """Cancel or remove a paused or finished job and delete its files."""
+    state = request.app.state
+    job = state.jobs.get(identifier)
+    if job is None:
+        raise HTTPException(404, "This job does not exist or has already expired.")
+    if job.get("phase") not in {"awaiting_mask", "ready", "error"}:
+        raise HTTPException(409, "Cannot delete an actively running job.")
+    delete_scene_files(state.storage / f"{identifier}.splat")
+    del state.jobs[identifier]
+    return {"deleted": True, "id": identifier}
 
 
 @app.get("/api/jobs/{identifier}")
