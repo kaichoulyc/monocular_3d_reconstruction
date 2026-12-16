@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `d009938`
+Verified against: `9e89365`
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -65,3 +65,4 @@ Verified against: `d009938`
 
 ## Optional Inpaint & Background Depth Toggles
 - Added `Inpaint | No inpaint` (`inpaint_bg`) and `BG behind | BG original` (`push_bg_behind`) toggles to the Mask Preview toolbar (`frontend/src/main.jsx`, `web/app.js`) and backend (`MaskSettings`, `LayeredRunner`, `/reconstruct`), defaulting both to enabled.
+- When `inpaint_bg=False`, `_blackout_subject` blacks out the subject cutout before ML-SHARP background inference and `filter_bg_outside_mask` removes background splats projecting inside the cutout.

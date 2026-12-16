@@ -32,6 +32,7 @@ from sharp_studio.layered.matting import (
     postprocess_mask,
 )
 from sharp_studio.layered.merge import (
+    filter_bg_outside_mask,
     merge_gaussians,
     pack_budgeted_scene,
     pack_layered_scene,
@@ -80,6 +81,17 @@ class _SceneInputs:
     rgb: npt.NDArray[np.uint8]
     alpha: npt.NDArray[np.float32]
     focal: float
+
+
+def _blackout_subject(
+    rgb: npt.NDArray[np.uint8],
+    alpha: npt.NDArray[np.float32],
+) -> tuple[npt.NDArray[np.uint8], npt.NDArray[np.uint8]]:
+    """Replace the subject cutout with black when skipping inpainting."""
+    cutout_mask = ((alpha > 0.5).astype(np.uint8) * 255).astype(np.uint8)
+    bg_rgb = rgb.copy()
+    bg_rgb[cutout_mask > 0] = 0
+    return bg_rgb, cutout_mask
 
 
 def _load_mask(
@@ -343,11 +355,15 @@ class LayeredRunner:
             _load_mask(request.mask_path, (height, width)), request.settings
         )
         scene = _SceneInputs(rgb=rgb, alpha=alpha, focal=focal)
+        cutout_mask: npt.NDArray[np.uint8] | None = None
         if request.settings.inpaint_bg:
             bg_rgb, t_inpaint = self._run_inpaint(scene, request)
         else:
-            bg_rgb, t_inpaint = scene.rgb, 0.0
+            bg_rgb, cutout_mask = _blackout_subject(scene.rgb, scene.alpha)
+            t_inpaint = 0.0
         bg_g, t_bg = self._run_bg(bg_rgb, focal, request)
+        if cutout_mask is not None:
+            bg_g = filter_bg_outside_mask(bg_g, cutout_mask)
         fg_g, bg_g, t_fg = self._run_fg(scene, bg_g, request)
         pack_meta, t_merge, t_pack = self._run_merge_and_pack(
             fg_g, bg_g, (width, height, focal), request

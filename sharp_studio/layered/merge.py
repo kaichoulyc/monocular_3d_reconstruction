@@ -177,6 +177,27 @@ def push_bg_behind_foreground(
     )
 
 
+def filter_bg_outside_mask(
+    bg: Gaussians3D,
+    cutout_mask: npt.NDArray[np.uint8],
+) -> Gaussians3D:
+    """Remove background splats projecting inside the blacked-out cutout."""
+    pos = bg.mean_vectors[0].detach().float().cpu().numpy()
+    height, width = cutout_mask.shape[:2]
+    z = pos[:, 2]
+    valid = np.isfinite(pos).all(axis=1) & (z > 1e-4)
+    x_ndc = np.zeros_like(z)
+    y_ndc = np.zeros_like(z)
+    x_ndc[valid] = pos[valid, 0] / z[valid]
+    y_ndc[valid] = pos[valid, 1] / z[valid]
+    u = np.clip(np.rint((x_ndc + 1.0) * 0.5 * max(width - 1, 1)), 0, width - 1)
+    v = np.clip(
+        np.rint((y_ndc + 1.0) * 0.5 * max(height - 1, 1)), 0, height - 1
+    )
+    outside = valid & (cutout_mask[v.astype(np.intp), u.astype(np.intp)] == 0)
+    return _slice_gaussians(bg, np.flatnonzero(outside))
+
+
 def merge_gaussians(fg: Gaussians3D, bg: Gaussians3D) -> Gaussians3D:
     """Concatenate foreground and background Gaussians3D along splat dim.
 
