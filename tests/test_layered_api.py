@@ -375,3 +375,58 @@ def test_runner_moves_offloaded_predictor_back_to_device(
     runner.process(img_path, tmp_path / "out.splat", lambda *_: None)
     assert len(moves) == 2
     assert all(d == torch.device("cpu") for d in moves)
+
+
+def test_reconstruct_passes_inpaint_and_bg_depth_flags(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify inpaint_bg and push_bg_behind flags reach MaskSettings."""
+    monkeypatch.setattr(server, "BACKEND", "torch")
+    monkeypatch.setattr(server, "availability", lambda: None)
+    monkeypatch.setattr(LayeredRunner, "segment", staticmethod(_mock_segment))
+    seen_settings: list[MaskSettings] = []
+
+    def fake_reconstruct(
+        self: object, req: ReconstructRequest
+    ) -> dict[str, Any]:
+        seen_settings.append(req.settings)
+        req.splat_out.write_bytes(b"\x00" * 32)
+        return {
+            "splats": 1,
+            "predicted": 1,
+            "depth": 2.0,
+            "width": 8,
+            "height": 8,
+            "focal": 10.0,
+            "backend": "cpu",
+            "timings": {"predict": 0.1},
+        }
+
+    monkeypatch.setattr(
+        "sharp_studio.layered.pipeline.LayeredRunner.reconstruct",
+        fake_reconstruct,
+    )
+
+    with TestClient(server.app) as client:
+        res = client.post("/api/jobs?mode=layered", content=_png_bytes())
+        assert res.status_code == 202
+        job_id = res.json()["id"]
+        _poll_until(client, job_id, {"awaiting_mask"})
+
+        bad_bool = client.post(
+            f"/api/jobs/{job_id}/reconstruct",
+            json={"inpaint_bg": "maybe"},
+        )
+        assert bad_bool.status_code == 400
+
+        ok = client.post(
+            f"/api/jobs/{job_id}/reconstruct",
+            json={"inpaint_bg": False, "push_bg_behind": False},
+        )
+        assert ok.status_code == 202
+        _poll_until(client, job_id, {"ready"})
+
+    assert len(seen_settings) == 1
+    settings = seen_settings[0]
+    assert settings.inpaint_bg is False
+    assert settings.push_bg_behind is False

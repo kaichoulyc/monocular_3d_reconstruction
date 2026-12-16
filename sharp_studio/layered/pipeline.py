@@ -33,6 +33,7 @@ from sharp_studio.layered.matting import (
 )
 from sharp_studio.layered.merge import (
     merge_gaussians,
+    pack_budgeted_scene,
     pack_layered_scene,
     push_bg_behind_foreground,
 )
@@ -272,8 +273,13 @@ class LayeredRunner:
 
         bg_depth = _estimate_bg_depth_map(bg_gaussians, height, width)
         aligned = align_foreground_depth(points_3d, scene.alpha, bg_depth)
-        hole_mask = dilate_inpaint_mask(scene.alpha)
-        pushed_bg = push_bg_behind_foreground(bg_gaussians, aligned, hole_mask)
+        if request.settings.push_bg_behind:
+            hole_mask = dilate_inpaint_mask(scene.alpha)
+            pushed_bg = push_bg_behind_foreground(
+                bg_gaussians, aligned, hole_mask
+            )
+        else:
+            pushed_bg = bg_gaussians
         fg_rgb = decontaminate_edge_colors(scene.rgb, scene.alpha)
         fg_gaussians = lift_foreground_gaussians(
             ForegroundLiftInput(
@@ -307,9 +313,12 @@ class LayeredRunner:
         request.publish("packing", 90)
         pack_start = time.perf_counter()
         camera_xy = (width / (2.0 * focal), height / (2.0 * focal))
-        pack_meta = pack_layered_scene(
-            fg, bg, request.splat_out, request.limit, camera_xy
+        packer = (
+            pack_layered_scene
+            if request.settings.push_bg_behind
+            else pack_budgeted_scene
         )
+        pack_meta = packer(fg, bg, request.splat_out, request.limit, camera_xy)
         pack_elapsed = round(time.perf_counter() - pack_start, 3)
         return pack_meta, merge_elapsed, pack_elapsed
 
@@ -334,7 +343,10 @@ class LayeredRunner:
             _load_mask(request.mask_path, (height, width)), request.settings
         )
         scene = _SceneInputs(rgb=rgb, alpha=alpha, focal=focal)
-        bg_rgb, t_inpaint = self._run_inpaint(scene, request)
+        if request.settings.inpaint_bg:
+            bg_rgb, t_inpaint = self._run_inpaint(scene, request)
+        else:
+            bg_rgb, t_inpaint = scene.rgb, 0.0
         bg_g, t_bg = self._run_bg(bg_rgb, focal, request)
         fg_g, bg_g, t_fg = self._run_fg(scene, bg_g, request)
         pack_meta, t_merge, t_pack = self._run_merge_and_pack(

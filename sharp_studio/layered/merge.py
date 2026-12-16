@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import numpy.typing as npt
 import torch
 
-from sharp_studio.model import model_sources
+from sharp_studio.model import model_sources, pack_scene
 
 if TYPE_CHECKING:
     from sharp.utils.gaussians import Gaussians3D
@@ -291,3 +291,24 @@ def pack_layered_scene(
         "fg_splats": fg_kept,
         "bg_splats": bg_kept,
     }
+
+
+def pack_budgeted_scene(
+    fg: Gaussians3D,
+    bg: Gaussians3D,
+    output: Path,
+    limit: int,
+    camera_xy: tuple[float, float],
+) -> dict[str, Any]:
+    """Pack budgeted foreground and background splats sorted by distance."""
+    fg_budget = max(0, round(limit * FG_BUDGET_FRACTION))
+    fg_sub, fg_total, fg_kept = _select_fg_subset(fg, fg_budget)
+    bg_budget = max(0, limit - fg_kept)
+    bg_sub, bg_total, bg_kept = _select_bg_subset(bg, bg_budget)
+
+    combined = merge_gaussians(fg_sub, bg_sub)
+    meta = cast(dict[str, Any], pack_scene(combined, output, limit, camera_xy))
+    meta["predicted"] = fg_total + bg_total
+    meta["fg_splats"] = fg_kept
+    meta["bg_splats"] = bg_kept
+    return meta

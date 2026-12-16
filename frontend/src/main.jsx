@@ -35,6 +35,8 @@ function Dashboard() {
     brushSize: 24,
     edgeGrow: 0,
     edgeFeather: 1,
+    inpaintBg: true,
+    pushBgBehind: true,
     canUndo: false,
     dirty: false,
     noSubjectDetected: false,
@@ -220,6 +222,16 @@ function Dashboard() {
                         onValueChange={(value) => value && maskAction("tool", value)}>
                         <ToggleGroupItem id="mask-tool-add" value="add"><Brush aria-hidden="true" /> Add</ToggleGroupItem>
                         <ToggleGroupItem id="mask-tool-erase" value="erase"><Eraser aria-hidden="true" /> Erase</ToggleGroupItem>
+                      </ToggleGroup>
+                      <ToggleGroup type="single" value={maskState.inpaintBg ? "on" : "off"} aria-label="Background inpainting" variant="outline" size="sm"
+                        onValueChange={(value) => value && maskAction("inpaintBg", value === "on")}>
+                        <ToggleGroupItem id="mask-inpaint-on" value="on">Inpaint</ToggleGroupItem>
+                        <ToggleGroupItem id="mask-inpaint-off" value="off">No inpaint</ToggleGroupItem>
+                      </ToggleGroup>
+                      <ToggleGroup type="single" value={maskState.pushBgBehind ? "behind" : "original"} aria-label="Background depth" variant="outline" size="sm"
+                        onValueChange={(value) => value && maskAction("pushBgBehind", value === "behind")}>
+                        <ToggleGroupItem id="mask-bg-behind" value="behind">BG behind</ToggleGroupItem>
+                        <ToggleGroupItem id="mask-bg-original" value="original">BG original</ToggleGroupItem>
                       </ToggleGroup>
                       <Button id="mask-undo" variant="outline" size="sm" type="button" disabled={!maskState.canUndo}
                         onClick={() => maskAction("undo")}>

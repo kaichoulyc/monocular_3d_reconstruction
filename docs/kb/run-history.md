@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `062dbd0`
+Verified against: `d009938`
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -62,3 +62,6 @@ Verified against: `062dbd0`
 
 ## Strict Background-Behind-Foreground Layering
 - Updated `push_bg_behind_foreground` (`merge.py`) to push all close background splats (`z < 99th percentile FG * 1.05`) behind the subject, and updated `pack_layered_scene` to serialize `.splat` in strict background-then-foreground order.
+
+## Optional Inpaint & Background Depth Toggles
+- Added `Inpaint | No inpaint` (`inpaint_bg`) and `BG behind | BG original` (`push_bg_behind`) toggles to the Mask Preview toolbar (`frontend/src/main.jsx`, `web/app.js`) and backend (`MaskSettings`, `LayeredRunner`, `/reconstruct`), defaulting both to enabled.

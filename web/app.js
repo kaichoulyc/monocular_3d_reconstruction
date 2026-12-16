@@ -103,6 +103,8 @@ function dispatchMaskState() {
       brushSize: maskEditor?.brushSize ?? 24,
       edgeGrow: selected.edgeGrow ?? 0,
       edgeFeather: selected.edgeFeather ?? 1,
+      inpaintBg: selected.inpaintBg ?? true,
+      pushBgBehind: selected.pushBgBehind ?? true,
       canUndo: maskEditor?.canUndo() ?? false,
       dirty: maskEditor?.isDirty() ?? false,
       noSubjectDetected: Boolean(selected.maskMeta?.no_subject_detected),
@@ -466,6 +468,8 @@ async function run(entry) {
         entry.maskMeta = job.mask_meta ?? {};
         entry.edgeGrow = 0;
         entry.edgeFeather = 1;
+        entry.inpaintBg = true;
+        entry.pushBgBehind = true;
         entry.maskState = undefined;
         entry.progress = undefined;
         entry.message = "Review the subject mask, then click Reconstruct 3D.";
@@ -520,6 +524,8 @@ async function reconstructEntry(entry, targetMode) {
       form.append("mode", "layered");
       form.append("edge_grow", String(entry.edgeGrow ?? 0));
       form.append("edge_feather", String(entry.edgeFeather ?? 1));
+      form.append("inpaint_bg", String(entry.inpaintBg ?? true));
+      form.append("push_bg_behind", String(entry.pushBgBehind ?? true));
       form.append("mask", maskBlob, "mask.png");
       response = await fetch(`/api/jobs/${entry.jobId}/reconstruct`, {
         method: "POST",
@@ -533,6 +539,8 @@ async function reconstructEntry(entry, targetMode) {
           mode: "layered",
           edge_grow: entry.edgeGrow ?? 0,
           edge_feather: entry.edgeFeather ?? 1,
+          inpaint_bg: entry.inpaintBg ?? true,
+          push_bg_behind: entry.pushBgBehind ?? true,
         }),
       });
     }
@@ -635,6 +643,12 @@ document.addEventListener("sharp:mask-action", ({ detail }) => {
     const clamped = clampEdgeParams(selected.edgeGrow ?? 0, value);
     selected.edgeFeather = clamped.feather;
     maskEditor?.setEdgeParams(selected.edgeGrow ?? 0, selected.edgeFeather);
+    dispatchMaskState();
+  } else if (action === "inpaintBg") {
+    selected.inpaintBg = Boolean(value);
+    dispatchMaskState();
+  } else if (action === "pushBgBehind") {
+    selected.pushBgBehind = Boolean(value);
     dispatchMaskState();
   } else if (action === "undo") {
     maskEditor?.undo();
