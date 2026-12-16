@@ -412,10 +412,15 @@ async function checkProcessor() {
           ? "Three NPU cores process photo tiles in parallel."
           : "RKNN estimates depth on the NPU.";
       } else {
-        element("processor-detail").textContent = "Scene generation uses PyTorch.";
+        const deviceLabel = server.device ? server.device.toUpperCase() : "";
+        element("processor-detail").textContent = deviceLabel
+          ? `Scene generation uses PyTorch on ${deviceLabel}.`
+          : "Scene generation uses PyTorch.";
       }
       element("runtime").dataset.ready = "true";
-      element("runtime-text").textContent = server.backend === "rknn" ? "RK3588 hybrid" : "PyTorch processor";
+      element("runtime-text").textContent = server.backend === "rknn"
+        ? "RK3588 hybrid"
+        : (server.device ? `PyTorch (${server.device.toUpperCase()})` : "PyTorch processor");
     } else {
       element("processor-detail").textContent = "Processor unavailable.";
       element("runtime-text").textContent = "Processor unavailable";

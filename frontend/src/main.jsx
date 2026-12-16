@@ -200,7 +200,7 @@ function Dashboard() {
           </Card>
         </div>
         <footer className="site-footer">
-          <span>RK3588 photo-to-3D workbench</span>
+          <span>SHARP photo-to-3D workbench</span>
           <a href="https://github.com/apple-aiml-research/ml-sharp">Apple SHARP research <ArrowUpRight aria-hidden="true" /></a>
         </footer>
       </main>
