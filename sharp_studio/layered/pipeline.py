@@ -36,10 +36,12 @@ from sharp_studio.layered.matting import (
 from sharp_studio.layered.merge import (
     FG_BUDGET_FRACTION,
     filter_bg_outside_mask,
+    hole_far_depth,
     merge_gaussians,
     pack_budgeted_scene,
     pack_layered_scene,
-    push_bg_behind_foreground,
+    push_bg_behind_depth,
+    retain_layered_state,
 )
 from sharp_studio.model import input_tensor, read_image, retain_gaussians
 
@@ -177,6 +179,28 @@ def _lift_moge_background(
             config=cfg,
         )
     )
+
+
+def _align_moge_bg_to_fg(
+    bg_pts: npt.NDArray[np.float32],
+    fg_pts: npt.NDArray[np.float32],
+    hole_mask: npt.NDArray[np.uint8],
+) -> npt.NDArray[np.float32]:
+    """Align two-pass MoGe-2 background points to FG's metric scale."""
+    bg_z = bg_pts[..., 2]
+    fg_z = fg_pts[..., 2]
+    shared = (
+        (hole_mask == 0)
+        & np.isfinite(bg_z)
+        & (bg_z > _MIN_DEPTH)
+        & np.isfinite(fg_z)
+        & (fg_z > _MIN_DEPTH)
+    )
+    if not np.any(shared):
+        return bg_pts
+    ratios = fg_z[shared] / bg_z[shared]
+    scale = max(0.25, min(4.0, float(np.median(ratios))))
+    return (np.asarray(bg_pts, dtype=np.float32) * scale).astype(np.float32)
 
 
 def _sync_device(device: torch.device) -> None:
@@ -318,13 +342,12 @@ class LayeredRunner:
             points_3d, normals, scene.alpha
         )
         aligned = align_foreground_depth(clean_pts, scene.alpha, bg_depth)
-        if request.settings.push_bg_behind:
-            hole_mask = dilate_inpaint_mask(scene.alpha)
-            pushed_bg = push_bg_behind_foreground(
-                bg_gaussians, aligned, hole_mask
-            )
-        else:
-            pushed_bg = bg_gaussians
+        far_z = hole_far_depth(aligned, dilate_inpaint_mask(scene.alpha))
+        pushed_bg = (
+            push_bg_behind_depth(bg_gaussians, far_z)
+            if request.settings.push_bg_behind
+            else bg_gaussians
+        )
         fg_rgb = decontaminate_edge_colors(scene.rgb, scene.alpha)
         fg_gaussians = lift_foreground_gaussians(
             ForegroundLiftInput(
@@ -336,47 +359,13 @@ class LayeredRunner:
                 config=self._fg_config,
             )
         )
+        retain_layered_state(
+            fg_gaussians,
+            bg_gaussians,
+            far_z,
+            request.splat_out.with_suffix(".layers.pt"),
+        )
         return fg_gaussians, pushed_bg, round(time.perf_counter() - start, 3)
-
-    def _predict_moge_bg_layer(
-        self,
-        scene: _SceneInputs,
-        bg_rgb: npt.NDArray[np.uint8],
-        cutout_mask: npt.NDArray[np.uint8] | None,
-        request: ReconstructRequest,
-    ) -> tuple[
-        Gaussians3D,
-        npt.NDArray[np.float32] | None,
-        npt.NDArray[np.float32] | None,
-        float,
-    ]:
-        """Predict and lift the MoGe-2 background layer."""
-        bg_budget = max(
-            1, request.limit - round(request.limit * FG_BUDGET_FRACTION)
-        )
-        request.step("predict_bg")
-        request.publish("predicting_bg", 40)
-        start = time.perf_counter()
-        bg_pts, bg_nrm = self._foreground.predict(
-            bg_rgb if cutout_mask is None else scene.rgb,
-            scene.focal,
-            request.device,
-        )
-        bg_alpha = (
-            np.ones(scene.rgb.shape[:2], dtype=np.float32)
-            if cutout_mask is None
-            else (cutout_mask == 0).astype(np.float32)
-        )
-        bg_g = _lift_moge_background(
-            ForegroundLiftInput(
-                bg_rgb, bg_alpha, bg_pts, bg_nrm, scene.focal, self._fg_config
-            ),
-            bg_budget,
-        )
-        elapsed = round(time.perf_counter() - start, 3)
-        if cutout_mask is None:
-            return bg_g, None, None, elapsed
-        return bg_g, bg_pts, bg_nrm, elapsed
 
     def _run_moge_bg_and_fg(
         self,
@@ -386,26 +375,58 @@ class LayeredRunner:
         request: ReconstructRequest,
     ) -> tuple[Gaussians3D, Gaussians3D, float, float]:
         """Run MoGe-2 for background and foreground in a unified frame."""
+        bg_budget = max(
+            1, request.limit - round(request.limit * FG_BUDGET_FRACTION)
+        )
+        hole_mask = dilate_inpaint_mask(scene.alpha)
         try:
-            bg_g, fg_pts, fg_nrm, t_bg = self._predict_moge_bg_layer(
-                scene, bg_rgb, cutout_mask, request
-            )
-            request.step("predict_fg")
-            request.publish("predicting_fg", 65)
-            t1 = time.perf_counter()
-            if fg_pts is None or fg_nrm is None:
+            if cutout_mask is None:
+                request.step("predict_bg")
+                request.publish("predicting_bg", 40)
+                t0 = time.perf_counter()
+                bg_pts, bg_nrm = self._foreground.predict(
+                    bg_rgb, scene.focal, request.device
+                )
+                t_bg = round(time.perf_counter() - t0, 3)
+                request.step("predict_fg")
+                request.publish("predicting_fg", 65)
+                t1 = time.perf_counter()
                 fg_pts, fg_nrm = self._foreground.predict(
                     scene.rgb, scene.focal, request.device
                 )
+                bg_pts = _align_moge_bg_to_fg(bg_pts, fg_pts, hole_mask)
+                bg_alpha = np.ones(scene.rgb.shape[:2], dtype=np.float32)
+            else:
+                request.step("predict_bg")
+                request.publish("predicting_bg", 40)
+                t0 = time.perf_counter()
+                fg_pts, fg_nrm = self._foreground.predict(
+                    scene.rgb, scene.focal, request.device
+                )
+                bg_pts, bg_nrm = fg_pts, fg_nrm
+                bg_alpha = (cutout_mask == 0).astype(np.float32)
+                t_bg = round(time.perf_counter() - t0, 3)
+                request.step("predict_fg")
+                request.publish("predicting_fg", 65)
+                t1 = time.perf_counter()
         finally:
             self._foreground.unload()
 
+        raw_bg_g = _lift_moge_background(
+            ForegroundLiftInput(
+                bg_rgb, bg_alpha, bg_pts, bg_nrm, scene.focal, self._fg_config
+            ),
+            bg_budget,
+        )
         clean_pts, clean_nrm = clean_foreground_edge_depth(
             fg_pts, fg_nrm, scene.alpha
         )
-        if request.settings.push_bg_behind:
-            hole_mask = dilate_inpaint_mask(scene.alpha)
-            bg_g = push_bg_behind_foreground(bg_g, clean_pts, hole_mask)
+        far_z = hole_far_depth(clean_pts, hole_mask)
+        bg_g = (
+            push_bg_behind_depth(raw_bg_g, far_z)
+            if request.settings.push_bg_behind
+            else raw_bg_g
+        )
         fg_rgb = decontaminate_edge_colors(scene.rgb, scene.alpha)
         fg_g = lift_foreground_gaussians(
             ForegroundLiftInput(
@@ -416,6 +437,9 @@ class LayeredRunner:
                 scene.focal,
                 self._fg_config,
             )
+        )
+        retain_layered_state(
+            fg_g, raw_bg_g, far_z, request.splat_out.with_suffix(".layers.pt")
         )
         return fg_g, bg_g, t_bg, round(time.perf_counter() - t1, 3)
 
@@ -502,5 +526,6 @@ class LayeredRunner:
             "focal": focal,
             "backend": request.device.type,
             "mode": "layered",
+            "push_bg_behind": request.settings.push_bg_behind,
             "timings": timings,
         }

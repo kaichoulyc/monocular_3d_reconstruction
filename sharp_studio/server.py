@@ -247,6 +247,7 @@ def delete_scene_files(target: Path):
     target.unlink(missing_ok=True)
     target.with_suffix(".ply").unlink(missing_ok=True)
     target.with_suffix(".pt").unlink(missing_ok=True)
+    target.with_suffix(".layers.pt").unlink(missing_ok=True)
     target.with_suffix(".upload").unlink(missing_ok=True)
     target.with_suffix(".mask.png").unlink(missing_ok=True)
 
@@ -409,6 +410,7 @@ async def reconstruct_job(task: _ReconstructTask) -> None:
         scene["url"] = f"/api/jobs/{task.job['id']}/scene"
         scene["ply_url"] = f"/api/jobs/{task.job['id']}/scene.ply"
         scene["prepare_ply_url"] = scene["ply_url"]
+        scene["bg_depth_url"] = f"/api/jobs/{task.job['id']}/bg-depth"
         task.job.update(phase="ready", progress=100, scene=scene)
     except ValueError as exc:
         delete_scene_files(target)
@@ -686,6 +688,52 @@ async def reconstruct_endpoint(identifier: str, request: Request):
     state.tasks.add(task)
     task.add_done_callback(state.tasks.discard)
     return public(job)
+
+
+@app.post("/api/jobs/{identifier}/bg-depth")
+async def update_bg_depth(identifier: str, request: Request):
+    """Repack a ready layered scene with updated push_bg_behind setting."""
+    from sharp_studio.layered.merge import RepackConfig, repack_layered_scene
+
+    state = request.app.state
+    prune(state)
+    job = state.jobs.get(identifier)
+    if job is None:
+        raise HTTPException(404, "This job has expired. Upload the image again.")
+    if job.get("phase") != "ready":
+        raise HTTPException(409, "Scene is not ready yet.")
+    layers_path = state.storage / f"{identifier}.layers.pt"
+    if not layers_path.is_file():
+        raise HTTPException(404, "Layered state is unavailable for this scene.")
+
+    raw_body = await request.body()
+    try:
+        payload = json.loads(raw_body) if raw_body else {}
+    except json.JSONDecodeError as exc:
+        raise HTTPException(400, "Invalid JSON payload.") from exc
+    if not isinstance(payload, dict) or "push_bg_behind" not in payload:
+        raise HTTPException(400, "push_bg_behind is required.")
+    push_bg = _parse_bool_field(
+        payload.get("push_bg_behind"), "push_bg_behind", True
+    )
+
+    scene = job["scene"]
+    splat_out = state.storage / f"{identifier}.splat"
+    cfg = RepackConfig(
+        dims=(int(scene["width"]), int(scene["height"]), float(scene["focal"])),
+        limit=LIMIT,
+        push_bg_behind=push_bg,
+    )
+    meta = await asyncio.get_running_loop().run_in_executor(
+        state.pool, repack_layered_scene, layers_path, splat_out, cfg
+    )
+    updated = {
+        **scene,
+        **meta,
+        "url": f"/api/jobs/{identifier}/scene?v={time.monotonic_ns()}",
+    }
+    job["scene"] = updated
+    return {"scene": updated}
 
 
 @app.delete("/api/jobs/{identifier}")

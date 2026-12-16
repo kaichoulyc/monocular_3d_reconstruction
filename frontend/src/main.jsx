@@ -28,6 +28,7 @@ function Dashboard() {
   const [progress, setProgress] = useState(undefined);
   const [sources, setSources] = useState({ selected: "example", photos: [], exampleAvailable: false });
   const [reconMode, setReconMode] = useState({ mode: "layered", rknnOnly: false, locked: false });
+  const [sceneBg, setSceneBg] = useState({ available: false, pushBgBehind: true, busy: false });
   const [maskState, setMaskState] = useState({
     active: false,
     view: "overlay",
@@ -48,10 +49,12 @@ function Dashboard() {
     const progressListener = (event) => setProgress(event.detail.value);
     const modeListener = (event) => setReconMode(event.detail);
     const maskListener = (event) => setMaskState(event.detail);
+    const sceneBgListener = (event) => setSceneBg(event.detail);
     document.addEventListener("sharp:view", listener);
     document.addEventListener("sharp:progress", progressListener);
     document.addEventListener("sharp:mode", modeListener);
     document.addEventListener("sharp:mask", maskListener);
+    document.addEventListener("sharp:scene-bg", sceneBgListener);
     const sourcesListener = (event) => setSources(event.detail);
     document.addEventListener("sharp:sources", sourcesListener);
     import("../../web/app.js").catch((error) => {
@@ -65,6 +68,7 @@ function Dashboard() {
       document.removeEventListener("sharp:progress", progressListener);
       document.removeEventListener("sharp:mode", modeListener);
       document.removeEventListener("sharp:mask", maskListener);
+      document.removeEventListener("sharp:scene-bg", sceneBgListener);
       document.removeEventListener("sharp:sources", sourcesListener);
     };
   }, []);
@@ -282,6 +286,24 @@ function Dashboard() {
             <CardFooter className="preview-footer">
               <p id="scene-help" role="status">Upload a photo or open the example.</p>
               <div className="preview-actions">
+                {view.sceneReady && view.mode === "scene" && sceneBg.available && (
+                  <ToggleGroup
+                    id="scene-bg-depth"
+                    type="single"
+                    value={sceneBg.pushBgBehind ? "behind" : "original"}
+                    aria-label="Scene background depth"
+                    variant="outline"
+                    size="sm"
+                    onValueChange={(value) => {
+                      if (value && !sceneBg.busy) {
+                        document.dispatchEvent(new CustomEvent("sharp:scene-bg-toggle", { detail: { pushBgBehind: value === "behind" } }));
+                      }
+                    }}
+                  >
+                    <ToggleGroupItem id="scene-bg-behind" value="behind" disabled={sceneBg.busy}>BG behind</ToggleGroupItem>
+                    <ToggleGroupItem id="scene-bg-original" value="original" disabled={sceneBg.busy}>BG original</ToggleGroupItem>
+                  </ToggleGroup>
+                )}
                 <div id="zoom-controls" className="zoom-controls" role="group" aria-label="Zoom controls" hidden>
                   <Button id="zoom-out" variant="outline" size="sm" type="button" aria-label="Zoom out" title="Zoom out"><ZoomOut aria-hidden="true" /></Button>
                   <Button id="zoom-reset" variant="outline" size="sm" type="button" aria-label="Reset zoom to 100%" title="Reset zoom to 100%">100%</Button>

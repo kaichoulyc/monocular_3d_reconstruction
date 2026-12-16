@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `7242a43`
+Verified against: `8d0a007`
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -70,3 +70,7 @@ Verified against: `7242a43`
 ## Edge Trail Fix & MoGe-2 Background Option
 - Added `clean_foreground_edge_depth` and `INTER_NEAREST` depth/normal downsampling in `foreground.py` to eliminate flying rim pixels behind subject silhouettes.
 - Added `bg_model` (`"moge"` default | `"sharp"`) across `MaskSettings`, `LayeredRunner`, `/reconstruct`, and the `BG: MoGe-2 | BG: SHARP` Mask Preview toggle.
+
+## Live Post-Generation BG Depth Toggle
+- Retained raw FG/BG layers in `{id}.layers.pt` (`retain_layered_state`) and added `POST /api/jobs/{id}/bg-depth` (`repack_layered_scene`) plus a live `BG behind | BG original` toggle in the 3D scene footer (`frontend/src/main.jsx`, `web/app.js`).
+- Added `_align_moge_bg_to_fg` in `pipeline.py` to align two-pass MoGe-2 inpainted background scale to the foreground pass on shared unmasked background pixels so `BG original` never obstructs the subject.

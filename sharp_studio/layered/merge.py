@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -10,7 +11,7 @@ import numpy as np
 import numpy.typing as npt
 import torch
 
-from sharp_studio.model import model_sources, pack_scene
+from sharp_studio.model import model_sources, pack_scene, retain_gaussians
 
 if TYPE_CHECKING:
     from sharp.utils.gaussians import Gaussians3D
@@ -112,7 +113,7 @@ def _select_bg_subset(
     return _slice_gaussians(bg, selected), bg_total, bg_kept
 
 
-def _hole_far_depth(
+def hole_far_depth(
     fg_points: npt.NDArray[np.float32],
     hole_mask: npt.NDArray[np.uint8],
 ) -> float | None:
@@ -128,33 +129,16 @@ def _hole_far_depth(
     return float(np.percentile(samples, 99)) * 1.05
 
 
-def push_bg_behind_foreground(
+def push_bg_behind_depth(
     bg: Gaussians3D,
-    fg_points: npt.NDArray[np.float32],
-    hole_mask: npt.NDArray[np.uint8],
+    far_z: float | None,
 ) -> Gaussians3D:
-    """Push any close background splats behind the foreground depth.
-
-    Prevents background objects or LaMa inpainting smears from projecting in
-    front of the subject during camera rotations. Scales ``mean_vectors`` and
-    ``singular_values`` uniformly so screen rays and projected sizes stay
-    unchanged.
-
-    Args:
-        bg: Background ``Gaussians3D`` in ML-SHARP NDC-scaled space.
-        fg_points: Aligned foreground ``(H, W, 3)`` metric points.
-        hole_mask: Binary ``(H, W)`` uint8 inpainted hole mask.
-
-    Returns:
-        Updated ``Gaussians3D`` with all close background splats behind FG.
-    """
+    """Push any background splats closer than ``far_z`` behind ``far_z``."""
     with model_sources():
         from sharp.utils.gaussians import Gaussians3D
 
-    far_z = _hole_far_depth(fg_points, hole_mask)
     if far_z is None:
         return bg
-
     pos = bg.mean_vectors[0].detach().float().cpu().numpy()
     z = pos[:, 2]
     valid = np.isfinite(pos).all(axis=1) & (z > 1e-4)
@@ -175,6 +159,24 @@ def push_bg_behind_foreground(
         colors=bg.colors,
         opacities=bg.opacities,
     )
+
+
+def push_bg_behind_foreground(
+    bg: Gaussians3D,
+    fg_points: npt.NDArray[np.float32],
+    hole_mask: npt.NDArray[np.uint8],
+) -> Gaussians3D:
+    """Push any close background splats behind the foreground depth.
+
+    Args:
+        bg: Background ``Gaussians3D`` in ML-SHARP NDC-scaled space.
+        fg_points: Aligned foreground ``(H, W, 3)`` metric points.
+        hole_mask: Binary ``(H, W)`` uint8 inpainted hole mask.
+
+    Returns:
+        Updated ``Gaussians3D`` with all close background splats behind FG.
+    """
+    return push_bg_behind_depth(bg, hole_far_depth(fg_points, hole_mask))
 
 
 def filter_bg_outside_mask(
@@ -332,4 +334,59 @@ def pack_budgeted_scene(
     meta["predicted"] = fg_total + bg_total
     meta["fg_splats"] = fg_kept
     meta["bg_splats"] = bg_kept
+    return meta
+
+
+@dataclass(frozen=True)
+class RepackConfig:
+    """Parameters for fast CPU repacking of retained layered Gaussians."""
+
+    dims: tuple[int, int, float]
+    limit: int
+    push_bg_behind: bool
+
+
+def retain_layered_state(
+    fg: Gaussians3D,
+    raw_bg: Gaussians3D,
+    far_z: float | None,
+    path: Path,
+) -> None:
+    """Persist raw FG/BG Gaussians and target far depth for live repacking."""
+    payload = {
+        "fg": tuple(v.detach().cpu().contiguous() for v in fg),
+        "bg": tuple(v.detach().cpu().contiguous() for v in raw_bg),
+        "far_z": far_z,
+    }
+    torch.save(payload, path)
+
+
+def repack_layered_scene(
+    layers_path: Path,
+    splat_out: Path,
+    config: RepackConfig,
+) -> dict[str, Any]:
+    """Repack retained FG/BG layers with updated ``push_bg_behind``."""
+    with model_sources():
+        from sharp.utils.gaussians import Gaussians3D
+
+    data = torch.load(layers_path, map_location="cpu", weights_only=True)
+    fg = Gaussians3D(*data["fg"])
+    raw_bg = Gaussians3D(*data["bg"])
+    far_z = cast(float | None, data.get("far_z"))
+    bg = (
+        push_bg_behind_depth(raw_bg, far_z) if config.push_bg_behind else raw_bg
+    )
+
+    merged = merge_gaussians(fg, bg)
+    retain_gaussians(merged, splat_out.with_suffix(".pt"))
+    splat_out.with_suffix(".ply").unlink(missing_ok=True)
+
+    width, height, focal = config.dims
+    camera_xy = (width / (2.0 * focal), height / (2.0 * focal))
+    packer = (
+        pack_layered_scene if config.push_bg_behind else pack_budgeted_scene
+    )
+    meta = packer(fg, bg, splat_out, config.limit, camera_xy)
+    meta["push_bg_behind"] = config.push_bg_behind
     return meta
