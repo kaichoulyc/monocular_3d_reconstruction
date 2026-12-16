@@ -148,7 +148,8 @@ button:not(:disabled) { cursor: pointer; }
 .mask-editor-panel { display: flex; flex-direction: column; gap: .65rem; padding: .75rem 1rem .15rem; border-top: 1px solid var(--border); }
 .mask-warning { background: var(--secondary); color: var(--destructive); }
 .mask-toolbar { display: flex; flex-direction: column; gap: .65rem; }
-.mask-tool-group { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
+.mask-tool-group { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+.mask-tool-group > * { flex-shrink: 0; }
 .mask-sliders { display: grid; grid-template-columns: repeat(auto-fit, minmax(9.5rem, 1fr)); gap: .6rem; }
 .mask-slider { display: flex; flex-direction: column; gap: .25rem; font-size: .75rem; color: var(--muted-foreground); }
 .mask-slider span { display: flex; justify-content: space-between; gap: .35rem; }
@@ -159,9 +160,29 @@ button:not(:disabled) { cursor: pointer; }
   position: absolute; top: .65rem; left: .65rem; pointer-events: none;
   background: var(--media); color: #f4faf6; border: 1px solid #ffffff35;
 }
-.preview-card:fullscreen { border-radius: 0; display: flex; flex-direction: column; }
-.preview-card:fullscreen .preview-content { flex: 1; min-height: 0; }
-.preview-card:fullscreen #stage { block-size: 100%; max-block-size: none; }
+.preview-card:fullscreen {
+  border-radius: 0; display: flex; flex-direction: column; overflow: hidden;
+}
+.preview-card:fullscreen .preview-content {
+  flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden;
+}
+.preview-card:fullscreen #stage {
+  flex: 1 1 0%; min-height: 0; block-size: auto; max-block-size: none; aspect-ratio: auto;
+}
+.preview-card:fullscreen .mask-editor-panel {
+  flex: 0 0 auto; padding: .65rem 1.25rem .45rem; background: var(--card); z-index: 1;
+}
+.preview-card:fullscreen .mask-toolbar {
+  flex-direction: row; flex-wrap: wrap; align-items: center;
+  justify-content: space-between; gap: .75rem 1.25rem;
+}
+.preview-card:fullscreen .mask-sliders {
+  flex: 1 1 22rem; min-width: 16rem; gap: .75rem 1rem;
+}
+.preview-card:fullscreen .mask-actions,
+.preview-card:fullscreen .preview-footer {
+  flex: 0 0 auto;
+}
 .metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .45rem; }
 .metric { padding: .65rem .6rem; border: 1px solid var(--border); border-radius: .55rem; min-inline-size: 0; }
 .metric-primary { grid-column: 1 / -1; background: var(--secondary); padding: .85rem; }

@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `4985b0f`
+Verified against: `1312159`
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -56,3 +56,6 @@ Verified against: `4985b0f`
 ## Rigid Foreground Alignment & In-Hole Background Push (`DSC_1515.jpg` Fix)
 - Removed per-pixel `_clamp_behind_background` in `foreground.py`, added `push_bg_behind_foreground` in `merge.py`, and computed `_estimate_bg_depth_map` on a `<= 384` px grid in `pipeline.py`.
 - Verified on `DSC_1515.jpg`: `Aligned FG Z` spans `9.75–9.90 m` rigidly with `0` background splats in front of the subject.
+
+## Fullscreen Mask Toolbar Layout Fix
+- Updated `frontend/src/styles.css` so `.preview-card:fullscreen` flexes `#stage` cleanly above `.mask-editor-panel` and `.preview-footer` without cramping buttons, and rebuilt `web/index.html` + `web/ui/`.
