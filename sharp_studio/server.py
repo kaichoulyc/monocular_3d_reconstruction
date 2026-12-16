@@ -24,7 +24,7 @@ BUNDLE = Path(os.environ.get("SHARP_RKNN_BUNDLE", ROOT / "models/rknn"))
 BACKEND = os.environ.get("SHARP_BACKEND", "torch")
 CORE = os.environ.get("SHARP_NPU_CORE", "all")
 DECODER_MODE = os.environ.get("SHARP_DECODER_MODE", "channels_last" if BACKEND == "rknn" else "torch")
-LIMIT = int(os.environ.get("SHARP_VIEW_SPLATS", 600_000))
+LIMIT = int(os.environ.get("SHARP_VIEW_SPLATS", 1_000_000))
 MAX_UPLOAD = 20 * 1024 * 1024
 MAX_ACTIVE = 3
 MAX_PAUSED = 8

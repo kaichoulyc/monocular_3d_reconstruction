@@ -149,7 +149,7 @@ flowchart LR
     G -->|Download PLY| H[Metric conversion and SHARP PLY export]
 ```
 
-SHARP uses a 1536 × 1536 model input. The RKNN port splits each 24-block transformer into four six-block stages. Three FP16 patch contexts share weights and process independent tiles in parallel, one per NPU core. The single global image uses all three cores. PyTorch on the CPU merges the features and decodes the Gaussians. The browser renders a budgeted preview of up to 600,000 splats. PLY export uses SHARP's upstream writer and retains the full predicted scene and camera metadata. The board only performs that export when requested, then reuses it for subsequent downloads while the job is retained.
+SHARP uses a 1536 × 1536 model input. The RKNN port splits each 24-block transformer into four six-block stages. Three FP16 patch contexts share weights and process independent tiles in parallel, one per NPU core. The single global image uses all three cores. PyTorch on the CPU merges the features and decodes the Gaussians. The browser renders a budgeted preview of up to 1,000,000 splats (configurable via `SHARP_VIEW_SPLATS`). PLY export uses SHARP's upstream writer and retains the full predicted scene and camera metadata. The board only performs that export when requested, then reuses it for subsequent downloads while the job is retained.
 
 ## Performance and bottleneck
 

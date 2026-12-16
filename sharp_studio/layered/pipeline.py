@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -187,7 +187,7 @@ def _lift_moge_background(
         alpha_threshold=0.5,
         radius_factor=1.3,
         normal_thickness=0.15,
-        max_grazing_stretch=4.0,
+        max_grazing_stretch=12.0,
     )
     return lift_foreground_gaussians(
         ForegroundLiftInput(
@@ -255,13 +255,32 @@ def _offload_sharp(predictor: Any, device: torch.device) -> None:
 
 
 _DEFAULT_FG_CONFIG = ForegroundConfig(
-    max_long_edge=1536,
-    alpha_threshold=0.05,
-    radius_factor=0.85,
+    max_long_edge=4096,
+    alpha_threshold=0.08,
+    radius_factor=1.25,
     normal_thickness=0.15,
-    max_grazing_stretch=1.0,
+    max_grazing_stretch=3.0,
     opacity_overlap=2.5,
 )
+
+
+def _budget_fg_config(
+    cfg: ForegroundConfig,
+    alpha: npt.NDArray[np.float32],
+    fg_budget: int,
+) -> ForegroundConfig:
+    """Size foreground lifting resolution to use available FG splat budget."""
+    height, width = alpha.shape[:2]
+    native_long = max(height, width)
+    fg_px = int(np.count_nonzero(alpha >= cfg.alpha_threshold))
+    if fg_px <= fg_budget or fg_budget <= 0:
+        return replace(
+            cfg, max_long_edge=max(1, min(native_long, cfg.max_long_edge))
+        )
+    target_px = max(1, int(fg_budget * 0.97))
+    scale = math.sqrt(target_px / fg_px)
+    scaled_edge = min(native_long, max(64, math.floor(native_long * scale)))
+    return replace(cfg, max_long_edge=min(cfg.max_long_edge, scaled_edge))
 
 
 class LayeredRunner:
@@ -390,6 +409,8 @@ class LayeredRunner:
         )
         aligned = align_foreground_depth(clean_pts, scene.alpha, bg_depth)
         fg_rgb = decontaminate_edge_colors(scene.rgb, scene.alpha)
+        fg_budget = max(1, round(request.limit * FG_BUDGET_FRACTION))
+        fg_cfg = _budget_fg_config(self._fg_config, scene.alpha, fg_budget)
         fg_gaussians = lift_foreground_gaussians(
             ForegroundLiftInput(
                 rgb=fg_rgb,
@@ -397,7 +418,7 @@ class LayeredRunner:
                 points_3d=aligned,
                 normals=clean_nrm,
                 focal_px=scene.focal,
-                config=self._fg_config,
+                config=fg_cfg,
             )
         )
         hole_mask = (
@@ -498,6 +519,17 @@ class LayeredRunner:
             fg_pts, fg_nrm, scene.alpha
         )
         fg_rgb = decontaminate_edge_colors(scene.rgb, scene.alpha)
+        bg_count = int(raw_bg_g.mean_vectors.shape[1])
+        fg_budget = min(
+            request.limit,
+            max(
+                round(request.limit * FG_BUDGET_FRACTION),
+                request.limit - bg_count,
+            ),
+        )
+        fg_cfg = _budget_fg_config(
+            self._fg_config, scene.alpha, max(1, fg_budget)
+        )
         fg_g = lift_foreground_gaussians(
             ForegroundLiftInput(
                 fg_rgb,
@@ -505,7 +537,7 @@ class LayeredRunner:
                 clean_pts,
                 clean_nrm,
                 scene.focal,
-                self._fg_config,
+                fg_cfg,
             )
         )
         camera_xy = (width / (2.0 * scene.focal), height / (2.0 * scene.focal))

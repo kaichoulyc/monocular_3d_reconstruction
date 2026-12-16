@@ -401,6 +401,14 @@ def _pack_layer_records(
     return packed, np.asarray(sel_pos[:, 2], dtype=np.float32)
 
 
+def _resolve_fg_budget(bg: Gaussians3D, limit: int) -> int:
+    """Reserve at least 67% for FG and assign any unused BG slots to FG."""
+    base_fg = max(0, round(limit * FG_BUDGET_FRACTION))
+    bg_valid = len(_valid_splat_indices(bg)[0])
+    unused_bg = max(0, limit - bg_valid)
+    return min(limit, max(base_fg, unused_bg))
+
+
 def pack_layered_scene(
     fg: Gaussians3D,
     bg: Gaussians3D,
@@ -426,7 +434,7 @@ def pack_layered_scene(
     Returns:
         Packing metadata dictionary with splat counts and median depth.
     """
-    fg_budget = max(0, round(limit * FG_BUDGET_FRACTION))
+    fg_budget = _resolve_fg_budget(bg, limit)
     fg_sub, fg_total, fg_kept = _select_fg_subset(fg, fg_budget)
     bg_budget = max(0, limit - fg_kept)
     bg_sub, bg_total, bg_kept = _select_bg_subset(bg, bg_budget)
@@ -457,7 +465,7 @@ def pack_budgeted_scene(
     camera_xy: tuple[float, float],
 ) -> dict[str, Any]:
     """Pack budgeted foreground and background splats sorted by distance."""
-    fg_budget = max(0, round(limit * FG_BUDGET_FRACTION))
+    fg_budget = _resolve_fg_budget(bg, limit)
     fg_sub, fg_total, fg_kept = _select_fg_subset(fg, fg_budget)
     bg_budget = max(0, limit - fg_kept)
     bg_sub, bg_total, bg_kept = _select_bg_subset(bg, bg_budget)
