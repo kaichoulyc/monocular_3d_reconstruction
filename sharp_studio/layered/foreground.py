@@ -34,12 +34,16 @@ class ForegroundConfig:
         alpha_threshold: Minimum foreground alpha to emit a Gaussian.
         radius_factor: Multiplier on half-pixel tangent-plane radius.
         normal_thickness: Ratio of normal-axis scale to tangent scale.
+        max_grazing_stretch: Max anisotropic multiplier along grazing slopes.
+        opacity_overlap: Overlap compensation exponent for soft alpha edges.
     """
 
     max_long_edge: int = 1536
     alpha_threshold: float = 0.02
     radius_factor: float = 1.1
     normal_thickness: float = 0.15
+    max_grazing_stretch: float = 1.0
+    opacity_overlap: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -320,24 +324,63 @@ def _downsample_inputs(inputs: ForegroundLiftInput) -> ForegroundLiftInput:
     )
 
 
-def _ndc_scales_and_quats(
+def _tangent_frames_and_stretch(
+    pts: npt.NDArray[np.float32],
     normals: npt.NDArray[np.float32],
-    z: npt.NDArray[np.float32],
+    max_stretch: float,
+) -> tuple[torch.Tensor, npt.NDArray[np.float32]]:
+    """Build local tangent frames ``[t1, t2, n]`` and grazing stretch."""
+    n = _normalize_vectors(normals)
+    if max_stretch <= 1.0:
+        with model_sources():
+            from sharp.utils import linalg
+
+        quats_cam = torch.from_numpy(normals_to_quaternions(n))
+        rot_cam = linalg.rotation_matrices_from_quaternions(quats_cam)
+        return rot_cam, np.ones(len(n), dtype=np.float32)
+
+    v = pts / np.maximum(np.linalg.norm(pts, axis=-1, keepdims=True), 1e-6)
+    ndotv = np.sum(n * v, axis=-1, keepdims=True)
+    cos_angle = np.abs(ndotv[:, 0])
+    stretch = np.asarray(
+        np.minimum(max_stretch, 1.0 / np.maximum(cos_angle, 1e-3)),
+        dtype=np.float32,
+    )
+
+    u = v - ndotv * n
+    u_norm = np.linalg.norm(u, axis=-1, keepdims=True)
+    ref_x = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    ref_y = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+    ref = np.where(np.abs(n[:, :1]) < 0.9, ref_x, ref_y)
+    t1_fb = _normalize_vectors(np.cross(ref, n).astype(np.float32))
+    t1 = np.where(u_norm > 1e-4, u / np.maximum(u_norm, 1e-4), t1_fb).astype(
+        np.float32
+    )
+    t2 = _normalize_vectors(np.cross(n, t1).astype(np.float32))
+    rot_np = np.stack([t1, t2, n], axis=-1).astype(np.float32)
+    return torch.from_numpy(rot_np), stretch
+
+
+def _ndc_scales_and_quats(
+    pts: npt.NDArray[np.float32],
+    normals: npt.NDArray[np.float32],
     dims: tuple[float, float, float],
     cfg: ForegroundConfig,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Transform metric disk covariance S @ R_cam @ diag(r) into NDC SVD."""
     focal_w, width, height = dims
+    z = pts[:, 2]
     r_xy = (z / (2.0 * max(focal_w, 1e-3))) * cfg.radius_factor
     r_z = r_xy * cfg.normal_thickness
-    quats_cam = torch.from_numpy(normals_to_quaternions(normals))
+    rot_cam, stretch = _tangent_frames_and_stretch(
+        pts, normals, cfg.max_grazing_stretch
+    )
 
     with model_sources():
         from sharp.utils import linalg
 
-    rot_cam = linalg.rotation_matrices_from_quaternions(quats_cam)
     radii = torch.from_numpy(
-        np.stack([r_xy, r_xy, r_z], axis=-1).astype(np.float32)
+        np.stack([r_xy * stretch, r_xy, r_z], axis=-1).astype(np.float32)
     )
     s_vec = torch.tensor(
         [2.0 * focal_w / width, 2.0 * focal_w / height, 1.0],
@@ -388,10 +431,16 @@ def lift_foreground_gaussians(inputs: ForegroundLiftInput) -> Gaussians3D:
         axis=-1,
     ).astype(np.float32)
     scales, quats = _ndc_scales_and_quats(
-        work.normals[valid], z, (work.focal_px, ndc_w, ndc_h), cfg
+        pts, work.normals[valid], (work.focal_px, ndc_w, ndc_h), cfg
     )
     colors_lin = _srgb_to_linear(work.rgb[valid].astype(np.float32) / 255.0)
-    opacities = np.clip(work.alpha[valid], 0.0, _MAX_OPACITY).astype(np.float32)
+    clamped_alpha = np.clip(work.alpha[valid], 0.0, _MAX_OPACITY)
+    if cfg.opacity_overlap > 1.0:
+        opacities = (
+            1.0 - np.power(1.0 - clamped_alpha, 1.0 / cfg.opacity_overlap)
+        ).astype(np.float32)
+    else:
+        opacities = clamped_alpha.astype(np.float32)
 
     with model_sources():
         from sharp.utils.gaussians import Gaussians3D

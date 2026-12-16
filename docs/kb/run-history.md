@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `d92c767`
+Verified against: `dbfeae6`
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -92,3 +92,6 @@ Verified against: `d92c767`
 ## Hybrid MoGe-2 Inpainted Depth Alignment (`bg_align.py`)
 - **Spec**: `docs/superpowers/specs/2026-12-16-moge-inpainted-depth-alignment-design.md`.
 - Added `sharp_studio/layered/bg_align.py` (`align_moge_background`) and wired `LayeredRunner._run_moge_bg_and_fg` to run Pass 1 MoGe-2 on the unpadded interior inpainted image, solve damped Poisson `1/Z` stitching inside `hole_mask` (clamped to surrounding real bounds), extrapolate damped `1/Z` edge slopes across the four outer borders, and recompute unit surface normals in filled regions (`tests/test_layered_bg_align.py`).
+
+## Grazing-Angle Gap Fix & Slimmer Foreground Edges
+- Added anisotropic grazing-angle slope stretching (`max_grazing_stretch=4.0` in `_lift_moge_background`) and overlap-compensated soft-edge opacity (`opacity_overlap=2.5`, `radius_factor=0.85`, `alpha_threshold=0.05` in `_DEFAULT_FG_CONFIG`) across `foreground.py` and `pipeline.py`, eliminating floor/slanted-surface lines and bulky subject silhouettes (`tests/test_layered_foreground.py`).
