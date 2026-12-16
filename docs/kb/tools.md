@@ -1,6 +1,6 @@
 # Tools & Architecture
 
-Verified against: `1312159`
+Verified against: `062dbd0`
 
 ## Windows Launcher (`run.ps1`, `run.bat`)
 
@@ -52,7 +52,7 @@ Preserved upstream Linux ARM64 launcher for Rockchip RK3588 boards (`SHARP_BACKE
 - **Matting (`matting.py`)**: `SubjectMattingModel` runs BiRefNet (`ZhengPeng7/BiRefNet`, requiring `kornia`) on GPU/CPU to produce an 8-bit grayscale subject alpha mask (`compute_coverage`, `is_no_subject`), plus `postprocess_mask` (morphological grow/erode + Gaussian feather) and `dilate_inpaint_mask`.
 - **Inpainting (`inpaint.py`)**: `BackgroundInpainter` runs LaMa TorchScript (`models/big-lama.pt`) to fill the occluded background hole before background 3D reconstruction.
 - **Foreground (`foreground.py`)**: `ForegroundGeometryModel` runs MoGe-2 (`microsoft/moge-2-vitl-normal`) for metric depth + surface normals, aligns foreground depth rigidly to background depth (`align_foreground_depth`), decontaminates edge colors (`decontaminate_edge_colors`), and lifts pixel-aligned 3D Gaussians (`lift_foreground_gaussians`).
-- **Merge & Pipeline (`merge.py`, `pipeline.py`)**: `push_bg_behind_foreground` moves in-hole background splats behind the subject so LaMa smears cannot poke in front, `merge_gaussians` concatenates background and foreground `Gaussians3D` in ML-SHARP NDC space, `pack_layered_scene` packs the `.splat` preview within the splat budget (`SHARP_VIEW_SPLATS`), and `LayeredRunner` executes all stages sequentially with model offloading and `torch.cuda.empty_cache()` between stages to stay under 12 GB VRAM.
+- **Merge & Pipeline (`merge.py`, `pipeline.py`)**: `push_bg_behind_foreground` pushes any close background splats behind the subject's far depth (`99th percentile * 1.05`), `merge_gaussians` concatenates background and foreground `Gaussians3D` in ML-SHARP NDC space, `pack_layered_scene` serializes `.splat` in strict background-then-foreground layer order within `SHARP_VIEW_SPLATS`, and `LayeredRunner` executes all stages sequentially with model offloading and `torch.cuda.empty_cache()` between stages to stay under 12 GB VRAM.
 
 ## Web UI (`frontend/`, `web/`)
 

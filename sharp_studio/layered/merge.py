@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import numpy.typing as npt
 import torch
 
-from sharp_studio.model import model_sources, pack_scene
+from sharp_studio.model import model_sources
 
 if TYPE_CHECKING:
     from sharp.utils.gaussians import Gaussians3D
@@ -116,7 +116,7 @@ def _hole_far_depth(
     fg_points: npt.NDArray[np.float32],
     hole_mask: npt.NDArray[np.uint8],
 ) -> float | None:
-    """Return a safe Z depth just behind the foreground inside hole_mask."""
+    """Return a safe Z depth behind the foreground subject."""
     fg_z = fg_points[..., 2]
     in_hole = (hole_mask > 0) & np.isfinite(fg_z) & (fg_z > 1e-4)
     samples = fg_z[in_hole]
@@ -125,7 +125,7 @@ def _hole_far_depth(
         samples = fg_z[valid]
     if samples.size == 0:
         return None
-    return float(np.percentile(samples, 95)) * 1.05
+    return float(np.percentile(samples, 99)) * 1.05
 
 
 def push_bg_behind_foreground(
@@ -133,12 +133,12 @@ def push_bg_behind_foreground(
     fg_points: npt.NDArray[np.float32],
     hole_mask: npt.NDArray[np.uint8],
 ) -> Gaussians3D:
-    """Push inpainted-hole background splats behind the foreground depth.
+    """Push any close background splats behind the foreground depth.
 
-    Prevents LaMa inpainting smears (e.g. from foreground-adjacent barriers)
-    from projecting in front of the subject when ML-SHARP reconstructs the
-    background. Scales ``mean_vectors`` and ``singular_values`` uniformly so
-    screen rays and projected sizes stay unchanged.
+    Prevents background objects or LaMa inpainting smears from projecting in
+    front of the subject during camera rotations. Scales ``mean_vectors`` and
+    ``singular_values`` uniformly so screen rays and projected sizes stay
+    unchanged.
 
     Args:
         bg: Background ``Gaussians3D`` in ML-SHARP NDC-scaled space.
@@ -146,7 +146,7 @@ def push_bg_behind_foreground(
         hole_mask: Binary ``(H, W)`` uint8 inpainted hole mask.
 
     Returns:
-        Updated ``Gaussians3D`` with in-hole close splats pushed behind FG.
+        Updated ``Gaussians3D`` with all close background splats behind FG.
     """
     with model_sources():
         from sharp.utils.gaussians import Gaussians3D
@@ -156,19 +156,9 @@ def push_bg_behind_foreground(
         return bg
 
     pos = bg.mean_vectors[0].detach().float().cpu().numpy()
-    height, width = hole_mask.shape[:2]
     z = pos[:, 2]
     valid = np.isfinite(pos).all(axis=1) & (z > 1e-4)
-    x_ndc = np.zeros_like(z)
-    y_ndc = np.zeros_like(z)
-    x_ndc[valid] = pos[valid, 0] / z[valid]
-    y_ndc[valid] = pos[valid, 1] / z[valid]
-    u = np.clip(np.rint((x_ndc + 1.0) * 0.5 * max(width - 1, 1)), 0, width - 1)
-    v = np.clip(
-        np.rint((y_ndc + 1.0) * 0.5 * max(height - 1, 1)), 0, height - 1
-    )
-    in_hole = valid & (hole_mask[v.astype(np.intp), u.astype(np.intp)] > 0)
-    needs_push = in_hole & (z < far_z)
+    needs_push = valid & (z < far_z)
     if not np.any(needs_push):
         return bg
 
@@ -214,6 +204,47 @@ def merge_gaussians(fg: Gaussians3D, bg: Gaussians3D) -> Gaussians3D:
     )
 
 
+def _pack_layer_records(
+    gaussians: Gaussians3D,
+    camera_xy: tuple[float, float],
+) -> tuple[npt.NDArray[np.uint8], npt.NDArray[np.float32]]:
+    """Sort one layer back-to-front and encode 32-byte .splat records."""
+    pos, scales, quaternion, colors, _opacity = (
+        value[0].detach().float().cpu().numpy() for value in gaussians
+    )
+    valid_idx, flat_opacity = _valid_splat_indices(gaussians)
+    if len(valid_idx) == 0:
+        return np.empty((0, 32), dtype=np.uint8), np.empty(
+            (0,), dtype=np.float32
+        )
+
+    centers = pos[valid_idx]
+    scale_x, scale_y = camera_xy
+    dist_sq = (
+        (centers[:, 0] * scale_x) ** 2
+        + (centers[:, 1] * scale_y) ** 2
+        + centers[:, 2] ** 2
+    )
+    ordered = valid_idx[np.argsort(-dist_sq, kind="stable")]
+    sel_pos = pos[ordered]
+    rgb = np.clip(colors[ordered], 0.0, 1.0)
+    srgb = np.where(
+        rgb <= 0.0031308, 12.92 * rgb, 1.055 * rgb ** (1.0 / 2.4) - 0.055
+    )
+    rgba = np.column_stack((srgb, flat_opacity[ordered].clip(0.0, 1.0)))
+    packed = np.empty((len(ordered), 32), dtype=np.uint8)
+    packed[:, :24].view("<f4").reshape(-1, 6)[:] = np.column_stack(
+        (sel_pos, scales[ordered])
+    )
+    packed[:, 24:28] = np.rint(rgba * 255.0).astype(np.uint8)
+    packed[:, 28:32] = (
+        np.rint(quaternion[ordered] * 127.0 + 128.0)
+        .clip(1, 255)
+        .astype(np.uint8)
+    )
+    return packed, np.asarray(sel_pos[:, 2], dtype=np.float32)
+
+
 def pack_layered_scene(
     fg: Gaussians3D,
     bg: Gaussians3D,
@@ -221,13 +252,13 @@ def pack_layered_scene(
     limit: int,
     camera_xy: tuple[float, float],
 ) -> dict[str, Any]:
-    """Pack foreground and background Gaussians with reserved FG budget.
+    """Pack foreground and background Gaussians in strict BG-then-FG order.
 
     Allocates up to ``round(limit * 0.67)`` splats to the foreground via
     uniform spatial striding (preserving low-opacity hair/edge splats) and
     scales foreground in-plane radii ``(sx, sy)`` by
-    ``sqrt(fg_valid / fg_kept)``. Fills remaining budget with highest-opacity
-    background splats and delegates sorting/serialization to ``pack_scene``.
+    ``sqrt(fg_valid / fg_kept)``. Packs background first and foreground second
+    so background splats never render in front of the subject during rotation.
 
     Args:
         fg: Foreground ``Gaussians3D``.
@@ -244,9 +275,19 @@ def pack_layered_scene(
     bg_budget = max(0, limit - fg_kept)
     bg_sub, bg_total, bg_kept = _select_bg_subset(bg, bg_budget)
 
-    combined = merge_gaussians(fg_sub, bg_sub)
-    meta = cast(dict[str, Any], pack_scene(combined, output, limit, camera_xy))
-    meta["predicted"] = fg_total + bg_total
-    meta["fg_splats"] = fg_kept
-    meta["bg_splats"] = bg_kept
-    return meta
+    bg_rec, bg_z = _pack_layer_records(bg_sub, camera_xy)
+    fg_rec, fg_z = _pack_layer_records(fg_sub, camera_xy)
+    total_splats = len(bg_rec) + len(fg_rec)
+    if total_splats == 0:
+        raise ValueError("SHARP returned an empty scene.")
+
+    combined_records = np.vstack((bg_rec, fg_rec))
+    combined_records.tofile(output)
+    depth_samples = fg_z if len(fg_z) > 0 else bg_z
+    return {
+        "splats": total_splats,
+        "predicted": fg_total + bg_total,
+        "depth": float(np.median(depth_samples)),
+        "fg_splats": fg_kept,
+        "bg_splats": bg_kept,
+    }

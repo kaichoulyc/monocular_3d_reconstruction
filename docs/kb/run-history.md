@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `1312159`
+Verified against: `062dbd0`
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -59,3 +59,6 @@ Verified against: `1312159`
 
 ## Fullscreen Mask Toolbar Layout Fix
 - Updated `frontend/src/styles.css` so `.preview-card:fullscreen` flexes `#stage` cleanly above `.mask-editor-panel` and `.preview-footer` without cramping buttons, and rebuilt `web/index.html` + `web/ui/`.
+
+## Strict Background-Behind-Foreground Layering
+- Updated `push_bg_behind_foreground` (`merge.py`) to push all close background splats (`z < 99th percentile FG * 1.05`) behind the subject, and updated `pack_layered_scene` to serialize `.splat` in strict background-then-foreground order.
