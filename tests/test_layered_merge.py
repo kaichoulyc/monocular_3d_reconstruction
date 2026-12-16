@@ -231,12 +231,13 @@ def test_estimate_bg_depth_map_applies_perspective_divide() -> None:
     assert depth_map[10, 10] != 4.0 or float(np.median(depth_map)) == 4.0
 
 
-def test_push_bg_behind_foreground_moves_hole_splats_back() -> None:
-    """Verify in-hole close BG splats move behind FG along same screen ray."""
-    bg = _make_gaussians(2, z_value=2.0)
-    # Splat 0 projects to center (hole_mask=255) at Z=2.0; Splat 1 to top-left (hole=0).
+def test_push_bg_behind_foreground_moves_all_close_splats_back() -> None:
+    """Verify all close BG splats (in or outside hole) move behind FG."""
+    bg = _make_gaussians(3, z_value=2.0)
+    # Splat 0 inside hole at Z=2.0; Splat 1 outside hole at Z=2.0; Splat 2 far at Z=20.0.
     bg.mean_vectors[0, 0] = torch.tensor([0.5, -0.2, 2.0], dtype=torch.float32)
     bg.mean_vectors[0, 1] = torch.tensor([-1.8, -1.8, 2.0], dtype=torch.float32)
+    bg.mean_vectors[0, 2] = torch.tensor([1.0, 1.0, 20.0], dtype=torch.float32)
 
     fg_points = np.zeros((32, 32, 3), dtype=np.float32)
     fg_points[..., 2] = 10.0
@@ -246,9 +247,35 @@ def test_push_bg_behind_foreground_moves_hole_splats_back() -> None:
     pushed = push_bg_behind_foreground(bg, fg_points, hole_mask)
     p0 = pushed.mean_vectors[0, 0].numpy()
     p1 = pushed.mean_vectors[0, 1].numpy()
-    # Splat 0 pushed behind 10.0 * 1.05 = 10.5 while preserving ray (x/z, y/z).
+    p2 = pushed.mean_vectors[0, 2].numpy()
+    # Both close splats pushed behind 10.0 * 1.05 = 10.5 along same rays.
     assert p0[2] >= 10.5 - 1e-4
+    assert p1[2] >= 10.5 - 1e-4
     assert math.isclose(p0[0] / p0[2], 0.5 / 2.0, rel_tol=1e-5)
-    assert math.isclose(p0[1] / p0[2], -0.2 / 2.0, rel_tol=1e-5)
-    # Splat 1 outside hole_mask remains untouched.
-    assert np.allclose(p1, [-1.8, -1.8, 2.0], atol=1e-5)
+    assert math.isclose(p1[0] / p1[2], -1.8 / 2.0, rel_tol=1e-5)
+    # Far background splat at Z=20.0 remains untouched.
+    assert np.allclose(p2, [1.0, 1.0, 20.0], atol=1e-5)
+
+
+def test_pack_layered_scene_draws_background_before_foreground(
+    tmp_path: Path,
+) -> None:
+    """Verify BG records are always serialized before FG records in .splat."""
+    fg = _make_gaussians(1, z_value=2.0)
+    # Off-center FG has larger squared radial distance than centered BG at Z=2.1.
+    fg.mean_vectors[0, 0] = torch.tensor([3.0, 0.0, 2.0], dtype=torch.float32)
+    fg.opacities[0, 0] = 0.9
+
+    bg = _make_gaussians(1, z_value=2.1)
+    bg.mean_vectors[0, 0] = torch.tensor([0.0, 0.0, 2.1], dtype=torch.float32)
+    bg.opacities[0, 0] = 0.4
+
+    splat_out = tmp_path / "layered_order.splat"
+    pack_layered_scene(fg, bg, splat_out, limit=10, camera_xy=(1.0, 1.0))
+
+    raw = np.frombuffer(splat_out.read_bytes(), dtype=np.uint8).reshape(-1, 32)
+    assert raw.shape == (2, 32)
+    z_values = raw[:, :24].view("<f4").reshape(-1, 6)[:, 2]
+    # Background (Z=2.1) must be drawn first, then foreground (Z=2.0).
+    assert math.isclose(float(z_values[0]), 2.1, rel_tol=1e-5)
+    assert math.isclose(float(z_values[1]), 2.0, rel_tol=1e-5)
