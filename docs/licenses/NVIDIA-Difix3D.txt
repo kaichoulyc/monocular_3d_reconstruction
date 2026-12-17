@@ -1,0 +1,25 @@
+NVIDIA License — Difix3D+ (`nvidia/difix_ref`) Attribution & Terms Summary
+
+Upstream Model: nvidia/difix_ref (https://huggingface.co/nvidia/difix_ref)
+Upstream Repository: https://github.com/nv-tlabs/Difix3D
+Model Developer: NVIDIA (Toronto AI Lab)
+
+License & Terms of Use:
+Per the official nvidia/difix_ref model card and nv-tlabs/Difix3D repository:
+- "This model is ready for research and development/non-commercial use only."
+- "The use of the model and code is governed by the NVIDIA License. Additional
+  Information: LICENSE.md · stabilityai/sd-turbo at main
+  (https://huggingface.co/stabilityai/sd-turbo/blob/main/LICENSE.md)."
+
+Users who enable Stage 4 Difix refinement in `tools/gs_refine/` (`gs-refine`)
+download `nvidia/difix_ref` directly from Hugging Face and must comply with the
+NVIDIA License, the referenced stabilityai/sd-turbo terms, and any applicable
+upstream dataset terms.
+
+Dataset Attribution (DL3DV-10K):
+Difix3D+ (`nvidia/difix_ref`) was trained, tested, and evaluated using the
+DL3DV-10K dataset (https://huggingface.co/datasets/DL3DV/DL3DV-10K-Sample).
+
+Safety & Deployment Restrictions:
+Per the nvidia/difix_ref model card, the Difix model should not be deployed in a
+vehicle or used for life-critical tasks.

@@ -1,0 +1,49 @@
+Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International (CC BY-NC-SA 4.0)
+
+Upstream Model: microsoft/moge-2-vitl-normal (https://huggingface.co/microsoft/moge-2-vitl-normal)
+Upstream Repository: https://github.com/microsoft/MoGe
+Base Backbone: facebook/dinov2-large (Apache License 2.0)
+
+Model Weights License:
+The pretrained MoGe-2 model weights and the exported moge2.onnx weights derived
+from them (hosted at Kaichoulyc/splat-studio-onnx) are licensed under the
+Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International License
+(CC BY-NC-SA 4.0).
+Canonical legal code: https://creativecommons.org/licenses/by-nc-sa/4.0/legalcode
+Human-readable summary: https://creativecommons.org/licenses/by-nc-sa/4.0/
+
+You are free to:
+- Share: copy and redistribute the material in any medium or format
+- Adapt: remix, transform, and build upon the material
+
+Under the following terms:
+- Attribution: You must give appropriate credit, provide a link to the license, and
+  indicate if changes were made.
+- NonCommercial: You may not use the material for commercial purposes.
+- ShareAlike: If you remix, transform, or build upon the material, you must distribute
+  your contributions under the same license as the original.
+- No additional restrictions: You may not apply legal terms or technological measures
+  that legally restrict others from doing anything the license permits.
+
+Note: The MIT license for the microsoft/MoGe source code (and Apache-2.0 for DINOv2
+modules) does NOT apply to the model weights.
+
+Modification Notice:
+For Splat Studio Desktop, moge2.onnx (hosted at Kaichoulyc/splat-studio-onnx) is
+exported from microsoft/moge-2-vitl-normal with onnx_compatible_mode=True to FP32
+ONNX opset-17 (inputs: image, num_tokens; outputs: points, normal, mask,
+metric_scale).
+
+Upstream Dataset Notices:
+These weights were trained on a mixture of publicly available datasets, including
+Waymo Open Dataset, Argoverse 2, ARKitScenes, Taskonomy, Structured3D, 3D Ken Burns,
+Mid-Air, SYNTHIA, ScanNet++, and Synscapes. Several of these datasets have
+non-commercial or research-only terms. Users must review and comply with any
+applicable upstream dataset terms. The license provided for these weights does not
+grant rights to the underlying datasets or override applicable third-party restrictions.
+
+Waymo Open Dataset Attribution:
+"This model was made using the Waymo Open Dataset, provided by Waymo LLC under the
+Waymo Dataset License Agreement for Non-Commercial Use, available at
+https://waymo.com/open/terms, and your access and use of such work are governed by
+the terms and conditions therein."
