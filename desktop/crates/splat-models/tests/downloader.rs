@@ -694,3 +694,70 @@ fn test_manifest_rejects_drive_relative_and_invalid_filenames() {
         "expected InvalidManifest for config.json override, got {err:?}"
     );
 }
+
+#[test]
+fn test_user_config_compute_device_roundtrip_preserves_overrides() {
+    let temp = TempDir::new("compute_device_cfg");
+    let install_dir = temp.path().join("install");
+    let data_dir = temp.path().join("data");
+    std::fs::create_dir_all(&install_dir).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    write_manifest(
+        &install_dir,
+        &[("birefnet", "birefnet.onnx", b"MODEL", "fid_ok")],
+    );
+
+    // 1. Missing config.json defaults to ComputeDevice::Auto.
+    let initial = splat_models::UserConfig::load(&data_dir).expect("load missing config");
+    assert_eq!(initial.compute_device, splat_models::ComputeDevice::Auto);
+
+    // 2. Existing config without compute_device also defaults to Auto and preserves overrides.
+    let existing = serde_json::json!({
+        "models": {
+            "birefnet": {
+                "gdrive_file_id": "custom_override_id"
+            }
+        }
+    });
+    std::fs::write(
+        data_dir.join("config.json"),
+        serde_json::to_vec_pretty(&existing).unwrap(),
+    )
+    .unwrap();
+
+    let store = ModelStore::new(install_dir, data_dir.clone()).expect("open store");
+    assert_eq!(
+        store.load_user_config().unwrap().compute_device,
+        splat_models::ComputeDevice::Auto
+    );
+
+    // 3. Saving Cpu persists "compute_device": "cpu" and keeps model override intact.
+    store
+        .save_compute_device(splat_models::ComputeDevice::Cpu)
+        .expect("save Cpu preference");
+    let raw_cfg = std::fs::read_to_string(data_dir.join("config.json")).unwrap();
+    assert!(
+        raw_cfg.contains(r#""compute_device": "cpu""#),
+        "expected compute_device=cpu in {raw_cfg}"
+    );
+    let reloaded = store.load_user_config().unwrap();
+    assert_eq!(reloaded.compute_device, splat_models::ComputeDevice::Cpu);
+    assert_eq!(
+        reloaded
+            .models
+            .get(&ModelId::BiRefNet)
+            .and_then(|o| o.gdrive_file_id.as_deref()),
+        Some("custom_override_id")
+    );
+    assert!(!data_dir.join("config.json.tmp").exists());
+
+    // 4. Switching back to Auto round-trips cleanly.
+    store
+        .save_compute_device(splat_models::ComputeDevice::Auto)
+        .expect("save Auto preference");
+    assert_eq!(
+        store.load_user_config().unwrap().compute_device,
+        splat_models::ComputeDevice::Auto
+    );
+}

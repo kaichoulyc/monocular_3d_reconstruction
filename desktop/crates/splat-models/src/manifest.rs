@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::{Component, Path};
 
 use serde::{Deserialize, Serialize};
@@ -75,11 +75,63 @@ pub struct ModelOverride {
     pub outputs: Option<Vec<String>>,
 }
 
+/// User preference for ONNX Runtime execution device.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ComputeDevice {
+    /// Attempt DirectML GPU acceleration first and fall back to CPU EP automatically on error.
+    #[default]
+    Auto,
+    /// Always run ONNX inference on CPU EP without attempting DirectML GPU sessions.
+    Cpu,
+}
+
 /// Local user configuration (`%LOCALAPPDATA%\SplatStudio\config.json`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserConfig {
     #[serde(default)]
+    pub compute_device: ComputeDevice,
+    #[serde(default)]
     pub models: HashMap<ModelId, ModelOverride>,
+}
+
+impl UserConfig {
+    /// Loads `data_dir/config.json`, returning [`UserConfig::default`] when absent.
+    pub fn load(data_dir: &Path) -> Result<Self, ModelError> {
+        let config_path = data_dir.join("config.json");
+        match std::fs::read_to_string(&config_path) {
+            Ok(cfg_raw) => serde_json::from_str(&cfg_raw).map_err(|e| {
+                ModelError::InvalidManifest(format!("{}: {e}", config_path.display()))
+            }),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(Self::default()),
+            Err(err) => Err(ModelError::Io(err)),
+        }
+    }
+
+    /// Atomically persists `self` to `data_dir/config.json`.
+    pub fn save(&self, data_dir: &Path) -> Result<(), ModelError> {
+        std::fs::create_dir_all(data_dir)?;
+        let config_path = data_dir.join("config.json");
+        let tmp_path = data_dir.join("config.json.tmp");
+        let serialized = serde_json::to_string_pretty(self)
+            .map_err(|e| ModelError::InvalidManifest(format!("{}: {e}", config_path.display())))?;
+
+        let write_res = (|| -> Result<(), std::io::Error> {
+            let mut file = std::fs::File::create(&tmp_path)?;
+            file.write_all(serialized.as_bytes())?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(ModelError::Io(err));
+        }
+        if let Err(err) = std::fs::rename(&tmp_path, &config_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(ModelError::Io(err));
+        }
+        Ok(())
+    }
 }
 
 /// Returns `true` if `file_id` is empty or still a `REPLACE_WITH_` template placeholder.
@@ -104,17 +156,8 @@ impl Manifest {
             ModelError::InvalidManifest(format!("{}: {e}", manifest_path.display()))
         })?;
 
-        let config_path = data_dir.join("config.json");
-        match std::fs::read_to_string(&config_path) {
-            Ok(cfg_raw) => {
-                let cfg: UserConfig = serde_json::from_str(&cfg_raw).map_err(|e| {
-                    ModelError::InvalidManifest(format!("{}: {e}", config_path.display()))
-                })?;
-                manifest.apply_overrides(&cfg);
-            }
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(err) => return Err(ModelError::Io(err)),
-        }
+        let cfg = UserConfig::load(data_dir)?;
+        manifest.apply_overrides(&cfg);
 
         manifest.validate()?;
         Ok(manifest)

@@ -13,7 +13,9 @@ use splat_core::image_io::MAX_PIXELS;
 use splat_core::{export_metric_ply, read_image};
 use splat_infer::{InferError, InferenceEngine};
 use splat_models::manifest::is_placeholder_gdrive_id;
-use splat_models::{DownloadProgress, ModelError, ModelId, ModelState, ModelStore};
+use splat_models::{
+    ComputeDevice, DownloadProgress, ModelError, ModelId, ModelState, ModelStore, UserConfig,
+};
 use splat_render::{create_headless_device, SplatRenderer};
 use splat_video::{export_loop_mp4, VideoError};
 
@@ -251,32 +253,43 @@ fn worker_loop(
             WorkerCommand::CheckOrDownloadModels => {
                 handle_check_or_download(&emit, &cancel);
             }
+            WorkerCommand::SetComputeDevice(device) => {
+                handle_set_compute_device(device, &emit);
+            }
             WorkerCommand::ImportModelsFolder(folder) => {
                 handle_import_folder(&folder, &emit);
             }
             WorkerCommand::LoadPreview(path) => {
                 handle_load_preview(&path, &emit);
             }
-            WorkerCommand::SegmentPhoto(path) => {
-                handle_segment_photo(&path, &emit, &cancel);
+            WorkerCommand::SegmentPhoto {
+                path,
+                compute_device,
+            } => {
+                handle_segment_photo(&path, compute_device, &emit, &cancel);
             }
             WorkerCommand::ReconstructLayered {
                 segment,
                 edited_mask,
                 settings,
                 splat_limit,
+                compute_device,
             } => {
                 handle_reconstruct_layered(
                     &segment,
                     &edited_mask,
                     &settings,
                     splat_limit,
+                    compute_device,
                     &emit,
                     &cancel,
                 );
             }
-            WorkerCommand::ReconstructFull(path) => {
-                handle_reconstruct_full(&path, DEFAULT_SPLAT_LIMIT, &emit, &cancel);
+            WorkerCommand::ReconstructFull {
+                path,
+                compute_device,
+            } => {
+                handle_reconstruct_full(&path, DEFAULT_SPLAT_LIMIT, compute_device, &emit, &cancel);
             }
             WorkerCommand::ExportSplat { scene, out_path } => {
                 handle_export_splat(&scene, &out_path, &emit);
@@ -332,6 +345,10 @@ fn handle_check_or_download(emit: &(dyn Fn(WorkerEvent) + Sync), cancel: &Atomic
         .collect();
     let models_dir = store.models_dir();
     let config_path = store.data_dir().join("config.json");
+    let compute_device = store
+        .load_user_config()
+        .map(|cfg| cfg.compute_device)
+        .unwrap_or_default();
 
     emit(WorkerEvent::ModelsChecked {
         statuses,
@@ -340,6 +357,7 @@ fn handle_check_or_download(emit: &(dyn Fn(WorkerEvent) + Sync), cancel: &Atomic
         has_placeholders,
         models_dir,
         config_path,
+        compute_device,
     });
 
     if all_ready || has_placeholders {
@@ -385,6 +403,20 @@ fn handle_check_or_download(emit: &(dyn Fn(WorkerEvent) + Sync), cancel: &Atomic
             error: Some(err.to_string()),
             cancelled: false,
         }),
+    }
+}
+
+fn handle_set_compute_device(device: ComputeDevice, emit: &(dyn Fn(WorkerEvent) + Sync)) {
+    let data_dir = resolve_data_dir();
+    let save_res = (|| -> Result<(), ModelError> {
+        let mut cfg = UserConfig::load(&data_dir)?;
+        cfg.compute_device = device;
+        cfg.save(&data_dir)
+    })();
+    if let Err(err) = save_res {
+        emit(WorkerEvent::ConfigSaveFailed(format!(
+            "Failed to save compute device setting: {err}"
+        )));
     }
 }
 
@@ -444,7 +476,12 @@ fn handle_load_preview(path: &Path, emit: &(dyn Fn(WorkerEvent) + Sync)) {
     }
 }
 
-fn handle_segment_photo(path: &Path, emit: &(dyn Fn(WorkerEvent) + Sync), cancel: &AtomicBool) {
+fn handle_segment_photo(
+    path: &Path,
+    compute_device: ComputeDevice,
+    emit: &(dyn Fn(WorkerEvent) + Sync),
+    cancel: &AtomicBool,
+) {
     let store = match open_store() {
         Ok(s) => s,
         Err(error) => {
@@ -456,7 +493,7 @@ fn handle_segment_photo(path: &Path, emit: &(dyn Fn(WorkerEvent) + Sync), cancel
             return;
         }
     };
-    let engine = InferenceEngine::new(store);
+    let engine = InferenceEngine::new(store).with_compute_device(compute_device);
     match engine.segment(path, &|ev| emit(WorkerEvent::Pipeline(ev)), cancel) {
         Ok(result) => emit(WorkerEvent::SegmentFinished {
             photo_path: path.to_path_buf(),
@@ -476,6 +513,7 @@ fn handle_reconstruct_layered(
     edited_mask: &splat_core::GrayImage,
     settings: &splat_core::MaskSettings,
     splat_limit: usize,
+    compute_device: ComputeDevice,
     emit: &(dyn Fn(WorkerEvent) + Sync),
     cancel: &AtomicBool,
 ) {
@@ -490,7 +528,7 @@ fn handle_reconstruct_layered(
             return;
         }
     };
-    let engine = InferenceEngine::new(store);
+    let engine = InferenceEngine::new(store).with_compute_device(compute_device);
     match engine.reconstruct_layered(
         segment,
         edited_mask,
@@ -515,6 +553,7 @@ fn handle_reconstruct_layered(
 fn handle_reconstruct_full(
     path: &Path,
     splat_limit: usize,
+    compute_device: ComputeDevice,
     emit: &(dyn Fn(WorkerEvent) + Sync),
     cancel: &AtomicBool,
 ) {
@@ -529,7 +568,7 @@ fn handle_reconstruct_full(
             return;
         }
     };
-    let engine = InferenceEngine::new(store);
+    let engine = InferenceEngine::new(store).with_compute_device(compute_device);
     match engine.reconstruct_full(
         path,
         splat_limit,

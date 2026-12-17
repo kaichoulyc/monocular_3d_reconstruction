@@ -25,7 +25,7 @@ In both modes, the interactive **WebGL 2** preview lets you explore parallax dep
 
 ### Option A: Standalone Native Windows Desktop App (`desktop/`)
 
-The native Rust desktop app (`splat-studio.exe`) runs **without** Python, Node.js, CUDA toolkit, Visual C++ Build Tools, or `ffmpeg`, using ONNX Runtime (DirectML GPU with automatic CPU fallback), `wgpu` (DX12 / Vulkan / WARP), and Windows Media Foundation H.264 encoding.
+The native Rust desktop app (`splat-studio.exe`) runs **without** Python, Node.js, CUDA toolkit, Visual C++ Build Tools, or `ffmpeg`, using ONNX Runtime (DirectML GPU with automatic CPU fallback and a manual **Auto (GPU → CPU) / CPU Only** toggle persisted in `%LOCALAPPDATA%\SplatStudio\config.json`), `wgpu` (DX12 / Vulkan / WARP), and Windows Media Foundation H.264 encoding.
 
 - **Per-user NSIS Installer:** `SplatStudio-Setup-0.1.0-x64.exe` (~19 MB) installs to `%LOCALAPPDATA%\Programs\SplatStudio\` without administrator privileges and downloads (or imports locally) the three ONNX weights (`birefnet.onnx`, `lama.onnx`, `moge2.onnx`) into `%LOCALAPPDATA%\SplatStudio\models\`.
 - **Build from source:**

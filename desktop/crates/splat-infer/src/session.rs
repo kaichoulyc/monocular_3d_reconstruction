@@ -19,6 +19,7 @@ static ORT_ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecutionDevice {
     DirectMl,
+    CpuForced,
     CpuFallback(String),
 }
 
