@@ -343,6 +343,70 @@ def test_prepare_scene_geometry_layered_multires_poisson(
     assert np.all(np.isfinite(geom.points_3d[geom.valid_mask]))
 
 
+def test_prepare_scene_geometry_layered_masks_invalid_depth(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ckpt = tmp_path / "big-lama.pt"
+    ckpt.write_bytes(b"stub")
+    monkeypatch.setattr(geom_mod, "SubjectMattingModel", _FakeMatting)
+    cfg = RefineConfig(
+        border_outpaint=True,
+        layered=True,
+        lama_checkpoint=ckpt,
+        max_tilt_deg=15.0,
+    )
+    geom = prepare_scene_geometry(
+        _dummy_prepared(64, 64, focal_px=60.0),
+        cfg,
+        torch.device("cpu"),
+        moge=_FakeMoge(bad_pixel=True),
+        lama=_FakeLama(ckpt),
+    )
+    p = geom.pad
+    assert p > 0
+    assert not geom.valid_mask[p + 2, p + 2]
+    assert np.all(np.isfinite(geom.points_3d[geom.valid_mask]))
+    assert np.all(geom.points_3d[geom.valid_mask, 2] > 0.0)
+
+
+class _AllInvalidMoge(MogeGeometryModel):
+    def predict(
+        self,
+        rgb: NDArray[np.uint8],
+        focal_px: float,
+        device: torch.device,
+    ) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
+        del focal_px, device
+        h, w = rgb.shape[:2]
+        pts = np.full((h, w, 3), np.nan, dtype=np.float32)
+        return pts, _planar_normals(h, w)
+
+    def unload(self) -> None:
+        pass
+
+
+def test_prepare_scene_geometry_layered_all_invalid_fg_marks_none_valid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ckpt = tmp_path / "big-lama.pt"
+    ckpt.write_bytes(b"stub")
+    monkeypatch.setattr(geom_mod, "SubjectMattingModel", _FakeMatting)
+    cfg = RefineConfig(
+        border_outpaint=True,
+        layered=True,
+        lama_checkpoint=ckpt,
+        max_tilt_deg=15.0,
+    )
+    geom = prepare_scene_geometry(
+        _dummy_prepared(64, 64, focal_px=60.0),
+        cfg,
+        torch.device("cpu"),
+        moge=_AllInvalidMoge(),
+        lama=_FakeLama(ckpt),
+    )
+    assert not np.any(geom.valid_mask)
+
+
 def test_prepare_scene_geometry_layered_missing_lama_falls_back(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:

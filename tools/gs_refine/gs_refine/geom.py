@@ -735,6 +735,9 @@ def _composite_layered_foreground(
     valid_ext: NDArray[np.bool_],
     valid_fg: NDArray[np.bool_],
 ) -> None:
+    if not np.any(valid_fg):
+        valid_ext[:] = False
+        return
     height, width = bundle.prepared.rgb.shape[:2]
     pad = bundle.pad
     fg_subject = (bundle.matte >= 128) & valid_fg
@@ -743,7 +746,8 @@ def _composite_layered_foreground(
     val_sub = valid_ext[pad : pad + height, pad : pad + width]
     pts_sub[fg_subject] = bundle.fg_pts[fg_subject]
     nrm_sub[fg_subject] = bundle.fg_nrm[fg_subject]
-    val_sub[(bundle.matte >= 128) & (~valid_fg)] = False
+    invalid_fg = (~valid_fg) & ((bundle.hole_mask == 0) | (bundle.matte >= 128))
+    val_sub[invalid_fg] = False
 
 
 def _assemble_layered_geometry(bundle: _LayeredBundle) -> GeometryData:
