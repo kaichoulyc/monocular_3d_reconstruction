@@ -170,7 +170,7 @@ fn extract_hole_bool(hole_mask: &GrayImage, w: usize, h: usize) -> Vec<bool> {
     resize_nearest_pred(&hole_mask.data[..mw * mh], mw, mh, w, h, |v| v > 0)
 }
 
-fn median_f64(mut vals: Vec<f64>) -> f64 {
+pub(crate) fn median_f64(mut vals: Vec<f64>) -> f64 {
     if vals.is_empty() {
         return 0.0;
     }
@@ -190,7 +190,7 @@ fn median_f64(mut vals: Vec<f64>) -> f64 {
     }
 }
 
-fn percentile_f64(vals: &[f32], q: f64) -> f64 {
+pub(crate) fn percentile_f64(vals: &[f32], q: f64) -> f64 {
     let mut finite: Vec<f64> = vals
         .iter()
         .copied()
@@ -478,7 +478,7 @@ fn apply_poisson_stencil(diag: &[f64], nbrs: &[[i32; 4]], x: &[f64], out: &mut [
     }
 }
 
-fn resize_area_f32(
+pub(crate) fn resize_area_f32(
     src: &[f32],
     src_w: usize,
     src_h: usize,

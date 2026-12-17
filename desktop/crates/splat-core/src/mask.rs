@@ -369,7 +369,7 @@ fn ellipse_row_half_widths(radius: usize) -> Vec<usize> {
     half_widths
 }
 
-fn morph_f32(src: &[f32], w: usize, h: usize, edge_grow: i32) -> Vec<f32> {
+pub(crate) fn morph_f32(src: &[f32], w: usize, h: usize, edge_grow: i32) -> Vec<f32> {
     let dilate = edge_grow > 0;
     let radius = edge_grow.unsigned_abs() as usize;
     let half_widths = ellipse_row_half_widths(radius);
