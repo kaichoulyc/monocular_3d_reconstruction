@@ -13,6 +13,7 @@ Check each file's **Verified against** commit against `HEAD` before relying on i
 | [tools.md](tools.md) | Launchers, FastAPI server, Python pipeline, native Rust desktop app, NSIS installer, and quality tools |
 | [decisions.md](decisions.md) | Standing architectural, packaging, and Windows compatibility decisions |
 | [run-history.md](run-history.md) | Chronological log of verified builds, tests, and GPU inference runs |
+| [desktop-build-and-ship.md](../desktop-build-and-ship.md) | Windows desktop build, ONNX export, Google Drive hosting, and installer shipping guide |
 
 ## Quick Commands (Windows)
 

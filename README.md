@@ -44,7 +44,7 @@ powershell -ExecutionPolicy Bypass -File .\desktop\installer\build_installer.ps1
 powershell -ExecutionPolicy Bypass -File .\desktop\installer\build_installer.ps1 -UseExampleManifest
 ```
 
-To export the ONNX models from PyTorch during development, see `tools/export_desktop_onnx.py`.
+To export the ONNX models from PyTorch during development, or for the full Google Drive model hosting, versioning, and shipping checklist, see [the Windows Desktop Build & Ship Guide](docs/desktop-build-and-ship.md).
 
 ### Option B: Python + Web UI (`run.bat` / `run.ps1`)
 
@@ -100,6 +100,7 @@ BiRefNet (`ZhengPeng7/BiRefNet`) and MoGe-2 (`microsoft/moge-2-vitl-normal`) wei
 | `frontend/` | React 19 + Tailwind CSS v4 + Vite UI source |
 | `web/` | WebGL 2 `.splat` viewer, mask editor, workflow timeline, MP4 exporter |
 | `desktop/` | Standalone Rust desktop workspace (`splat-core`, `splat-models`, `splat-infer`, `splat-render`, `splat-video`, `splat-app`) and NSIS installer (`desktop/installer/`) |
+| `docs/desktop-build-and-ship.md` | Windows desktop build, ONNX export, Google Drive hosting, and installer shipping guide |
 | `tools/` | Developer ONNX exporter and parity verifier (`export_desktop_onnx.py`) |
 | `tests/` | Python (`pytest`) and JavaScript (`node --test`) verification suites |
 
