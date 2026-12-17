@@ -244,7 +244,7 @@ impl SplatStudioApp {
             painter.text(
                 screen.center(),
                 egui::Align2::CENTER_CENTER,
-                "Drop JPEG, PNG, or WebP photo to open",
+                "Drop a photo to open",
                 egui::FontId::proportional(20.0),
                 TEXT_PRIMARY,
             );
@@ -364,7 +364,7 @@ impl SplatStudioApp {
     fn render_source_controls(&mut self, ui: &mut egui::Ui) {
         ui.label(RichText::new("Source").strong().color(TEXT_PRIMARY));
         ui.label(
-            RichText::new("JPEG, PNG, or WebP · up to 32 MP")
+            RichText::new(supported_formats_subtitle())
                 .size(11.5)
                 .color(TEXT_MUTED),
         );
@@ -380,10 +380,7 @@ impl SplatStudioApp {
                 .clicked();
 
             if open_clicked {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Images", &["jpg", "jpeg", "png", "webp"])
-                    .pick_file()
-                {
+                if let Some(path) = open_image_dialog() {
                     self.open_photo_from_path(path, None);
                 }
             }
@@ -985,17 +982,14 @@ impl SplatStudioApp {
                             ui.add_space(6.0);
                             ui.label(
                                 RichText::new(
-                                    "Drag and drop a JPEG, PNG, or WebP photo here, or choose a sample.",
+                                    "Drag and drop a photo here (JPEG, PNG, WebP, HEIC, TIFF, BMP, GIF), or choose a sample.",
                                 )
                                 .color(TEXT_MUTED),
                             );
                             ui.add_space(14.0);
                             ui.horizontal(|ui| {
                                 if ui.button("Open Photo").clicked() {
-                                    if let Some(path) = rfd::FileDialog::new()
-                                        .add_filter("Images", &["jpg", "jpeg", "png", "webp"])
-                                        .pick_file()
-                                    {
+                                    if let Some(path) = open_image_dialog() {
                                         self.open_photo_from_path(path, None);
                                     }
                                 }
@@ -1699,6 +1693,71 @@ fn format_count(n: usize) -> String {
         out.push(ch);
     }
     out.chars().rev().collect()
+}
+
+fn supported_formats_subtitle() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "JPEG, PNG, WebP, HEIC, AVIF, TIFF, BMP, GIF · up to 32 MP"
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "JPEG, PNG, WebP, TIFF, BMP, GIF · up to 32 MP"
+    }
+}
+
+fn open_image_dialog() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    const EXTS: &[&str] = &[
+        "public.image",
+        "jpg",
+        "JPG",
+        "jpeg",
+        "JPEG",
+        "jpe",
+        "JPE",
+        "jfif",
+        "JFIF",
+        "png",
+        "PNG",
+        "webp",
+        "WEBP",
+        "heic",
+        "HEIC",
+        "heif",
+        "HEIF",
+        "avif",
+        "AVIF",
+        "tif",
+        "TIF",
+        "tiff",
+        "TIFF",
+        "bmp",
+        "BMP",
+        "gif",
+        "GIF",
+        "ico",
+        "ICO",
+        "tga",
+        "TGA",
+        "qoi",
+        "QOI",
+        "pnm",
+        "ppm",
+        "pgm",
+        "pbm",
+        "jp2",
+        "JP2",
+    ];
+    #[cfg(not(target_os = "macos"))]
+    const EXTS: &[&str] = &[
+        "jpg", "jpeg", "jpe", "jfif", "png", "webp", "bmp", "gif", "tif", "tiff", "ico", "tga",
+        "qoi", "pnm", "ppm", "pgm", "pbm",
+    ];
+
+    rfd::FileDialog::new()
+        .add_filter("Images", EXTS)
+        .pick_file()
 }
 
 /// Launch the native `eframe` desktop window.

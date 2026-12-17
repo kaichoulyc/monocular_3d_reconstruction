@@ -8,9 +8,9 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use image::{ImageFormat, ImageReader};
-use splat_core::image_io::MAX_PIXELS;
-use splat_core::{export_metric_ply, read_image};
+use splat_core::{
+    export_metric_ply, read_image, validate_image_header as core_validate_image_header,
+};
 use splat_infer::{InferError, InferenceEngine};
 use splat_models::{
     ComputeDevice, DownloadProgress, ModelError, ModelId, ModelState, ModelStore, UserConfig,
@@ -26,29 +26,7 @@ use crate::state::{
 
 /// Fast header-only validation rejecting unsupported formats and >32 MP photos before queuing.
 pub fn validate_image_header(path: &Path) -> Result<(u32, u32), String> {
-    let reader = ImageReader::open(path)
-        .map_err(|e| format!("Could not open image: {e}"))?
-        .with_guessed_format()
-        .map_err(|_| "Choose a JPEG, PNG, or WebP image.".to_string())?;
-    let Some(fmt) = reader.format() else {
-        return Err("Choose a JPEG, PNG, or WebP image.".to_string());
-    };
-    if !matches!(
-        fmt,
-        ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::WebP
-    ) {
-        return Err("Choose a JPEG, PNG, or WebP image.".to_string());
-    }
-    let (w, h) = reader
-        .into_dimensions()
-        .map_err(|e| format!("Invalid image header: {e}"))?;
-    if w == 0 || h == 0 {
-        return Err("Image has zero dimensions.".to_string());
-    }
-    if u64::from(w) * u64::from(h) > MAX_PIXELS {
-        return Err("Choose an image under 32 megapixels.".to_string());
-    }
-    Ok((w, h))
+    core_validate_image_header(path).map_err(|e| e.to_string())
 }
 
 /// Resolve the directory containing `manifest.json` relative to an executable directory.

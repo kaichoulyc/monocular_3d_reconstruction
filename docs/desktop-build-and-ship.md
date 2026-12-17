@@ -232,7 +232,7 @@ Run `desktop/installer/build_dmg.sh` on an Apple Silicon Mac:
 - **Output file:** `desktop/installer/SplatStudio-<version>-arm64.dmg` (observed `0.1.0`: `17.45 MB` / `18,293,963` bytes, `UDZO`-compressed, enforced `< 50 MB` / `52,428,800` bytes, gitignored alongside `desktop/installer/*.app/`).
 - **DMG contents:** `Splat Studio.app` + `Applications` symlink (`/Applications`) for drag-and-drop install.
 - **Bundle layout (`Splat Studio.app/`):**
-  - `Contents/Info.plist` (`CFBundleIdentifier = com.splatstudio.desktop`, `LSMinimumSystemVersion = 13.0`, `NSHighResolutionCapable = true`, validated with `plutil -lint`)
+  - `Contents/Info.plist` (`CFBundleIdentifier = com.splatstudio.desktop`, `CFBundleInfoDictionaryVersion = 6.0`, `NSPrincipalClass = NSApplication`, `LSApplicationCategoryType = public.app-category.graphics-design`, `LSMinimumSystemVersion = 13.0`, `NSHighResolutionCapable = true`, validated with `plutil -lint`)
   - `Contents/MacOS/splat-studio` (`arm64` Mach-O binary verified via `lipo -archs`, statically links ONNX Runtime)
   - `Contents/Resources/manifest.json`
   - `Contents/Frameworks/` *(only created if `libonnxruntime*.dylib` is present in the release directory, with `@executable_path/../Frameworks` rpath fixup via `install_name_tool`; omitted when statically linked)*
