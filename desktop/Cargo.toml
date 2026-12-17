@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/splat-core",
+    "crates/splat-models",
+    "crates/splat-infer",
+    "crates/splat-render",
+    "crates/splat-video",
+    "crates/splat-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
