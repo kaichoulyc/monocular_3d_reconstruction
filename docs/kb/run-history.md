@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `b907000` (`main`)
+Verified against: `2fb42e5` (`macos-apple-silicon-port`)
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -205,3 +205,19 @@ Verified against: `b907000` (`main`)
   - Python gates: `ruff format --check` (`24` files), `ruff check`, strict `mypy` (`24` source files), `pytest -v` (`51` passed, `1` skipped `test_layered_e2e.py`).
   - Rust gates: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`76` passed: `1` + `12` `splat-app`, `24` + `7` `splat-core`, `9` + `1` ignored `splat-infer`, `2` + `10` `splat-models`, `5` `splat-render`, `1` + `5` `splat-video`, `0` failed).
   - NSIS installer (`build_installer.ps1`): `SplatStudio-Setup-0.1.0-x64.exe`, **`19.16 MB` (`20,087,493` bytes)** (`< 35 MB`).
+
+## `ef8b0b9`..`2fb42e5` & Task 5 — macOS Apple Silicon Port Verification & Clippy Cleanup
+- **Environment**: macOS Apple Silicon (`aarch64-apple-darwin`), `rustc 1.99.0-nightly (1a98b1e13 2026-08-07)`, `cargo 1.99.0-nightly (c79e8f894 2026-08-04)`, `clippy 0.1.99 (1a98b1e135 2026-08-07)`.
+- **Clippy Fix (`desktop/crates/splat-core/src/lifting.rs`)**: Replaced 3 `clippy::needless_range_loop` loops in `downsample_inputs` with `as_chunks::<3>()` / `as_chunks_mut::<3>()` and zipped iterators without changing numerical behavior (`splat-core`: `24` unit + `7` `golden_parity` tests passed).
+- **macOS Rust Quality Gates**:
+  - `cargo fmt --manifest-path desktop/Cargo.toml --all --check` — passed (`--all` is required for the virtual workspace manifest `desktop/Cargo.toml`; without `--all`, `cargo fmt` fails with `Failed to find targets`).
+  - `cargo clippy --workspace --all-targets --manifest-path desktop/Cargo.toml -- -D warnings` — passed (`0` warnings, `0` errors).
+  - `cargo test --workspace --manifest-path desktop/Cargo.toml` — **`83` passed, `0` failed, `2` ignored** (`splat-app`: `2` + `13`, `splat-core`: `24` + `7`, `splat-infer`: `13` + `2` ignored live ONNX tests, `splat-models`: `2` + `10`, `splat-render`: `5`, `splat-video`: `3` + `4` including native `AVFoundation` roundtrip and drop-cancel tests).
+- **Windows Cross-Compilation Check (`x86_64-pc-windows-msvc`)**:
+  - `cargo check --workspace --all-targets --target x86_64-pc-windows-msvc --manifest-path desktop/Cargo.toml` — blocked on macOS by transitive `ring v0.17.14` C compilation (`fatal error: 'assert.h' file not found` without MSVC CRT headers), blocking `splat-models`, `splat-infer`, and `splat-app`.
+  - `cargo check -p splat-core -p splat-render -p splat-video --all-targets --target x86_64-pc-windows-msvc --manifest-path desktop/Cargo.toml` — passed (`0` errors, `0` warnings); `cargo clippy -p splat-core -p splat-render -p splat-video --all-targets --target x86_64-pc-windows-msvc --manifest-path desktop/Cargo.toml -- -D warnings` also passed (`0` warnings).
+- **Live CoreML Parity & Benchmark**:
+  - Skipped pending local ONNX model download (`models/onnx/{birefnet,lama,moge2}.onnx`, `~/Library/Application Support/SplatStudio/models/`, and `desktop/crates/splat-core/tests/fixtures/*.bin` are absent locally). `default_platform_policies()` in `desktop/crates/splat-infer/src/pipeline.rs` remains unchanged (`GpuWithCpuFallback` for all three models).
+  - Run once weights (and golden fixtures for `test_live_onnx_pipeline_on_example_webp`) are present: `cargo test -p splat-infer --manifest-path desktop/Cargo.toml -- --ignored --nocapture` (or `cargo test -p splat-infer --manifest-path desktop/Cargo.toml test_live_coreml_vs_cpu_benchmark -- --ignored --nocapture` for the CoreML vs. CPU benchmark alone).
+- **macOS DMG Build (`./desktop/installer/build_dmg.sh`)**:
+  - Rebuilt after the `splat-core` clippy fix: `desktop/installer/SplatStudio-0.1.0-arm64.dmg`, **`17.45 MB` (`18,293,963` bytes)** (`< 50 MB` limit), verified `arm64` Mach-O architecture, valid `Info.plist`, and ad-hoc `codesign --verify --deep --strict`.
