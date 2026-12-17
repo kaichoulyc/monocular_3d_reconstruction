@@ -23,7 +23,7 @@ class _FakeEncoder:
         self.last_input_min: float = 0.0
         self.last_input_max: float = 0.0
         if track_skips:
-            self.current_down_blocks: list[torch.Tensor] = []
+            self.current_down_blocks: list[torch.Tensor] | None = []
 
 
 class _FakeDecoder:
@@ -31,8 +31,10 @@ class _FakeDecoder:
         self.track_skips = track_skips
         self.last_skip_batch_size: int | None = None
         self.last_decode_batch_size: int | None = None
+        self.last_skip_value: float | None = None
+        self.last_decode_value: float | None = None
         if track_skips:
-            self.incoming_skip_acts: list[torch.Tensor] = []
+            self.incoming_skip_acts: list[torch.Tensor] | None = []
 
 
 class _FakeLatentDist:
@@ -61,19 +63,22 @@ class _FakeVAE:
         b, _, h, w = batch.shape
         if self.encoder.track_skips:
             self.encoder.current_down_blocks = [
-                torch.zeros((b, 16, h // factor, w // factor))
+                batch[:, :1, ::factor, ::factor].clone()
                 for factor in (1, 2, 4, 8)
             ]
-        latents = torch.ones((b, 4, h // 8, w // 8), dtype=batch.dtype)
+        latents = batch[:, :1, ::8, ::8].expand(b, 4, h // 8, w // 8).clone()
         return SimpleNamespace(latent_dist=_FakeLatentDist(latents))
 
     def decode(
         self, z: torch.Tensor, return_dict: bool = False
     ) -> tuple[torch.Tensor] | SimpleNamespace:
         self.decoder.last_decode_batch_size = int(z.shape[0])
+        self.decoder.last_decode_value = float(z[0, 0, 0, 0].item())
         if self.decoder.track_skips:
             skips = self.decoder.incoming_skip_acts
+            assert skips is not None
             self.decoder.last_skip_batch_size = int(skips[0].shape[0])
+            self.decoder.last_skip_value = float(skips[0][0, 0, 0, 0].item())
         b, _, h_lat, w_lat = z.shape
         out = torch.full((b, 3, h_lat * 8, w_lat * 8), 0.25, dtype=z.dtype)
         out[:, :, 0, 0] = -1.5
@@ -276,9 +281,8 @@ def _patch_hf_loaders(
     _FakeTextEncoder.recorded = recorded
 
     fake_hf = types.ModuleType("huggingface_hub")
-    fake_hf.snapshot_download = _FakeSnapshotDownloader(  # type: ignore[attr-defined]
-        snap_dir, recorded
-    )
+    downloader = _FakeSnapshotDownloader(snap_dir, recorded)
+    fake_hf.snapshot_download = downloader  # type: ignore[attr-defined]
     fake_diff = types.ModuleType("diffusers")
     fake_sched = SimpleNamespace(from_pretrained=lambda path: _FakeScheduler())
     fake_diff.DDPMScheduler = fake_sched  # type: ignore[attr-defined]
@@ -309,6 +313,15 @@ def test_difix_refiner_forward_slices_skip_acts_and_returns_uint8() -> None:
     assert fake.unet.last_prompt_batch_size == 2
     assert fake.vae.decoder.last_decode_batch_size == 1
     assert fake.vae.decoder.last_skip_batch_size == 1
+    novel_norm = 120.0 / 127.5 - 1.0
+    assert fake.vae.decoder.last_skip_value == pytest.approx(
+        novel_norm, abs=1e-4
+    )
+    assert fake.vae.decoder.last_decode_value == pytest.approx(
+        novel_norm, abs=1e-4
+    )
+    assert fake.vae.encoder.current_down_blocks is None
+    assert fake.vae.decoder.incoming_skip_acts is None
     assert int(out[0, 0, 0]) == 0
     assert int(out[0, 1, 0]) == 255
     assert int(out[1, 1, 0]) == round((0.25 * 0.5 + 0.5) * 255.0)
@@ -343,6 +356,8 @@ def test_difix_refiner_works_without_custom_skip_attributes() -> None:
     assert out.shape == (16, 24, 3)
     assert out.dtype == np.uint8
     assert fake.vae.decoder.last_decode_batch_size == 1
+    assert not hasattr(fake.vae.encoder, "current_down_blocks")
+    assert not hasattr(fake.vae.decoder, "incoming_skip_acts")
 
 
 def test_difix_refiner_errors_before_load_and_invalid_inputs() -> None:
@@ -414,6 +429,18 @@ def test_difix_refiner_load_resolves_snapshot_and_dtypes(
     refiner.unload()
 
 
+def _mock_cpu_only_cuda_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    orig_to = torch.Tensor.to
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(
+        torch.Tensor,
+        "to",
+        lambda self, *a, **kw: orig_to(
+            self, dtype=kw.get("dtype") or self.dtype
+        ),
+    )
+
+
 def test_difix_refiner_load_selects_fp16_on_cuda(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -422,14 +449,7 @@ def test_difix_refiner_load_selects_fp16_on_cuda(
     _write_fake_difix_snapshot(snap_dir, recorded)
     _patch_hf_loaders(monkeypatch, snap_dir, recorded)
     if not torch.cuda.is_available():
-        orig_to = torch.Tensor.to
-        monkeypatch.setattr(
-            torch.Tensor,
-            "to",
-            lambda self, *a, **kw: orig_to(
-                self, dtype=kw.get("dtype") or self.dtype
-            ),
-        )
+        _mock_cpu_only_cuda_fallback(monkeypatch)
 
     refiner = DifixRefiner()
     refiner.load(torch.device("cpu"))
@@ -438,6 +458,27 @@ def test_difix_refiner_load_selects_fp16_on_cuda(
     assert recorded["text_encoder_dtype"] == torch.float16
     assert refiner._components.vae.loaded_dtype == torch.float16
     assert refiner._components.unet.loaded_dtype == torch.float16
+
+    recorded["repo_id"] = "cleared"
+    refiner.load(torch.device("cuda"))
+    assert recorded["repo_id"] == "cleared"
+    refiner.unload()
+
+
+def test_difix_refiner_load_cuda_idempotent_when_cuda_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorded: dict[str, Any] = {}
+    snap_dir = tmp_path / "difix_snap_cpu_only"
+    _write_fake_difix_snapshot(snap_dir, recorded)
+    _patch_hf_loaders(monkeypatch, snap_dir, recorded)
+    _mock_cpu_only_cuda_fallback(monkeypatch)
+
+    refiner = DifixRefiner()
+    refiner.load(torch.device("cuda"))
+    assert refiner._components is not None
+    assert refiner._components.prompt_embeds.device.type == "cpu"
+    assert recorded["text_encoder_dtype"] == torch.float16
 
     recorded["repo_id"] = "cleared"
     refiner.load(torch.device("cuda"))
