@@ -4,15 +4,14 @@ Builds the per-user Splat Studio NSIS Windows installer.
 
 .DESCRIPTION
 Compiles splat-studio.exe in release mode, stages the executable, DirectML.dll
-(and onnxruntime.dll if present), and manifest.json (from manifest.local.json,
-or manifest.example.json when -UseExampleManifest is passed), runs makensis,
-and asserts the final installer size is under 35 MB.
+(and onnxruntime.dll if present), and manifest.json, runs makensis, and asserts
+the final installer size is under 35 MB.
 #>
 [CmdletBinding()]
 param(
-    [switch]$UseExampleManifest,
     [switch]$SkipBuild,
-    [string]$Version = ""
+    [string]$Version = "",
+    [string]$ManifestPath = ""
 )
 
 Set-StrictMode -Version Latest
@@ -35,25 +34,16 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
     }
 }
 
-$LocalManifest = Join-Path $InstallerDir "manifest.local.json"
-$ExampleManifest = Join-Path $InstallerDir "manifest.example.json"
-
-if ($UseExampleManifest) {
-    if (-not (Test-Path $ExampleManifest)) {
-        throw "Example manifest not found at $ExampleManifest"
-    }
-    $ManifestSource = $ExampleManifest
-    Write-Warning "Using placeholder manifest.example.json (-UseExampleManifest). First-run Google Drive download will require manual local folder import or config.json overrides."
-} elseif (Test-Path $LocalManifest) {
-    $ManifestSource = $LocalManifest
-    Write-Host "Using manifest: $LocalManifest"
+if ([string]::IsNullOrWhiteSpace($ManifestPath)) {
+    $ManifestSource = Join-Path $InstallerDir "manifest.json"
 } else {
-    throw @"
-Missing $LocalManifest.
-Create desktop/installer/manifest.local.json by copying manifest.example.json and filling in the real Google Drive file IDs for birefnet.onnx, lama.onnx, and moge2.onnx.
-For local smoke-test builds without Google Drive IDs, re-run with -UseExampleManifest.
-"@
+    $ManifestSource = $ManifestPath
 }
+
+if (-not (Test-Path $ManifestSource)) {
+    throw "Manifest not found at $ManifestSource"
+}
+Write-Host "Using manifest: $ManifestSource"
 
 if (-not $SkipBuild) {
     Write-Host "Building splat-app release binary..."

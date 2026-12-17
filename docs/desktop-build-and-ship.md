@@ -1,6 +1,6 @@
 # Splat Studio Desktop — Build, Model Hosting & Ship Guide (Windows)
 
-This guide covers everything needed to build **Splat Studio Desktop** (`splat-studio.exe`), export and host the ONNX models, package the single-file per-user Windows `.exe` installer, and ship it to end users.
+This guide covers everything needed to build **Splat Studio Desktop** (`splat-studio.exe`), export and host the ONNX models on Hugging Face, package the single-file per-user Windows `.exe` installer, and ship it to end users.
 
 ---
 
@@ -46,10 +46,10 @@ uv run --no-sync --with onnx==1.18.0 --with onnxscript --with onnxruntime-direct
   --out models/onnx `
   --verify `
   --emit-fixtures desktop/crates/splat-core/tests/fixtures `
-  --manifest desktop/installer/manifest.example.json
+  --manifest desktop/installer/manifest.json
 ```
 
-This generates three FP32 opset-17 ONNX files inside `models/onnx/` (gitignored) and refreshes byte counts and SHA-256 checksums in `desktop/installer/manifest.example.json`:
+This generates three FP32 opset-17 ONNX files inside `models/onnx/` (gitignored) and refreshes byte counts, SHA-256 checksums, and Hugging Face resolve URLs in `desktop/installer/manifest.json`:
 
 | Model ID | Filename | Size (Bytes) | SHA-256 |
 | --- | --- | ---: | --- |
@@ -61,49 +61,28 @@ Total model payload: ~2.30 GiB (`2,468,164,430` bytes). To re-run parity checks 
 
 ---
 
-## 3. Host Models on Google Drive & Create `manifest.local.json`
+## 3. Host Models on Hugging Face & Maintain `manifest.json`
 
-To keep Google Drive file IDs private and preserve download quotas, **never commit real Google Drive file IDs or URLs to GitHub**.
+The desktop app downloads ONNX weights anonymously over HTTPS from the public, non-gated Hugging Face repository [`Kaichoulyc/splat-studio-onnx`](https://huggingface.co/Kaichoulyc/splat-studio-onnx) (using direct `resolve/main/<filename>?download=true` URLs with HTTP `Range` `.part` resume and SHA-256 verification).
 
-1. Upload `models/onnx/birefnet.onnx`, `models/onnx/lama.onnx`, and `models/onnx/moge2.onnx` to your Google Drive.
-2. Share each file with **Anyone with the link → Viewer** and extract `<FILE_ID>` from the share URL:
-   `https://drive.google.com/file/d/<FILE_ID>/view?usp=sharing`
-3. Copy `desktop/installer/manifest.example.json` to `desktop/installer/manifest.local.json` (gitignored) and replace the three `REPLACE_WITH_GDRIVE_FILE_ID_*` placeholders:
+### Upstream Model Licenses & Attribution
 
-```json
-{
-  "version": 1,
-  "models": [
-    {
-      "id": "birefnet",
-      "filename": "birefnet.onnx",
-      "bytes": 939128418,
-      "sha256": "e3cedc747390f952691d61bb12228336706592fee9eb6dd43251c4f9926c26ec",
-      "gdrive_file_id": "<YOUR_BIREFNET_DRIVE_FILE_ID>",
-      "mirror_urls": []
-    },
-    {
-      "id": "lama",
-      "filename": "lama.onnx",
-      "bytes": 204767117,
-      "sha256": "81e7c0e451b63582f21c7e8eb072479c8a9fa281051d240e8ca0edeb2535d8e9",
-      "gdrive_file_id": "<YOUR_LAMA_DRIVE_FILE_ID>",
-      "mirror_urls": []
-    },
-    {
-      "id": "moge2",
-      "filename": "moge2.onnx",
-      "bytes": 1324268895,
-      "sha256": "6a9caee4053c596f9514f89ffc15cf9ddd53c28f774a17b867a7a4d525b3adbc",
-      "gdrive_file_id": "<YOUR_MOGE2_DRIVE_FILE_ID>",
-      "mirror_urls": []
-    }
-  ]
-}
-```
+The Hugging Face repository card (`README.md`) and `LICENSES/` folder preserve upstream licenses, citations, and dataset notices for all three models:
+
+- **`birefnet.onnx`** ([`ZhengPeng7/BiRefNet`](https://huggingface.co/ZhengPeng7/BiRefNet)) — **MIT License**
+- **`lama.onnx`** ([`advimman/lama`](https://github.com/advimman/lama) / [`enesmsahin/simple-lama-inpainting`](https://github.com/enesmsahin/simple-lama-inpainting)) — **Apache License 2.0** (exported with DFT `MatMul` spectral decomposition)
+- **`moge2.onnx`** ([`microsoft/moge-2-vitl-normal`](https://huggingface.co/microsoft/moge-2-vitl-normal)) — **CC BY-NC-SA 4.0** (non-commercial, share-alike) + upstream dataset & Waymo Open Dataset attribution notices
+
+### Updating Model Weights
+
+If you re-export any ONNX model:
+
+1. Upload the updated `.onnx` file(s) to [`Kaichoulyc/splat-studio-onnx`](https://huggingface.co/Kaichoulyc/splat-studio-onnx) via `huggingface_hub`.
+2. Re-run `python -m tools.export_desktop_onnx --skip-export --manifest desktop/installer/manifest.json` (or pass `--hf-repo <owner>/<repo>` to target a custom fork) so `desktop/installer/manifest.json` has the updated byte counts and SHA-256 digests.
+3. Commit the updated `desktop/installer/manifest.json`.
 
 > [!TIP]
-> If you later migrate weights to Hugging Face, Cloudflare R2, or S3, populate `"mirror_urls": ["https://..."]` in `manifest.local.json`—the downloader tries Google Drive first and falls back to `mirror_urls` (or vice versa via local overrides).
+> To test against an alternative mirror or local HTTP server without rebuilding the installer, set `"url"` or `"mirror_urls"` in `%LOCALAPPDATA%\SplatStudio\config.json`—the downloader tries `"url"` first and falls back to `"mirror_urls"` in order.
 
 ---
 
@@ -146,20 +125,17 @@ Release outputs land in `desktop/target/release/`:
 Run `desktop/installer/build_installer.ps1`:
 
 ```powershell
-# Production installer (bundles gitignored desktop/installer/manifest.local.json as manifest.json)
+# Build release binary + bundle tracked desktop/installer/manifest.json
 powershell -ExecutionPolicy Bypass -File .\desktop\installer\build_installer.ps1
-
-# Local smoke-test installer (uses placeholder manifest.example.json; use "Import local models folder" in app)
-powershell -ExecutionPolicy Bypass -File .\desktop\installer\build_installer.ps1 -UseExampleManifest
 ```
 
 ### `build_installer.ps1` Parameters
 
 | Flag | Default | Purpose |
 | --- | --- | --- |
-| `-UseExampleManifest` | Off | Stage `manifest.example.json` instead of `manifest.local.json` (checked before `manifest.local.json`) |
 | `-SkipBuild` | Off | Skip `cargo build --release -p splat-app` and reuse existing `desktop/target/release/` artifacts |
 | `-Version <semver>` | Workspace `version` in `desktop/Cargo.toml` | Override the installer output filename and Windows Uninstall `DisplayVersion` |
+| `-ManifestPath <path>` | `desktop/installer/manifest.json` | Optional override path to stage a custom `manifest.json` |
 
 ### Installer Output & Installed Layout
 
@@ -182,14 +158,14 @@ powershell -ExecutionPolicy Bypass -File .\desktop\installer\build_installer.ps1
 1. Bump `version` under `[workspace.package]` in `desktop/Cargo.toml`.
 2. Re-run all Rust, Python, and JS quality gates (plus the `--ignored` DirectML E2E test).
 3. Update `docs/kb/` (`run-history.md`, `Verified against:`) and `README.md` if user-facing behavior changed.
-4. Build `SplatStudio-Setup-<version>-x64.exe` using `desktop/installer/build_installer.ps1` (with real `manifest.local.json`).
+4. Build `SplatStudio-Setup-<version>-x64.exe` using `desktop/installer/build_installer.ps1`.
 
 ### Clean-Profile Pre-Ship Verification Checklist
 
 Before distributing `SplatStudio-Setup-<version>-x64.exe`:
 
 1. Install on a clean Windows user profile (or sandboxed `%LOCALAPPDATA%` profile) and confirm Start Menu/Desktop shortcuts launch `splat-studio.exe` with no terminal window.
-2. Verify first-run model download from Google Drive completes all 3 models with passing SHA-256 verification (and test **Import local models folder** as the offline fallback).
+2. Verify first-run model download from Hugging Face (`Kaichoulyc/splat-studio-onnx`) completes all 3 models with passing SHA-256 verification (and test **Import local models folder** as the offline fallback).
 3. Test **Subject Focus** (`Try Sample` or photo open -> paint/erase + `Edge grow`/`Edge softness` -> `Reconstruct 3D`) and **Full Scene**.
 4. Export `.splat`, `.ply`, and **Download loop video** (`.mp4`) and confirm the `.mp4` plays cleanly in Windows Media Player / VLC.
 5. Run `Uninstall.exe` and confirm clean removal.
@@ -197,15 +173,15 @@ Before distributing `SplatStudio-Setup-<version>-x64.exe`:
 ### End-User Shipping & Troubleshooting Notes
 
 - **Windows SmartScreen:** Because the installer is currently unsigned, Windows Defender SmartScreen may display *"Windows protected your PC"*. Instruct recipients to click **More info → Run anyway** (or sign `splat-studio.exe`, `Uninstall.exe`, and `SplatStudio-Setup-*.exe` with an Authenticode certificate before broad public release).
-- **First-run download & Google Drive quotas:** First launch downloads ~2.30 GiB once into `%LOCALAPPDATA%\SplatStudio\models\` using resumable `.part` transfers. If Google Drive hits a temporary per-file quota limit, the app shows clickable browser download links and an **Import local models folder** button so users can supply the `.onnx` files manually.
-- **Custom model URL override & CPU-only config without rebuilding:** Advanced users or admins can place `%LOCALAPPDATA%\SplatStudio\config.json` and click **Check / Retry Download** in the UI to override `gdrive_file_id`, `mirror_urls`, or `compute_device` (`"auto"` or `"cpu"`, also editable via the **Compute Device** toggle in the sidebar):
+- **First-run download & offline fallback:** First launch downloads ~2.30 GiB once from Hugging Face (`Kaichoulyc/splat-studio-onnx`) into `%LOCALAPPDATA%\SplatStudio\models\` using resumable `.part` transfers (no Hugging Face account or token required). The setup view also exposes clickable **Download in Browser** links and an **Import local models folder** button for offline machines.
+- **Custom model URL override & CPU-only config without rebuilding:** Advanced users or admins can place `%LOCALAPPDATA%\SplatStudio\config.json` and click **Check / Retry Download** in the UI to override `url`, `mirror_urls`, or `compute_device` (`"auto"` or `"cpu"`, also editable via the **Compute Device** toggle in the sidebar):
   ```json
   {
     "compute_device": "auto",
     "models": {
-      "birefnet": { "gdrive_file_id": "...", "mirror_urls": ["https://..."] },
-      "lama": { "gdrive_file_id": "...", "mirror_urls": ["https://..."] },
-      "moge2": { "gdrive_file_id": "...", "mirror_urls": ["https://..."] }
+      "birefnet": { "url": "https://...", "mirror_urls": ["https://..."] },
+      "lama": { "url": "https://...", "mirror_urls": ["https://..."] },
+      "moge2": { "url": "https://...", "mirror_urls": ["https://..."] }
     }
   }
   ```

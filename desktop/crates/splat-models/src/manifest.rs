@@ -47,7 +47,8 @@ pub struct ModelEntry {
     pub filename: String,
     pub bytes: u64,
     pub sha256: String,
-    pub gdrive_file_id: String,
+    #[serde(default)]
+    pub url: String,
     #[serde(default)]
     pub mirror_urls: Vec<String>,
     #[serde(default)]
@@ -69,7 +70,7 @@ pub struct ModelOverride {
     pub filename: Option<String>,
     pub bytes: Option<u64>,
     pub sha256: Option<String>,
-    pub gdrive_file_id: Option<String>,
+    pub url: Option<String>,
     pub mirror_urls: Option<Vec<String>>,
     pub inputs: Option<Vec<String>>,
     pub outputs: Option<Vec<String>>,
@@ -134,10 +135,34 @@ impl UserConfig {
     }
 }
 
-/// Returns `true` if `file_id` is empty or still a `REPLACE_WITH_` template placeholder.
-pub fn is_placeholder_gdrive_id(file_id: &str) -> bool {
-    let trimmed = file_id.trim();
-    trimmed.is_empty() || trimmed.starts_with("REPLACE_WITH_")
+/// Returns `true` if `url` is an HTTP(S) URL without `REPLACE_WITH_` placeholders.
+pub fn is_valid_download_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    (trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+        && !trimmed.contains("REPLACE_WITH_")
+}
+
+impl ModelEntry {
+    /// Returns all valid configured HTTP(S) download URLs in priority order (`url` then `mirror_urls`).
+    pub fn download_urls(&self) -> Vec<&str> {
+        let mut urls = Vec::new();
+        let primary = self.url.trim();
+        if is_valid_download_url(primary) {
+            urls.push(primary);
+        }
+        for mirror in &self.mirror_urls {
+            let trimmed = mirror.trim();
+            if is_valid_download_url(trimmed) {
+                urls.push(trimmed);
+            }
+        }
+        urls
+    }
+
+    /// Returns `true` when at least one valid download URL is configured for this model.
+    pub fn has_download_url(&self) -> bool {
+        !self.download_urls().is_empty()
+    }
 }
 
 impl Manifest {
@@ -180,8 +205,8 @@ impl Manifest {
                 if let Some(sha256) = &ov.sha256 {
                     entry.sha256 = sha256.clone();
                 }
-                if let Some(gdrive_file_id) = &ov.gdrive_file_id {
-                    entry.gdrive_file_id = gdrive_file_id.clone();
+                if let Some(url) = &ov.url {
+                    entry.url = url.clone();
                 }
                 if let Some(mirror_urls) = &ov.mirror_urls {
                     entry.mirror_urls = mirror_urls.clone();

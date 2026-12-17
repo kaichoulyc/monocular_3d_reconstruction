@@ -5,13 +5,8 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::gdrive::{
-    self, build_gdrive_url, build_http_client, download_to_path, part_path_for, sha256_file,
-    DEFAULT_GDRIVE_BASE_URL,
-};
-use crate::manifest::{
-    is_placeholder_gdrive_id, ComputeDevice, Manifest, ModelEntry, ModelId, UserConfig,
-};
+use crate::download::{self, build_http_client, download_to_path, part_path_for, sha256_file};
+use crate::manifest::{ComputeDevice, Manifest, ModelEntry, ModelId, UserConfig};
 use crate::ModelError;
 
 /// Verification status of an ONNX model on disk.
@@ -30,13 +25,12 @@ pub struct DownloadProgress {
     pub total_bytes: u64,
 }
 
-/// Manages static model manifest loading, verification, Google Drive download, and local import.
+/// Manages static model manifest loading, verification, HTTPS download, and local import.
 #[derive(Debug, Clone)]
 pub struct ModelStore {
     install_dir: PathBuf,
     data_dir: PathBuf,
     manifest: Manifest,
-    gdrive_base_url: String,
 }
 
 impl ModelStore {
@@ -47,14 +41,7 @@ impl ModelStore {
             install_dir,
             data_dir,
             manifest,
-            gdrive_base_url: DEFAULT_GDRIVE_BASE_URL.to_string(),
         })
-    }
-
-    /// Overrides the Google Drive base URL (used in tests against a local mock HTTP server).
-    pub fn with_gdrive_base_url(mut self, base_url: impl Into<String>) -> Self {
-        self.gdrive_base_url = base_url.into().trim_end_matches('/').to_string();
-        self
     }
 
     /// Returns the application installation directory containing `manifest.json`.
@@ -103,15 +90,17 @@ impl ModelStore {
         self.models_dir().join(filename)
     }
 
-    /// Returns the direct browser download URL for `id`, or an empty string if only a placeholder exists.
+    /// Returns the direct browser download URL for `id`, or an empty string if none is configured.
     pub fn browser_download_url(&self, id: ModelId) -> String {
         let Some(entry) = self.manifest.get(id) else {
             return String::new();
         };
-        if !is_placeholder_gdrive_id(&entry.gdrive_file_id) {
-            return build_gdrive_url(&self.gdrive_base_url, &entry.gdrive_file_id);
-        }
-        entry.mirror_urls.first().cloned().unwrap_or_default()
+        entry
+            .download_urls()
+            .first()
+            .copied()
+            .unwrap_or("")
+            .to_string()
     }
 
     /// Checks presence, byte length, and SHA-256 of every model in the manifest.
@@ -227,37 +216,22 @@ impl ModelStore {
         progress: &dyn Fn(DownloadProgress),
         cancel: &AtomicBool,
     ) -> Result<(), ModelError> {
-        let has_placeholder_gdrive = is_placeholder_gdrive_id(&entry.gdrive_file_id);
-        if has_placeholder_gdrive && entry.mirror_urls.is_empty() {
-            return Err(ModelError::PlaceholderFileId {
-                model: entry.id,
-                file_id: entry.gdrive_file_id.clone(),
-            });
+        let urls = entry.download_urls();
+        if urls.is_empty() {
+            return Err(ModelError::MissingDownloadUrl { model: entry.id });
         }
 
         let mut last_err: Option<ModelError> = None;
 
-        if !has_placeholder_gdrive {
-            let url = build_gdrive_url(&self.gdrive_base_url, &entry.gdrive_file_id);
-            match download_to_path(client, &url, entry, dest_path, true, progress, cancel) {
+        for url in urls {
+            match download_to_path(client, url, entry, dest_path, progress, cancel) {
                 Ok(()) => return Ok(()),
                 Err(err @ ModelError::Cancelled) => return Err(err),
                 Err(err) => last_err = Some(err),
             }
         }
 
-        for mirror in &entry.mirror_urls {
-            match download_to_path(client, mirror, entry, dest_path, false, progress, cancel) {
-                Ok(()) => return Ok(()),
-                Err(err @ ModelError::Cancelled) => return Err(err),
-                Err(err) => last_err = Some(err),
-            }
-        }
-
-        Err(last_err.unwrap_or_else(|| ModelError::PlaceholderFileId {
-            model: entry.id,
-            file_id: entry.gdrive_file_id.clone(),
-        }))
+        Err(last_err.unwrap_or(ModelError::MissingDownloadUrl { model: entry.id }))
     }
 
     fn verify_entry(&self, entry: &ModelEntry) -> ModelState {
@@ -276,7 +250,7 @@ impl ModelStore {
             ));
         }
 
-        match gdrive::sha256_file(&path) {
+        match download::sha256_file(&path) {
             Ok(actual) if actual.eq_ignore_ascii_case(&entry.sha256) => ModelState::Ready,
             Ok(actual) => ModelState::Corrupted(format!(
                 "sha256 mismatch: expected {}, got {}",

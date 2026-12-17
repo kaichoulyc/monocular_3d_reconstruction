@@ -1,6 +1,6 @@
-//! Model manifest, Google Drive downloader, and local model store for Splat Studio.
+//! Model manifest, HTTPS downloader, and local model store for Splat Studio.
 
-pub mod gdrive;
+pub mod download;
 pub mod manifest;
 pub mod store;
 
@@ -21,17 +21,17 @@ pub enum ModelError {
     #[error("invalid model manifest or config: {0}")]
     InvalidManifest(String),
 
-    /// Manifest still has a `REPLACE_WITH_` placeholder Google Drive file ID.
+    /// Model has no configured download URL in `manifest.json` or `config.json`.
     #[error(
-        "model {model} has placeholder Google Drive ID ({file_id}); \
-         import local ONNX files via `import_local_folder`, bundle `manifest.local.json`, \
-         or override `gdrive_file_id`/`mirror_urls` in config.json"
+        "model {model} has no configured download URL; \
+         import local ONNX files via `import_local_folder` \
+         or configure `url`/`mirror_urls` in config.json"
     )]
-    PlaceholderFileId { model: ModelId, file_id: String },
+    MissingDownloadUrl { model: ModelId },
 
-    /// Google Drive returned an HTML page (e.g. quota exceeded) instead of model bytes.
-    #[error("Google Drive returned HTML / quota page instead of model bytes: {0}")]
-    DriveQuotaOrHtml(String),
+    /// Server returned an HTML page instead of binary ONNX weights.
+    #[error("model server returned HTML instead of binary ONNX weights: {0}")]
+    UnexpectedHtmlResponse(String),
 
     /// Downloaded or imported file failed SHA-256 verification.
     #[error("SHA-256 checksum mismatch for {model}: expected {expected}, got {actual}")]

@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `6a02306` (`main`)
+Verified against: `b907000` (`main`)
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -196,3 +196,12 @@ Verified against: `6a02306` (`main`)
 ## Manual Compute Device Toggle (`Auto` / `CPU Only`) on `main`
 - Added `ComputeDevice::{Auto, Cpu}` + atomic `UserConfig::load`/`save` in `splat-models`, `ExecutionDevice::CpuForced` + `InferenceEngine::with_compute_device` in `splat-infer`, and the sidebar **Compute Device (`Auto (GPU → CPU)` / `CPU Only`)** selector + `"CPU only (manual)"` top-bar badge in `splat-app`.
 - **Rust quality gates**: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`77` passed, `1` ignored live DirectML E2E, `0` failed).
+
+## Hugging Face Model Hosting & Full Google Drive Removal
+- **Hugging Face Model Repo (`Kaichoulyc/splat-studio-onnx`)**: Created public, non-gated Hugging Face model repository (`commit 5363311ab04c0d7eac35191bff9dcc8f544abbdf`) containing `birefnet.onnx` (`939,128,418` bytes), `lama.onnx` (`204,767,117` bytes), and `moge2.onnx` (`1,324,268,895` bytes), along with `README.md` (`license: cc-by-nc-sa-4.0`) and `LICENSES/` (`MIT-BiRefNet.txt`, `Apache-2.0-LaMa.txt`, `CC-BY-NC-SA-4.0-MoGe2.txt`), BibTeX citations (`zheng2024birefnet`, `suvorov2021resolution`, `wang2025moge2accuratemonoculargeometry`), and MoGe-2 upstream dataset / Waymo Open Dataset notices.
+- **Anonymous Download Verification**: Probed all three `resolve/main/<file>?download=true` URLs via `curl.exe -sIL` with no authentication token; each redirected (`302 Found` -> CDN `200 OK`) with exact `Content-Length` (`939128418`, `204767117`, `1324268895`) and `Accept-Ranges: bytes`.
+- **Code & Manifest Cleanup**: Replaced `manifest.example.json` / `manifest.local.json` with tracked `desktop/installer/manifest.json`, removed `gdrive.rs` / `cookies` feature / all `gdrive_file_id` & Google Drive interstitial logic in favor of `splat-models/src/download.rs` (`url` + `mirror_urls`), updated `splat-app` UI/worker/state, simplified `desktop/installer/build_installer.ps1`, and updated `tools/export_desktop_onnx.py` (`write_manifest` with `--hf-repo`).
+- **Verification**:
+  - Python gates: `ruff format --check` (`24` files), `ruff check`, strict `mypy` (`24` source files), `pytest -v` (`51` passed, `1` skipped `test_layered_e2e.py`).
+  - Rust gates: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`76` passed: `1` + `12` `splat-app`, `24` + `7` `splat-core`, `9` + `1` ignored `splat-infer`, `2` + `10` `splat-models`, `5` `splat-render`, `1` + `5` `splat-video`, `0` failed).
+  - NSIS installer (`build_installer.ps1`): `SplatStudio-Setup-0.1.0-x64.exe`, **`19.16 MB` (`20,087,493` bytes)** (`< 35 MB`).

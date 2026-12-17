@@ -1,4 +1,4 @@
-"""Unit tests for Phase 0 ONNX export, manifest template, and parity gate."""
+"""Unit tests for Phase 0 ONNX export, Hugging Face manifest, and parity gate."""
 
 from __future__ import annotations
 
@@ -12,14 +12,14 @@ from tools.export_desktop_onnx import (
     ParityReport,
     assert_parity_thresholds,
     compute_sha256,
-    write_manifest_template,
+    write_manifest,
 )
 
 
-def test_write_manifest_template_uses_placeholders_only(
+def test_write_manifest_uses_huggingface_urls(
     tmp_path: Path,
 ) -> None:
-    """Verify manifest template uses placeholders and omits Drive URLs."""
+    """Verify manifest uses Hugging Face resolve URLs without Google Drive."""
     artifacts = [
         ModelArtifact(
             "birefnet", "birefnet.onnx", 1234, "a" * 64, ["input"], ["output"]
@@ -41,14 +41,19 @@ def test_write_manifest_template_uses_placeholders_only(
             ["points", "normal", "mask", "metric_scale"],
         ),
     ]
-    out = tmp_path / "manifest.example.json"
-    write_manifest_template(artifacts, out)
+    out = tmp_path / "manifest.json"
+    write_manifest(artifacts, out, hf_repo="Kaichoulyc/splat-studio-onnx")
     raw = out.read_text(encoding="utf-8")
     data = json.loads(raw)
     assert data["version"] == 1
     assert len(data["models"]) == 3
     for entry in data["models"]:
-        assert entry["gdrive_file_id"].startswith("REPLACE_WITH_")
+        expected_url = (
+            "https://huggingface.co/Kaichoulyc/splat-studio-onnx/resolve/main/"
+            f"{entry['filename']}?download=true"
+        )
+        assert entry["url"] == expected_url
+        assert "gdrive_file_id" not in entry
         assert len(entry["sha256"]) == 64
         assert entry["mirror_urls"] == []
     assert "drive.google.com" not in raw
