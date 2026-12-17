@@ -1,0 +1,182 @@
+//! Static `manifest.json` deserialization and local `config.json` per-model overrides.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::io::ErrorKind;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::ModelError;
+
+/// Supported ONNX models managed by `splat-models`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelId {
+    BiRefNet,
+    LaMa,
+    MoGe2,
+}
+
+impl ModelId {
+    /// Returns the canonical lowercase identifier string used in `manifest.json`.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ModelId::BiRefNet => "birefnet",
+            ModelId::LaMa => "lama",
+            ModelId::MoGe2 => "moge2",
+        }
+    }
+
+    /// Returns all model identifiers in pipeline order.
+    pub fn all() -> [ModelId; 3] {
+        [ModelId::BiRefNet, ModelId::LaMa, ModelId::MoGe2]
+    }
+}
+
+impl fmt::Display for ModelId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Metadata for a single ONNX model entry in `manifest.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelEntry {
+    pub id: ModelId,
+    pub filename: String,
+    pub bytes: u64,
+    pub sha256: String,
+    pub gdrive_file_id: String,
+    #[serde(default)]
+    pub mirror_urls: Vec<String>,
+    #[serde(default)]
+    pub inputs: Vec<String>,
+    #[serde(default)]
+    pub outputs: Vec<String>,
+}
+
+/// Static model manifest bundled with the application (`install_dir/manifest.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Manifest {
+    pub version: u32,
+    pub models: Vec<ModelEntry>,
+}
+
+/// Optional per-model override fields in `data_dir/config.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelOverride {
+    pub filename: Option<String>,
+    pub bytes: Option<u64>,
+    pub sha256: Option<String>,
+    pub gdrive_file_id: Option<String>,
+    pub mirror_urls: Option<Vec<String>>,
+    pub inputs: Option<Vec<String>>,
+    pub outputs: Option<Vec<String>>,
+}
+
+/// Local user configuration (`%LOCALAPPDATA%\SplatStudio\config.json`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserConfig {
+    #[serde(default)]
+    pub models: HashMap<ModelId, ModelOverride>,
+}
+
+/// Returns `true` if `file_id` is empty or still a `REPLACE_WITH_` template placeholder.
+pub fn is_placeholder_gdrive_id(file_id: &str) -> bool {
+    let trimmed = file_id.trim();
+    trimmed.is_empty() || trimmed.starts_with("REPLACE_WITH_")
+}
+
+impl Manifest {
+    /// Loads `install_dir/manifest.json` and applies optional overrides from `data_dir/config.json`.
+    pub fn load(install_dir: &Path, data_dir: &Path) -> Result<Self, ModelError> {
+        let manifest_path = install_dir.join("manifest.json");
+        let raw = match std::fs::read_to_string(&manifest_path) {
+            Ok(s) => s,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                return Err(ModelError::ManifestMissing(manifest_path));
+            }
+            Err(err) => return Err(ModelError::Io(err)),
+        };
+
+        let mut manifest: Manifest = serde_json::from_str(&raw).map_err(|e| {
+            ModelError::InvalidManifest(format!("{}: {e}", manifest_path.display()))
+        })?;
+
+        let config_path = data_dir.join("config.json");
+        match std::fs::read_to_string(&config_path) {
+            Ok(cfg_raw) => {
+                let cfg: UserConfig = serde_json::from_str(&cfg_raw).map_err(|e| {
+                    ModelError::InvalidManifest(format!("{}: {e}", config_path.display()))
+                })?;
+                manifest.apply_overrides(&cfg);
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(ModelError::Io(err)),
+        }
+
+        manifest.validate()?;
+        Ok(manifest)
+    }
+
+    /// Returns the manifest entry for `id`, if present.
+    pub fn get(&self, id: ModelId) -> Option<&ModelEntry> {
+        self.models.iter().find(|m| m.id == id)
+    }
+
+    fn apply_overrides(&mut self, cfg: &UserConfig) {
+        for entry in &mut self.models {
+            if let Some(ov) = cfg.models.get(&entry.id) {
+                if let Some(filename) = &ov.filename {
+                    entry.filename = filename.clone();
+                }
+                if let Some(bytes) = ov.bytes {
+                    entry.bytes = bytes;
+                }
+                if let Some(sha256) = &ov.sha256 {
+                    entry.sha256 = sha256.clone();
+                }
+                if let Some(gdrive_file_id) = &ov.gdrive_file_id {
+                    entry.gdrive_file_id = gdrive_file_id.clone();
+                }
+                if let Some(mirror_urls) = &ov.mirror_urls {
+                    entry.mirror_urls = mirror_urls.clone();
+                }
+                if let Some(inputs) = &ov.inputs {
+                    entry.inputs = inputs.clone();
+                }
+                if let Some(outputs) = &ov.outputs {
+                    entry.outputs = outputs.clone();
+                }
+            }
+        }
+    }
+
+    fn validate(&self) -> Result<(), ModelError> {
+        if self.version == 0 {
+            return Err(ModelError::InvalidManifest(
+                "manifest version must be >= 1".to_string(),
+            ));
+        }
+        for entry in &self.models {
+            if entry.filename.is_empty()
+                || entry.filename.contains('/')
+                || entry.filename.contains('\\')
+                || entry.filename.contains("..")
+            {
+                return Err(ModelError::InvalidManifest(format!(
+                    "invalid filename {:?} for model {}",
+                    entry.filename, entry.id
+                )));
+            }
+            if entry.sha256.trim().is_empty() {
+                return Err(ModelError::InvalidManifest(format!(
+                    "missing sha256 for model {}",
+                    entry.id
+                )));
+            }
+        }
+        Ok(())
+    }
+}
