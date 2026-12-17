@@ -15,6 +15,13 @@ from gs_refine.config import GaussianParams, NovelRender, RefineConfig
 from gs_refine.geom import MogeGeometryModel
 from gs_refine.init import PointLiftInput, build_gaussians_from_points
 
+__all__ = [
+    "SeedHoleRequest",
+    "align_inverse_depth",
+    "detect_hole_mask",
+    "seed_hole_gaussians",
+]
+
 _HOLE_ALPHA_THRESH = 0.5
 _MIN_HOLE_RATIO = 0.005
 _CONFIDENT_ALPHA_THRESH = 0.85
@@ -24,6 +31,27 @@ _SEED_OPACITY = 0.8
 _SEED_OPACITY_LOGIT = math.log(_SEED_OPACITY / (1.0 - _SEED_OPACITY))
 _HUBER_ITERS = 8
 _MAX_SH_DEGREE = 3
+
+
+@dataclass(frozen=True)
+class SeedHoleRequest:
+    """Input bundle for inter-round disocclusion hole Gaussian seeding.
+
+    Attributes:
+        renders: Novel-view renders with optional Difix ``fixed_rgb`` images.
+        params: Existing world-space ``GaussianParams`` state.
+        focal_px: Isotropic pinhole focal length in pixels.
+        moge: ``MogeGeometryModel`` used once across qualifying views.
+        config: Pipeline configuration (``sh_degree``, ``max_splats``).
+        device: Target PyTorch device for MoGe-2 inference.
+    """
+
+    renders: list[NovelRender]
+    params: GaussianParams
+    focal_px: float
+    moge: MogeGeometryModel
+    config: RefineConfig
+    device: torch.device
 
 
 @dataclass(frozen=True)
@@ -451,43 +479,36 @@ def _subsample_gaussians(
     )
 
 
-def seed_hole_gaussians(  # noqa: PLR0913 - Required 6-arg API per task brief.
-    renders: list[NovelRender],
-    params: GaussianParams,
-    focal_px: float,
-    moge: MogeGeometryModel,
-    config: RefineConfig,
-    device: torch.device,
-) -> tuple[GaussianParams, int]:
+def seed_hole_gaussians(request: SeedHoleRequest) -> tuple[GaussianParams, int]:
     """Seed world-space Gaussians into disocclusion holes of novel renders.
 
     Args:
-        renders: Novel-view renders with optional Difix ``fixed_rgb``.
-        params: Existing world-space ``GaussianParams`` state.
-        focal_px: Isotropic pinhole focal length in pixels.
-        moge: ``MogeGeometryModel`` used once across qualifying views.
-        config: Pipeline configuration (``sh_degree``, ``max_splats``).
-        device: Target PyTorch device for MoGe-2 inference.
+        request: Bundled renders, current Gaussians, camera focal length,
+            MoGe-2 wrapper, pipeline config, and inference device.
 
     Returns:
         Tuple ``(updated_params, num_added)`` with seeded splats appended.
     """
-    _validate_seed_inputs(params, focal_px, config)
-    headroom = config.max_splats - int(params.means.shape[0])
+    _validate_seed_inputs(request.params, request.focal_px, request.config)
+    headroom = request.config.max_splats - int(request.params.means.shape[0])
     qualifying = (
-        _select_qualifying_views(renders) if headroom > 0 and renders else []
+        _select_qualifying_views(request.renders)
+        if headroom > 0 and request.renders
+        else []
     )
     if not qualifying:
-        return params, 0
+        return request.params, 0
     ctx = _SeedContext(
-        focal_px=focal_px,
-        sh_degree=config.sh_degree,
-        moge_device=device,
-        target_device=params.means.device,
+        focal_px=request.focal_px,
+        sh_degree=request.config.sh_degree,
+        moge_device=request.device,
+        target_device=request.params.means.device,
     )
-    chunks = _collect_view_candidates(qualifying, moge, ctx)
+    chunks = _collect_view_candidates(qualifying, request.moge, ctx)
     if not chunks:
-        return params, 0
+        return request.params, 0
     candidates = _subsample_gaussians(_concat_gaussians(chunks), headroom)
-    updated = _concat_gaussians([params, candidates], grad_template=params)
+    updated = _concat_gaussians(
+        [request.params, candidates], grad_template=request.params
+    )
     return updated, int(candidates.means.shape[0])
