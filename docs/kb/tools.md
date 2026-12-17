@@ -1,6 +1,6 @@
 # Tools & Architecture
 
-Verified against: `da14f2c`
+Verified against: `07eaffe`
 
 ## Windows Launcher (`run.ps1`, `run.bat`)
 
@@ -77,5 +77,5 @@ Verified against: `da14f2c`
   2. **Stage 2 (`init.py`)**: Metric OpenCV Gaussian warm-start (`means`, `quats`, `log_scales`, `opacity_logits`, `sh0`, `shN`) lifting primary and `--layered` occluded background points capped at `--init-splats` (default `min(300_000, --max-splats)`, rejecting `--init-splats > --max-splats`).
   3. **Stage 3 (`optimize.py`, `losses.py`)**: `gsplat` Mip-Splatting anti-aliased (`rasterize_mode="antialiased"`, `render_mode="RGB+ED"`) degree-0 warm fit (`--warm-steps`, default `500`) with pure-PyTorch 11x11 Gaussian SSIM + L1 photometric loss, Huber metric depth anchor (`beta=0.05`), and scale/anisotropy regularization.
   4. **Stage 4 (`cameras.py`, `difix.py`, `seeding.py`, `optimize.py`)** *(skipped with `--no-difix`, which defaults `--sh-degree 0` unless explicitly set)*: Progressive orbit rounds (`--rounds 2`, `--views-per-round 12`, `--max-tilt 20.0`), self-contained `DifixRefiner` (`nvidia/difix_ref`, single-step `t=199`, `ref_image = source_rgb`), inter-round `seed_hole_gaussians` (`alpha < 0.5` hole detection + Huber inverse-depth alignment on `alpha >= 0.85` pixels within `--max-splats` `600_000`), and progressive full-SH distillation (`--round-steps 800`, `--sh-degree 3`) keeping the unperturbed source photo anchored.
-  5. **Stage 5 (`export.py`)**: Corrupt/low-opacity splat filtering, atomic binary full-SH `.ply` export (`f_dc_0..2` + channel-major `f_rest_0..44`), and optional `--preview-dir` diagnostics (clearing stale `novel_*.png` / `compare_*.png` before writing new strips, `metrics.json`, and `-frames:v`-bounded `turntable.mp4` via `ffmpeg`).
+  5. **Stage 5 (`export.py`, `optimize.py`)**: Corrupt/low-opacity splat filtering, atomic binary full-SH `.ply` export (`f_dc_0..2` + channel-major `f_rest_0..44`), and optional `--preview-dir` diagnostics: streams `iter_novel_renders` (`--turntable-frames 120`, `--turntable-fps 30`, `--preview-edge 1280`) directly over raw RGB24 stdin into `ffmpeg` (`libx264`, `-preset medium`, `-crf 16`, `-profile:v high`) for smooth `turntable.mp4`, while clearing stale PNGs and saving evenly spaced `novel_XXX.png` keyframes, `compare_XXX.png` strips, and `metrics.json`.
 - **Subproject Tests**: Fast CPU unit tests in `tools/gs_refine/tests/test_*.py` plus opt-in live GPU E2E (`GS_REFINE_RUN_E2E=1 uv --directory tools/gs_refine run --no-sync pytest tests/test_e2e_gpu.py -v -s`).
