@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `74e8d9a`
+Verified against: `8a99d4a`
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -115,3 +115,17 @@ Verified against: `74e8d9a`
 ## WebCodecs Missing `decoderConfig` Fallback Fix (`web/video_export.js`)
 - Guarded `recordWithWebCodecs` to verify `chunksReceived > 0` and non-empty `meta.decoderConfig.description` before calling `muxer.finalize()`, and caught WebCodecs errors in `recordLoopVideo` to fall back cleanly to `MediaRecorder` + `POST /api/video/mp4` (`ffmpeg`) on browsers where `VideoEncoder` omits AVC decoder metadata (e.g., Firefox).
 - Added regression test in `tests/video_export.test.mjs` and rebuilt UI bundle via `run.ps1 -SetupOnly`.
+
+## Phase 0 ONNX Export & DirectML Parity Gate (Desktop)
+- **Tooling & Environment**: Added `tools/export_desktop_onnx.py` and `tests/test_export_desktop_onnx.py` (opset `17`, FP32, `onnx==1.18.0`, `onnxscript==0.7.2`, `onnxruntime-directml==1.24.4` on `NVIDIA GeForce RTX 4090 Laptop GPU`, `DmlExecutionProvider` + `CPUExecutionProvider`).
+- **Exported Artifacts (`models/onnx/`, single-file FP32 ONNX)**:
+  - `birefnet.onnx` (`ZhengPeng7/BiRefNet`, 20 `DeformableConv2d` modules rewritten via `F.grid_sample` + `MatMul`): **`939,128,418` bytes**, SHA-256 `e3cedc747390f952691d61bb12228336706592fee9eb6dd43251c4f9926c26ec`; input `input` `[1, 3, 1024, 1024]` `float32`; output `output` `[1, 1, 1024, 1024]` `float32`.
+  - `lama.onnx` (`models/big-lama.pt`, `FourierUnit` 2D `rfft2`/`irfft2` decomposed into dynamic `MatMul` 1D DFT/IDFT tables): **`204,767,117` bytes**, SHA-256 `81e7c0e451b63582f21c7e8eb072479c8a9fa281051d240e8ca0edeb2535d8e9`; inputs `image` `[batch, 3, height, width]` `float32`, `mask` `[batch, 1, height, width]` `float32`; output `inpainted` `[batch, 3, height, width]` `float32`.
+  - `moge2.onnx` (`microsoft/moge-2-vitl-normal`, `onnx_compatible_mode=True`): **`1,324,268,895` bytes**, SHA-256 `6a9caee4053c596f9514f89ffc15cf9ddd53c28f774a17b867a7a4d525b3adbc`; inputs `image` `[batch, 3, height, width]` `float32`, `num_tokens` `[]` `int64`; outputs `points` `[batch, height, width, 3]` `float32`, `normal` `[batch, height, width, 3]` `float32`, `mask` `[batch, height, width]` `float32`, `metric_scale` `[1]` `float32`.
+- **LaMa Full-Resolution EP Routing**: Empirical probe on `1536×1536` confirmed `DmlExecutionProvider` executes the `MatMul` DFT decomposition natively (`1.17 s`, `102.98 dB` PSNR vs. TorchScript); `lama_fullres_ep = "DirectML"` (with `CPUExecutionProvider` fallback also verified at `1536×1536`, `9.41 s`, `104.11 dB` PSNR).
+- **DirectML Parity Gate (`web/assets/example.webp`, `512×512`, `focal_px=502.057`, `pad=92`, `ext=696×696`)**:
+  - `birefnet_iou`: **`1.000000`** (`>= 0.98`)
+  - `lama_fullres_ep`: **`DirectML`**, `lama_psnr`: **`59.53 dB`** (uint8 outpainted `(696, 696, 3)` vs. PyTorch CUDA oracle)
+  - `moge_depth_rel_err`: **`0.000967`** (`<= 0.02`)
+  - `moge_normal_cos`: **`0.999997`** (`>= 0.98`)
+- **Outputs & Verification**: Emitted placeholder `desktop/installer/manifest.example.json` (`REPLACE_WITH_GDRIVE_FILE_ID_<MODEL>`) and golden fixtures under `desktop/crates/splat-core/tests/fixtures/` (`*.bin` gitignored + `example_splat_meta.json`: `341,569` splats, `141,760` FG, `199,809` BG); verified `ruff format --check`, `ruff check`, strict `mypy` (25 source files), `pytest -v` (51 passed, 1 skipped E2E), and `node --test` (14/14 passed).
