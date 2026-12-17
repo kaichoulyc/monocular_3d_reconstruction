@@ -1,7 +1,7 @@
 # Splat Studio Desktop — macOS Apple Silicon Port Design
 
 Date: 2026-12-17  
-Status: Draft (awaiting user approval)  
+Status: Approved  
 Target: Apple Silicon Macs (`aarch64-apple-darwin`, M1–M4, macOS 13.0+)  
 Distribution: Self-contained `.dmg` (`SplatStudio-<version>-arm64.dmg`)
 
