@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `ba4d7b4`
+Verified against: `da14f2c`
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -117,10 +117,16 @@ Verified against: `ba4d7b4`
 - Added regression test in `tests/video_export.test.mjs` and rebuilt UI bundle via `run.ps1 -SetupOnly`.
 
 ## `ff7ba7f`..`ba4d7b4` & CLI Orchestration — Standalone Full-SH 3DGS CLI (`tools/gs_refine/`) & Live GPU E2E
-- **Spec & Plan**: `docs/superpowers/specs/2026-12-17-moge-to-3dgs-cli-design.md`, `.superpowers/sdd/2026-12-17-moge-to-3dgs-cli/task-8-brief.md`.
+- **Spec & Plan**: `docs/superpowers/specs/2026-12-17-moge-to-3dgs-cli-design.md`, `docs/superpowers/plans/2026-12-17-moge-to-3dgs-cli.md`.
 - **Implementation**: Added standalone Python 3.10 subproject (`tools/gs_refine/`) implementing `image_io.py`, `geom.py`, `init.py`, `cameras.py`, `losses.py`, `difix.py`, `seeding.py`, `optimize.py`, `export.py` (`save_full_sh_ply` + `export_preview_artifacts`), `cli.py`, `__main__.py`, `"setuptools>=68"` in `tools/gs_refine/pyproject.toml`, and `tests/conftest.py` root isolation guard.
 - **Subproject Gates (`tools/gs_refine/`)**: `ruff format --check`, `ruff check`, strict `mypy` (`23 source files`), and `pytest` (`92 passed, 2 skipped` in Python `3.10.21`) passed.
 - **Live GPU E2E (`GS_REFINE_RUN_E2E=1`, `tests/test_e2e_gpu.py`, `NVIDIA GeForce RTX 4090 Laptop GPU`, `web/assets/example.webp` 512x512, `pad=179` px)**:
   - `--no-difix` (`sh_degree=0`): `301,211` splats, `source_psnr_db=42.567` dB, `source_ssim=0.99436`, peak VRAM `2,930.4` MB, total `11.613` s — PASSED.
   - Full `nvidia/difix_ref` (`sh_degree=3`, `rounds=2`, `views_per_round=12`): `599,994` splats (`298,197` seeded hole splats), `warm_psnr_db=42.572` dB -> `source_psnr_db=43.467` dB, `source_ssim=0.9949`, peak VRAM `3,172.62` MB, total `62.31` s (`stage4_round1: 26.034s`, `stage4_round2: 25.218s`), non-zero `f_rest_0..44`, plus `novel_000..011.png`, `compare_000..011.png`, `metrics.json`, and `turntable.mp4` — PASSED (`2 passed` in `77.16s`).
 - **Root Non-Regression**: `ruff format --check`, `ruff check`, strict `mypy` (`22 source files`), `pytest -v` (`48 passed, 1 skipped`), and `node --test` (`14/14` passed) all passed with zero changes to root `pyproject.toml`, `uv.lock`, `run.ps1`, `run.bat`, `splat_studio/`, `web/`, or `frontend/`.
+
+## `da14f2c` — Final-Review Fix Wave (`tools/gs_refine/`)
+- **Layered Occluded Geometry (`config.py`, `geom.py`, `init.py`)**: Added optional `extra_points`, `extra_normals`, and `extra_rgb` fields on `GeometryData`, extracted occluded behind-subject geometry (`matte >= 128` inside valid `z_stitched`) while pairing dilated halo `(hole_mask > 0) & (matte < 128)` pixels with LaMa-inpainted RGB, and merged valid occluded points alongside primary grid points in `initialize_gaussians` under `config.init_splats`.
+- **CLI Cap & Preview Cleanup (`cli.py`, `export.py`)**: Auto-clamped omitted `--init-splats` to `min(300_000, --max-splats)`, rejected explicit `--init-splats > --max-splats`, cleared stale `novel_*.png` / `compare_*.png` before writing preview artifacts, and bounded `ffmpeg` with `-frames:v`.
+- **Typing & E2E Cleanup (`difix.py`, `geom.py`, `optimize.py`, `test_e2e_gpu.py`)**: Added `Any` justification comments, replaced `np.ndarray[Any, ...]` with `NDArray[...]`, and widened `rest_names` energy check across all higher-order SH bands.
+- **Verification**: `tools/gs_refine/` passed `ruff format --check`, `ruff check`, strict `mypy` (`23 source files`), and `pytest -v` (`99 passed, 2 skipped`); root non-regression checks passed (`ruff`, strict `mypy` `22 source files`, `pytest` `48 passed, 1 skipped`, `node --test` `14/14` passed).

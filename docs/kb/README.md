@@ -1,6 +1,6 @@
 # System Knowledge Base
 
-Verified against: `55a24db`
+Verified against: `da14f2c`
 
 This knowledge base documents the architecture, tooling, standing decisions, and verified run history for **Splat Studio**, tracked in [`kaichoulyc/monocular_gausian_splatting`](https://github.com/kaichoulyc/monocular_gausian_splatting).
 
