@@ -1,0 +1,29 @@
+{
+  "sample": "example.webp",
+  "width": 512,
+  "height": 512,
+  "focal_px": 502.0573059537511,
+  "fov_x_deg": 54.03424643570049,
+  "pad": 92,
+  "ext_width": 696,
+  "ext_height": 696,
+  "coverage": 0.5344619750976562,
+  "no_subject_detected": false,
+  "splats": 341569,
+  "predicted": 341569,
+  "depth": 1.5909826755523682,
+  "fg_splats": 141760,
+  "bg_splats": 199809,
+  "focal": 502.0573059537511,
+  "backend": "cuda",
+  "mode": "layered",
+  "timings": {
+    "inpaint": 1.07,
+    "predict_bg": 2.736,
+    "predict_fg": 1.404,
+    "predict": 5.21,
+    "merge": 0.015,
+    "pack": 0.118
+  },
+  "splat_sha256": "33fa4fc8e64b244d990dbe0ff8b530912d7f0ca98e29c91ca87958f2d999244c"
+}
