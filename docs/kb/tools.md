@@ -1,6 +1,6 @@
 # Tools & Architecture
 
-Verified against: `ca386d6` (`macos-apple-silicon-port`)
+Verified against: `f842211` (`macos-apple-silicon-port`)
 
 ## Windows Launcher (`run.ps1`, `run.bat`)
 
@@ -81,6 +81,9 @@ Verified against: `ca386d6` (`macos-apple-silicon-port`)
 - **NSIS Per-User Installer (`desktop/installer/splat-studio.nsi`, `desktop/installer/build_installer.ps1`)**:
   - `build_installer.ps1` builds `cargo build --release -p splat-app`, copies `splat-studio.exe`, `DirectML.dll` (and `onnxruntime.dll` if present), and tracked `desktop/installer/manifest.json` (or `-ManifestPath` override), compiles `SplatStudio-Setup-<version>-x64.exe` with `SetCompressor /SOLID lzma`, and enforces `< 35 MB`.
   - Installs per-user (`RequestExecutionLevel user`) to `%LOCALAPPDATA%\Programs\SplatStudio\`, adds Start Menu + Desktop shortcuts and HKCU uninstall keys, and provides an uninstaller checkbox to optionally remove `%LOCALAPPDATA%\SplatStudio\models\`.
+- **macOS Apple Silicon Bundle & DMG Packager (`desktop/installer/build_dmg.sh`)**:
+  - Supports `--skip-build`, `--version <semver>` (defaults to `[workspace.package].version` in `desktop/Cargo.toml`), `--manifest-path <path>` (defaults to `desktop/installer/manifest.json`), `--skip-sign`, and `-h`/`--help`.
+  - Builds `MACOSX_DEPLOYMENT_TARGET=13.0 cargo build --release --target aarch64-apple-darwin -p splat-app`, verifies `arm64` via `lipo -archs`, assembles `Splat Studio.app` (`Contents/Info.plist` linted via `plutil -lint`, `Contents/MacOS/splat-studio`, `Contents/Resources/manifest.json`, and optional `Contents/Frameworks/libonnxruntime*.dylib` with `@executable_path/../Frameworks` rpath fixup via `install_name_tool` when dynamically linked), ad-hoc signs via `codesign --force --deep --sign -` + `codesign --verify --deep --strict` (unless `--skip-sign`), stages `Applications -> /Applications` symlink, packages `desktop/installer/SplatStudio-<version>-arm64.dmg` via `hdiutil create -format UDZO` (gitignored alongside `desktop/installer/*.app/`), and enforces `< 50 MB` (`< 52428800` bytes).
 
 ## Standalone Full-SH 3DGS CLI (`tools/gs_refine/`)
 
