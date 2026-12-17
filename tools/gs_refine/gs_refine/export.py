@@ -1,15 +1,22 @@
-"""Stage 5 corrupt-splat filtering and full-SH binary PLY exporter."""
+"""Stage 5 corrupt-splat filtering, PLY export, and preview diagnostics."""
 
 from __future__ import annotations
 
+import json
+import logging
+import shutil
+import subprocess
 from pathlib import Path
 
 import numpy as np
 import torch
 from numpy.typing import NDArray
+from PIL import Image
 from plyfile import PlyData, PlyElement
 
-from gs_refine.config import GaussianParams
+from gs_refine.config import GaussianParams, NovelRender
+
+logger = logging.getLogger(__name__)
 
 _MIN_LOG_SCALE = -14.0
 _MAX_LOG_SCALE = 4.0
@@ -17,6 +24,8 @@ _MIN_OPACITY = 1.0 / 255.0
 _OPACITY_LOGIT_CLAMP = 12.0
 _MIN_QUAT_NORM = 1e-8
 _MAX_SH_DEGREE = 3
+_FFMPEG_TIMEOUT_S = 60
+_TURNTABLE_FPS = 8
 
 
 def _validate_export_inputs(params: GaussianParams, sh_degree: int) -> int:
@@ -181,3 +190,90 @@ def save_full_sh_ply(
             tmp_path.unlink()
         raise
     return int(vertex_arr.shape[0])
+
+
+def _save_rgb_png(rgb: NDArray[np.uint8], dest: Path) -> None:
+    image = Image.fromarray(rgb)
+    with open(dest, "wb") as handle:
+        image.save(handle, format="PNG")
+
+
+def _write_metrics_json(metrics: dict[str, object], dest: Path) -> None:
+    tmp_path = dest.with_name(f".{dest.name}.tmp")
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as handle:
+            json.dump(metrics, handle, indent=2, sort_keys=True)
+        tmp_path.replace(dest)
+    except OSError:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
+
+
+def _encode_turntable_mp4(preview_dir: Path, num_frames: int) -> None:
+    if num_frames <= 0:
+        return
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        return
+    out_mp4 = preview_dir / "turntable.mp4"
+    tmp_mp4 = preview_dir / ".turntable.tmp.mp4"
+    cmd = [
+        ffmpeg_bin,
+        "-y",
+        "-framerate",
+        str(_TURNTABLE_FPS),
+        "-i",
+        str(preview_dir / "novel_%03d.png"),
+        "-vf",
+        "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-movflags",
+        "+faststart",
+        "-an",
+        str(tmp_mp4),
+    ]
+    try:
+        res = subprocess.run(
+            cmd, capture_output=True, timeout=_FFMPEG_TIMEOUT_S, check=False
+        )
+        if res.returncode == 0 and tmp_mp4.is_file() and tmp_mp4.stat().st_size:
+            tmp_mp4.replace(out_mp4)
+            return
+        logger.warning("ffmpeg failed to encode turntable.mp4; skipping.")
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning("ffmpeg unavailable or failed (%s); skipping MP4.", exc)
+    if tmp_mp4.exists():
+        tmp_mp4.unlink()
+
+
+def export_preview_artifacts(
+    preview_dir: Path,
+    renders: list[NovelRender],
+    metrics: dict[str, object],
+    compare_renders: list[NovelRender] | None = None,
+) -> None:
+    """Write novel view PNGs, raw-vs-Difix strips, metrics JSON, and MP4.
+
+    Args:
+        preview_dir: Destination directory for diagnostic preview artifacts.
+        renders: Final rendered novel views saved as ``novel_XXX.png`` and
+            encoded to ``turntable.mp4`` when ``ffmpeg`` is available.
+        metrics: Run metrics dictionary written to ``metrics.json``.
+        compare_renders: Optional renders containing ``fixed_rgb`` used for
+            ``compare_XXX.png`` strips (defaults to ``renders``).
+    """
+    preview_dir.mkdir(parents=True, exist_ok=True)
+    for idx, render in enumerate(renders):
+        _save_rgb_png(render.rgb, preview_dir / f"novel_{idx:03d}.png")
+    strip_source = renders if compare_renders is None else compare_renders
+    for idx, render in enumerate(strip_source):
+        if render.fixed_rgb is None:
+            continue
+        strip = np.concatenate([render.rgb, render.fixed_rgb], axis=1)
+        _save_rgb_png(strip, preview_dir / f"compare_{idx:03d}.png")
+    _write_metrics_json(metrics, preview_dir / "metrics.json")
+    _encode_turntable_mp4(preview_dir, len(renders))
