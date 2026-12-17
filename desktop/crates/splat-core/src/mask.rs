@@ -101,16 +101,34 @@ pub fn dilate_inpaint_mask(alpha: &MaskF32) -> GrayImage {
 
     let max_dim = alpha.width.max(alpha.height) as f64;
     let radius = ((max_dim * 0.01).round_ties_even() as i32).clamp(8, 32) as usize;
+    let fg: Vec<bool> = alpha.data.iter().map(|&v| v > 0.05).collect();
+    let dilated = dilate_mask_ellipse(&fg, w, h, radius);
+    let out = dilated
+        .into_iter()
+        .map(|flag| if flag { 255 } else { 0 })
+        .collect();
+
+    GrayImage {
+        width: alpha.width,
+        height: alpha.height,
+        data: out,
+    }
+}
+
+pub(crate) fn dilate_mask_ellipse(src: &[bool], w: usize, h: usize, radius: usize) -> Vec<bool> {
+    if w == 0 || h == 0 {
+        return Vec::new();
+    }
     let half_widths = ellipse_row_half_widths(radius);
 
-    // Precompute horizontal distance in each row to nearest pixel with alpha > 0.05.
+    // Precompute horizontal distance in each row to nearest true pixel.
     let inf = usize::MAX;
     let mut h_dist = vec![inf; w * h];
     for y in 0..h {
         let row_off = y * w;
         let mut last_fg: Option<usize> = None;
         for x in 0..w {
-            if alpha.data[row_off + x] > 0.05 {
+            if src[row_off + x] {
                 last_fg = Some(x);
                 h_dist[row_off + x] = 0;
             } else if let Some(px) = last_fg {
@@ -119,7 +137,7 @@ pub fn dilate_inpaint_mask(alpha: &MaskF32) -> GrayImage {
         }
         let mut next_fg: Option<usize> = None;
         for x in (0..w).rev() {
-            if alpha.data[row_off + x] > 0.05 {
+            if src[row_off + x] {
                 next_fg = Some(x);
             } else if let Some(nx) = next_fg {
                 h_dist[row_off + x] = h_dist[row_off + x].min(nx - x);
@@ -127,7 +145,7 @@ pub fn dilate_inpaint_mask(alpha: &MaskF32) -> GrayImage {
         }
     }
 
-    let mut out = vec![0u8; w * h];
+    let mut out = vec![false; w * h];
     let r = radius as isize;
     for y in 0..h {
         let out_row = y * w;
@@ -139,17 +157,12 @@ pub fn dilate_inpaint_mask(alpha: &MaskF32) -> GrayImage {
             let src_row = (sy as usize) * w;
             for x in 0..w {
                 if h_dist[src_row + x] <= dx {
-                    out[out_row + x] = 255;
+                    out[out_row + x] = true;
                 }
             }
         }
     }
-
-    GrayImage {
-        width: alpha.width,
-        height: alpha.height,
-        data: out,
-    }
+    out
 }
 
 /// Compute foreground coverage fraction in `[0.0, 1.0]` (`v / 255 > 0.5`, i.e. `v > 127`).
@@ -423,7 +436,7 @@ fn opencv_gaussian_kernel_1d(radius: usize) -> Vec<f32> {
     }
 }
 
-fn reflect_101(idx: isize, len: usize) -> usize {
+pub(crate) fn reflect_101(idx: isize, len: usize) -> usize {
     if len <= 1 {
         return 0;
     }
