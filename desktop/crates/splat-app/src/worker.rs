@@ -51,6 +51,22 @@ pub fn validate_image_header(path: &Path) -> Result<(u32, u32), String> {
     Ok((w, h))
 }
 
+/// Resolve the directory containing `manifest.json` relative to an executable directory.
+///
+/// Checks `exe_dir/manifest.json` first (Windows/standalone layout), then
+/// `exe_dir/../Resources/manifest.json` (macOS `.app` bundle layout).
+pub fn resolve_manifest_dir_from_exe(exe_dir: &Path) -> Option<PathBuf> {
+    if exe_dir.join("manifest.json").is_file() {
+        return Some(exe_dir.to_path_buf());
+    }
+    if let Some(resources_dir) = exe_dir.parent().map(|p| p.join("Resources")) {
+        if resources_dir.join("manifest.json").is_file() {
+            return Some(resources_dir);
+        }
+    }
+    None
+}
+
 /// Resolve `(install_dir, data_dir)` for `ModelStore`, staging `manifest.json` in dev `cargo run`.
 pub fn resolve_storage_paths() -> Result<(PathBuf, PathBuf), String> {
     let data_dir = resolve_data_dir();
@@ -63,8 +79,8 @@ pub fn resolve_storage_paths() -> Result<(PathBuf, PathBuf), String> {
 
     if let Ok(exe) = std::env::current_exe() {
         if let Some(exe_dir) = exe.parent() {
-            if exe_dir.join("manifest.json").is_file() {
-                return Ok((exe_dir.to_path_buf(), data_dir));
+            if let Some(manifest_dir) = resolve_manifest_dir_from_exe(exe_dir) {
+                return Ok((manifest_dir, data_dir));
             }
         }
     }
@@ -92,7 +108,10 @@ pub fn resolve_storage_paths() -> Result<(PathBuf, PathBuf), String> {
         }
     }
 
-    Err("Could not locate manifest.json next to executable or in desktop/installer/.".to_string())
+    Err(
+        "Could not locate manifest.json next to executable, in app bundle Resources/, or in desktop/installer/."
+            .to_string(),
+    )
 }
 
 /// Ensure the embedded sample photo is staged inside `data_dir` and return its path.
@@ -191,7 +210,7 @@ impl WorkerHandle {
         }
     }
 
-    /// Return the `%LOCALAPPDATA%\SplatStudio` data directory path.
+    /// Return the user data directory path (`%LOCALAPPDATA%\SplatStudio` on Windows, `~/Library/Application Support/SplatStudio` on macOS).
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
     }
@@ -764,6 +783,24 @@ impl Drop for TempGuard {
 mod tests {
     use super::*;
 
+    struct TestTempDir(PathBuf);
+
+    impl TestTempDir {
+        fn new(tag: &str) -> Self {
+            let path =
+                std::env::temp_dir().join(format!("splat_app_worker_{tag}_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create temp test dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn handle_load_preview_emits_preview_failed_on_error() {
         let missing = std::env::temp_dir().join("splat_app_missing_preview_file_xyz.png");
@@ -775,5 +812,46 @@ mod tests {
             matches!(&evs[0], WorkerEvent::PreviewFailed(msg) if !msg.is_empty()),
             "expected PreviewFailed, got {evs:?}"
         );
+    }
+
+    #[test]
+    fn resolve_manifest_dir_prefers_sibling_then_macos_bundle_resources() {
+        let tmp = TestTempDir::new("manifest_lookup");
+
+        // (a) Windows/standalone layout: manifest.json next to executable.
+        let standalone_bin = tmp.0.join("standalone").join("bin");
+        fs::create_dir_all(&standalone_bin).expect("create standalone bin");
+        fs::write(standalone_bin.join("manifest.json"), "{}").expect("write sibling manifest");
+        assert_eq!(
+            resolve_manifest_dir_from_exe(&standalone_bin),
+            Some(standalone_bin.clone())
+        );
+
+        // Sibling takes precedence even when ../Resources/manifest.json also exists.
+        let standalone_resources = tmp.0.join("standalone").join("Resources");
+        fs::create_dir_all(&standalone_resources).expect("create standalone resources");
+        fs::write(standalone_resources.join("manifest.json"), "{}")
+            .expect("write standalone resources manifest");
+        assert_eq!(
+            resolve_manifest_dir_from_exe(&standalone_bin),
+            Some(standalone_bin)
+        );
+
+        // (b) macOS .app bundle layout: Contents/MacOS/ -> Contents/Resources/manifest.json.
+        let bundle_contents = tmp.0.join("Splat Studio.app").join("Contents");
+        let macos_dir = bundle_contents.join("MacOS");
+        let resources_dir = bundle_contents.join("Resources");
+        fs::create_dir_all(&macos_dir).expect("create Contents/MacOS");
+        fs::create_dir_all(&resources_dir).expect("create Contents/Resources");
+        fs::write(resources_dir.join("manifest.json"), "{}").expect("write bundle manifest");
+        assert_eq!(
+            resolve_manifest_dir_from_exe(&macos_dir),
+            Some(resources_dir)
+        );
+
+        // (c) Empty directory without manifest.json anywhere returns None.
+        let empty_dir = tmp.0.join("empty").join("bin");
+        fs::create_dir_all(&empty_dir).expect("create empty dir");
+        assert_eq!(resolve_manifest_dir_from_exe(&empty_dir), None);
     }
 }

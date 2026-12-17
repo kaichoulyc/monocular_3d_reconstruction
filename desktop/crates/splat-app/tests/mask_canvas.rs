@@ -688,7 +688,7 @@ fn test_undo_mask_edit_guarded_when_busy() {
 fn test_manual_compute_device_selection_propagates_to_commands_and_config_events() {
     let mut state = AppState::new();
     assert_eq!(state.compute_device, ComputeDevice::Auto);
-    assert_eq!(state.device, ExecutionDevice::DirectMl);
+    assert_eq!(state.device, ExecutionDevice::platform_gpu());
 
     // Loading config from ModelsChecked applies saved Cpu preference.
     state.handle_worker_event(WorkerEvent::ModelsChecked {
@@ -712,7 +712,7 @@ fn test_manual_compute_device_selection_propagates_to_commands_and_config_events
         WorkerCommand::SetComputeDevice(ComputeDevice::Auto)
     ));
     assert_eq!(state.compute_device, ComputeDevice::Auto);
-    assert_eq!(state.device, ExecutionDevice::DirectMl);
+    assert_eq!(state.device, ExecutionDevice::platform_gpu());
 
     // Blocked while a background task is active.
     state.busy_task = Some(ActiveTask::Segmenting);
@@ -779,4 +779,40 @@ fn test_manual_compute_device_selection_propagates_to_commands_and_config_events
             ..
         }
     ));
+}
+
+#[test]
+fn test_device_badge_copy_covers_coreml_directml_and_fallbacks() {
+    let emerald = egui::Color32::from_rgb(52, 211, 153);
+    let (color, label, tooltip) = splat_app::ui::device_badge_copy(&ExecutionDevice::CoreMl);
+    assert_eq!(color, emerald);
+    assert_eq!(label, "GPU: CoreML");
+    assert!(
+        tooltip.contains("CoreML"),
+        "unexpected CoreML tooltip: {tooltip}"
+    );
+
+    let (color, label, tooltip) = splat_app::ui::device_badge_copy(&ExecutionDevice::DirectMl);
+    assert_eq!(color, emerald);
+    assert_eq!(label, "GPU: DirectML");
+    assert!(
+        tooltip.contains("DirectML"),
+        "unexpected DirectML tooltip: {tooltip}"
+    );
+
+    let (_color, label, _tooltip) = splat_app::ui::device_badge_copy(&ExecutionDevice::CpuForced);
+    assert_eq!(label, "CPU only (manual)");
+
+    let (_color, label, tooltip) =
+        splat_app::ui::device_badge_copy(&ExecutionDevice::CpuFallback("reason".to_string()));
+    #[cfg(target_os = "macos")]
+    assert_eq!(label, "CPU fallback — CoreML unavailable");
+    #[cfg(target_os = "windows")]
+    assert_eq!(label, "CPU fallback — DirectML unavailable");
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    assert_eq!(label, "CPU fallback — GPU unavailable");
+    assert!(
+        tooltip.contains("reason"),
+        "expected fallback tooltip to include reason, got: {tooltip}"
+    );
 }

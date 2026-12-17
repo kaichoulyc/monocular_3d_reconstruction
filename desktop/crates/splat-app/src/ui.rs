@@ -306,25 +306,7 @@ impl SplatStudioApp {
     }
 
     fn render_device_badge(&self, ui: &mut egui::Ui) {
-        let (dot_color, text, tooltip) = match &self.state.device {
-            ExecutionDevice::DirectMl => (
-                ACCENT_EMERALD,
-                "GPU: DirectML".to_string(),
-                "ONNX Runtime DirectML GPU acceleration (full-resolution LaMa falls back to CPU EP automatically if needed)."
-                    .to_string(),
-            ),
-            ExecutionDevice::CpuForced => (
-                Color32::from_rgb(96, 165, 250),
-                "CPU only (manual)".to_string(),
-                "Manual CPU mode selected in Compute Device. ONNX inference runs on CPU without attempting DirectML GPU."
-                    .to_string(),
-            ),
-            ExecutionDevice::CpuFallback(reason) => (
-                ACCENT_AMBER,
-                "CPU fallback — DirectML unavailable".to_string(),
-                format!("DirectML unavailable or failed; running on CPU EP.\nReason: {reason}"),
-            ),
-        };
+        let (dot_color, text, tooltip) = device_badge_copy(&self.state.device);
 
         let badge = EguiFrame::new()
             .fill(CARD_BG)
@@ -1065,7 +1047,7 @@ impl SplatStudioApp {
             }
         }
 
-        // Ctrl+Z undo shortcut while mask editor is active and idle
+        // Ctrl+Z (Windows) / Cmd+Z (macOS) undo shortcut while mask editor is active and idle
         if self.state.busy_task.is_none()
             && ui.input(|i| i.modifiers.command && i.key_pressed(Key::Z))
         {
@@ -1759,7 +1741,7 @@ fn select_preferred_adapter(
             wgpu::DeviceType::Cpu => 4,
         };
         let backend = match info.backend {
-            wgpu::Backend::Dx12 => 0,
+            wgpu::Backend::Metal | wgpu::Backend::Dx12 => 0,
             wgpu::Backend::Vulkan => 1,
             _ => 2,
         };
@@ -1771,5 +1753,66 @@ fn select_preferred_adapter(
         .filter(|a| surface.is_none_or(|s| a.is_surface_supported(s)))
         .min_by_key(|a| rank(a))
         .cloned()
-        .ok_or_else(|| "No compatible DX12, Vulkan, or WARP wgpu adapter found".to_string())
+        .ok_or_else(|| {
+            "No compatible Metal, DX12, Vulkan, or fallback wgpu adapter found".to_string()
+        })
+}
+
+/// Return `(dot_color, badge_label, hover_tooltip)` for the active ONNX execution device.
+pub fn device_badge_copy(device: &ExecutionDevice) -> (Color32, String, String) {
+    match device {
+        ExecutionDevice::DirectMl => (
+            ACCENT_EMERALD,
+            "GPU: DirectML".to_string(),
+            "ONNX Runtime DirectML GPU acceleration (full-resolution LaMa falls back to CPU EP automatically if needed)."
+                .to_string(),
+        ),
+        ExecutionDevice::CoreMl => (
+            ACCENT_EMERALD,
+            "GPU: CoreML".to_string(),
+            "ONNX Runtime CoreML GPU/Neural Engine acceleration (full-resolution LaMa falls back to CPU EP automatically if needed)."
+                .to_string(),
+        ),
+        ExecutionDevice::CpuForced => (
+            Color32::from_rgb(96, 165, 250),
+            "CPU only (manual)".to_string(),
+            "Manual CPU mode selected in Compute Device. ONNX inference runs on CPU without attempting GPU acceleration."
+                .to_string(),
+        ),
+        ExecutionDevice::CpuFallback(reason) => (
+            ACCENT_AMBER,
+            cpu_fallback_label().to_string(),
+            cpu_fallback_tooltip(reason),
+        ),
+    }
+}
+
+fn cpu_fallback_label() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "CPU fallback — CoreML unavailable"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "CPU fallback — DirectML unavailable"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        "CPU fallback — GPU unavailable"
+    }
+}
+
+fn cpu_fallback_tooltip(reason: &str) -> String {
+    #[cfg(target_os = "macos")]
+    {
+        format!("CoreML unavailable or failed; running on CPU EP.\nReason: {reason}")
+    }
+    #[cfg(target_os = "windows")]
+    {
+        format!("DirectML unavailable or failed; running on CPU EP.\nReason: {reason}")
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        format!("GPU acceleration unavailable or failed; running on CPU EP.\nReason: {reason}")
+    }
 }

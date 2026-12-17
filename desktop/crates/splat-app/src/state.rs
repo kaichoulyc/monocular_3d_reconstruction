@@ -236,7 +236,7 @@ impl AppState {
             download_eta_s: None,
             download_sample: None,
             compute_device: ComputeDevice::Auto,
-            device: ExecutionDevice::DirectMl,
+            device: ExecutionDevice::platform_gpu(),
             busy_task: None,
             progress_pct: None,
             video_progress: None,
@@ -556,7 +556,7 @@ impl AppState {
                         self.device = ExecutionDevice::CpuForced;
                     }
                     ComputeDevice::Auto if matches!(self.device, ExecutionDevice::CpuForced) => {
-                        self.device = ExecutionDevice::DirectMl;
+                        self.device = ExecutionDevice::platform_gpu();
                     }
                     ComputeDevice::Auto => {}
                 }
@@ -896,7 +896,7 @@ impl AppState {
 
 fn initial_execution_device(device: ComputeDevice) -> ExecutionDevice {
     match device {
-        ComputeDevice::Auto => ExecutionDevice::DirectMl,
+        ComputeDevice::Auto => ExecutionDevice::platform_gpu(),
         ComputeDevice::Cpu => ExecutionDevice::CpuForced,
     }
 }
