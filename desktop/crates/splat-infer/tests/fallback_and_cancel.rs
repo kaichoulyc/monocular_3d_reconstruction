@@ -384,6 +384,138 @@ fn test_directml_failure_falls_back_to_cpu_ep_and_reports_event() {
 }
 
 #[test]
+fn test_directml_run_failure_drops_session_before_cpu_fallback() {
+    let root = make_temp_dir("dml_run_fallback");
+    let store = make_dummy_store(&root);
+    let img_path = root.join("input.png");
+    write_test_png(&img_path, 96, 72);
+
+    let fake = Arc::new(FakeRunner::new(FakeConfig {
+        fail_run_dml: vec![ModelId::BiRefNet, ModelId::MoGe2],
+        ..Default::default()
+    }));
+    let engine = InferenceEngine::with_runner(store, Arc::new(ArcRunner(Arc::clone(&fake))));
+    let cancel = AtomicBool::new(false);
+
+    let seg_events = Mutex::new(Vec::new());
+    let seg = engine
+        .segment(
+            &img_path,
+            &|ev| seg_events.lock().unwrap().push(ev),
+            &cancel,
+        )
+        .expect("segment should fall back to CPU EP after DirectML run failure");
+    assert!(
+        seg_events.lock().unwrap().iter().any(|ev| matches!(
+            ev,
+            PipelineEvent::DeviceChanged(ExecutionDevice::CpuFallback(_))
+        )),
+        "segment must emit DeviceChanged(CpuFallback)"
+    );
+    assert_eq!(fake.peak_sessions(), 1);
+    assert_eq!(fake.active_sessions(), 0);
+
+    let rec_events = Mutex::new(Vec::new());
+    let scene = engine
+        .reconstruct_layered(
+            &seg,
+            &seg.mask,
+            &MaskSettings::default(),
+            20_000,
+            &|ev| rec_events.lock().unwrap().push(ev),
+            &cancel,
+        )
+        .expect("reconstruct_layered should fall back to CPU EP after DirectML run failure");
+
+    assert!(matches!(scene.device, ExecutionDevice::CpuFallback(_)));
+    assert!(scene.packed.splat_count > 0);
+    assert!(
+        rec_events.lock().unwrap().iter().any(|ev| matches!(
+            ev,
+            PipelineEvent::DeviceChanged(ExecutionDevice::CpuFallback(_))
+        )),
+        "reconstruct_layered must emit DeviceChanged(CpuFallback)"
+    );
+    assert!(rec_events
+        .lock()
+        .unwrap()
+        .contains(&PipelineEvent::Completed));
+    assert_eq!(
+        fake.peak_sessions(),
+        1,
+        "must drop failed DirectML session before opening CPU fallback session"
+    );
+    assert_eq!(fake.active_sessions(), 0, "all sessions must be dropped");
+
+    let cutout_events = Mutex::new(Vec::new());
+    let cutout_settings = MaskSettings {
+        inpaint_bg: false,
+        ..MaskSettings::default()
+    };
+    let cutout_scene = engine
+        .reconstruct_layered(
+            &seg,
+            &seg.mask,
+            &cutout_settings,
+            20_000,
+            &|ev| cutout_events.lock().unwrap().push(ev),
+            &cancel,
+        )
+        .expect("cutout reconstruct_layered should fall back to CPU EP after DirectML run failure");
+    assert!(matches!(
+        cutout_scene.device,
+        ExecutionDevice::CpuFallback(_)
+    ));
+    assert!(cutout_events.lock().unwrap().iter().any(|ev| matches!(
+        ev,
+        PipelineEvent::DeviceChanged(ExecutionDevice::CpuFallback(_))
+    )));
+    assert_eq!(fake.peak_sessions(), 1);
+    assert_eq!(fake.active_sessions(), 0);
+
+    let full_events = Mutex::new(Vec::new());
+    let full = engine
+        .reconstruct_full(
+            &img_path,
+            20_000,
+            &|ev| full_events.lock().unwrap().push(ev),
+            &cancel,
+        )
+        .expect("reconstruct_full should fall back to CPU EP after DirectML run failure");
+    assert!(matches!(full.device, ExecutionDevice::CpuFallback(_)));
+    assert!(full_events.lock().unwrap().iter().any(|ev| matches!(
+        ev,
+        PipelineEvent::DeviceChanged(ExecutionDevice::CpuFallback(_))
+    )));
+    assert_eq!(fake.peak_sessions(), 1);
+    assert_eq!(fake.active_sessions(), 0);
+
+    let invs = fake.invocations();
+    assert!(
+        invs.iter()
+            .any(|i| i.model == ModelId::BiRefNet && i.backend == EpBackend::DirectMl),
+        "expected BiRefNet DirectML run attempt before fallback: {invs:?}"
+    );
+    assert!(
+        invs.iter()
+            .any(|i| i.model == ModelId::BiRefNet && i.backend == EpBackend::Cpu),
+        "expected BiRefNet CPU fallback invocation: {invs:?}"
+    );
+    assert!(
+        invs.iter()
+            .any(|i| i.model == ModelId::MoGe2 && i.backend == EpBackend::DirectMl),
+        "expected MoGe2 DirectML run attempt before fallback: {invs:?}"
+    );
+    assert!(
+        invs.iter()
+            .any(|i| i.model == ModelId::MoGe2 && i.backend == EpBackend::Cpu),
+        "expected MoGe2 CPU fallback invocation: {invs:?}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn test_lama_routes_to_cpu_ep_at_full_resolution() {
     let root = make_temp_dir("lama_cpu_fullres");
     let store = make_dummy_store(&root);

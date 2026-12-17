@@ -334,7 +334,7 @@ impl InferenceEngine {
 
                 let t_bg = Instant::now();
                 let (fg_pts, fg_nrm) = {
-                    let mut sess = self.open_moge_session(device, on_event)?;
+                    let mut sess = Some(self.open_moge_session(device, on_event)?);
                     let res =
                         self.predict_moge_with_sess(&mut sess, rgb, fov_x_deg, device, on_event)?;
                     drop(sess);
@@ -378,7 +378,7 @@ impl InferenceEngine {
                 check_cancel(cancel, on_event)?;
 
                 let t_bg = Instant::now();
-                let mut moge_sess = self.open_moge_session(device, on_event)?;
+                let mut moge_sess = Some(self.open_moge_session(device, on_event)?);
                 let (bg_pts_inner, bg_nrm_inner) = self.predict_moge_with_sess(
                     &mut moge_sess,
                     bg_inner.as_ref(),
@@ -493,7 +493,7 @@ impl InferenceEngine {
 
         let t_pred = Instant::now();
         let (pts, nrm) = {
-            let mut sess = self.open_moge_session(&mut device, on_event)?;
+            let mut sess = Some(self.open_moge_session(&mut device, on_event)?);
             let res =
                 self.predict_moge_with_sess(&mut sess, &rgb, fov_x_deg, &mut device, on_event)?;
             drop(sess);
@@ -635,29 +635,39 @@ impl InferenceEngine {
 
     fn predict_moge_with_sess(
         &self,
-        sess: &mut Box<dyn ModelSession>,
+        sess: &mut Option<Box<dyn ModelSession>>,
         rgb: &RgbImage,
         fov_x_deg: f32,
         device: &mut ExecutionDevice,
         on_event: &(dyn Fn(PipelineEvent) + Sync),
     ) -> Result<(PointMap, NormalMap), InferError> {
         let inp = moge_preprocess(rgb, MOGE_DEFAULT_TOKENS);
-        let raw = match sess.run_moge2(&inp.tensor_chw, inp.height, inp.width, inp.num_tokens) {
-            Ok(raw) => raw,
+        let mut active = sess
+            .take()
+            .ok_or_else(|| InferError::Runtime("MoGe-2 session not open".to_string()))?;
+        let raw = match active.run_moge2(&inp.tensor_chw, inp.height, inp.width, inp.num_tokens) {
+            Ok(raw) => {
+                *sess = Some(active);
+                raw
+            }
             Err(err)
                 if matches!(device, ExecutionDevice::DirectMl) && err.is_fallback_eligible() =>
             {
+                // Release the failing DirectML session before opening the CPU fallback session.
+                drop(active);
                 let reason = err.to_string();
                 *device = ExecutionDevice::CpuFallback(reason.clone());
                 on_event(PipelineEvent::DeviceChanged(ExecutionDevice::CpuFallback(
                     reason,
                 )));
                 let model_path = self.store.model_path(ModelId::MoGe2);
-                let cpu_sess =
+                let mut cpu_sess =
                     self.runner
                         .open_session(ModelId::MoGe2, &model_path, EpBackend::Cpu)?;
-                *sess = cpu_sess;
-                sess.run_moge2(&inp.tensor_chw, inp.height, inp.width, inp.num_tokens)?
+                let raw =
+                    cpu_sess.run_moge2(&inp.tensor_chw, inp.height, inp.width, inp.num_tokens)?;
+                *sess = Some(cpu_sess);
+                raw
             }
             Err(err) => return Err(err),
         };
