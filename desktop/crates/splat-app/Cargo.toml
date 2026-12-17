@@ -4,8 +4,24 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+name = "splat_app"
+path = "src/lib.rs"
+
 [[bin]]
 name = "splat-studio"
 path = "src/main.rs"
 
 [dependencies]
+directories = "6"
+eframe = { version = "0.38.1", default-features = false, features = ["wgpu", "default_fonts", "accesskit", "links", "clipboard"] }
+egui = { version = "0.38.1", default-features = false }
+egui-wgpu = { version = "0.38.1", default-features = false }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+rfd = { version = "0.18", default-features = false }
+splat-core = { path = "../splat-core" }
+splat-infer = { path = "../splat-infer" }
+splat-models = { path = "../splat-models" }
+splat-render = { path = "../splat-render" }
+splat-video = { path = "../splat-video" }
+wgpu = { workspace = true }

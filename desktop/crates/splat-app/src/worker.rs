@@ -1,0 +1,765 @@
+//! Background worker thread for downloads, ONNX inference, atomic exports, and MP4 encoding.
+
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use image::{ImageFormat, ImageReader};
+use splat_core::image_io::MAX_PIXELS;
+use splat_core::{export_metric_ply, read_image, RgbImage};
+use splat_infer::{InferError, InferenceEngine};
+use splat_models::manifest::is_placeholder_gdrive_id;
+use splat_models::{DownloadProgress, ModelError, ModelId, ModelState, ModelStore};
+use splat_render::{create_headless_device, SplatRenderer};
+use splat_video::{export_loop_mp4, VideoError};
+
+use crate::state::{
+    ActiveTask, AppMode, ExportKind, WorkerCommand, WorkerEvent, DEFAULT_SPLAT_LIMIT,
+    EXAMPLE_WEBP_BYTES,
+};
+
+const PREVIEW_MAX_EDGE: u32 = 1400;
+
+/// Fast header-only validation rejecting unsupported formats and >32 MP photos before queuing.
+pub fn validate_image_header(path: &Path) -> Result<(u32, u32), String> {
+    let reader = ImageReader::open(path)
+        .map_err(|e| format!("Could not open image: {e}"))?
+        .with_guessed_format()
+        .map_err(|_| "Choose a JPEG, PNG, or WebP image.".to_string())?;
+    let Some(fmt) = reader.format() else {
+        return Err("Choose a JPEG, PNG, or WebP image.".to_string());
+    };
+    if !matches!(
+        fmt,
+        ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::WebP
+    ) {
+        return Err("Choose a JPEG, PNG, or WebP image.".to_string());
+    }
+    let (w, h) = reader
+        .into_dimensions()
+        .map_err(|e| format!("Invalid image header: {e}"))?;
+    if w == 0 || h == 0 {
+        return Err("Image has zero dimensions.".to_string());
+    }
+    if u64::from(w) * u64::from(h) > MAX_PIXELS {
+        return Err("Choose an image under 32 megapixels.".to_string());
+    }
+    Ok((w, h))
+}
+
+/// Resolve `(install_dir, data_dir)` for `ModelStore`, staging `manifest.json` in dev `cargo run`.
+pub fn resolve_storage_paths() -> Result<(PathBuf, PathBuf), String> {
+    let data_dir = resolve_data_dir();
+    fs::create_dir_all(&data_dir).map_err(|e| {
+        format!(
+            "Failed to create app data folder {}: {e}",
+            data_dir.display()
+        )
+    })?;
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            if exe_dir.join("manifest.json").is_file() {
+                return Ok((exe_dir.to_path_buf(), data_dir));
+            }
+        }
+    }
+
+    let candidate_dirs = dev_installer_candidate_dirs();
+    for dir in candidate_dirs {
+        for name in [
+            "manifest.local.json",
+            "manifest.json",
+            "manifest.example.json",
+        ] {
+            let src = dir.join(name);
+            if src.is_file() {
+                let staged_dir = data_dir.join("dev-manifest");
+                fs::create_dir_all(&staged_dir).map_err(|e| {
+                    format!(
+                        "Failed to create staged manifest dir {}: {e}",
+                        staged_dir.display()
+                    )
+                })?;
+                let dst = staged_dir.join("manifest.json");
+                fs::copy(&src, &dst).map_err(|e| {
+                    format!(
+                        "Failed to stage manifest from {} to {}: {e}",
+                        src.display(),
+                        dst.display()
+                    )
+                })?;
+                return Ok((staged_dir, data_dir));
+            }
+        }
+    }
+
+    Err("Could not locate manifest.json next to executable or in desktop/installer/.".to_string())
+}
+
+/// Ensure the embedded sample photo is staged inside `data_dir` and return its path.
+pub fn ensure_sample_photo_path(data_dir: &Path) -> Result<PathBuf, String> {
+    fs::create_dir_all(data_dir)
+        .map_err(|e| format!("Failed to create {}: {e}", data_dir.display()))?;
+    let dest = data_dir.join("example.webp");
+    let needs_write = match fs::metadata(&dest) {
+        Ok(meta) => meta.len() != EXAMPLE_WEBP_BYTES.len() as u64,
+        Err(_) => true,
+    };
+    if needs_write {
+        let tmp = temp_path_for(&dest);
+        {
+            let mut f = File::create(&tmp)
+                .map_err(|e| format!("Failed to stage sample photo {}: {e}", tmp.display()))?;
+            f.write_all(EXAMPLE_WEBP_BYTES)
+                .map_err(|e| format!("Failed to write sample photo: {e}"))?;
+            f.sync_all()
+                .map_err(|e| format!("Failed to flush sample photo: {e}"))?;
+        }
+        fs::rename(&tmp, &dest)
+            .map_err(|e| format!("Failed to finalize sample photo {}: {e}", dest.display()))?;
+    }
+    Ok(dest)
+}
+
+fn resolve_data_dir() -> PathBuf {
+    if let Some(base) = directories::BaseDirs::new() {
+        return base.data_local_dir().join("SplatStudio");
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(local).join("SplatStudio");
+    }
+    std::env::temp_dir().join("SplatStudio")
+}
+
+fn dev_installer_candidate_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    dirs.push(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("installer"),
+    );
+    if let Ok(cwd) = std::env::current_dir() {
+        dirs.push(cwd.join("desktop").join("installer"));
+        dirs.push(cwd.join("installer"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cur = exe.parent().map(Path::to_path_buf);
+        for _ in 0..6 {
+            let Some(dir) = cur else {
+                break;
+            };
+            dirs.push(dir.join("desktop").join("installer"));
+            dirs.push(dir.join("installer"));
+            cur = dir.parent().map(Path::to_path_buf);
+        }
+    }
+    dirs
+}
+
+/// Handle to the dedicated background worker thread.
+pub struct WorkerHandle {
+    cmd_tx: Option<mpsc::Sender<(WorkerCommand, Arc<AtomicBool>)>>,
+    event_rx: mpsc::Receiver<WorkerEvent>,
+    active_cancel: Option<Arc<AtomicBool>>,
+    join_handle: Option<JoinHandle<()>>,
+    data_dir: PathBuf,
+}
+
+impl WorkerHandle {
+    /// Spawn the background worker thread and return a non-blocking handle.
+    pub fn spawn(
+        egui_ctx: Option<egui::Context>,
+        gpu: Option<(wgpu::Device, wgpu::Queue)>,
+    ) -> Self {
+        let data_dir = resolve_data_dir();
+        let (cmd_tx, cmd_rx) = mpsc::channel::<(WorkerCommand, Arc<AtomicBool>)>();
+        let (event_tx, event_rx) = mpsc::channel::<WorkerEvent>();
+
+        let join_handle = std::thread::Builder::new()
+            .name("splat-worker".to_string())
+            .spawn(move || {
+                worker_loop(cmd_rx, event_tx, egui_ctx, gpu);
+            })
+            .expect("failed to spawn splat-worker thread");
+
+        Self {
+            cmd_tx: Some(cmd_tx),
+            event_rx,
+            active_cancel: None,
+            join_handle: Some(join_handle),
+            data_dir,
+        }
+    }
+
+    /// Return the `%LOCALAPPDATA%\SplatStudio` data directory path.
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    /// Enqueue a command on the background worker with a fresh cancellation token.
+    pub fn send(&mut self, cmd: WorkerCommand) {
+        if let Some(tx) = &self.cmd_tx {
+            let cancel = Arc::new(AtomicBool::new(false));
+            self.active_cancel = Some(Arc::clone(&cancel));
+            let _ = tx.send((cmd, cancel));
+        }
+    }
+
+    /// Signal cooperative cancellation for the currently running background task.
+    pub fn cancel_active(&self) {
+        if let Some(cancel) = &self.active_cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Drain the next pending worker event without blocking.
+    pub fn try_recv(&self) -> Option<WorkerEvent> {
+        self.event_rx.try_recv().ok()
+    }
+}
+
+impl Drop for WorkerHandle {
+    fn drop(&mut self) {
+        self.cancel_active();
+        drop(self.cmd_tx.take());
+        if let Some(handle) = self.join_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn worker_loop(
+    cmd_rx: mpsc::Receiver<(WorkerCommand, Arc<AtomicBool>)>,
+    event_tx: mpsc::Sender<WorkerEvent>,
+    egui_ctx: Option<egui::Context>,
+    gpu: Option<(wgpu::Device, wgpu::Queue)>,
+) {
+    let emit = |event: WorkerEvent| {
+        let _ = event_tx.send(event);
+        if let Some(ctx) = &egui_ctx {
+            ctx.request_repaint();
+        }
+    };
+
+    while let Ok((cmd, cancel)) = cmd_rx.recv() {
+        match cmd {
+            WorkerCommand::CheckOrDownloadModels => {
+                handle_check_or_download(&emit, &cancel);
+            }
+            WorkerCommand::ImportModelsFolder(folder) => {
+                handle_import_folder(&folder, &emit);
+            }
+            WorkerCommand::LoadPreview(path) => {
+                handle_load_preview(&path, &emit);
+            }
+            WorkerCommand::SegmentPhoto(path) => {
+                handle_segment_photo(&path, &emit, &cancel);
+            }
+            WorkerCommand::ReconstructLayered {
+                segment,
+                edited_mask,
+                settings,
+                splat_limit,
+            } => {
+                handle_reconstruct_layered(
+                    &segment,
+                    &edited_mask,
+                    &settings,
+                    splat_limit,
+                    &emit,
+                    &cancel,
+                );
+            }
+            WorkerCommand::ReconstructFull(path) => {
+                handle_reconstruct_full(&path, DEFAULT_SPLAT_LIMIT, &emit, &cancel);
+            }
+            WorkerCommand::ExportSplat { scene, out_path } => {
+                handle_export_splat(&scene, &out_path, &emit);
+            }
+            WorkerCommand::ExportPly {
+                merged,
+                width,
+                height,
+                focal,
+                out_path,
+            } => {
+                handle_export_ply(&merged, width, height, focal, &out_path, &emit);
+            }
+            WorkerCommand::ExportMp4 {
+                scene,
+                out_path,
+                config,
+            } => {
+                handle_export_mp4(gpu.as_ref(), &scene, &out_path, &config, &emit, &cancel);
+            }
+        }
+    }
+}
+
+fn open_store() -> Result<ModelStore, String> {
+    let (install_dir, data_dir) = resolve_storage_paths()?;
+    ModelStore::new(install_dir, data_dir).map_err(|e| e.to_string())
+}
+
+fn handle_check_or_download(emit: &(dyn Fn(WorkerEvent) + Sync), cancel: &AtomicBool) {
+    let store = match open_store() {
+        Ok(s) => s,
+        Err(error) => {
+            emit(WorkerEvent::TaskFailed {
+                task: ActiveTask::CheckingModels,
+                error,
+                media_feature_pack_missing: false,
+            });
+            return;
+        }
+    };
+
+    let statuses = store.status();
+    let all_ready = statuses.iter().all(|(_, st)| *st == ModelState::Ready);
+    let has_placeholders = statuses.iter().any(|(entry, st)| {
+        *st != ModelState::Ready
+            && is_placeholder_gdrive_id(&entry.gdrive_file_id)
+            && entry.mirror_urls.is_empty()
+    });
+    let download_urls: Vec<(ModelId, String)> = ModelId::all()
+        .into_iter()
+        .map(|id| (id, store.browser_download_url(id)))
+        .collect();
+    let models_dir = store.models_dir();
+    let config_path = store.data_dir().join("config.json");
+
+    emit(WorkerEvent::ModelsChecked {
+        statuses,
+        all_ready,
+        download_urls,
+        has_placeholders,
+        models_dir,
+        config_path,
+    });
+
+    if all_ready || has_placeholders {
+        return;
+    }
+
+    let last_emit = Mutex::new((None::<ModelId>, Instant::now() - Duration::from_secs(1)));
+    let res = store.download_missing(
+        |prog: DownloadProgress| {
+            let mut guard = last_emit.lock().expect("progress lock");
+            let now = Instant::now();
+            let model_changed = guard.0 != Some(prog.model);
+            let done = prog.total_bytes > 0 && prog.downloaded_bytes >= prog.total_bytes;
+            if model_changed || done || now.duration_since(guard.1) >= Duration::from_millis(100) {
+                *guard = (Some(prog.model), now);
+                drop(guard);
+                emit(WorkerEvent::DownloadProgress(prog));
+            }
+        },
+        cancel,
+    );
+
+    let updated_statuses = store.status();
+    let updated_ready = updated_statuses
+        .iter()
+        .all(|(_, st)| *st == ModelState::Ready);
+    match res {
+        Ok(()) => emit(WorkerEvent::ModelsDownloadFinished {
+            statuses: updated_statuses,
+            all_ready: updated_ready,
+            error: None,
+            cancelled: false,
+        }),
+        Err(ModelError::Cancelled) => emit(WorkerEvent::ModelsDownloadFinished {
+            statuses: updated_statuses,
+            all_ready: updated_ready,
+            error: None,
+            cancelled: true,
+        }),
+        Err(err) => emit(WorkerEvent::ModelsDownloadFinished {
+            statuses: updated_statuses,
+            all_ready: updated_ready,
+            error: Some(err.to_string()),
+            cancelled: false,
+        }),
+    }
+}
+
+fn handle_import_folder(folder: &Path, emit: &(dyn Fn(WorkerEvent) + Sync)) {
+    let store = match open_store() {
+        Ok(s) => s,
+        Err(error) => {
+            emit(WorkerEvent::TaskFailed {
+                task: ActiveTask::ImportingModels,
+                error,
+                media_feature_pack_missing: false,
+            });
+            return;
+        }
+    };
+
+    match store.import_local_folder(folder) {
+        Ok(imported) => {
+            let statuses = store.status();
+            let all_ready = statuses.iter().all(|(_, st)| *st == ModelState::Ready);
+            emit(WorkerEvent::ModelsImported {
+                imported,
+                statuses,
+                all_ready,
+                error: None,
+            });
+        }
+        Err(err) => {
+            let statuses = store.status();
+            let all_ready = statuses.iter().all(|(_, st)| *st == ModelState::Ready);
+            emit(WorkerEvent::ModelsImported {
+                imported: Vec::new(),
+                statuses,
+                all_ready,
+                error: Some(err.to_string()),
+            });
+        }
+    }
+}
+
+fn handle_load_preview(path: &Path, emit: &(dyn Fn(WorkerEvent) + Sync)) {
+    match read_image(path) {
+        Ok((rgb, _focal)) => {
+            let orig_width = rgb.width;
+            let orig_height = rgb.height;
+            let preview_rgb = downscale_rgb_preview(&rgb, PREVIEW_MAX_EDGE);
+            emit(WorkerEvent::PreviewDecoded {
+                photo_path: path.to_path_buf(),
+                preview_rgb,
+                orig_width,
+                orig_height,
+            });
+        }
+        Err(err) => {
+            emit(WorkerEvent::TaskFailed {
+                task: ActiveTask::Segmenting,
+                error: err.to_string(),
+                media_feature_pack_missing: false,
+            });
+        }
+    }
+}
+
+fn handle_segment_photo(path: &Path, emit: &(dyn Fn(WorkerEvent) + Sync), cancel: &AtomicBool) {
+    let store = match open_store() {
+        Ok(s) => s,
+        Err(error) => {
+            emit(WorkerEvent::TaskFailed {
+                task: ActiveTask::Segmenting,
+                error,
+                media_feature_pack_missing: false,
+            });
+            return;
+        }
+    };
+    let engine = InferenceEngine::new(store);
+    match engine.segment(path, &|ev| emit(WorkerEvent::Pipeline(ev)), cancel) {
+        Ok(result) => emit(WorkerEvent::SegmentFinished {
+            photo_path: path.to_path_buf(),
+            result,
+        }),
+        Err(InferError::Cancelled) => emit(WorkerEvent::TaskCancelled(ActiveTask::Segmenting)),
+        Err(err) => emit(WorkerEvent::TaskFailed {
+            task: ActiveTask::Segmenting,
+            error: err.to_string(),
+            media_feature_pack_missing: false,
+        }),
+    }
+}
+
+fn handle_reconstruct_layered(
+    segment: &splat_infer::SegmentResult,
+    edited_mask: &splat_core::GrayImage,
+    settings: &splat_core::MaskSettings,
+    splat_limit: usize,
+    emit: &(dyn Fn(WorkerEvent) + Sync),
+    cancel: &AtomicBool,
+) {
+    let store = match open_store() {
+        Ok(s) => s,
+        Err(error) => {
+            emit(WorkerEvent::TaskFailed {
+                task: ActiveTask::Reconstructing,
+                error,
+                media_feature_pack_missing: false,
+            });
+            return;
+        }
+    };
+    let engine = InferenceEngine::new(store);
+    match engine.reconstruct_layered(
+        segment,
+        edited_mask,
+        settings,
+        splat_limit,
+        &|ev| emit(WorkerEvent::Pipeline(ev)),
+        cancel,
+    ) {
+        Ok(result) => emit(WorkerEvent::SceneFinished {
+            mode: AppMode::SubjectFocus,
+            result,
+        }),
+        Err(InferError::Cancelled) => emit(WorkerEvent::TaskCancelled(ActiveTask::Reconstructing)),
+        Err(err) => emit(WorkerEvent::TaskFailed {
+            task: ActiveTask::Reconstructing,
+            error: err.to_string(),
+            media_feature_pack_missing: false,
+        }),
+    }
+}
+
+fn handle_reconstruct_full(
+    path: &Path,
+    splat_limit: usize,
+    emit: &(dyn Fn(WorkerEvent) + Sync),
+    cancel: &AtomicBool,
+) {
+    let store = match open_store() {
+        Ok(s) => s,
+        Err(error) => {
+            emit(WorkerEvent::TaskFailed {
+                task: ActiveTask::Reconstructing,
+                error,
+                media_feature_pack_missing: false,
+            });
+            return;
+        }
+    };
+    let engine = InferenceEngine::new(store);
+    match engine.reconstruct_full(
+        path,
+        splat_limit,
+        &|ev| emit(WorkerEvent::Pipeline(ev)),
+        cancel,
+    ) {
+        Ok(result) => emit(WorkerEvent::SceneFinished {
+            mode: AppMode::FullScene,
+            result,
+        }),
+        Err(InferError::Cancelled) => emit(WorkerEvent::TaskCancelled(ActiveTask::Reconstructing)),
+        Err(err) => emit(WorkerEvent::TaskFailed {
+            task: ActiveTask::Reconstructing,
+            error: err.to_string(),
+            media_feature_pack_missing: false,
+        }),
+    }
+}
+
+fn handle_export_splat(
+    scene: &splat_core::PackedScene,
+    out_path: &Path,
+    emit: &(dyn Fn(WorkerEvent) + Sync),
+) {
+    if let Err(err) = write_splat_atomic(&scene.splat_bytes, out_path) {
+        emit(WorkerEvent::TaskFailed {
+            task: ActiveTask::ExportingSplat,
+            error: err,
+            media_feature_pack_missing: false,
+        });
+    } else {
+        emit(WorkerEvent::ExportFinished {
+            kind: ExportKind::Splat,
+            path: out_path.to_path_buf(),
+        });
+    }
+}
+
+fn write_splat_atomic(bytes: &[u8], out_path: &Path) -> Result<(), String> {
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("Create folder failed: {e}"))?;
+        }
+    }
+    let tmp_path = temp_path_for(out_path);
+    let _ = fs::remove_file(&tmp_path);
+    let mut guard = TempGuard::new(tmp_path.clone());
+    {
+        let file = File::create(&tmp_path).map_err(|e| format!("Create file failed: {e}"))?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+        writer
+            .write_all(bytes)
+            .map_err(|e| format!("Write .splat failed: {e}"))?;
+        writer
+            .flush()
+            .map_err(|e| format!("Flush .splat failed: {e}"))?;
+        writer
+            .into_inner()
+            .map_err(|e| format!("Flush .splat failed: {e}"))?
+            .sync_all()
+            .map_err(|e| format!("Sync .splat failed: {e}"))?;
+    }
+    fs::rename(&tmp_path, out_path).map_err(|e| format!("Rename .splat failed: {e}"))?;
+    guard.disarm();
+    Ok(())
+}
+
+fn handle_export_ply(
+    merged: &splat_core::Gaussians3D,
+    width: u32,
+    height: u32,
+    focal: f32,
+    out_path: &Path,
+    emit: &(dyn Fn(WorkerEvent) + Sync),
+) {
+    if let Err(err) = write_ply_atomic(merged, width, height, focal, out_path) {
+        emit(WorkerEvent::TaskFailed {
+            task: ActiveTask::ExportingPly,
+            error: err,
+            media_feature_pack_missing: false,
+        });
+    } else {
+        emit(WorkerEvent::ExportFinished {
+            kind: ExportKind::Ply,
+            path: out_path.to_path_buf(),
+        });
+    }
+}
+
+fn write_ply_atomic(
+    merged: &splat_core::Gaussians3D,
+    width: u32,
+    height: u32,
+    focal: f32,
+    out_path: &Path,
+) -> Result<(), String> {
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("Create folder failed: {e}"))?;
+        }
+    }
+    let tmp_path = temp_path_for(out_path);
+    let _ = fs::remove_file(&tmp_path);
+    let mut guard = TempGuard::new(tmp_path.clone());
+    export_metric_ply(merged, focal, width, height, &tmp_path)
+        .map_err(|e| format!("PLY export failed: {e}"))?;
+    fs::rename(&tmp_path, out_path).map_err(|e| format!("Rename .ply failed: {e}"))?;
+    guard.disarm();
+    Ok(())
+}
+
+fn handle_export_mp4(
+    gpu: Option<&(wgpu::Device, wgpu::Queue)>,
+    scene: &splat_core::PackedScene,
+    out_path: &Path,
+    config: &splat_video::VideoConfig,
+    emit: &(dyn Fn(WorkerEvent) + Sync),
+    cancel: &AtomicBool,
+) {
+    let owned_gpu;
+    let (device, queue) = match gpu {
+        Some((d, q)) => (d, q),
+        None => match create_headless_device() {
+            Ok(pair) => {
+                owned_gpu = pair;
+                (&owned_gpu.0, &owned_gpu.1)
+            }
+            Err(err) => {
+                emit(WorkerEvent::TaskFailed {
+                    task: ActiveTask::ExportingMp4,
+                    error: format!("No wgpu device available for video export: {err}"),
+                    media_feature_pack_missing: false,
+                });
+                return;
+            }
+        },
+    };
+
+    let mut offscreen_renderer = SplatRenderer::new(device, wgpu::TextureFormat::Rgba8Unorm);
+    offscreen_renderer.upload_scene(device, queue, scene);
+
+    match export_loop_mp4(
+        device,
+        queue,
+        &offscreen_renderer,
+        scene,
+        out_path,
+        config,
+        &|done, total| {
+            emit(WorkerEvent::VideoProgress {
+                done_frames: done,
+                total_frames: total,
+            });
+        },
+        cancel,
+    ) {
+        Ok(()) => emit(WorkerEvent::ExportFinished {
+            kind: ExportKind::Mp4,
+            path: out_path.to_path_buf(),
+        }),
+        Err(VideoError::Cancelled) => emit(WorkerEvent::TaskCancelled(ActiveTask::ExportingMp4)),
+        Err(VideoError::MediaFeaturePackMissing(msg)) => emit(WorkerEvent::TaskFailed {
+            task: ActiveTask::ExportingMp4,
+            error: msg,
+            media_feature_pack_missing: true,
+        }),
+        Err(err) => emit(WorkerEvent::TaskFailed {
+            task: ActiveTask::ExportingMp4,
+            error: err.to_string(),
+            media_feature_pack_missing: false,
+        }),
+    }
+}
+
+fn downscale_rgb_preview(rgb: &RgbImage, max_edge: u32) -> RgbImage {
+    let longest = rgb.width.max(rgb.height);
+    if longest <= max_edge || rgb.width == 0 || rgb.height == 0 {
+        return rgb.clone();
+    }
+    let scale = f64::from(max_edge) / f64::from(longest);
+    let dst_w = ((f64::from(rgb.width) * scale).round() as u32).max(1);
+    let dst_h = ((f64::from(rgb.height) * scale).round() as u32).max(1);
+    let sw = rgb.width as usize;
+    let sh = rgb.height as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let mut data = Vec::with_capacity(dw * dh * 3);
+    for dy in 0..dh {
+        let sy = ((dy * sh) / dh).min(sh - 1);
+        let row = sy * sw;
+        for dx in 0..dw {
+            let sx = ((dx * sw) / dw).min(sw - 1);
+            let idx = (row + sx) * 3;
+            data.extend_from_slice(&rgb.data[idx..idx + 3]);
+        }
+    }
+    RgbImage {
+        width: dst_w,
+        height: dst_h,
+        data,
+    }
+}
+
+fn temp_path_for(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".tmp");
+    PathBuf::from(os)
+}
+
+struct TempGuard(Option<PathBuf>);
+
+impl TempGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
