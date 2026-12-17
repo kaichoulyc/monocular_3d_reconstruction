@@ -144,7 +144,10 @@ class MogeGeometryModel:
         self._model_id = model_id
         self._model: Any = None  # MoGeModel lacks type stubs in strict mypy.
 
-    def _ensure_loaded(self, device: torch.device) -> Any:
+    def _ensure_loaded(
+        self,
+        device: torch.device,
+    ) -> Any:  # MoGeModel lacks type stubs in strict mypy.
         if self._model is None:
             from moge.model.v2 import MoGeModel
 
@@ -750,23 +753,73 @@ def _composite_layered_foreground(
     val_sub[invalid_fg] = False
 
 
-def _assemble_layered_geometry(bundle: _LayeredBundle) -> GeometryData:
-    prepared = bundle.prepared
-    height, width = prepared.rgb.shape[:2]
-    pad = bundle.pad
+def _stitched_bg_geometry(
+    bundle: _LayeredBundle,
+) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
     stitched_inv = _stitch_hole_inv_depth(
         bundle.fg_pts, bundle.bg_pts, bundle.hole_mask
     )
     z_stitched = (1.0 / np.maximum(stitched_inv, _MIN_DEPTH)).astype(np.float32)
-    bg_filled_pts = _points_from_depth(z_stitched, prepared.focal_px)
+    bg_filled_pts = _points_from_depth(z_stitched, bundle.prepared.focal_px)
     z_sign = _normal_z_sign(
         bundle.fg_nrm, np.isfinite(bundle.fg_nrm).all(axis=-1)
     )
     bg_filled_nrm = _normals_from_points(bg_filled_pts, z_sign)
+    return bg_filled_pts, bg_filled_nrm
+
+
+def _extract_occluded_bg_layer(
+    bundle: _LayeredBundle,
+    bg_filled_pts: NDArray[np.float32],
+    bg_filled_nrm: NDArray[np.float32],
+    valid_fg: NDArray[np.bool_],
+) -> tuple[
+    NDArray[np.float32] | None,
+    NDArray[np.float32] | None,
+    NDArray[np.uint8] | None,
+]:
+    if not np.any(valid_fg):
+        return None, None, None
+    valid_stitched = (
+        np.isfinite(bg_filled_pts).all(axis=-1)
+        & (bg_filled_pts[..., 2] > _MIN_DEPTH)
+        & np.isfinite(bg_filled_nrm).all(axis=-1)
+    )
+    occluded = (bundle.matte >= 128) & valid_stitched
+    if not np.any(occluded):
+        return None, None, None
+    height, width = bundle.prepared.rgb.shape[:2]
+    pad = bundle.pad
+    bg_inner_rgb = bundle.bg_rgb_ext[pad : pad + height, pad : pad + width]
+    return (
+        bg_filled_pts[occluded].astype(np.float32, copy=True),
+        bg_filled_nrm[occluded].astype(np.float32, copy=True),
+        bg_inner_rgb[occluded].astype(np.uint8, copy=True),
+    )
+
+
+def _build_layered_rgb(bundle: _LayeredBundle) -> NDArray[np.uint8]:
+    height, width = bundle.prepared.rgb.shape[:2]
+    pad = bundle.pad
+    ext_rgb = bundle.bg_rgb_ext.copy()
+    inner_rgb = ext_rgb[pad : pad + height, pad : pad + width]
+    keep_src = (bundle.matte >= 128) | (bundle.hole_mask == 0)
+    inner_rgb[keep_src] = bundle.prepared.rgb[keep_src]
+    return ext_rgb
+
+
+def _assemble_layered_geometry(bundle: _LayeredBundle) -> GeometryData:
+    prepared = bundle.prepared
+    height, width = prepared.rgb.shape[:2]
+    pad = bundle.pad
+    bg_filled_pts, bg_filled_nrm = _stitched_bg_geometry(bundle)
     valid_fg = (
         np.isfinite(bundle.fg_pts).all(axis=-1)
         & (bundle.fg_pts[..., 2] > _MIN_DEPTH)
         & np.isfinite(bundle.fg_nrm).all(axis=-1)
+    )
+    extra_pts, extra_nrm, extra_rgb = _extract_occluded_bg_layer(
+        bundle, bg_filled_pts, bg_filled_nrm, valid_fg
     )
     keep_fg = (bundle.hole_mask == 0) & valid_fg
     bg_filled_pts[keep_fg] = bundle.fg_pts[keep_fg]
@@ -775,8 +828,7 @@ def _assemble_layered_geometry(bundle: _LayeredBundle) -> GeometryData:
         bg_filled_pts, bg_filled_nrm, prepared.focal_px, pad
     )
     _composite_layered_foreground(bundle, ext_pts, ext_nrm, valid_ext, valid_fg)
-    ext_rgb = bundle.bg_rgb_ext.copy()
-    ext_rgb[pad : pad + height, pad : pad + width] = prepared.rgb
+    ext_rgb = _build_layered_rgb(bundle)
     source_mask = np.zeros(ext_rgb.shape[:2], dtype=bool)
     source_mask[pad : pad + height, pad : pad + width] = True
     return GeometryData(
@@ -787,6 +839,9 @@ def _assemble_layered_geometry(bundle: _LayeredBundle) -> GeometryData:
         source_mask=source_mask,
         focal_px=prepared.focal_px,
         pad=pad,
+        extra_points=extra_pts,
+        extra_normals=extra_nrm,
+        extra_rgb=extra_rgb,
     )
 
 

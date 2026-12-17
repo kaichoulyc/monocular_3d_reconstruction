@@ -97,6 +97,9 @@ class GeometryData:
         source_mask: Boolean mask identifying the original unpadded crop.
         focal_px: Isotropic pinhole focal length in pixels.
         pad: Symmetric border padding applied in pixels (0 if unpadded).
+        extra_points: Optional flattened occluded layer points ``(M, 3)``.
+        extra_normals: Optional flattened occluded layer normals ``(M, 3)``.
+        extra_rgb: Optional flattened occluded layer RGB colors ``(M, 3)``.
     """
 
     rgb: NDArray[np.uint8]
@@ -106,6 +109,9 @@ class GeometryData:
     source_mask: NDArray[np.bool_]
     focal_px: float
     pad: int
+    extra_points: NDArray[np.float32] | None = None
+    extra_normals: NDArray[np.float32] | None = None
+    extra_rgb: NDArray[np.uint8] | None = None
 
 
 @dataclass(frozen=True)

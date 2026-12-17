@@ -210,21 +210,31 @@ def _write_metrics_json(metrics: dict[str, object], dest: Path) -> None:
         raise
 
 
-def _encode_turntable_mp4(preview_dir: Path, num_frames: int) -> None:
-    if num_frames <= 0:
-        return
-    ffmpeg_bin = shutil.which("ffmpeg")
-    if not ffmpeg_bin:
-        return
-    out_mp4 = preview_dir / "turntable.mp4"
-    tmp_mp4 = preview_dir / ".turntable.tmp.mp4"
-    cmd = [
+def _clear_stale_preview_pngs(preview_dir: Path) -> None:
+    stale_files = [
+        *preview_dir.glob("novel_*.png"),
+        *preview_dir.glob("compare_*.png"),
+    ]
+    for stale in stale_files:
+        if stale.is_file():
+            stale.unlink()
+
+
+def _ffmpeg_turntable_cmd(
+    ffmpeg_bin: str,
+    preview_dir: Path,
+    num_frames: int,
+    out_path: Path,
+) -> list[str]:
+    return [
         ffmpeg_bin,
         "-y",
         "-framerate",
         str(_TURNTABLE_FPS),
         "-i",
         str(preview_dir / "novel_%03d.png"),
+        "-frames:v",
+        str(num_frames),
         "-vf",
         "pad=ceil(iw/2)*2:ceil(ih/2)*2",
         "-c:v",
@@ -234,8 +244,19 @@ def _encode_turntable_mp4(preview_dir: Path, num_frames: int) -> None:
         "-movflags",
         "+faststart",
         "-an",
-        str(tmp_mp4),
+        str(out_path),
     ]
+
+
+def _encode_turntable_mp4(preview_dir: Path, num_frames: int) -> None:
+    if num_frames <= 0:
+        return
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        return
+    out_mp4 = preview_dir / "turntable.mp4"
+    tmp_mp4 = preview_dir / ".turntable.tmp.mp4"
+    cmd = _ffmpeg_turntable_cmd(ffmpeg_bin, preview_dir, num_frames, tmp_mp4)
     try:
         res = subprocess.run(
             cmd, capture_output=True, timeout=_FFMPEG_TIMEOUT_S, check=False
@@ -267,6 +288,7 @@ def export_preview_artifacts(
             ``compare_XXX.png`` strips (defaults to ``renders``).
     """
     preview_dir.mkdir(parents=True, exist_ok=True)
+    _clear_stale_preview_pngs(preview_dir)
     for idx, render in enumerate(renders):
         _save_rgb_png(render.rgb, preview_dir / f"novel_{idx:03d}.png")
     strip_source = renders if compare_renders is None else compare_renders

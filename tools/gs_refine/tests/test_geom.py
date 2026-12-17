@@ -15,7 +15,7 @@ import torch
 from numpy.typing import NDArray
 
 import gs_refine.geom as geom_mod
-from gs_refine.config import PreparedImage, RefineConfig
+from gs_refine.config import GeometryData, PreparedImage, RefineConfig
 from gs_refine.geom import (
     LamaOutpainter,
     MogeGeometryModel,
@@ -289,6 +289,31 @@ def test_prepare_scene_geometry_respects_no_border_outpaint(
     assert len(lama.calls) == 0
 
 
+def _assert_layered_geometry_outputs(
+    geom: GeometryData, prepared: PreparedImage
+) -> None:
+    p = geom.pad
+    assert p > 0
+    assert np.array_equal(
+        geom.rgb[p + 16 : p + 48, p + 16 : p + 48],
+        prepared.rgb[16:48, 16:48],
+    )
+    assert np.array_equal(geom.rgb[p + 2, p + 2], prepared.rgb[2, 2])
+    assert tuple(geom.rgb[p + 15, p + 32]) == (25, 180, 90)
+    assert geom.points_3d[p + 32, p + 32, 2] == pytest.approx(1.5, abs=1e-3)
+    assert geom.points_3d[p + 2, p + 2, 2] == pytest.approx(3.0, abs=1e-3)
+    assert geom.points_3d[p + 15, p + 32, 2] == pytest.approx(3.0, abs=1e-3)
+    assert np.all(np.isfinite(geom.points_3d[geom.valid_mask]))
+    assert geom.extra_points is not None
+    assert geom.extra_normals is not None
+    assert geom.extra_rgb is not None
+    assert geom.extra_points.shape == (32 * 32, 3)
+    assert geom.extra_normals.shape == (32 * 32, 3)
+    assert geom.extra_rgb.shape == (32 * 32, 3)
+    assert np.allclose(geom.extra_points[:, 2], 3.0, atol=1e-3)
+    assert np.all(geom.extra_rgb == np.array([25, 180, 90], dtype=np.uint8))
+
+
 def test_prepare_scene_geometry_layered_mode_and_unload(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -313,12 +338,7 @@ def test_prepare_scene_geometry_layered_mode_and_unload(
     assert lama.unloaded and moge.unloaded
     assert len(moge.calls) == 2
     assert len(lama.calls) == 1
-    p = geom.pad
-    assert p > 0
-    assert np.array_equal(geom.rgb[p : p + 64, p : p + 64], prepared.rgb)
-    assert geom.points_3d[p + 32, p + 32, 2] == pytest.approx(1.5, abs=1e-3)
-    assert geom.points_3d[p + 2, p + 2, 2] == pytest.approx(3.0, abs=1e-3)
-    assert np.all(np.isfinite(geom.points_3d[geom.valid_mask]))
+    _assert_layered_geometry_outputs(geom, prepared)
 
 
 def test_prepare_scene_geometry_layered_multires_poisson(
@@ -405,6 +425,9 @@ def test_prepare_scene_geometry_layered_all_invalid_fg_marks_none_valid(
         lama=_FakeLama(ckpt),
     )
     assert not np.any(geom.valid_mask)
+    assert geom.extra_points is None
+    assert geom.extra_normals is None
+    assert geom.extra_rgb is None
 
 
 def test_prepare_scene_geometry_layered_missing_lama_falls_back(

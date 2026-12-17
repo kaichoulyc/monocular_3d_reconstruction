@@ -270,6 +270,8 @@ def test_parse_args_explicit_flags(tmp_path: Path) -> None:
         ["--focal-mm", "0"],
         ["--init-splats", "0"],
         ["--max-splats", "0"],
+        ["--init-splats", "200000", "--max-splats", "100000"],
+        ["--init-splats", "700000"],
     ],
 )
 def test_parse_args_rejects_invalid_values(
@@ -279,6 +281,21 @@ def test_parse_args_rejects_invalid_values(
     img.write_bytes(b"stub")
     with pytest.raises(SystemExit):
         parse_args([str(img), *bad_args])
+
+
+def test_parse_args_clamps_default_init_splats_to_max_splats(
+    tmp_path: Path,
+) -> None:
+    img = tmp_path / "photo.jpg"
+    img.write_bytes(b"stub")
+
+    _, _, cfg_clamped = parse_args([str(img), "--max-splats", "100000"])
+    assert cfg_clamped.max_splats == 100_000
+    assert cfg_clamped.init_splats == 100_000
+
+    _, _, cfg_large = parse_args([str(img), "--max-splats", "1000000"])
+    assert cfg_large.max_splats == 1_000_000
+    assert cfg_large.init_splats == 300_000
 
 
 def test_main_fails_gracefully_without_cuda(
@@ -391,6 +408,60 @@ def test_export_preview_artifacts_handles_ffmpeg_success_and_failure(
     ok_dir = tmp_path / "ok_mp4"
     export_preview_artifacts(ok_dir, renders, {"ok": True})
     assert (ok_dir / "turntable.mp4").read_bytes() == b"ftypmp42"
+
+
+class _RecordingFfmpeg:
+    def __init__(self) -> None:
+        self.cmds: list[list[str]] = []
+
+    def __call__(self, cmd: list[str], **_kwargs: Any) -> SimpleNamespace:
+        self.cmds.append(list(cmd))
+        Path(cmd[-1]).write_bytes(b"ftypmp42")
+        return SimpleNamespace(returncode=0, stderr=b"")
+
+
+def _seed_stale_preview(preview_dir: Path) -> Path:
+    preview_dir.mkdir(parents=True)
+    for name in (
+        "novel_000.png",
+        "novel_005.png",
+        "compare_000.png",
+        "compare_005.png",
+    ):
+        (preview_dir / name).write_bytes(b"stale")
+    keep_path = preview_dir / "keep.txt"
+    keep_path.write_text("keep", encoding="utf-8")
+    return keep_path
+
+
+def test_export_preview_artifacts_clears_stale_pngs_and_passes_frames_v(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pose = CameraPose(np.eye(4, dtype=np.float32), 5.0, "view_00")
+    rgb_a = np.full((12, 16, 3), 80, dtype=np.uint8)
+    rgb_b = np.full((12, 16, 3), 90, dtype=np.uint8)
+    ones = np.ones((12, 16), dtype=np.float32)
+    renders = [
+        NovelRender(pose, rgb_a, ones, ones, np.full_like(rgb_a, 180)),
+        NovelRender(pose, rgb_b, ones, ones, fixed_rgb=None),
+    ]
+    preview_dir = tmp_path / "reused_preview"
+    keep_path = _seed_stale_preview(preview_dir)
+    recorder = _RecordingFfmpeg()
+    monkeypatch.setattr("gs_refine.export.shutil.which", lambda _: "ffmpeg")
+    monkeypatch.setattr("gs_refine.export.subprocess.run", recorder)
+
+    export_preview_artifacts(preview_dir, renders, {"ok": True})
+
+    assert (preview_dir / "novel_000.png").is_file()
+    assert (preview_dir / "novel_001.png").is_file()
+    assert not (preview_dir / "novel_005.png").exists()
+    assert (preview_dir / "compare_000.png").is_file()
+    assert not (preview_dir / "compare_005.png").exists()
+    assert keep_path.read_text(encoding="utf-8") == "keep"
+    assert len(recorder.cmds) == 1
+    cmd = recorder.cmds[0]
+    assert cmd[cmd.index("-frames:v") + 1] == "2"
 
 
 def test_run_pipeline_no_difix_skips_stage4_and_writes_ply(

@@ -12,8 +12,19 @@ from numpy.typing import NDArray
 from plyfile import PlyData
 from scipy.spatial.transform import Rotation
 
-from gs_refine.config import GaussianParams, GeometryData, RefineConfig
+import gs_refine.geom as geom_mod
+from gs_refine.config import (
+    GaussianParams,
+    GeometryData,
+    PreparedImage,
+    RefineConfig,
+)
 from gs_refine.export import save_full_sh_ply
+from gs_refine.geom import (
+    LamaOutpainter,
+    MogeGeometryModel,
+    prepare_scene_geometry,
+)
 from gs_refine.init import (
     PointLiftInput,
     build_gaussians_from_points,
@@ -243,3 +254,154 @@ def test_invalid_sh_degree_raises(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match="sh_degree"):
         save_full_sh_ply(params, tmp_path / "bad.ply", sh_degree=4)
+
+
+def _extra_layer_geom(extra_count: int = 3) -> GeometryData:
+    geom = _synthetic_geom(16, 16, z=1.5)
+    extra_pts = np.zeros((extra_count, 3), dtype=np.float32)
+    extra_pts[:, 2] = 3.0
+    extra_pts[-1, 2] = float("nan")
+    extra_nrm = np.broadcast_to(
+        np.array([0.0, 0.0, -1.0], dtype=np.float32), (extra_count, 3)
+    ).copy()
+    extra_rgb = np.broadcast_to(
+        np.array([25, 180, 90], dtype=np.uint8), (extra_count, 3)
+    ).copy()
+    return GeometryData(
+        rgb=geom.rgb,
+        points_3d=geom.points_3d,
+        normals=geom.normals,
+        valid_mask=geom.valid_mask,
+        source_mask=geom.source_mask,
+        focal_px=geom.focal_px,
+        pad=geom.pad,
+        extra_points=extra_pts,
+        extra_normals=extra_nrm,
+        extra_rgb=extra_rgb,
+    )
+
+
+def test_initialize_gaussians_includes_extra_layer_and_subsamples() -> None:
+    layered_geom = _extra_layer_geom(extra_count=65)
+    params = initialize_gaussians(
+        layered_geom,
+        RefineConfig(init_splats=500, sh_degree=0),
+        torch.device("cpu"),
+    )
+    assert params.means.shape == (256 + 64, 3)
+    deep_mask = params.means[:, 2] > 2.5
+    assert int(deep_mask.sum()) == 64
+    c0 = math.sqrt(1.0 / (4.0 * math.pi))
+    deep_srgb = torch.round(
+        (0.5 + c0 * params.sh0[deep_mask, 0, :]) * 255.0
+    ).to(torch.int64)
+    expected = torch.tensor([[25, 180, 90]], dtype=torch.int64).expand(64, 3)
+    assert torch.equal(deep_srgb, expected)
+
+    sub = initialize_gaussians(
+        layered_geom,
+        RefineConfig(init_splats=128, sh_degree=0, seed=7),
+        torch.device("cpu"),
+    )
+    assert sub.means.shape == (128, 3)
+    assert int((sub.means[:, 2] > 2.5).sum()) > 0
+    assert int((sub.means[:, 2] < 2.0).sum()) > 0
+
+
+def test_initialize_gaussians_rejects_mismatched_extra_layer() -> None:
+    geom = _synthetic_geom(8, 8)
+    bad_extra = GeometryData(
+        rgb=geom.rgb,
+        points_3d=geom.points_3d,
+        normals=geom.normals,
+        valid_mask=geom.valid_mask,
+        source_mask=geom.source_mask,
+        focal_px=geom.focal_px,
+        pad=geom.pad,
+        extra_points=np.zeros((4, 3), dtype=np.float32),
+        extra_normals=np.zeros((2, 3), dtype=np.float32),
+        extra_rgb=np.zeros((4, 3), dtype=np.uint8),
+    )
+    with pytest.raises(ValueError, match="inconsistent"):
+        initialize_gaussians(bad_extra, RefineConfig(), torch.device("cpu"))
+
+
+class _StubMatting:
+    def predict(
+        self, rgb: NDArray[np.uint8], device: torch.device
+    ) -> NDArray[np.uint8]:
+        del device
+        h, w = rgb.shape[:2]
+        matte = np.zeros((h, w), dtype=np.uint8)
+        matte[h // 4 : 3 * h // 4, w // 4 : 3 * w // 4] = 255
+        return matte
+
+    def unload(self) -> None:
+        pass
+
+
+class _StubLayeredMoge(MogeGeometryModel):
+    def __init__(self) -> None:
+        super().__init__()
+        self._call = 0
+
+    def predict(
+        self, rgb: NDArray[np.uint8], focal_px: float, device: torch.device
+    ) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
+        del device
+        self._call += 1
+        h, w = rgb.shape[:2]
+        base = _synthetic_geom(h, w, focal_px=focal_px, z=3.5)
+        pts = base.points_3d.copy()
+        if self._call == 2:
+            pts[h // 4 : 3 * h // 4, w // 4 : 3 * w // 4, 2] = 1.2
+        return pts, base.normals
+
+    def unload(self) -> None:
+        pass
+
+
+class _StubLayeredLama(LamaOutpainter):
+    def inpaint(
+        self,
+        rgb: NDArray[np.uint8],
+        mask: NDArray[np.uint8],
+        device: torch.device,
+    ) -> NDArray[np.uint8]:
+        del device
+        out = rgb.copy()
+        out[mask > 0] = np.array([25, 180, 90], dtype=np.uint8)
+        return out
+
+    def unload(self) -> None:
+        pass
+
+
+def test_layered_stage1_to_stage2_preserves_occluded_background(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ckpt = tmp_path / "big-lama.pt"
+    ckpt.write_bytes(b"stub")
+    monkeypatch.setattr(geom_mod, "SubjectMattingModel", _StubMatting)
+    rgb = np.full((32, 32, 3), 210, dtype=np.uint8)
+    prepared = PreparedImage(rgb=rgb, focal_px=40.0, orig_hw=(32, 32))
+    cfg = RefineConfig(
+        border_outpaint=False,
+        layered=True,
+        lama_checkpoint=ckpt,
+        init_splats=10_000,
+        sh_degree=0,
+    )
+    geom = prepare_scene_geometry(
+        prepared,
+        cfg,
+        torch.device("cpu"),
+        moge=_StubLayeredMoge(),
+        lama=_StubLayeredLama(ckpt),
+    )
+    params = initialize_gaussians(geom, cfg, torch.device("cpu"))
+    assert params.means.shape[0] == (32 * 32) + (16 * 16)
+    c0 = math.sqrt(1.0 / (4.0 * math.pi))
+    srgb = torch.round((0.5 + c0 * params.sh0[:, 0, :]) * 255.0).to(torch.int64)
+    behind_bg = (params.means[:, 2] > 3.0) & (srgb[:, 1] == 180)
+    assert int(behind_bg.sum()) >= 16 * 16

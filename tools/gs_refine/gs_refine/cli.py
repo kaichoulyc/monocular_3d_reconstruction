@@ -145,7 +145,10 @@ def _add_opt_args(parser: argparse.ArgumentParser) -> None:
         help="SH degree 0..3 (default 3, or 0 with --no-difix).",
     )
     parser.add_argument(
-        "--init-splats", type=int, default=300_000, help="Initial splats cap."
+        "--init-splats",
+        type=int,
+        default=None,
+        help="Initial splats cap (default: min(300000, --max-splats)).",
     )
     parser.add_argument(
         "--max-splats", type=int, default=600_000, help="Hard max splats cap."
@@ -179,8 +182,15 @@ def _validate_parsed_args(
         (ns.views_per_round < 1, "--views-per-round must be >= 1."),
         (ns.warm_steps < 0, "--warm-steps must be >= 0."),
         (ns.round_steps < 0, "--round-steps must be >= 0."),
-        (ns.init_splats < 1, "--init-splats must be >= 1."),
+        (
+            ns.init_splats is not None and ns.init_splats < 1,
+            "--init-splats must be >= 1.",
+        ),
         (ns.max_splats < 1, "--max-splats must be >= 1."),
+        (
+            ns.init_splats is not None and ns.init_splats > ns.max_splats,
+            "--init-splats must be <= --max-splats.",
+        ),
         (
             ns.focal_mm is not None
             and (not math.isfinite(ns.focal_mm) or ns.focal_mm <= 0.0),
@@ -198,6 +208,11 @@ def _config_from_ns(ns: argparse.Namespace) -> RefineConfig:
         if ns.sh_degree is not None
         else (0 if ns.no_difix else 3)
     )
+    init_splats = (
+        int(ns.init_splats)
+        if ns.init_splats is not None
+        else min(RefineConfig().init_splats, int(ns.max_splats))
+    )
     return RefineConfig(
         max_edge=int(ns.max_edge),
         max_tilt_deg=float(ns.max_tilt),
@@ -206,7 +221,7 @@ def _config_from_ns(ns: argparse.Namespace) -> RefineConfig:
         warm_steps=int(ns.warm_steps),
         round_steps=int(ns.round_steps),
         sh_degree=sh_degree,
-        init_splats=int(ns.init_splats),
+        init_splats=init_splats,
         max_splats=int(ns.max_splats),
         use_difix=not bool(ns.no_difix),
         border_outpaint=not bool(ns.no_border_outpaint),

@@ -27,15 +27,15 @@ class DifixComponentsLike(Protocol):
     """Structural protocol for loaded or test-injected Difix model parts."""
 
     @property
-    def vae(self) -> Any:
+    def vae(self) -> Any:  # Custom HF AutoencoderKL or test fake.
         """VAE module (custom HF AutoencoderKL or test fake)."""
 
     @property
-    def unet(self) -> Any:
+    def unet(self) -> Any:  # Custom HF UNet2DConditionModel or fake.
         """UNet module (custom HF UNet2DConditionModel or test fake)."""
 
     @property
-    def scheduler(self) -> Any:
+    def scheduler(self) -> Any:  # Diffusers scheduler or test fake.
         """Diffusion scheduler (DDPMScheduler or test fake)."""
 
     @property
@@ -188,13 +188,17 @@ def _to_padded_batch(
     return batch.to(device=device, dtype=dtype)
 
 
-def _slice_vae_skip_acts(vae: Any) -> None:
+def _slice_vae_skip_acts(
+    vae: Any,  # Dynamic HF AutoencoderKL lacks static stubs.
+) -> None:
     down_blocks = getattr(vae.encoder, "current_down_blocks", None)
     if down_blocks is not None:
         vae.decoder.incoming_skip_acts = [block[:1] for block in down_blocks]
 
 
-def _clear_vae_skip_acts(vae: Any) -> None:
+def _clear_vae_skip_acts(
+    vae: Any,  # Dynamic HF AutoencoderKL lacks static stubs.
+) -> None:
     if hasattr(vae.encoder, "current_down_blocks"):
         vae.encoder.current_down_blocks = None
     if hasattr(vae.decoder, "incoming_skip_acts"):

@@ -14,6 +14,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from gsplat.strategy.ops import remove as gsplat_remove
+from numpy.typing import NDArray
 from torch.optim.adam import Adam
 from torch.optim.lr_scheduler import ExponentialLR
 from torch.optim.optimizer import Optimizer
@@ -351,14 +352,12 @@ def _validate_render_request(request: RenderViewsRequest) -> tuple[int, int]:
     return height, width
 
 
-def _to_uint8_hwc(rgb_hw3: torch.Tensor) -> np.ndarray[Any, np.dtype[np.uint8]]:
-    # Converts float tensor in [0, 1] to uint8 RGB NumPy array.
+def _to_uint8_hwc(rgb_hw3: torch.Tensor) -> NDArray[np.uint8]:
     arr = (rgb_hw3.detach().clamp(0.0, 1.0) * 255.0).round()
     return np.asarray(arr.to(torch.uint8).cpu().numpy(), dtype=np.uint8)
 
 
-def _to_f32_hw(tensor: torch.Tensor) -> np.ndarray[Any, np.dtype[np.float32]]:
-    # Converts 2D depth/alpha tensor to float32 NumPy array.
+def _to_f32_hw(tensor: torch.Tensor) -> NDArray[np.float32]:
     return np.asarray(
         tensor.detach().to(torch.float32).cpu().numpy(), dtype=np.float32
     )
@@ -522,10 +521,9 @@ def _validate_stage_config(
 
 
 def _rgb_to_bchw_tensor(
-    rgb: np.ndarray[Any, np.dtype[np.uint8]],
+    rgb: NDArray[np.uint8],
     device: torch.device,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    # NumPy RGB uint8 array converted to float32 HWC and BCHW tensors.
     hw3 = torch.from_numpy(rgb.astype(np.float32) / 255.0).to(device)
     return hw3, hw3.permute(2, 0, 1).unsqueeze(0)
 
