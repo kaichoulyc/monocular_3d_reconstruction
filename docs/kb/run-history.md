@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `e97a575`
+Verified against: `7760a94`
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -129,3 +129,31 @@ Verified against: `e97a575`
   - `moge_depth_rel_err`: **`0.000967`** (`<= 0.02`)
   - `moge_normal_cos`: **`0.999997`** (`>= 0.98`)
 - **Outputs & Verification**: Emitted placeholder `desktop/installer/manifest.example.json` (`REPLACE_WITH_GDRIVE_FILE_ID_<MODEL>`) and golden fixtures under `desktop/crates/splat-core/tests/fixtures/` (`*.bin` gitignored + `example_splat_meta.json`: `341,569` splats, `141,760` FG, `199,809` BG); verified `ruff format --check`, `ruff check`, strict `mypy` (25 source files), `pytest -v` (51 passed, 1 skipped E2E), and `node --test` (14/14 passed).
+
+## `8a99d4a`..`7760a94` — Standalone Rust Desktop Workspace (`splat-core`, `splat-models`, `splat-infer`, `splat-render`, `splat-video`, `splat-app`)
+- `8a99d4a` / `4f04973` / `05a0d83` / `a3573c2` / `f88600f`: Implemented pure-Rust `splat-core` (EXIF-aware image loader, mask post-processing, tilt padding, MoGe-2 pre/post-processing, damped Poisson `1/Z` alignment, SVD lifting, `.splat` packer, metric `.ply` exporter) with `23` unit tests + `7` golden parity tests.
+- `74ce86a`: Implemented `splat-models` (static `manifest.json` + `config.json` overrides, Google Drive confirmation/resumable `.part` downloader, HTML interstitial/quota rejection, SHA-256 verification, local folder import) with `2` unit tests + `8` mock-server tests.
+- `c9024c2` / `663fdcb`: Implemented `splat-infer` (sequential `ort 2.0.0-rc.15` DirectML/CPU runner, full-res LaMa CPU EP fallback, DirectML-to-CPU session drop ordering, cancellation) with `4` unit/mock tests + `1` ignored live ONNX E2E test.
+- `e1df5ce`: Implemented `splat-render` (`wgpu 30.0.2` DX12/Vulkan/WARP Gaussian renderer, camera math, offscreen RGBA readback) with `5` camera/offscreen tests.
+- `51d0537`: Implemented `splat-video` (even `<= 1280px` clamping, `loop_orbit_angles`, Windows Media Foundation `IMFSinkWriter` H.264 `.mp4` encoding + `MediaFeaturePackMissing` mapping) with `1` MF roundtrip test + `5` orbit/encode tests.
+- `f516435` / `7760a94`: Implemented `splat-app` (`eframe`/`egui` 0.38.1 native studio, background worker, 2048px proxy 2D mask editor with native-res export & 20-step undo, `egui_wgpu` 3D viewport, embedded `example.webp`) with `8` tests.
+
+## Task 11 — NSIS Installer, Clean-Profile Smoke E2E, Live DirectML E2E & Full Quality Gates
+- **NSIS Installer (`desktop/installer/splat-studio.nsi`, `desktop/installer/build_installer.ps1`)**:
+  - Built with `powershell -ExecutionPolicy Bypass -File desktop/installer/build_installer.ps1 -UseExampleManifest` (NSIS `v3.13`, `SetCompressor /SOLID lzma`).
+  - Empirical DLL finding: `ort 2.0.0-rc.15` statically links `onnxruntime.lib`, so `splat-studio.exe` (`43,483,648` bytes) + `DirectML.dll` (`18,527,776` bytes) + `manifest.json` (`1,242` bytes) are staged (with optional `onnxruntime.dll` if present).
+  - Installer output: `desktop/installer/SplatStudio-Setup-0.1.0-x64.exe`, **`19.19 MB` (`20,120,246` bytes)** (`< 35 MB` limit).
+- **Clean-Profile Smoke E2E**:
+  - Silent install `/S /D=<sandbox>` (`ExitCode: 0`) verified `splat-studio.exe`, `DirectML.dll`, `manifest.json`, `Uninstall.exe`, Start Menu + Desktop shortcuts, and `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\SplatStudio` keys.
+  - Measured idle RAM of installed `splat-studio.exe`: **`214.64 MB` WorkingSet** (`225,062,912` bytes), **`388.5 MB` PrivateBytes** (`407,371,776` bytes) — higher than the initial ~30–60 MB target due to DX12/wgpu swapchain, `egui` font textures, and statically linked ONNX Runtime binary pages.
+  - Silent uninstall `Uninstall.exe /S` (`ExitCode: 0`) removed sandbox directory, shortcuts, and HKCU registry keys cleanly.
+- **Live DirectML ONNX E2E (`cargo test -p splat-infer --manifest-path desktop/Cargo.toml -- --ignored --nocapture`)**:
+  - `LIVE_MOGE2_RAW_POSTPROCESS`: `med_rel_err=0.000981`, `mean_normal_cos=0.999997`.
+  - `LIVE_SEGMENT` (`512×512`): `coverage=0.5345`, `no_subject=false`, `birefnet_iou=0.999950`, `elapsed=3.956s`.
+  - `LIVE_LAYERED`: `device=DirectMl`, `splats=341569`, `center_depth=1.1139` (`inpaint=1.914s`, `predict_bg=2.978s`, `predict_fg=3.945s`, `merge=0.004s`, `pack=0.339s`).
+  - `LIVE_FULL`: `device=DirectMl`, `splats=484416`, `center_depth=1.1056` (`predict=3.032s`, `inpaint=2.212s`, `pack=0.798s`).
+  - Passed `1/1` in `22.61s`.
+- **Full Quality Gates**:
+  - `cargo fmt --manifest-path desktop/Cargo.toml --check`, `cargo clippy --workspace --all-targets --manifest-path desktop/Cargo.toml -- -D warnings`, `cargo test --workspace --manifest-path desktop/Cargo.toml`: `63` workspace tests passed (`23` + `7` `splat-core`, `2` + `8` `splat-models`, `4` + `1` ignored `splat-infer`, `5` `splat-render`, `1` + `5` `splat-video`, `8` `splat-app`), `0` failed.
+  - `ruff format --check splat_studio tests tools` (25 files), `ruff check`, strict `mypy` (25 source files), `pytest -v` (`51` passed, `1` skipped `test_layered_e2e.py`), `node --test` (`14/14` passed).
+- **Pending Maintainer Handoff Gate**: Upload `models/onnx/{birefnet,lama,moge2}.onnx` to Google Drive, populate gitignored `desktop/installer/manifest.local.json`, rebuild without `-UseExampleManifest`, and verify first-run Google Drive download on a clean `%LOCALAPPDATA%\SplatStudio\models\` directory.

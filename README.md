@@ -23,7 +23,32 @@ In both modes, the interactive **WebGL 2** preview lets you explore parallax dep
 
 ## Quick Start (Windows)
 
-### Prerequisites
+### Option A: Standalone Native Windows Desktop App (`desktop/`)
+
+The native Rust desktop app (`splat-studio.exe`) runs **without** Python, Node.js, CUDA toolkit, Visual C++ Build Tools, or `ffmpeg`, using ONNX Runtime (DirectML GPU with automatic CPU fallback), `wgpu` (DX12 / Vulkan / WARP), and Windows Media Foundation H.264 encoding.
+
+- **Per-user NSIS Installer:** `SplatStudio-Setup-0.1.0-x64.exe` (~19 MB) installs to `%LOCALAPPDATA%\Programs\SplatStudio\` without administrator privileges and downloads (or imports locally) the three ONNX weights (`birefnet.onnx`, `lama.onnx`, `moge2.onnx`) into `%LOCALAPPDATA%\SplatStudio\models\`.
+- **Build from source:**
+
+```powershell
+cargo build --release -p splat-app --manifest-path desktop/Cargo.toml
+```
+
+- **Build the NSIS installer** (requires [NSIS](https://nsis.sourceforge.io/) `makensis.exe`):
+
+```powershell
+# Production installer (requires gitignored desktop/installer/manifest.local.json with Google Drive file IDs)
+powershell -ExecutionPolicy Bypass -File .\desktop\installer\build_installer.ps1
+
+# Local smoke-test installer using placeholder manifest.example.json (use "Import local models folder" in app)
+powershell -ExecutionPolicy Bypass -File .\desktop\installer\build_installer.ps1 -UseExampleManifest
+```
+
+To export the ONNX models from PyTorch during development, see `tools/export_desktop_onnx.py`.
+
+### Option B: Python + Web UI (`run.bat` / `run.ps1`)
+
+#### Prerequisites
 
 - **Windows 10/11** (64-bit)
 - [`uv`](https://docs.astral.sh/uv/)
@@ -31,7 +56,7 @@ In both modes, the interactive **WebGL 2** preview lets you explore parallax dep
 - **NVIDIA GPU** with CUDA support (detected automatically via `nvidia-smi` for PyTorch `cu128`; falls back to CPU PyTorch when unavailable)
 - Optional: `ffmpeg` on `PATH` for server-side MP4 fallback conversion in browsers without H.264 WebCodecs
 
-### Launch
+#### Launch
 
 ```powershell
 .\run.bat
@@ -52,7 +77,7 @@ On first run, `run.ps1`:
 
 BiRefNet (`ZhengPeng7/BiRefNet`) and MoGe-2 (`microsoft/moge-2-vitl-normal`) weights are downloaded on demand and cached by Hugging Face.
 
-### Launcher Options & Environment Variables
+##### Launcher Options & Environment Variables
 
 - **CPU-only mode:** `.\run.bat -Cpu`
 - **Setup only (sync Python + download LaMa + build UI):** `.\run.bat -SetupOnly`
@@ -74,16 +99,22 @@ BiRefNet (`ZhengPeng7/BiRefNet`) and MoGe-2 (`microsoft/moge-2-vitl-normal`) wei
 | `splat_studio/layered/` | BiRefNet matting, LaMa inpainting/outpainting, MoGe-2 lifting, depth alignment, packing, video |
 | `frontend/` | React 19 + Tailwind CSS v4 + Vite UI source |
 | `web/` | WebGL 2 `.splat` viewer, mask editor, workflow timeline, MP4 exporter |
+| `desktop/` | Standalone Rust desktop workspace (`splat-core`, `splat-models`, `splat-infer`, `splat-render`, `splat-video`, `splat-app`) and NSIS installer (`desktop/installer/`) |
+| `tools/` | Developer ONNX exporter and parity verifier (`export_desktop_onnx.py`) |
 | `tests/` | Python (`pytest`) and JavaScript (`node --test`) verification suites |
 
 ## Development & Quality Gates
 
 ```powershell
-uv run --no-sync ruff format --check splat_studio tests
-uv run --no-sync ruff check splat_studio tests
-uv run --no-sync mypy splat_studio tests
+uv run --no-sync ruff format --check splat_studio tests tools
+uv run --no-sync ruff check splat_studio tests tools
+uv run --no-sync mypy splat_studio tests tools
 uv run --no-sync pytest -v
 node --test tests/viewer_zoom.test.mjs tests/mask_editor.test.mjs tests/video_export.test.mjs
+
+cargo fmt --manifest-path desktop/Cargo.toml --check
+cargo clippy --workspace --all-targets --manifest-path desktop/Cargo.toml -- -D warnings
+cargo test --workspace --manifest-path desktop/Cargo.toml
 ```
 
 Where `make` is installed, `make quality` runs formatting, lint, strict type checks, and tests.
