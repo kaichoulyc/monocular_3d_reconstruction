@@ -32,6 +32,8 @@ struct FakeConfig {
     nan_cpu: Vec<ModelId>,
     nan_moge_metric_scale_dml: bool,
     cancel_on_lama: Option<Arc<AtomicBool>>,
+    cancel_on_gpu_error: Option<(ModelId, Arc<AtomicBool>)>,
+    cancel_mid_run: Option<(ModelId, Arc<AtomicBool>)>,
 }
 
 struct FakeRunner {
@@ -103,10 +105,28 @@ impl ModelSession for FakeSession {
         input_nchw: &[f32],
         height: u32,
         width: u32,
+        cancel: &AtomicBool,
     ) -> Result<Vec<f32>, InferError> {
         assert_eq!(input_nchw.len(), (3 * height * width) as usize);
         self.runner
             .record_invocation(self.model, self.backend, width, height);
+        if cancel.load(Ordering::Relaxed) {
+            return Err(InferError::Cancelled);
+        }
+        if let Some((m, flag)) = &self.runner.cfg.cancel_mid_run {
+            if *m == ModelId::BiRefNet {
+                flag.store(true, Ordering::Relaxed);
+                return Err(InferError::Cancelled);
+            }
+        }
+        if self.backend.is_gpu() {
+            if let Some((m, flag)) = &self.runner.cfg.cancel_on_gpu_error {
+                if *m == ModelId::BiRefNet {
+                    flag.store(true, Ordering::Relaxed);
+                    return Err(InferError::Runtime("BiRefNet GPU run failure".into()));
+                }
+            }
+        }
         if self.backend.is_gpu()
             && (self.runner.cfg.fail_all_dml
                 || self.runner.cfg.fail_run_dml.contains(&ModelId::BiRefNet))
@@ -136,11 +156,29 @@ impl ModelSession for FakeSession {
         mask_nchw: &[f32],
         height: u32,
         width: u32,
+        cancel: &AtomicBool,
     ) -> Result<Vec<f32>, InferError> {
         assert_eq!(image_nchw.len(), (3 * height * width) as usize);
         assert_eq!(mask_nchw.len(), (height * width) as usize);
         self.runner
             .record_invocation(self.model, self.backend, width, height);
+        if cancel.load(Ordering::Relaxed) {
+            return Err(InferError::Cancelled);
+        }
+        if let Some((m, flag)) = &self.runner.cfg.cancel_mid_run {
+            if *m == ModelId::LaMa {
+                flag.store(true, Ordering::Relaxed);
+                return Err(InferError::Cancelled);
+            }
+        }
+        if self.backend.is_gpu() {
+            if let Some((m, flag)) = &self.runner.cfg.cancel_on_gpu_error {
+                if *m == ModelId::LaMa {
+                    flag.store(true, Ordering::Relaxed);
+                    return Err(InferError::Runtime("LaMa GPU run failure".into()));
+                }
+            }
+        }
         if self.backend.is_gpu()
             && (self.runner.cfg.fail_all_dml
                 || self.runner.cfg.fail_run_dml.contains(&ModelId::LaMa))
@@ -167,10 +205,28 @@ impl ModelSession for FakeSession {
         height: u32,
         width: u32,
         _num_tokens: u32,
+        cancel: &AtomicBool,
     ) -> Result<MogeRawOutput, InferError> {
         assert_eq!(image_nchw.len(), (3 * height * width) as usize);
         self.runner
             .record_invocation(self.model, self.backend, width, height);
+        if cancel.load(Ordering::Relaxed) {
+            return Err(InferError::Cancelled);
+        }
+        if let Some((m, flag)) = &self.runner.cfg.cancel_mid_run {
+            if *m == ModelId::MoGe2 {
+                flag.store(true, Ordering::Relaxed);
+                return Err(InferError::Cancelled);
+            }
+        }
+        if self.backend.is_gpu() {
+            if let Some((m, flag)) = &self.runner.cfg.cancel_on_gpu_error {
+                if *m == ModelId::MoGe2 {
+                    flag.store(true, Ordering::Relaxed);
+                    return Err(InferError::Runtime("MoGe2 GPU run failure".into()));
+                }
+            }
+        }
         if self.backend.is_gpu()
             && (self.runner.cfg.fail_all_dml
                 || self.runner.cfg.fail_run_dml.contains(&ModelId::MoGe2))
@@ -219,7 +275,11 @@ impl SessionRunner for ArcRunner {
         model: ModelId,
         _model_path: &Path,
         backend: EpBackend,
+        cancel: &AtomicBool,
     ) -> Result<Box<dyn ModelSession>, InferError> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(InferError::Cancelled);
+        }
         if backend.is_gpu()
             && (self.0.cfg.fail_all_dml || self.0.cfg.fail_open_dml.contains(&model))
         {
@@ -331,6 +391,13 @@ fn make_synthetic_segment(width: u32, height: u32, focal: f32) -> SegmentResult 
     }
 }
 
+fn with_all_gpu_policies(engine: InferenceEngine) -> InferenceEngine {
+    engine
+        .with_model_policy(ModelId::BiRefNet, ModelEpPolicy::GpuWithCpuFallback)
+        .with_model_policy(ModelId::LaMa, ModelEpPolicy::GpuWithCpuFallback)
+        .with_model_policy(ModelId::MoGe2, ModelEpPolicy::GpuWithCpuFallback)
+}
+
 #[test]
 fn test_directml_failure_falls_back_to_cpu_ep_and_reports_event() {
     let root = make_temp_dir("dml_fallback");
@@ -342,7 +409,10 @@ fn test_directml_failure_falls_back_to_cpu_ep_and_reports_event() {
         fail_all_dml: true,
         ..Default::default()
     }));
-    let engine = InferenceEngine::with_runner(store, Arc::new(ArcRunner(Arc::clone(&fake))));
+    let engine = with_all_gpu_policies(InferenceEngine::with_runner(
+        store,
+        Arc::new(ArcRunner(Arc::clone(&fake))),
+    ));
     let cancel = AtomicBool::new(false);
 
     let seg_events = Mutex::new(Vec::new());
@@ -426,7 +496,10 @@ fn test_directml_run_failure_drops_session_before_cpu_fallback() {
         fail_run_dml: vec![ModelId::BiRefNet, ModelId::MoGe2],
         ..Default::default()
     }));
-    let engine = InferenceEngine::with_runner(store, Arc::new(ArcRunner(Arc::clone(&fake))));
+    let engine = with_all_gpu_policies(InferenceEngine::with_runner(
+        store,
+        Arc::new(ArcRunner(Arc::clone(&fake))),
+    ));
     let cancel = AtomicBool::new(false);
 
     let seg_events = Mutex::new(Vec::new());
@@ -559,8 +632,10 @@ fn test_lama_routes_to_cpu_ep_at_full_resolution() {
         fail_run_dml: vec![ModelId::LaMa],
         ..Default::default()
     }));
-    let engine_reject =
-        InferenceEngine::with_runner(store.clone(), Arc::new(ArcRunner(Arc::clone(&fake_reject))));
+    let engine_reject = with_all_gpu_policies(InferenceEngine::with_runner(
+        store.clone(),
+        Arc::new(ArcRunner(Arc::clone(&fake_reject))),
+    ));
     let seg = make_synthetic_segment(1024, 768, 1000.0);
 
     let scene = engine_reject
@@ -601,9 +676,11 @@ fn test_lama_routes_to_cpu_ep_at_full_resolution() {
 
     // Case 2: ForceCpu policy + oversized image (>1536 after tilt pad) caps at 1536 multiple-of-8.
     let fake_force = Arc::new(FakeRunner::new(FakeConfig::default()));
-    let engine_force =
-        InferenceEngine::with_runner(store, Arc::new(ArcRunner(Arc::clone(&fake_force))))
-            .with_lama_policy(LamaEpPolicy::ForceCpu);
+    let engine_force = with_all_gpu_policies(InferenceEngine::with_runner(
+        store,
+        Arc::new(ArcRunner(Arc::clone(&fake_force))),
+    ))
+    .with_lama_policy(LamaEpPolicy::ForceCpu);
     let seg_big = make_synthetic_segment(1600, 1200, 1200.0);
     let _scene_big = engine_force
         .reconstruct_layered(
@@ -850,8 +927,10 @@ fn test_non_finite_directml_output_triggers_cpu_fallback() {
         nan_dml: vec![ModelId::BiRefNet],
         ..Default::default()
     }));
-    let eng_biref =
-        InferenceEngine::with_runner(store.clone(), Arc::new(ArcRunner(Arc::clone(&fake_biref))));
+    let eng_biref = with_all_gpu_policies(InferenceEngine::with_runner(
+        store.clone(),
+        Arc::new(ArcRunner(Arc::clone(&fake_biref))),
+    ));
     let biref_evs = Mutex::new(Vec::new());
     let seg = eng_biref
         .segment(&img_path, &|ev| biref_evs.lock().unwrap().push(ev), &cancel)
@@ -870,8 +949,10 @@ fn test_non_finite_directml_output_triggers_cpu_fallback() {
         nan_dml: vec![ModelId::LaMa],
         ..Default::default()
     }));
-    let eng_lama =
-        InferenceEngine::with_runner(store.clone(), Arc::new(ArcRunner(Arc::clone(&fake_lama))));
+    let eng_lama = with_all_gpu_policies(InferenceEngine::with_runner(
+        store.clone(),
+        Arc::new(ArcRunner(Arc::clone(&fake_lama))),
+    ));
     let scene_lama = eng_lama
         .reconstruct_layered(
             &seg,
@@ -900,10 +981,10 @@ fn test_non_finite_directml_output_triggers_cpu_fallback() {
         },
     ] {
         let fake_moge = Arc::new(FakeRunner::new(cfg));
-        let eng_moge = InferenceEngine::with_runner(
+        let eng_moge = with_all_gpu_policies(InferenceEngine::with_runner(
             store.clone(),
             Arc::new(ArcRunner(Arc::clone(&fake_moge))),
-        );
+        ));
         let moge_evs = Mutex::new(Vec::new());
         let full = eng_moge
             .reconstruct_full(
@@ -929,7 +1010,10 @@ fn test_non_finite_directml_output_triggers_cpu_fallback() {
         nan_cpu: vec![ModelId::MoGe2],
         ..Default::default()
     }));
-    let eng_both = InferenceEngine::with_runner(store, Arc::new(ArcRunner(Arc::clone(&fake_both))));
+    let eng_both = with_all_gpu_policies(InferenceEngine::with_runner(
+        store,
+        Arc::new(ArcRunner(Arc::clone(&fake_both))),
+    ));
     let err = eng_both
         .reconstruct_full(&img_path, 20_000, &|_| {}, &cancel)
         .expect_err("non-finite CPU fallback output must fail with InvalidOutput");
@@ -974,8 +1058,28 @@ fn test_reconstruct_full_records_prepare_stage_timing() {
     let _ = fs::remove_dir_all(&root);
 }
 
+fn resolve_live_onnx_dir(repo_root: &Path) -> PathBuf {
+    let repo_onnx = repo_root.join("models").join("onnx");
+    let required = ["birefnet.onnx", "lama.onnx", "moge2.onnx"];
+    if required.iter().all(|f| repo_onnx.join(f).is_file()) {
+        return repo_onnx;
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME") {
+        let app_support = PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("SplatStudio")
+            .join("models");
+        if required.iter().all(|f| app_support.join(f).is_file()) {
+            return app_support;
+        }
+    }
+    repo_onnx
+}
+
 fn stage_live_model_store(repo_root: &Path, tmp_name: &str) -> (PathBuf, ModelStore) {
-    let onnx_dir = repo_root.join("models").join("onnx");
+    let onnx_dir = resolve_live_onnx_dir(repo_root);
     for file in ["birefnet.onnx", "lama.onnx", "moge2.onnx"] {
         assert!(
             onnx_dir.join(file).is_file(),
@@ -1046,6 +1150,7 @@ fn test_live_onnx_pipeline_on_example_webp() {
                 ModelId::MoGe2,
                 &engine.store().model_path(ModelId::MoGe2),
                 EpBackend::platform_gpu(),
+                &cancel,
             )
             .expect("open moge2.onnx on platform GPU");
         sess.run_moge2(
@@ -1053,6 +1158,7 @@ fn test_live_onnx_pipeline_on_example_webp() {
             moge_inp.height,
             moge_inp.width,
             moge_inp.num_tokens,
+            &cancel,
         )
         .expect("run moge2.onnx on platform GPU")
     };
@@ -1264,20 +1370,87 @@ fn test_platform_gpu_helpers_match_target_os() {
     #[cfg(target_os = "macos")]
     {
         assert_eq!(ExecutionDevice::platform_gpu(), ExecutionDevice::CoreMl);
+        assert_eq!(
+            ExecutionDevice::platform_default(),
+            ExecutionDevice::CpuDefault
+        );
         assert_eq!(EpBackend::platform_gpu(), EpBackend::CoreMl);
     }
     #[cfg(target_os = "windows")]
     {
         assert_eq!(ExecutionDevice::platform_gpu(), ExecutionDevice::DirectMl);
+        assert_eq!(
+            ExecutionDevice::platform_default(),
+            ExecutionDevice::DirectMl
+        );
         assert_eq!(EpBackend::platform_gpu(), EpBackend::DirectMl);
     }
     assert!(ExecutionDevice::DirectMl.is_gpu());
     assert!(ExecutionDevice::CoreMl.is_gpu());
+    assert!(!ExecutionDevice::CpuDefault.is_gpu());
     assert!(!ExecutionDevice::CpuForced.is_gpu());
     assert!(!ExecutionDevice::CpuFallback("err".into()).is_gpu());
     assert!(EpBackend::DirectMl.is_gpu());
     assert!(EpBackend::CoreMl.is_gpu());
     assert!(!EpBackend::Cpu.is_gpu());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn test_macos_default_policies_route_all_models_to_cpu_without_coreml() {
+    let root = make_temp_dir("macos_default_cpu_policies");
+    let store = make_dummy_store(&root);
+    let img_path = root.join("input.png");
+    write_test_png(&img_path, 96, 72);
+
+    let fake = Arc::new(FakeRunner::new(FakeConfig {
+        fail_all_dml: true,
+        ..Default::default()
+    }));
+    let engine = InferenceEngine::with_runner(store, Arc::new(ArcRunner(Arc::clone(&fake))));
+    let cancel = AtomicBool::new(false);
+    let events = Mutex::new(Vec::new());
+
+    let seg = engine
+        .segment(&img_path, &|ev| events.lock().unwrap().push(ev), &cancel)
+        .expect("macOS default segment must route to CPU without CoreML");
+    let layered = engine
+        .reconstruct_layered(
+            &seg,
+            &seg.mask,
+            &MaskSettings::default(),
+            20_000,
+            &|ev| events.lock().unwrap().push(ev),
+            &cancel,
+        )
+        .expect("macOS default layered must route to CPU without CoreML");
+    let full = engine
+        .reconstruct_full(
+            &img_path,
+            20_000,
+            &|ev| events.lock().unwrap().push(ev),
+            &cancel,
+        )
+        .expect("macOS default full must route to CPU without CoreML");
+
+    assert_eq!(layered.device, ExecutionDevice::CpuDefault);
+    assert_eq!(full.device, ExecutionDevice::CpuDefault);
+    let invs = fake.invocations();
+    assert!(!invs.is_empty());
+    assert!(
+        invs.iter().all(|i| i.backend == EpBackend::Cpu),
+        "macOS default policies must never attempt CoreML: {invs:?}"
+    );
+    assert!(
+        !events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|ev| matches!(ev, PipelineEvent::DeviceChanged(_))),
+        "macOS default CPU routing must not emit fallback DeviceChanged events"
+    );
+
+    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -1291,8 +1464,11 @@ fn test_per_model_force_cpu_policy_isolates_single_model() {
         fail_all_dml: false,
         ..Default::default()
     }));
-    let engine = InferenceEngine::with_runner(store, Arc::new(ArcRunner(Arc::clone(&fake))))
-        .with_model_policy(ModelId::BiRefNet, ModelEpPolicy::ForceCpu);
+    let engine = with_all_gpu_policies(InferenceEngine::with_runner(
+        store,
+        Arc::new(ArcRunner(Arc::clone(&fake))),
+    ))
+    .with_model_policy(ModelId::BiRefNet, ModelEpPolicy::ForceCpu);
     let cancel = AtomicBool::new(false);
 
     let seg_events = Mutex::new(Vec::new());
@@ -1364,9 +1540,11 @@ fn test_per_model_force_cpu_on_moge2_isolates_and_avoids_fallback() {
 
     // MoGe2 ForceCpu must run MoGe2 on Cpu while LaMa still runs on platform_gpu(), without DeviceChanged.
     let fake = Arc::new(FakeRunner::new(FakeConfig::default()));
-    let engine =
-        InferenceEngine::with_runner(store.clone(), Arc::new(ArcRunner(Arc::clone(&fake))))
-            .with_model_policy(ModelId::MoGe2, ModelEpPolicy::ForceCpu);
+    let engine = with_all_gpu_policies(InferenceEngine::with_runner(
+        store.clone(),
+        Arc::new(ArcRunner(Arc::clone(&fake))),
+    ))
+    .with_model_policy(ModelId::MoGe2, ModelEpPolicy::ForceCpu);
     let cancel = AtomicBool::new(false);
     let events = Mutex::new(Vec::new());
 
@@ -1436,22 +1614,169 @@ fn test_unsupported_os_gpu_backend_returns_runtime_error() {
     let dummy_path = root.join("dummy.onnx");
     fs::write(&dummy_path, b"").unwrap();
     let runner = OrtSessionRunner::default();
+    let cancel = AtomicBool::new(false);
 
     #[cfg(target_os = "macos")]
     {
-        let err = match runner.open_session(ModelId::BiRefNet, &dummy_path, EpBackend::DirectMl) {
-            Ok(_) => panic!("DirectML must fail on macOS"),
-            Err(err) => err,
-        };
+        let err =
+            match runner.open_session(ModelId::BiRefNet, &dummy_path, EpBackend::DirectMl, &cancel)
+            {
+                Ok(_) => panic!("DirectML must fail on macOS"),
+                Err(err) => err,
+            };
         assert!(matches!(err, InferError::Runtime(_)), "got {err:?}");
     }
     #[cfg(target_os = "windows")]
     {
-        let err = match runner.open_session(ModelId::BiRefNet, &dummy_path, EpBackend::CoreMl) {
-            Ok(_) => panic!("CoreML must fail on Windows"),
-            Err(err) => err,
-        };
+        let err =
+            match runner.open_session(ModelId::BiRefNet, &dummy_path, EpBackend::CoreMl, &cancel) {
+                Ok(_) => panic!("CoreML must fail on Windows"),
+                Err(err) => err,
+            };
         assert!(matches!(err, InferError::Runtime(_)), "got {err:?}");
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_cancel_during_gpu_failure_skips_cpu_fallback() {
+    let root = make_temp_dir("cancel_gpu_err");
+    let store = make_dummy_store(&root);
+    let img_path = root.join("input.png");
+    write_test_png(&img_path, 96, 72);
+    let seg = make_synthetic_segment(96, 72, 120.0);
+
+    for (model, kind) in [
+        (ModelId::BiRefNet, "segment"),
+        (ModelId::LaMa, "layered"),
+        (ModelId::MoGe2, "full"),
+    ] {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let fake = Arc::new(FakeRunner::new(FakeConfig {
+            cancel_on_gpu_error: Some((model, Arc::clone(&cancel))),
+            ..Default::default()
+        }));
+        let engine = with_all_gpu_policies(InferenceEngine::with_runner(
+            store.clone(),
+            Arc::new(ArcRunner(Arc::clone(&fake))),
+        ));
+        let events = Mutex::new(Vec::new());
+        let res = match kind {
+            "segment" => engine
+                .segment(&img_path, &|ev| events.lock().unwrap().push(ev), &cancel)
+                .map(|_| ()),
+            "layered" => engine
+                .reconstruct_layered(
+                    &seg,
+                    &seg.mask,
+                    &MaskSettings::default(),
+                    20_000,
+                    &|ev| events.lock().unwrap().push(ev),
+                    &cancel,
+                )
+                .map(|_| ()),
+            _ => engine
+                .reconstruct_full(
+                    &img_path,
+                    20_000,
+                    &|ev| events.lock().unwrap().push(ev),
+                    &cancel,
+                )
+                .map(|_| ()),
+        };
+        assert!(
+            matches!(res, Err(InferError::Cancelled)),
+            "{kind} expected Cancelled, got {res:?}"
+        );
+        let invs = fake.invocations();
+        assert!(
+            !invs.iter().any(|i| i.backend == EpBackend::Cpu),
+            "{kind} must NOT fall back to CPU EP after cancel: {invs:?}"
+        );
+        let evs = events.lock().unwrap();
+        let cancel_count = evs
+            .iter()
+            .filter(|ev| matches!(ev, PipelineEvent::Cancelled))
+            .count();
+        assert_eq!(cancel_count, 1, "{kind} events: {evs:?}");
+        assert!(
+            !evs.iter().any(|ev| matches!(ev, PipelineEvent::Error(_))),
+            "{kind} must not emit Error on cancel: {evs:?}"
+        );
+        assert_eq!(fake.active_sessions(), 0);
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_cancel_mid_session_run_returns_cancelled() {
+    let root = make_temp_dir("cancel_mid_run");
+    let store = make_dummy_store(&root);
+    let img_path = root.join("input.png");
+    write_test_png(&img_path, 96, 72);
+    let seg = make_synthetic_segment(96, 72, 120.0);
+
+    for (model, kind) in [
+        (ModelId::BiRefNet, "segment"),
+        (ModelId::LaMa, "layered"),
+        (ModelId::MoGe2, "full"),
+    ] {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let fake = Arc::new(FakeRunner::new(FakeConfig {
+            cancel_mid_run: Some((model, Arc::clone(&cancel))),
+            ..Default::default()
+        }));
+        let engine = with_all_gpu_policies(InferenceEngine::with_runner(
+            store.clone(),
+            Arc::new(ArcRunner(Arc::clone(&fake))),
+        ));
+        let events = Mutex::new(Vec::new());
+        let res = match kind {
+            "segment" => engine
+                .segment(&img_path, &|ev| events.lock().unwrap().push(ev), &cancel)
+                .map(|_| ()),
+            "layered" => engine
+                .reconstruct_layered(
+                    &seg,
+                    &seg.mask,
+                    &MaskSettings::default(),
+                    20_000,
+                    &|ev| events.lock().unwrap().push(ev),
+                    &cancel,
+                )
+                .map(|_| ()),
+            _ => engine
+                .reconstruct_full(
+                    &img_path,
+                    20_000,
+                    &|ev| events.lock().unwrap().push(ev),
+                    &cancel,
+                )
+                .map(|_| ()),
+        };
+        assert!(
+            matches!(res, Err(InferError::Cancelled)),
+            "{kind} expected Cancelled, got {res:?}"
+        );
+        let invs = fake.invocations();
+        assert_eq!(
+            invs.iter().filter(|i| i.model == model).count(),
+            1,
+            "{kind} must not retry or fall back on {model}: {invs:?}"
+        );
+        let evs = events.lock().unwrap();
+        let cancel_count = evs
+            .iter()
+            .filter(|ev| matches!(ev, PipelineEvent::Cancelled))
+            .count();
+        assert_eq!(cancel_count, 1, "{kind} events: {evs:?}");
+        assert!(
+            !evs.iter().any(|ev| matches!(ev, PipelineEvent::Error(_))),
+            "{kind} must not emit Error on cancel: {evs:?}"
+        );
+        assert_eq!(fake.active_sessions(), 0);
     }
 
     let _ = fs::remove_dir_all(&root);
@@ -1459,7 +1784,7 @@ fn test_unsupported_os_gpu_backend_returns_runtime_error() {
 
 #[cfg(target_os = "macos")]
 #[test]
-#[ignore = "requires local models/onnx/*.onnx and macOS CoreML"]
+#[ignore = "requires local models/onnx/*.onnx (or ~/Library/Application Support/SplatStudio/models/)"]
 fn test_live_coreml_vs_cpu_benchmark() {
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
@@ -1469,117 +1794,105 @@ fn test_live_coreml_vs_cpu_benchmark() {
     assert!(webp_path.is_file(), "missing {}", webp_path.display());
 
     let (store_root, store) = stage_live_model_store(&repo_root, "tmp_live_coreml_bench_store");
+    let engine = InferenceEngine::new(store).with_compute_device(ComputeDevice::Auto);
     let cancel = AtomicBool::new(false);
 
-    let coreml_engine =
-        InferenceEngine::new(store.clone()).with_compute_device(ComputeDevice::Auto);
-    let t_seg_coreml = std::time::Instant::now();
-    let seg_coreml = coreml_engine
+    // 1. example.webp end-to-end (segment -> reconstruct_layered -> reconstruct_full)
+    let t_seg = std::time::Instant::now();
+    let seg = engine
         .segment(&webp_path, &|_| {}, &cancel)
-        .expect("CoreML segment");
-    let seg_coreml_s = t_seg_coreml.elapsed().as_secs_f32();
+        .expect("live macOS segment on example.webp");
+    let seg_s = t_seg.elapsed().as_secs_f32();
+    eprintln!(
+        "[example.webp] segment: {}x{} coverage={:.4} no_subject={} elapsed={seg_s:.3}s",
+        seg.mask.width, seg.mask.height, seg.coverage, seg.no_subject_detected
+    );
+    assert!(!seg.no_subject_detected);
+    assert!(seg.coverage > 0.3 && seg.coverage < 0.7);
 
-    let t_lay_coreml = std::time::Instant::now();
-    let lay_coreml = coreml_engine
+    let t_lay = std::time::Instant::now();
+    let layered = engine
         .reconstruct_layered(
-            &seg_coreml,
-            &seg_coreml.mask,
+            &seg,
+            &seg.mask,
             &MaskSettings::default(),
             1_000_000,
             &|_| {},
             &cancel,
         )
-        .expect("CoreML reconstruct_layered");
-    let lay_coreml_s = t_lay_coreml.elapsed().as_secs_f32();
+        .expect("live macOS reconstruct_layered on example.webp");
+    let lay_s = t_lay.elapsed().as_secs_f32();
+    eprintln!(
+        "[example.webp] layered: device={:?} splats={} center_depth={:.4} elapsed={lay_s:.3}s timings={:?}",
+        layered.device, layered.packed.splat_count, layered.packed.center_depth, layered.timings
+    );
+    assert_eq!(layered.device, ExecutionDevice::CpuDefault);
+    assert!(layered.packed.splat_count > 100_000);
+    assert!(layered.packed.center_depth.is_finite() && layered.packed.center_depth > 0.0);
 
-    let t_full_coreml = std::time::Instant::now();
-    let full_coreml = coreml_engine
+    let t_full = std::time::Instant::now();
+    let full = engine
         .reconstruct_full(&webp_path, 1_000_000, &|_| {}, &cancel)
-        .expect("CoreML reconstruct_full");
-    let full_coreml_s = t_full_coreml.elapsed().as_secs_f32();
+        .expect("live macOS reconstruct_full on example.webp");
+    let full_s = t_full.elapsed().as_secs_f32();
+    eprintln!(
+        "[example.webp] full:    device={:?} splats={} center_depth={:.4} elapsed={full_s:.3}s timings={:?}",
+        full.device, full.packed.splat_count, full.packed.center_depth, full.timings
+    );
+    assert_eq!(full.device, ExecutionDevice::CpuDefault);
+    assert!(full.packed.splat_count > 100_000);
+    assert!(full.packed.center_depth.is_finite() && full.packed.center_depth > 0.0);
 
-    let cpu_engine = InferenceEngine::new(store).with_compute_device(ComputeDevice::Cpu);
-    let t_seg_cpu = std::time::Instant::now();
-    let seg_cpu = cpu_engine
-        .segment(&webp_path, &|_| {}, &cancel)
-        .expect("CPU segment");
-    let seg_cpu_s = t_seg_cpu.elapsed().as_secs_f32();
+    // 2. High-res user photo if present locally
+    let cat_path = Path::new("/Users/rustemzalyalov/Downloads/eyyuperten-cat-9720087.png");
+    if cat_path.is_file() {
+        let t_cat_seg = std::time::Instant::now();
+        let cat_seg = engine
+            .segment(cat_path, &|_| {}, &cancel)
+            .expect("live macOS segment on cat photo");
+        let cat_seg_s = t_cat_seg.elapsed().as_secs_f32();
+        eprintln!(
+            "[CatPhoto]     segment: {}x{} coverage={:.4} no_subject={} elapsed={cat_seg_s:.3}s",
+            cat_seg.mask.width, cat_seg.mask.height, cat_seg.coverage, cat_seg.no_subject_detected
+        );
+        assert!(
+            cat_seg_s < 15.0,
+            "cat segmentation took too long: {cat_seg_s:.3}s"
+        );
 
-    let t_lay_cpu = std::time::Instant::now();
-    let lay_cpu = cpu_engine
-        .reconstruct_layered(
-            &seg_cpu,
-            &seg_cpu.mask,
-            &MaskSettings::default(),
-            1_000_000,
-            &|_| {},
-            &cancel,
-        )
-        .expect("CPU reconstruct_layered");
-    let lay_cpu_s = t_lay_cpu.elapsed().as_secs_f32();
+        let t_cat_lay = std::time::Instant::now();
+        let cat_lay = engine
+            .reconstruct_layered(
+                &cat_seg,
+                &cat_seg.mask,
+                &MaskSettings::default(),
+                1_000_000,
+                &|_| {},
+                &cancel,
+            )
+            .expect("live macOS reconstruct_layered on cat photo");
+        let cat_lay_s = t_cat_lay.elapsed().as_secs_f32();
+        eprintln!(
+            "[CatPhoto]     layered: device={:?} splats={} center_depth={:.4} elapsed={cat_lay_s:.3}s timings={:?}",
+            cat_lay.device, cat_lay.packed.splat_count, cat_lay.packed.center_depth, cat_lay.timings
+        );
+        assert_eq!(cat_lay.device, ExecutionDevice::CpuDefault);
+        assert!(cat_lay.packed.splat_count > 100_000);
+        assert!(cat_lay.packed.center_depth.is_finite() && cat_lay.packed.center_depth > 0.0);
 
-    let t_full_cpu = std::time::Instant::now();
-    let full_cpu = cpu_engine
-        .reconstruct_full(&webp_path, 1_000_000, &|_| {}, &cancel)
-        .expect("CPU reconstruct_full");
-    let full_cpu_s = t_full_cpu.elapsed().as_secs_f32();
-
-    eprintln!("=== CoreML vs CPU Benchmark (example.webp) ===");
-    eprintln!(
-        "{:<22} | {:>10} | {:>10} | {:>8}",
-        "Pipeline", "CoreML (s)", "CPU (s)", "Speedup"
-    );
-    eprintln!(
-        "{:<22} | {:>10.3} | {:>10.3} | {:>7.2}x",
-        "segment",
-        seg_coreml_s,
-        seg_cpu_s,
-        cpu_speedup(seg_cpu_s, seg_coreml_s)
-    );
-    eprintln!(
-        "{:<22} | {:>10.3} | {:>10.3} | {:>7.2}x",
-        "reconstruct_layered",
-        lay_coreml_s,
-        lay_cpu_s,
-        cpu_speedup(lay_cpu_s, lay_coreml_s)
-    );
-    eprintln!(
-        "{:<22} | {:>10.3} | {:>10.3} | {:>7.2}x",
-        "reconstruct_full",
-        full_coreml_s,
-        full_cpu_s,
-        cpu_speedup(full_cpu_s, full_coreml_s)
-    );
-    eprintln!(
-        "CoreML layered device={:?} timings={:?}",
-        lay_coreml.device, lay_coreml.timings
-    );
-    eprintln!(
-        "CoreML full    device={:?} timings={:?}",
-        full_coreml.device, full_coreml.timings
-    );
-    eprintln!(
-        "CPU    layered device={:?} timings={:?}",
-        lay_cpu.device, lay_cpu.timings
-    );
-    eprintln!(
-        "CPU    full    device={:?} timings={:?}",
-        full_cpu.device, full_cpu.timings
-    );
-
-    assert!(lay_coreml.packed.splat_count > 100_000);
-    assert!(full_coreml.packed.splat_count > 100_000);
-    assert_eq!(lay_cpu.device, ExecutionDevice::CpuForced);
-    assert_eq!(full_cpu.device, ExecutionDevice::CpuForced);
+        let t_cat_full = std::time::Instant::now();
+        let cat_full = engine
+            .reconstruct_full(cat_path, 1_000_000, &|_| {}, &cancel)
+            .expect("live macOS reconstruct_full on cat photo");
+        let cat_full_s = t_cat_full.elapsed().as_secs_f32();
+        eprintln!(
+            "[CatPhoto]     full:    device={:?} splats={} center_depth={:.4} elapsed={cat_full_s:.3}s timings={:?}",
+            cat_full.device, cat_full.packed.splat_count, cat_full.packed.center_depth, cat_full.timings
+        );
+        assert_eq!(cat_full.device, ExecutionDevice::CpuDefault);
+        assert!(cat_full.packed.splat_count > 100_000);
+        assert!(cat_full.packed.center_depth.is_finite() && cat_full.packed.center_depth > 0.0);
+    }
 
     let _ = fs::remove_dir_all(&store_root);
-}
-
-#[cfg(target_os = "macos")]
-fn cpu_speedup(cpu_s: f32, gpu_s: f32) -> f32 {
-    if gpu_s > 0.0 {
-        cpu_s / gpu_s
-    } else {
-        0.0
-    }
 }

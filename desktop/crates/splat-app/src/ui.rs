@@ -474,8 +474,17 @@ impl SplatStudioApp {
             );
             if cancellable {
                 ui.add_space(4.0);
-                if ui.button("Cancel").clicked() {
+                let cancel_label = if self.state.cancelling {
+                    "Cancelling…"
+                } else {
+                    "Cancel"
+                };
+                if ui
+                    .add_enabled(!self.state.cancelling, egui::Button::new(cancel_label))
+                    .clicked()
+                {
                     self.worker.cancel_active();
+                    self.state.cancelling = true;
                     self.state.status_message = "Cancelling…".to_string();
                 }
             }
@@ -724,6 +733,7 @@ impl SplatStudioApp {
                                 .save_file()
                             {
                                 self.state.busy_task = Some(ActiveTask::ExportingMp4);
+                                self.state.cancelling = false;
                                 self.state.video_progress = Some((0, 120));
                                 self.state.progress_pct = Some(0);
                                 self.state.error_banner = None;
@@ -745,6 +755,7 @@ impl SplatStudioApp {
                                 .save_file()
                             {
                                 self.state.busy_task = Some(ActiveTask::ExportingPly);
+                                self.state.cancelling = false;
                                 self.state.progress_pct = None;
                                 self.state.error_banner = None;
                                 self.worker.send(WorkerCommand::ExportPly {
@@ -767,6 +778,7 @@ impl SplatStudioApp {
                                 .save_file()
                             {
                                 self.state.busy_task = Some(ActiveTask::ExportingSplat);
+                                self.state.cancelling = false;
                                 self.state.progress_pct = None;
                                 self.state.error_banner = None;
                                 self.worker.send(WorkerCommand::ExportSplat {
@@ -926,15 +938,26 @@ impl SplatStudioApp {
                 {
                     if let Some(folder) = rfd::FileDialog::new().pick_folder() {
                         self.state.busy_task = Some(ActiveTask::ImportingModels);
+                        self.state.cancelling = false;
                         self.state.error_banner = None;
                         self.worker.send(WorkerCommand::ImportModelsFolder(folder));
                     }
                 }
 
-                if self.state.busy_task == Some(ActiveTask::DownloadingModels)
-                    && ui.button("Cancel Download").clicked()
-                {
-                    self.worker.cancel_active();
+                if self.state.busy_task == Some(ActiveTask::DownloadingModels) {
+                    let cancel_label = if self.state.cancelling {
+                        "Cancelling…"
+                    } else {
+                        "Cancel Download"
+                    };
+                    if ui
+                        .add_enabled(!self.state.cancelling, egui::Button::new(cancel_label))
+                        .clicked()
+                    {
+                        self.worker.cancel_active();
+                        self.state.cancelling = true;
+                        self.state.status_message = "Cancelling…".to_string();
+                    }
                 }
 
                 if self.state.models_ready && ui.button("Continue to Studio").clicked() {
@@ -1563,7 +1586,7 @@ impl eframe::App for SplatStudioApp {
     }
 
     fn on_exit(&mut self) {
-        self.worker.cancel_active();
+        self.worker.request_shutdown();
     }
 }
 
@@ -1829,8 +1852,12 @@ pub fn device_badge_copy(device: &ExecutionDevice) -> (Color32, String, String) 
         ExecutionDevice::CoreMl => (
             ACCENT_EMERALD,
             "GPU: CoreML".to_string(),
-            "ONNX Runtime CoreML GPU/Neural Engine acceleration (full-resolution LaMa falls back to CPU EP automatically if needed)."
-                .to_string(),
+            "ONNX Runtime CoreML GPU acceleration (CPUAndGPU + MLProgram).".to_string(),
+        ),
+        ExecutionDevice::CpuDefault => (
+            ACCENT_EMERALD,
+            cpu_default_label().to_string(),
+            cpu_default_tooltip().to_string(),
         ),
         ExecutionDevice::CpuForced => (
             Color32::from_rgb(96, 165, 250),
@@ -1843,6 +1870,28 @@ pub fn device_badge_copy(device: &ExecutionDevice) -> (Color32, String, String) 
             cpu_fallback_label().to_string(),
             cpu_fallback_tooltip(reason),
         ),
+    }
+}
+
+fn cpu_default_label() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "CPU (Apple Silicon)"
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "CPU"
+    }
+}
+
+fn cpu_default_tooltip() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "ONNX inference runs on Apple Silicon CPU (MLAS/NEON); 3D rendering and video export use Metal and VideoToolbox."
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "ONNX inference runs on CPU."
     }
 }
 

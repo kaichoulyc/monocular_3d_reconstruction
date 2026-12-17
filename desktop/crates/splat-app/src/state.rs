@@ -189,6 +189,7 @@ pub struct AppState {
     pub compute_device: ComputeDevice,
     pub device: ExecutionDevice,
     pub busy_task: Option<ActiveTask>,
+    pub cancelling: bool,
     pub progress_pct: Option<u8>,
     pub video_progress: Option<(u32, u32)>,
     pub current_stage: Option<String>,
@@ -236,8 +237,9 @@ impl AppState {
             download_eta_s: None,
             download_sample: None,
             compute_device: ComputeDevice::Auto,
-            device: ExecutionDevice::platform_gpu(),
+            device: ExecutionDevice::platform_default(),
             busy_task: None,
+            cancelling: false,
             progress_pct: None,
             video_progress: None,
             current_stage: None,
@@ -335,6 +337,7 @@ impl AppState {
         self.stage = StageView::Empty;
         self.device = initial_execution_device(self.compute_device);
         self.stage_started_at = Some(Instant::now());
+        self.cancelling = false;
 
         match self.mode {
             AppMode::SubjectFocus => {
@@ -384,6 +387,7 @@ impl AppState {
             });
         }
         self.busy_task = Some(ActiveTask::Reconstructing);
+        self.cancelling = false;
         self.current_stage = Some(if settings.inpaint_bg {
             "inpaint".to_string()
         } else {
@@ -425,6 +429,7 @@ impl AppState {
         self.stage_timings.clear();
         self.segment_elapsed_s = None;
         self.busy_task = Some(ActiveTask::Reconstructing);
+        self.cancelling = false;
         self.current_stage = Some("prepare".to_string());
         self.stage_started_at = Some(Instant::now());
         self.progress_pct = Some(5);
@@ -469,6 +474,7 @@ impl AppState {
             return None;
         }
         self.busy_task = Some(ActiveTask::CheckingModels);
+        self.cancelling = false;
         self.error_banner = None;
         self.info_banner = None;
         self.progress_pct = None;
@@ -522,6 +528,7 @@ impl AppState {
         self.segment_result = Some(Arc::new(result));
         self.stage = StageView::MaskEditor;
         self.busy_task = None;
+        self.cancelling = false;
         self.progress_pct = None;
         self.current_stage = None;
         self.stage_started_at = None;
@@ -556,13 +563,14 @@ impl AppState {
                         self.device = ExecutionDevice::CpuForced;
                     }
                     ComputeDevice::Auto if matches!(self.device, ExecutionDevice::CpuForced) => {
-                        self.device = ExecutionDevice::platform_gpu();
+                        self.device = ExecutionDevice::platform_default();
                     }
                     ComputeDevice::Auto => {}
                 }
                 self.progress_pct = None;
                 if all_ready {
                     self.busy_task = None;
+                    self.cancelling = false;
                     self.error_banner = None;
                     self.download_progress = None;
                     self.download_speed_bps = None;
@@ -582,11 +590,13 @@ impl AppState {
                     self.stage = StageView::ModelSetup;
                     if has_unconfigured_urls {
                         self.busy_task = None;
+                        self.cancelling = false;
                         self.status_message =
                             "Models missing — import a local ONNX folder or configure config.json."
                                 .to_string();
                     } else {
                         self.busy_task = Some(ActiveTask::DownloadingModels);
+                        self.cancelling = false;
                         self.status_message = "Downloading missing ONNX models…".to_string();
                     }
                 }
@@ -614,6 +624,7 @@ impl AppState {
                 self.model_statuses = statuses;
                 self.models_ready = all_ready;
                 self.busy_task = None;
+                self.cancelling = false;
                 self.progress_pct = None;
                 self.download_progress = None;
                 self.download_speed_bps = None;
@@ -651,6 +662,7 @@ impl AppState {
                 self.model_statuses = statuses;
                 self.models_ready = all_ready;
                 self.busy_task = None;
+                self.cancelling = false;
                 self.progress_pct = None;
                 if let Some(err) = error {
                     self.error_banner = Some(err);
@@ -722,6 +734,7 @@ impl AppState {
                 self.viewing_photo_in_scene = false;
                 self.stage = StageView::Viewport3D;
                 self.busy_task = None;
+                self.cancelling = false;
                 self.progress_pct = None;
                 self.current_stage = None;
                 self.stage_started_at = None;
@@ -744,6 +757,7 @@ impl AppState {
             }
             WorkerEvent::ExportFinished { kind, path } => {
                 self.busy_task = None;
+                self.cancelling = false;
                 self.progress_pct = None;
                 self.video_progress = None;
                 self.error_banner = None;
@@ -757,6 +771,7 @@ impl AppState {
             }
             WorkerEvent::TaskCancelled(task) => {
                 self.busy_task = None;
+                self.cancelling = false;
                 self.progress_pct = None;
                 self.video_progress = None;
                 self.current_stage = None;
@@ -775,6 +790,7 @@ impl AppState {
                 media_feature_pack_missing,
             } => {
                 self.busy_task = None;
+                self.cancelling = false;
                 self.progress_pct = None;
                 self.video_progress = None;
                 self.current_stage = None;
@@ -896,7 +912,7 @@ impl AppState {
 
 fn initial_execution_device(device: ComputeDevice) -> ExecutionDevice {
     match device {
-        ComputeDevice::Auto => ExecutionDevice::platform_gpu(),
+        ComputeDevice::Auto => ExecutionDevice::platform_default(),
         ComputeDevice::Cpu => ExecutionDevice::CpuForced,
     }
 }

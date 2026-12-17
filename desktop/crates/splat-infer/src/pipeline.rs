@@ -72,10 +72,25 @@ struct PlatformPolicies {
 }
 
 fn default_platform_policies() -> PlatformPolicies {
-    PlatformPolicies {
-        birefnet: ModelEpPolicy::GpuWithCpuFallback,
-        lama: ModelEpPolicy::GpuWithCpuFallback,
-        moge2: ModelEpPolicy::GpuWithCpuFallback,
+    #[cfg(target_os = "macos")]
+    {
+        // Apple M4 Pro (macOS 26.5.2) CoreML MLProgram benchmarks:
+        // - BiRefNet: CPU EP 7.24s vs CoreML >60s cold compile stall (70+ subgraphs; 10+ min on ANE)
+        // - LaMa:     CPU EP 1.36s vs CoreML 11.55s cold / 7.07s warm (5.2-8.5x slower)
+        // - MoGe-2:   CPU EP 6.66s vs CoreML SIGABRT in MPSGraphExecutable
+        PlatformPolicies {
+            birefnet: ModelEpPolicy::ForceCpu,
+            lama: ModelEpPolicy::ForceCpu,
+            moge2: ModelEpPolicy::ForceCpu,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        PlatformPolicies {
+            birefnet: ModelEpPolicy::GpuWithCpuFallback,
+            lama: ModelEpPolicy::GpuWithCpuFallback,
+            moge2: ModelEpPolicy::GpuWithCpuFallback,
+        }
     }
 }
 
@@ -93,7 +108,12 @@ impl InferenceEngine {
     /// Create a production inference engine backed by [`OrtSessionRunner`] and [`ModelStore`].
     pub fn new(store: ModelStore) -> Self {
         #[cfg(target_os = "macos")]
-        let runner = OrtSessionRunner::with_coreml_cache_dir(store.data_dir().join("coreml-cache"));
+        let runner = OrtSessionRunner::with_coreml_cache_dir(
+            store
+                .data_dir()
+                .join("coreml-cache")
+                .join("cpu-and-gpu-mlprogram"),
+        );
         #[cfg(not(target_os = "macos"))]
         let runner = OrtSessionRunner::default();
         Self::with_runner(store, Arc::new(runner))
@@ -135,7 +155,16 @@ impl InferenceEngine {
 
     fn initial_device(&self) -> ExecutionDevice {
         match self.compute_device {
-            ComputeDevice::Auto => ExecutionDevice::platform_gpu(),
+            ComputeDevice::Auto => {
+                if self.birefnet_policy == ModelEpPolicy::ForceCpu
+                    && self.lama_policy == ModelEpPolicy::ForceCpu
+                    && self.moge2_policy == ModelEpPolicy::ForceCpu
+                {
+                    ExecutionDevice::CpuDefault
+                } else {
+                    ExecutionDevice::platform_gpu()
+                }
+            }
             ComputeDevice::Cpu => ExecutionDevice::CpuForced,
         }
     }
@@ -174,10 +203,12 @@ impl InferenceEngine {
     ) -> Result<SegmentResult, InferError> {
         match self.segment_inner(image_path, on_event, cancel) {
             Ok(res) => Ok(res),
+            Err(err @ InferError::Cancelled) => {
+                on_event(PipelineEvent::Cancelled);
+                Err(err)
+            }
             Err(err) => {
-                if !matches!(err, InferError::Cancelled) {
-                    on_event(PipelineEvent::Error(err.to_string()));
-                }
+                on_event(PipelineEvent::Error(err.to_string()));
                 Err(err)
             }
         }
@@ -189,14 +220,14 @@ impl InferenceEngine {
         on_event: &(dyn Fn(PipelineEvent) + Sync),
         cancel: &AtomicBool,
     ) -> Result<SegmentResult, InferError> {
-        check_cancel(cancel, on_event)?;
+        check_cancel(cancel)?;
         let t0 = Instant::now();
         let (source_rgb, focal) = read_image(image_path)?;
-        check_cancel(cancel, on_event)?;
+        check_cancel(cancel)?;
 
         on_event(PipelineEvent::StageStarted("segment".to_string()));
         on_event(PipelineEvent::Progress(15));
-        check_cancel(cancel, on_event)?;
+        check_cancel(cancel)?;
 
         let input_chw = prepare_birefnet_input(&source_rgb, BIREFNET_INPUT_SIZE);
         let mut active_device = self.initial_device();
@@ -207,14 +238,19 @@ impl InferenceEngine {
             &model_path,
             &mut active_device,
             on_event,
-            |sess| {
-                let out =
-                    sess.run_birefnet(&input_chw, BIREFNET_INPUT_SIZE, BIREFNET_INPUT_SIZE)?;
+            cancel,
+            |sess, cancel| {
+                let out = sess.run_birefnet(
+                    &input_chw,
+                    BIREFNET_INPUT_SIZE,
+                    BIREFNET_INPUT_SIZE,
+                    cancel,
+                )?;
                 validate_birefnet_output(&out, expected_logits)?;
                 Ok(out)
             },
         )?;
-        check_cancel(cancel, on_event)?;
+        check_cancel(cancel)?;
 
         let mask = postprocess_birefnet_logits(
             &logits,
@@ -258,10 +294,12 @@ impl InferenceEngine {
             cancel,
         ) {
             Ok(res) => Ok(res),
+            Err(err @ InferError::Cancelled) => {
+                on_event(PipelineEvent::Cancelled);
+                Err(err)
+            }
             Err(err) => {
-                if !matches!(err, InferError::Cancelled) {
-                    on_event(PipelineEvent::Error(err.to_string()));
-                }
+                on_event(PipelineEvent::Error(err.to_string()));
                 Err(err)
             }
         }
@@ -276,7 +314,7 @@ impl InferenceEngine {
         on_event: &(dyn Fn(PipelineEvent) + Sync),
         cancel: &AtomicBool,
     ) -> Result<SceneResult, InferError> {
-        check_cancel(cancel, on_event)?;
+        check_cancel(cancel)?;
 
         let rgb = &seg.source_rgb;
         let width = rgb.width;
@@ -324,17 +362,17 @@ impl InferenceEngine {
         let (bg_rgb, cutout_mask) = if settings.inpaint_bg {
             on_event(PipelineEvent::StageStarted("inpaint".to_string()));
             on_event(PipelineEvent::Progress(15));
-            check_cancel(cancel, on_event)?;
+            check_cancel(cancel)?;
 
             let t_inpaint = Instant::now();
             let pad = compute_tilt_border_pad(width, height, focal);
             let (work_rgb, work_mask) = pad_for_outpaint(rgb, &hole_mask, pad);
-            let inpainted = self.run_lama_inpaint(&work_rgb, &work_mask, &device)?;
+            let inpainted = self.run_lama_inpaint(&work_rgb, &work_mask, &device, cancel)?;
             timings.push(StageTiming {
                 stage: "inpaint".to_string(),
                 seconds: round_ms(t_inpaint.elapsed().as_secs_f32()),
             });
-            check_cancel(cancel, on_event)?;
+            check_cancel(cancel)?;
             (inpainted, None)
         } else {
             let (blackout_rgb, cutout) = blackout_subject(rgb, &alpha);
@@ -363,10 +401,10 @@ impl InferenceEngine {
             push_in_hole_bg_behind_fg(&mut bg_g, &fg_g, &hole_mask, camera_xy);
         }
 
-        check_cancel(cancel, on_event)?;
+        check_cancel(cancel)?;
         on_event(PipelineEvent::StageStarted("merge".to_string()));
         on_event(PipelineEvent::Progress(80));
-        check_cancel(cancel, on_event)?;
+        check_cancel(cancel)?;
         let t_merge = Instant::now();
         let merged = merge_gaussians(&fg_g, &bg_g);
         timings.push(StageTiming {
@@ -374,10 +412,10 @@ impl InferenceEngine {
             seconds: round_ms(t_merge.elapsed().as_secs_f32()),
         });
 
-        check_cancel(cancel, on_event)?;
+        check_cancel(cancel)?;
         on_event(PipelineEvent::StageStarted("pack".to_string()));
         on_event(PipelineEvent::Progress(90));
-        check_cancel(cancel, on_event)?;
+        check_cancel(cancel)?;
         let t_pack = Instant::now();
         let packed =
             pack_budgeted_scene(&fg_g, &bg_g, splat_limit, camera_xy, (width, height, focal));
@@ -417,104 +455,112 @@ impl InferenceEngine {
         let fg_frac = ((splat_limit as f64) * FG_BUDGET_FRACTION).round_ties_even() as usize;
         let bg_budget = splat_limit.saturating_sub(fg_frac).max(1);
 
-        let (bg_pts, bg_nrm, fg_pts, fg_nrm, bg_alpha, t_fg_start) =
-            if let Some(cutout) = cutout_mask {
-                check_cancel(cancel, on_event)?;
-                on_event(PipelineEvent::StageStarted("predict_bg".to_string()));
-                on_event(PipelineEvent::Progress(40));
-                check_cancel(cancel, on_event)?;
+        let (bg_pts, bg_nrm, fg_pts, fg_nrm, bg_alpha, t_fg_start) = if let Some(cutout) =
+            cutout_mask
+        {
+            check_cancel(cancel)?;
+            on_event(PipelineEvent::StageStarted("predict_bg".to_string()));
+            on_event(PipelineEvent::Progress(40));
+            check_cancel(cancel)?;
 
-                let t_bg = Instant::now();
-                let (fg_pts, fg_nrm) = {
-                    let mut sess = Some(self.open_moge_session(device, on_event)?);
-                    let res =
-                        self.predict_moge_with_sess(&mut sess, rgb, fov_x_deg, device, on_event)?;
-                    drop(sess);
-                    res
-                };
-                timings.push(StageTiming {
-                    stage: "predict_bg".to_string(),
-                    seconds: round_ms(t_bg.elapsed().as_secs_f32()),
-                });
-
-                check_cancel(cancel, on_event)?;
-                on_event(PipelineEvent::StageStarted("predict_fg".to_string()));
-                on_event(PipelineEvent::Progress(65));
-                check_cancel(cancel, on_event)?;
-
-                let t_fg = Instant::now();
-                let bg_alpha = MaskF32 {
-                    width,
-                    height,
-                    data: cutout
-                        .data
-                        .iter()
-                        .map(|&v| if v == 0 { 1.0 } else { 0.0 })
-                        .collect(),
-                };
-                (
-                    fg_pts.clone(),
-                    fg_nrm.clone(),
-                    fg_pts,
-                    fg_nrm,
-                    bg_alpha,
-                    t_fg,
-                )
-            } else {
-                let pad = infer_border_pad(bg_rgb.width, bg_rgb.height, width, height);
-                let bg_inner = crop_rgb(bg_rgb, pad, pad, width, height);
-
-                check_cancel(cancel, on_event)?;
-                on_event(PipelineEvent::StageStarted("predict_bg".to_string()));
-                on_event(PipelineEvent::Progress(40));
-                check_cancel(cancel, on_event)?;
-
-                let t_bg = Instant::now();
-                let mut moge_sess = Some(self.open_moge_session(device, on_event)?);
-                let (bg_pts_inner, bg_nrm_inner) = self.predict_moge_with_sess(
-                    &mut moge_sess,
-                    bg_inner.as_ref(),
-                    fov_x_deg,
-                    device,
-                    on_event,
-                )?;
-                timings.push(StageTiming {
-                    stage: "predict_bg".to_string(),
-                    seconds: round_ms(t_bg.elapsed().as_secs_f32()),
-                });
-
-                if check_cancel(cancel, on_event).is_err() {
-                    drop(moge_sess);
-                    return Err(InferError::Cancelled);
-                }
-                on_event(PipelineEvent::StageStarted("predict_fg".to_string()));
-                on_event(PipelineEvent::Progress(65));
-                if check_cancel(cancel, on_event).is_err() {
-                    drop(moge_sess);
-                    return Err(InferError::Cancelled);
-                }
-
-                let t_fg = Instant::now();
-                let (fg_pts, fg_nrm) =
-                    self.predict_moge_with_sess(&mut moge_sess, rgb, fov_x_deg, device, on_event)?;
-                drop(moge_sess);
-                check_cancel(cancel, on_event)?;
-
-                let (aligned_pts, aligned_nrm) = align_moge_background(
-                    &bg_pts_inner,
-                    &bg_nrm_inner,
-                    &fg_pts,
-                    &fg_nrm,
-                    hole_mask,
-                    pad,
-                );
-                let bg_alpha = MaskF32 {
-                    width: bg_rgb.width,
-                    height: bg_rgb.height,
-                    data: vec![1.0; (bg_rgb.width as usize) * (bg_rgb.height as usize)],
-                };
-                (aligned_pts, aligned_nrm, fg_pts, fg_nrm, bg_alpha, t_fg)
+            let t_bg = Instant::now();
+            let (fg_pts, fg_nrm) = {
+                let mut sess = Some(self.open_moge_session(device, on_event, cancel)?);
+                let res = self
+                    .predict_moge_with_sess(&mut sess, rgb, fov_x_deg, device, on_event, cancel)?;
+                drop(sess);
+                res
             };
+            timings.push(StageTiming {
+                stage: "predict_bg".to_string(),
+                seconds: round_ms(t_bg.elapsed().as_secs_f32()),
+            });
+
+            check_cancel(cancel)?;
+            on_event(PipelineEvent::StageStarted("predict_fg".to_string()));
+            on_event(PipelineEvent::Progress(65));
+            check_cancel(cancel)?;
+
+            let t_fg = Instant::now();
+            let bg_alpha = MaskF32 {
+                width,
+                height,
+                data: cutout
+                    .data
+                    .iter()
+                    .map(|&v| if v == 0 { 1.0 } else { 0.0 })
+                    .collect(),
+            };
+            (
+                fg_pts.clone(),
+                fg_nrm.clone(),
+                fg_pts,
+                fg_nrm,
+                bg_alpha,
+                t_fg,
+            )
+        } else {
+            let pad = infer_border_pad(bg_rgb.width, bg_rgb.height, width, height);
+            let bg_inner = crop_rgb(bg_rgb, pad, pad, width, height);
+
+            check_cancel(cancel)?;
+            on_event(PipelineEvent::StageStarted("predict_bg".to_string()));
+            on_event(PipelineEvent::Progress(40));
+            check_cancel(cancel)?;
+
+            let t_bg = Instant::now();
+            let mut moge_sess = Some(self.open_moge_session(device, on_event, cancel)?);
+            let (bg_pts_inner, bg_nrm_inner) = self.predict_moge_with_sess(
+                &mut moge_sess,
+                bg_inner.as_ref(),
+                fov_x_deg,
+                device,
+                on_event,
+                cancel,
+            )?;
+            timings.push(StageTiming {
+                stage: "predict_bg".to_string(),
+                seconds: round_ms(t_bg.elapsed().as_secs_f32()),
+            });
+
+            if check_cancel(cancel).is_err() {
+                drop(moge_sess);
+                return Err(InferError::Cancelled);
+            }
+            on_event(PipelineEvent::StageStarted("predict_fg".to_string()));
+            on_event(PipelineEvent::Progress(65));
+            if check_cancel(cancel).is_err() {
+                drop(moge_sess);
+                return Err(InferError::Cancelled);
+            }
+
+            let t_fg = Instant::now();
+            let (fg_pts, fg_nrm) = self.predict_moge_with_sess(
+                &mut moge_sess,
+                rgb,
+                fov_x_deg,
+                device,
+                on_event,
+                cancel,
+            )?;
+            drop(moge_sess);
+            check_cancel(cancel)?;
+
+            let (aligned_pts, aligned_nrm) = align_moge_background(
+                &bg_pts_inner,
+                &bg_nrm_inner,
+                &fg_pts,
+                &fg_nrm,
+                hole_mask,
+                pad,
+            );
+            let bg_alpha = MaskF32 {
+                width: bg_rgb.width,
+                height: bg_rgb.height,
+                data: vec![1.0; (bg_rgb.width as usize) * (bg_rgb.height as usize)],
+            };
+            (aligned_pts, aligned_nrm, fg_pts, fg_nrm, bg_alpha, t_fg)
+        };
 
         let bg_cfg = LiftConfig::default_bg(bg_budget, (bg_rgb.height, bg_rgb.width));
         let bg_g = lift_gaussians(
@@ -550,10 +596,12 @@ impl InferenceEngine {
     ) -> Result<SceneResult, InferError> {
         match self.reconstruct_full_inner(image_path, splat_limit, on_event, cancel) {
             Ok(res) => Ok(res),
+            Err(err @ InferError::Cancelled) => {
+                on_event(PipelineEvent::Cancelled);
+                Err(err)
+            }
             Err(err) => {
-                if !matches!(err, InferError::Cancelled) {
-                    on_event(PipelineEvent::Error(err.to_string()));
-                }
+                on_event(PipelineEvent::Error(err.to_string()));
                 Err(err)
             }
         }
@@ -566,10 +614,10 @@ impl InferenceEngine {
         on_event: &(dyn Fn(PipelineEvent) + Sync),
         cancel: &AtomicBool,
     ) -> Result<SceneResult, InferError> {
-        check_cancel(cancel, on_event)?;
+        check_cancel(cancel)?;
         on_event(PipelineEvent::StageStarted("prepare".to_string()));
         on_event(PipelineEvent::Progress(20));
-        check_cancel(cancel, on_event)?;
+        check_cancel(cancel)?;
 
         let t_prepare = Instant::now();
         let (rgb, focal) = read_image(image_path)?;
@@ -582,16 +630,22 @@ impl InferenceEngine {
         }];
         let mut device = self.initial_device();
 
-        check_cancel(cancel, on_event)?;
+        check_cancel(cancel)?;
         on_event(PipelineEvent::StageStarted("predict".to_string()));
         on_event(PipelineEvent::Progress(35));
-        check_cancel(cancel, on_event)?;
+        check_cancel(cancel)?;
 
         let t_pred = Instant::now();
         let (pts, nrm) = {
-            let mut sess = Some(self.open_moge_session(&mut device, on_event)?);
-            let res =
-                self.predict_moge_with_sess(&mut sess, &rgb, fov_x_deg, &mut device, on_event)?;
+            let mut sess = Some(self.open_moge_session(&mut device, on_event, cancel)?);
+            let res = self.predict_moge_with_sess(
+                &mut sess,
+                &rgb,
+                fov_x_deg,
+                &mut device,
+                on_event,
+                cancel,
+            )?;
             drop(sess);
             res
         };
@@ -602,10 +656,10 @@ impl InferenceEngine {
 
         let pad = compute_tilt_border_pad(width, height, focal);
         let (work_rgb, work_pts, work_nrm) = if pad > 0 {
-            check_cancel(cancel, on_event)?;
+            check_cancel(cancel)?;
             on_event(PipelineEvent::StageStarted("inpaint".to_string()));
             on_event(PipelineEvent::Progress(60));
-            check_cancel(cancel, on_event)?;
+            check_cancel(cancel)?;
 
             let t_inp = Instant::now();
             let zero_mask = GrayImage {
@@ -614,8 +668,8 @@ impl InferenceEngine {
                 data: vec![0; (width as usize) * (height as usize)],
             };
             let (padded_rgb, padded_mask) = pad_for_outpaint(&rgb, &zero_mask, pad);
-            let ext_rgb = self.run_lama_inpaint(&padded_rgb, &padded_mask, &device)?;
-            check_cancel(cancel, on_event)?;
+            let ext_rgb = self.run_lama_inpaint(&padded_rgb, &padded_mask, &device, cancel)?;
+            check_cancel(cancel)?;
             let (ext_pts, ext_nrm) = align_moge_background(&pts, &nrm, &pts, &nrm, &zero_mask, pad);
             timings.push(StageTiming {
                 stage: "inpaint".to_string(),
@@ -626,10 +680,10 @@ impl InferenceEngine {
             (rgb, pts, nrm)
         };
 
-        check_cancel(cancel, on_event)?;
+        check_cancel(cancel)?;
         on_event(PipelineEvent::StageStarted("pack".to_string()));
         on_event(PipelineEvent::Progress(82));
-        check_cancel(cancel, on_event)?;
+        check_cancel(cancel)?;
 
         let t_pack = Instant::now();
         let work_alpha = MaskF32 {
@@ -673,15 +727,20 @@ impl InferenceEngine {
         model_path: &Path,
         device: &mut ExecutionDevice,
         on_event: &(dyn Fn(PipelineEvent) + Sync),
+        cancel: &AtomicBool,
         mut exec: F,
     ) -> Result<T, InferError>
     where
-        F: FnMut(&mut dyn ModelSession) -> Result<T, InferError>,
+        F: FnMut(&mut dyn ModelSession, &AtomicBool) -> Result<T, InferError>,
     {
+        check_cancel(cancel)?;
         let backend = self.effective_backend(model, device);
         let attempt = (|| -> Result<T, InferError> {
-            let mut sess = self.runner.open_session(model, model_path, backend)?;
-            let out = exec(sess.as_mut());
+            let mut sess = self
+                .runner
+                .open_session(model, model_path, backend, cancel)?;
+            check_cancel(cancel)?;
+            let out = exec(sess.as_mut(), cancel);
             drop(sess);
             out
         })();
@@ -689,15 +748,17 @@ impl InferenceEngine {
         match attempt {
             Ok(val) => Ok(val),
             Err(err) if backend.is_gpu() && err.is_fallback_eligible() => {
+                check_cancel(cancel)?;
                 let reason = err.to_string();
                 *device = ExecutionDevice::CpuFallback(reason.clone());
                 on_event(PipelineEvent::DeviceChanged(ExecutionDevice::CpuFallback(
                     reason,
                 )));
-                let mut cpu_sess = self
-                    .runner
-                    .open_session(model, model_path, EpBackend::Cpu)?;
-                let out = exec(cpu_sess.as_mut());
+                let mut cpu_sess =
+                    self.runner
+                        .open_session(model, model_path, EpBackend::Cpu, cancel)?;
+                check_cancel(cancel)?;
+                let out = exec(cpu_sess.as_mut(), cancel);
                 drop(cpu_sess);
                 out
             }
@@ -709,22 +770,34 @@ impl InferenceEngine {
         &self,
         device: &mut ExecutionDevice,
         on_event: &(dyn Fn(PipelineEvent) + Sync),
+        cancel: &AtomicBool,
     ) -> Result<Box<dyn ModelSession>, InferError> {
+        check_cancel(cancel)?;
         let model_path = self.store.model_path(ModelId::MoGe2);
         let backend = self.effective_backend(ModelId::MoGe2, device);
         match self
             .runner
-            .open_session(ModelId::MoGe2, &model_path, backend)
+            .open_session(ModelId::MoGe2, &model_path, backend, cancel)
         {
-            Ok(sess) => Ok(sess),
+            Ok(sess) => {
+                check_cancel(cancel)?;
+                Ok(sess)
+            }
             Err(err) if backend.is_gpu() && err.is_fallback_eligible() => {
+                check_cancel(cancel)?;
                 let reason = err.to_string();
                 *device = ExecutionDevice::CpuFallback(reason.clone());
                 on_event(PipelineEvent::DeviceChanged(ExecutionDevice::CpuFallback(
                     reason,
                 )));
-                self.runner
-                    .open_session(ModelId::MoGe2, &model_path, EpBackend::Cpu)
+                let sess = self.runner.open_session(
+                    ModelId::MoGe2,
+                    &model_path,
+                    EpBackend::Cpu,
+                    cancel,
+                )?;
+                check_cancel(cancel)?;
+                Ok(sess)
             }
             Err(err) => Err(err),
         }
@@ -737,13 +810,21 @@ impl InferenceEngine {
         fov_x_deg: f32,
         device: &mut ExecutionDevice,
         on_event: &(dyn Fn(PipelineEvent) + Sync),
+        cancel: &AtomicBool,
     ) -> Result<(PointMap, NormalMap), InferError> {
+        check_cancel(cancel)?;
         let inp = moge_preprocess(rgb, MOGE_DEFAULT_TOKENS);
         let mut active = sess
             .take()
             .ok_or_else(|| InferError::Runtime("MoGe-2 session not open".to_string()))?;
         let attempt = active
-            .run_moge2(&inp.tensor_chw, inp.height, inp.width, inp.num_tokens)
+            .run_moge2(
+                &inp.tensor_chw,
+                inp.height,
+                inp.width,
+                inp.num_tokens,
+                cancel,
+            )
             .and_then(|raw| {
                 validate_moge_output(&raw)?;
                 Ok(raw)
@@ -755,19 +836,29 @@ impl InferenceEngine {
                 raw
             }
             Err(err) if can_fallback && err.is_fallback_eligible() => {
-                // Release the failing GPU session before opening the CPU fallback session.
+                // Release the failing GPU session before checking cancel / opening the CPU fallback session.
                 drop(active);
+                check_cancel(cancel)?;
                 let reason = err.to_string();
                 *device = ExecutionDevice::CpuFallback(reason.clone());
                 on_event(PipelineEvent::DeviceChanged(ExecutionDevice::CpuFallback(
                     reason,
                 )));
                 let model_path = self.store.model_path(ModelId::MoGe2);
-                let mut cpu_sess =
-                    self.runner
-                        .open_session(ModelId::MoGe2, &model_path, EpBackend::Cpu)?;
-                let raw =
-                    cpu_sess.run_moge2(&inp.tensor_chw, inp.height, inp.width, inp.num_tokens)?;
+                let mut cpu_sess = self.runner.open_session(
+                    ModelId::MoGe2,
+                    &model_path,
+                    EpBackend::Cpu,
+                    cancel,
+                )?;
+                check_cancel(cancel)?;
+                let raw = cpu_sess.run_moge2(
+                    &inp.tensor_chw,
+                    inp.height,
+                    inp.width,
+                    inp.num_tokens,
+                    cancel,
+                )?;
                 validate_moge_output(&raw)?;
                 *sess = Some(cpu_sess);
                 raw
@@ -791,7 +882,9 @@ impl InferenceEngine {
         work_rgb: &RgbImage,
         hole_mask: &GrayImage,
         active_device: &ExecutionDevice,
+        cancel: &AtomicBool,
     ) -> Result<RgbImage, InferError> {
+        check_cancel(cancel)?;
         if !hole_mask.data.iter().any(|&v| v > 0) {
             return Ok(work_rgb.clone());
         }
@@ -809,10 +902,15 @@ impl InferenceEngine {
         let expected_lama = 3 * (pad_rgb.width as usize) * (pad_rgb.height as usize);
         let pred_nchw = {
             let attempt = (|| -> Result<Vec<f32>, InferError> {
-                let mut sess =
-                    self.runner
-                        .open_session(ModelId::LaMa, &model_path, initial_backend)?;
-                let res = sess.run_lama(&img_nchw, &msk_nchw, pad_rgb.height, pad_rgb.width);
+                let mut sess = self.runner.open_session(
+                    ModelId::LaMa,
+                    &model_path,
+                    initial_backend,
+                    cancel,
+                )?;
+                check_cancel(cancel)?;
+                let res =
+                    sess.run_lama(&img_nchw, &msk_nchw, pad_rgb.height, pad_rgb.width, cancel);
                 drop(sess);
                 let out = res?;
                 validate_lama_output(&out, expected_lama)?;
@@ -822,11 +920,21 @@ impl InferenceEngine {
             match attempt {
                 Ok(out) => out,
                 Err(err) if initial_backend.is_gpu() && err.is_fallback_eligible() => {
-                    let mut cpu_sess =
-                        self.runner
-                            .open_session(ModelId::LaMa, &model_path, EpBackend::Cpu)?;
-                    let res =
-                        cpu_sess.run_lama(&img_nchw, &msk_nchw, pad_rgb.height, pad_rgb.width);
+                    check_cancel(cancel)?;
+                    let mut cpu_sess = self.runner.open_session(
+                        ModelId::LaMa,
+                        &model_path,
+                        EpBackend::Cpu,
+                        cancel,
+                    )?;
+                    check_cancel(cancel)?;
+                    let res = cpu_sess.run_lama(
+                        &img_nchw,
+                        &msk_nchw,
+                        pad_rgb.height,
+                        pad_rgb.width,
+                        cancel,
+                    );
                     drop(cpu_sess);
                     let out = res?;
                     validate_lama_output(&out, expected_lama)?;
@@ -862,16 +970,14 @@ fn backend_for(device: &ExecutionDevice) -> EpBackend {
     match device {
         ExecutionDevice::DirectMl => EpBackend::DirectMl,
         ExecutionDevice::CoreMl => EpBackend::CoreMl,
-        ExecutionDevice::CpuForced | ExecutionDevice::CpuFallback(_) => EpBackend::Cpu,
+        ExecutionDevice::CpuDefault
+        | ExecutionDevice::CpuForced
+        | ExecutionDevice::CpuFallback(_) => EpBackend::Cpu,
     }
 }
 
-fn check_cancel(
-    cancel: &AtomicBool,
-    on_event: &(dyn Fn(PipelineEvent) + Sync),
-) -> Result<(), InferError> {
+fn check_cancel(cancel: &AtomicBool) -> Result<(), InferError> {
     if cancel.load(Ordering::Relaxed) {
-        on_event(PipelineEvent::Cancelled);
         return Err(InferError::Cancelled);
     }
     Ok(())

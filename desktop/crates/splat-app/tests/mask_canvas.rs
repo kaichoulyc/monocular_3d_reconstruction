@@ -747,7 +747,7 @@ fn test_undo_mask_edit_guarded_when_busy() {
 fn test_manual_compute_device_selection_propagates_to_commands_and_config_events() {
     let mut state = AppState::new();
     assert_eq!(state.compute_device, ComputeDevice::Auto);
-    assert_eq!(state.device, ExecutionDevice::platform_gpu());
+    assert_eq!(state.device, ExecutionDevice::platform_default());
 
     // Loading config from ModelsChecked applies saved Cpu preference.
     state.handle_worker_event(WorkerEvent::ModelsChecked {
@@ -771,7 +771,7 @@ fn test_manual_compute_device_selection_propagates_to_commands_and_config_events
         WorkerCommand::SetComputeDevice(ComputeDevice::Auto)
     ));
     assert_eq!(state.compute_device, ComputeDevice::Auto);
-    assert_eq!(state.device, ExecutionDevice::platform_gpu());
+    assert_eq!(state.device, ExecutionDevice::platform_default());
 
     // Blocked while a background task is active.
     state.busy_task = Some(ActiveTask::Segmenting);
@@ -859,6 +859,15 @@ fn test_device_badge_copy_covers_coreml_directml_and_fallbacks() {
         "unexpected DirectML tooltip: {tooltip}"
     );
 
+    let (_color, label, tooltip) = splat_app::ui::device_badge_copy(&ExecutionDevice::CpuDefault);
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(label, "CPU (Apple Silicon)");
+        assert!(tooltip.contains("Metal"), "unexpected tooltip: {tooltip}");
+    }
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!(label, "CPU");
+
     let (_color, label, _tooltip) = splat_app::ui::device_badge_copy(&ExecutionDevice::CpuForced);
     assert_eq!(label, "CPU only (manual)");
 
@@ -874,4 +883,34 @@ fn test_device_badge_copy_covers_coreml_directml_and_fallbacks() {
         tooltip.contains("reason"),
         "expected fallback tooltip to include reason, got: {tooltip}"
     );
+}
+
+#[test]
+fn test_cancelling_flag_resets_on_cancel_and_finish_events() {
+    let mut state = AppState::new();
+    state.models_ready = true;
+    state.select_photo(PathBuf::from("cat.png"), None, Some((64, 64)), None);
+
+    let _cmd = state
+        .generate_scene_command()
+        .expect("generate_scene_command");
+    assert_eq!(state.busy_task, Some(ActiveTask::Segmenting));
+    assert!(!state.cancelling);
+
+    state.cancelling = true;
+    state.handle_worker_event(WorkerEvent::TaskCancelled(ActiveTask::Segmenting));
+    assert_eq!(state.busy_task, None);
+    assert!(!state.cancelling);
+
+    let _cmd = state
+        .generate_scene_command()
+        .expect("generate_scene_command");
+    state.cancelling = true;
+    state.handle_worker_event(WorkerEvent::TaskFailed {
+        task: ActiveTask::Segmenting,
+        error: "boom".to_string(),
+        media_feature_pack_missing: false,
+    });
+    assert_eq!(state.busy_task, None);
+    assert!(!state.cancelling);
 }
