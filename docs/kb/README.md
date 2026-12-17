@@ -1,6 +1,6 @@
 # System Knowledge Base
 
-Verified against: `b907000` (`main`)
+Verified against: `fcb8eb9` (`macos-apple-silicon-port`)
 
 This knowledge base documents the architecture, tooling, standing decisions, and verified run history for **Splat Studio**, tracked in [`kaichoulyc/monocular_gausian_splatting`](https://github.com/kaichoulyc/monocular_gausian_splatting).
 
@@ -10,10 +10,10 @@ Check each file's **Verified against** commit against `HEAD` before relying on i
 
 | Document | Contents |
 | --- | --- |
-| [tools.md](tools.md) | Launchers, FastAPI server, Python pipeline, native Rust desktop app, NSIS installer, standalone `gs-refine` CLI, and quality tools |
-| [decisions.md](decisions.md) | Standing architectural, packaging, and Windows compatibility decisions |
-| [run-history.md](run-history.md) | Chronological log of verified builds, tests, and GPU inference runs |
-| [desktop-build-and-ship.md](../desktop-build-and-ship.md) | Windows desktop build, ONNX export, Hugging Face hosting, and installer shipping guide |
+| [tools.md](tools.md) | Launchers, FastAPI server, Python pipeline, native Rust desktop app, NSIS/`.dmg` packagers, standalone `gs-refine` CLI, and quality tools |
+| [decisions.md](decisions.md) | Standing architectural, packaging, Windows, and macOS Apple Silicon compatibility decisions |
+| [run-history.md](run-history.md) | Chronological log of verified builds, tests, and GPU/CoreML inference runs |
+| [desktop-build-and-ship.md](../desktop-build-and-ship.md) | Windows & macOS desktop build, ONNX export, Hugging Face hosting, and installer shipping guide |
 
 ## Quick Commands (Windows)
 
@@ -35,6 +35,24 @@ uv --directory tools/gs_refine sync --python 3.10
 uv --directory tools/gs_refine run --no-sync gs-refine ../../web/assets/example.webp -o ../../out_3dgs.ply
 ```
 
+## Quick Commands (macOS Apple Silicon)
+
+```bash
+# Build arm64 release binary (macOS 13.0+) and package SplatStudio-<version>-arm64.dmg
+./desktop/installer/build_dmg.sh
+
+# Build arm64 release binary only
+MACOSX_DEPLOYMENT_TARGET=13.0 cargo build --release --target aarch64-apple-darwin -p splat-app --manifest-path desktop/Cargo.toml
+
+# Run Rust workspace quality gates (--all is required for virtual workspace manifest desktop/Cargo.toml)
+cargo fmt --manifest-path desktop/Cargo.toml --all --check
+cargo clippy --workspace --all-targets --manifest-path desktop/Cargo.toml -- -D warnings
+cargo test --workspace --manifest-path desktop/Cargo.toml
+
+# Run live CoreML ONNX E2E & benchmark (requires models/onnx/*.onnx and golden *.bin fixtures)
+cargo test -p splat-infer --manifest-path desktop/Cargo.toml -- --ignored --nocapture
+```
+
 ## Quality Gates
 
 ```powershell
@@ -44,7 +62,7 @@ uv run --no-sync mypy splat_studio tests tools/export_desktop_onnx.py
 uv run --no-sync pytest -v
 node --test tests/viewer_zoom.test.mjs tests/mask_editor.test.mjs tests/video_export.test.mjs
 
-cargo fmt --manifest-path desktop/Cargo.toml --check
+cargo fmt --manifest-path desktop/Cargo.toml --all --check
 cargo clippy --workspace --all-targets --manifest-path desktop/Cargo.toml -- -D warnings
 cargo test --workspace --manifest-path desktop/Cargo.toml
 

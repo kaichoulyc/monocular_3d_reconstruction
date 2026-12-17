@@ -1,6 +1,6 @@
 # Tools & Architecture
 
-Verified against: `f842211` (`macos-apple-silicon-port`)
+Verified against: `fcb8eb9` (`macos-apple-silicon-port`)
 
 ## Windows Launcher (`run.ps1`, `run.bat`)
 

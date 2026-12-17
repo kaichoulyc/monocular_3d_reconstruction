@@ -1,6 +1,6 @@
 # Splat Studio
 
-Local monocular 3D Gaussian Splatting workbench for turning single photos into interactive, tilt-explorable 3D scenes on Windows (CUDA GPU or CPU).
+Local monocular 3D Gaussian Splatting workbench for turning single photos into interactive, tilt-explorable 3D scenes on Windows (x64, DirectML/CUDA/CPU) and macOS Apple Silicon (`arm64`, CoreML/Metal/CPU).
 
 ## Overview
 
@@ -21,28 +21,32 @@ In both modes, the interactive **WebGL 2** preview lets you explore parallax dep
   - Binary `.ply` export unprojected to metric 3D coordinates (`ply_url`)
   - Looping 4-second H.264 `.mp4` orbit export via WebCodecs + `mp4-muxer`, native `MediaRecorder` MP4, or server-side `ffmpeg` fallback (`/api/video/mp4`)
 
-## Quick Start (Windows)
+## Quick Start
 
-### Option A: Standalone Native Windows Desktop App (`desktop/`)
+### Option A: Standalone Native Desktop App (`desktop/`)
 
-The native Rust desktop app (`splat-studio.exe`) runs **without** Python, Node.js, CUDA toolkit, Visual C++ Build Tools, or `ffmpeg`, using ONNX Runtime (DirectML GPU with automatic CPU fallback and a manual **Auto (GPU → CPU) / CPU Only** toggle persisted in `%LOCALAPPDATA%\SplatStudio\config.json`), `wgpu` (DX12 / Vulkan / WARP), and Windows Media Foundation H.264 encoding.
+The native Rust desktop app runs **without** Python, Node.js, CUDA toolkit, Visual C++ Build Tools, Xcode Command Line Tools, or `ffmpeg`, downloading or importing the three ONNX weights (`birefnet.onnx`, `lama.onnx`, `moge2.onnx`) on first launch (anonymously from [`Kaichoulyc/splat-studio-onnx`](https://huggingface.co/Kaichoulyc/splat-studio-onnx) or via local folder import) and providing a manual **Auto (GPU → CPU) / CPU Only** toggle persisted in `config.json`.
 
-- **Per-user NSIS Installer:** `SplatStudio-Setup-0.1.0-x64.exe` (~19 MB) installs to `%LOCALAPPDATA%\Programs\SplatStudio\` without administrator privileges and downloads (no account required, from [`Kaichoulyc/splat-studio-onnx`](https://huggingface.co/Kaichoulyc/splat-studio-onnx)) or imports locally the three ONNX weights (`birefnet.onnx`, `lama.onnx`, `moge2.onnx`) into `%LOCALAPPDATA%\SplatStudio\models\`.
-- **Build from source:**
+- **Windows x64 (`splat-studio.exe`):** Uses ONNX Runtime **DirectML** GPU acceleration (with automatic CPU fallback), `wgpu` (DX12 / Vulkan / WARP), and Windows **Media Foundation** H.264 encoding. The per-user NSIS installer (`SplatStudio-Setup-0.1.0-x64.exe`, ~19.2 MB) installs to `%LOCALAPPDATA%\Programs\SplatStudio\` without administrator privileges and stores models/config in `%LOCALAPPDATA%\SplatStudio\`.
+- **macOS Apple Silicon (`Splat Studio.app`, `arm64`, macOS 13.0+):** Uses ONNX Runtime **CoreML** acceleration (with automatic CPU fallback), `wgpu` (**Metal**), and native **AVFoundation / VideoToolbox** H.264 encoding. The drag-to-Applications disk image (`SplatStudio-0.1.0-arm64.dmg`, ~17.5 MB) packages `Splat Studio.app` and stores models/config in `~/Library/Application Support/SplatStudio/`.
+
+**Windows build & installer (`PowerShell`, requires [NSIS](https://nsis.sourceforge.io/) `makensis.exe`):**
 
 ```powershell
 cargo build --release -p splat-app --manifest-path desktop/Cargo.toml
-```
-
-- **Build the NSIS installer** (requires [NSIS](https://nsis.sourceforge.io/) `makensis.exe`):
-
-```powershell
 powershell -ExecutionPolicy Bypass -File .\desktop\installer\build_installer.ps1
 ```
 
-To export the ONNX models from PyTorch during development, or for Hugging Face model hosting, licensing, versioning, and the shipping checklist, see [the Windows Desktop Build & Ship Guide](docs/desktop-build-and-ship.md).
+**macOS Apple Silicon build & `.dmg` (`zsh` / `bash`, requires Xcode Command Line Tools & `aarch64-apple-darwin` target):**
 
-### Option B: Python + Web UI (`run.bat` / `run.ps1`)
+```bash
+MACOSX_DEPLOYMENT_TARGET=13.0 cargo build --release --target aarch64-apple-darwin -p splat-app --manifest-path desktop/Cargo.toml
+./desktop/installer/build_dmg.sh
+```
+
+For build prerequisites, ONNX model export, Hugging Face hosting, Gatekeeper/SmartScreen first-launch instructions, versioning, and clean-profile checklists, see [the Desktop Build & Ship Guide](docs/desktop-build-and-ship.md).
+
+### Option B: Python + Web UI (`run.bat` / `run.ps1`, Windows)
 
 #### Prerequisites
 
@@ -95,8 +99,8 @@ BiRefNet (`ZhengPeng7/BiRefNet`) and MoGe-2 (`microsoft/moge-2-vitl-normal`) wei
 | `splat_studio/layered/` | BiRefNet matting, LaMa inpainting/outpainting, MoGe-2 lifting, depth alignment, packing, video |
 | `frontend/` | React 19 + Tailwind CSS v4 + Vite UI source |
 | `web/` | WebGL 2 `.splat` viewer, mask editor, workflow timeline, MP4 exporter |
-| `desktop/` | Standalone Rust desktop workspace (`splat-core`, `splat-models`, `splat-infer`, `splat-render`, `splat-video`, `splat-app`) and NSIS installer (`desktop/installer/`) |
-| `docs/desktop-build-and-ship.md` | Windows desktop build, ONNX export, Hugging Face hosting, and installer shipping guide |
+| `desktop/` | Standalone Rust desktop workspace (`splat-core`, `splat-models`, `splat-infer`, `splat-render`, `splat-video`, `splat-app`), Windows NSIS installer, and macOS `.dmg` packager (`desktop/installer/`) |
+| `docs/desktop-build-and-ship.md` | Windows & macOS desktop build, ONNX export, Hugging Face hosting, and installer shipping guide |
 | `tools/export_desktop_onnx.py` | Developer ONNX exporter and parity verifier for the standalone desktop app |
 | `tools/gs_refine/` | Standalone isolated Python 3.10 CLI (`gs-refine`) for full-SH 3DGS optimization |
 | `tests/` | Python (`pytest`) and JavaScript (`node --test`) verification suites |
@@ -128,7 +132,7 @@ uv run --no-sync mypy splat_studio tests tools/export_desktop_onnx.py
 uv run --no-sync pytest -v
 node --test tests/viewer_zoom.test.mjs tests/mask_editor.test.mjs tests/video_export.test.mjs
 
-cargo fmt --manifest-path desktop/Cargo.toml --check
+cargo fmt --manifest-path desktop/Cargo.toml --all --check
 cargo clippy --workspace --all-targets --manifest-path desktop/Cargo.toml -- -D warnings
 cargo test --workspace --manifest-path desktop/Cargo.toml
 ```
