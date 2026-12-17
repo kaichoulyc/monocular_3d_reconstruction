@@ -50,7 +50,7 @@ def _assert_valid_ply(
         assert name in prop_names
     rest_energy = sum(
         float(np.abs(np.asarray(vertex.data[name], dtype=np.float32)).max())
-        for name in rest_names[:3]
+        for name in rest_names
     )
     return int(vertex.count), rest_energy > 1e-6
 

@@ -217,6 +217,51 @@ def build_gaussians_from_points(
     )
 
 
+def _extract_extra_layer(
+    geom: GeometryData,
+) -> tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.uint8]] | None:
+    if (
+        geom.extra_points is None
+        or geom.extra_normals is None
+        or geom.extra_rgb is None
+    ):
+        return None
+    pts = geom.extra_points
+    nrm = geom.extra_normals
+    rgb = geom.extra_rgb
+    if pts.ndim < 2 or pts.shape[-1] != 3:
+        raise ValueError("geom.extra_points must have trailing dimension 3.")
+    if nrm.shape != pts.shape or rgb.shape != pts.shape:
+        raise ValueError("GeometryData extra layer shapes are inconsistent.")
+    pts_flat = pts.reshape(-1, 3).astype(np.float32, copy=False)
+    nrm_flat = nrm.reshape(-1, 3).astype(np.float32, copy=False)
+    rgb_flat = rgb.reshape(-1, 3)
+    valid = (
+        np.isfinite(pts_flat).all(axis=-1)
+        & (pts_flat[:, 2] > 0.0)
+        & np.isfinite(nrm_flat).all(axis=-1)
+    )
+    if not np.any(valid):
+        return None
+    return pts_flat[valid], nrm_flat[valid], rgb_flat[valid]
+
+
+def _append_extra_layer(
+    pts: NDArray[np.float32],
+    nrm: NDArray[np.float32],
+    rgb: NDArray[np.uint8],
+    geom: GeometryData,
+) -> tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.uint8]]:
+    extra = _extract_extra_layer(geom)
+    if extra is None:
+        return pts, nrm, rgb
+    return (
+        np.concatenate([pts, extra[0]], axis=0),
+        np.concatenate([nrm, extra[1]], axis=0),
+        np.concatenate([rgb, extra[2]], axis=0),
+    )
+
+
 def _extract_valid_batch(
     geom: GeometryData,
     config: RefineConfig,
@@ -234,6 +279,7 @@ def _extract_valid_batch(
     pts = geom.points_3d[mask].astype(np.float32, copy=False)
     nrm = geom.normals[mask].astype(np.float32, copy=False)
     rgb = geom.rgb[mask]
+    pts, nrm, rgb = _append_extra_layer(pts, nrm, rgb, geom)
     n_valid = pts.shape[0]
     radius_scale = 1.0
     if n_valid > config.init_splats:
