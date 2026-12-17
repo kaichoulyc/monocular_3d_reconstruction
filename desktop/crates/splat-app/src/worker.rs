@@ -10,19 +10,18 @@ use std::time::{Duration, Instant};
 
 use image::{ImageFormat, ImageReader};
 use splat_core::image_io::MAX_PIXELS;
-use splat_core::{export_metric_ply, read_image, RgbImage};
+use splat_core::{export_metric_ply, read_image};
 use splat_infer::{InferError, InferenceEngine};
 use splat_models::manifest::is_placeholder_gdrive_id;
 use splat_models::{DownloadProgress, ModelError, ModelId, ModelState, ModelStore};
 use splat_render::{create_headless_device, SplatRenderer};
 use splat_video::{export_loop_mp4, VideoError};
 
+use crate::mask_canvas::downscale_rgb_preview;
 use crate::state::{
     ActiveTask, AppMode, ExportKind, WorkerCommand, WorkerEvent, DEFAULT_SPLAT_LIMIT,
-    EXAMPLE_WEBP_BYTES,
+    EXAMPLE_WEBP_BYTES, PREVIEW_MAX_EDGE,
 };
-
-const PREVIEW_MAX_EDGE: u32 = 1400;
 
 /// Fast header-only validation rejecting unsupported formats and >32 MP photos before queuing.
 pub fn validate_image_header(path: &Path) -> Result<(u32, u32), String> {
@@ -706,35 +705,6 @@ fn handle_export_mp4(
             error: err.to_string(),
             media_feature_pack_missing: false,
         }),
-    }
-}
-
-fn downscale_rgb_preview(rgb: &RgbImage, max_edge: u32) -> RgbImage {
-    let longest = rgb.width.max(rgb.height);
-    if longest <= max_edge || rgb.width == 0 || rgb.height == 0 {
-        return rgb.clone();
-    }
-    let scale = f64::from(max_edge) / f64::from(longest);
-    let dst_w = ((f64::from(rgb.width) * scale).round() as u32).max(1);
-    let dst_h = ((f64::from(rgb.height) * scale).round() as u32).max(1);
-    let sw = rgb.width as usize;
-    let sh = rgb.height as usize;
-    let dw = dst_w as usize;
-    let dh = dst_h as usize;
-    let mut data = Vec::with_capacity(dw * dh * 3);
-    for dy in 0..dh {
-        let sy = ((dy * sh) / dh).min(sh - 1);
-        let row = sy * sw;
-        for dx in 0..dw {
-            let sx = ((dx * sw) / dw).min(sw - 1);
-            let idx = (row + sx) * 3;
-            data.extend_from_slice(&rgb.data[idx..idx + 3]);
-        }
-    }
-    RgbImage {
-        width: dst_w,
-        height: dst_h,
-        data,
     }
 }
 

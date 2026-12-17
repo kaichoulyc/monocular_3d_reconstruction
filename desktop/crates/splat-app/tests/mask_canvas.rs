@@ -309,3 +309,250 @@ fn test_embedded_example_webp_and_header_validation() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn test_panorama_preview_photo_and_rgb_color_image_clamped_to_2048() {
+    let mut state = AppState::new();
+    state.models_ready = true;
+    let photo_path = PathBuf::from("panorama.jpg");
+
+    // Case 1: apply_segment_result without prior PreviewDecoded must downscale preview_photo.
+    let pano = synthetic_rgb(9000, 100);
+    state.handle_worker_event(WorkerEvent::SegmentFinished {
+        photo_path: photo_path.clone(),
+        result: SegmentResult {
+            source_rgb: pano.clone(),
+            focal: 4500.0,
+            mask: GrayImage {
+                width: 9000,
+                height: 100,
+                data: vec![255u8; 9000 * 100],
+            },
+            coverage: 1.0,
+            no_subject_detected: true,
+            elapsed_s: 0.5,
+        },
+    });
+    assert_eq!(state.active_photo_dims, Some((9000, 100)));
+    let preview = state
+        .preview_photo
+        .as_ref()
+        .expect("preview_photo populated");
+    assert!(
+        preview.width <= 2048 && preview.height <= 2048,
+        "preview_photo must stay <= 2048px, got {}x{}",
+        preview.width,
+        preview.height
+    );
+
+    // Case 2: existing downscaled preview_photo from PreviewDecoded is preserved on SegmentFinished.
+    let pano_path_2 = PathBuf::from("panorama2.jpg");
+    state.select_photo(pano_path_2.clone(), None, Some((9000, 100)), None);
+    let pre_decoded = synthetic_rgb(1400, 16);
+    state.handle_worker_event(WorkerEvent::PreviewDecoded {
+        photo_path: pano_path_2.clone(),
+        preview_rgb: pre_decoded.clone(),
+        orig_width: 9000,
+        orig_height: 100,
+    });
+    let rev_before = state.preview_revision;
+    state.handle_worker_event(WorkerEvent::SegmentFinished {
+        photo_path: pano_path_2,
+        result: SegmentResult {
+            source_rgb: pano.clone(),
+            focal: 4500.0,
+            mask: GrayImage {
+                width: 9000,
+                height: 100,
+                data: vec![0u8; 9000 * 100],
+            },
+            coverage: 0.0,
+            no_subject_detected: true,
+            elapsed_s: 0.4,
+        },
+    });
+    let preserved = state
+        .preview_photo
+        .as_ref()
+        .expect("preserved preview_photo");
+    assert_eq!((preserved.width, preserved.height), (1400, 16));
+    assert_eq!(state.preview_revision, rev_before);
+
+    // Case 3: direct ColorImage upload builder clamps oversized RGB inputs to <= 2048px.
+    let color_img = splat_app::ui::build_rgb_color_image(&pano);
+    let img_size = color_img.resolution();
+    assert!(
+        img_size[0] <= 2048 && img_size[1] <= 2048,
+        "build_rgb_color_image must clamp to <= 2048px, got {:?}",
+        img_size
+    );
+    assert!(img_size[0] > 0 && img_size[1] > 0);
+}
+
+#[test]
+fn test_mask_editor_proxy_preview_clamped_and_native_export_preserved() {
+    let width = 3000u32;
+    let height = 2000u32;
+    let photo = synthetic_rgb(width, height);
+    let initial_alpha = GrayImage {
+        width,
+        height,
+        data: vec![0u8; (width * height) as usize],
+    };
+
+    let mut editor = MaskEditorState::new(photo, initial_alpha);
+    assert_eq!((editor.width(), editor.height()), (width, height));
+
+    let (pw, ph) = editor.preview_dims();
+    assert!(
+        pw <= 2048 && ph <= 2048 && pw > 0 && ph > 0,
+        "proxy dims must stay <= 2048px, got {pw}x{ph}"
+    );
+    assert_eq!(pw, 2048);
+
+    editor.set_tool(MaskTool::Add);
+    editor.set_brush_size(24.0);
+    editor.apply_stroke_segment((1500.0, 1000.0), (1500.0, 1000.0));
+    editor.set_edge_params(6, 4);
+    editor.set_view(MaskView::Cutout);
+
+    let center_idx = ((ph as usize / 2) * pw as usize + (pw as usize / 2)) * 4;
+    let rgba = editor.render_preview_rgba();
+    assert_eq!(rgba.len(), (pw as usize) * (ph as usize) * 4);
+    assert!(
+        rgba[center_idx + 2] > 100,
+        "proxy cutout should display painted foreground pixel (B=140), got {:?}",
+        &rgba[center_idx..center_idx + 4]
+    );
+
+    assert_eq!(editor.working_alpha().len(), (width * height) as usize);
+    assert_eq!(editor.working_alpha()[1000 * width as usize + 1500], 255);
+    let exported = editor.export_mask();
+    assert_eq!((exported.width, exported.height), (width, height));
+    assert_eq!(exported.data.len(), (width * height) as usize);
+    assert_eq!(exported.data[1000 * width as usize + 1500], 255);
+
+    // Undo restores both working_alpha and proxy preview back to checkerboard.
+    assert!(editor.undo());
+    assert_eq!(editor.working_alpha()[1000 * width as usize + 1500], 0);
+    let undone_rgba = editor.render_preview_rgba();
+    assert!(
+        undone_rgba[center_idx + 2] <= 52,
+        "undone proxy cutout should return to checkerboard, got {:?}",
+        &undone_rgba[center_idx..center_idx + 4]
+    );
+
+    // Also verify ultra-wide 9000x100 panorama proxy clamp and native export.
+    let pano = synthetic_rgb(9000, 100);
+    let pano_mask = GrayImage {
+        width: 9000,
+        height: 100,
+        data: vec![255u8; 9000 * 100],
+    };
+    let mut pano_editor = MaskEditorState::new(pano, pano_mask);
+    let (ppw, pph) = pano_editor.preview_dims();
+    assert!(ppw <= 2048 && pph <= 2048 && ppw > 0 && pph > 0);
+    pano_editor.set_edge_params(10, 10);
+    assert_eq!(
+        pano_editor.render_preview_rgba().len(),
+        (ppw as usize) * (pph as usize) * 4
+    );
+    let pano_export = pano_editor.export_mask();
+    assert_eq!((pano_export.width, pano_export.height), (9000, 100));
+}
+
+#[test]
+fn test_switch_to_full_and_scene_finished_clear_mask_editor_and_segment() {
+    let mut state = AppState::new();
+    state.models_ready = true;
+    let photo_path = PathBuf::from("subject.jpg");
+
+    let seg = SegmentResult {
+        source_rgb: synthetic_rgb(32, 24),
+        focal: 400.0,
+        mask: GrayImage {
+            width: 32,
+            height: 24,
+            data: vec![0u8; 32 * 24],
+        },
+        coverage: 0.0,
+        no_subject_detected: true,
+        elapsed_s: 0.3,
+    };
+
+    // 1. switch_to_full_scene_command clears mask_editor and segment_result.
+    state.handle_worker_event(WorkerEvent::SegmentFinished {
+        photo_path: photo_path.clone(),
+        result: seg.clone(),
+    });
+    state
+        .mask_editor
+        .as_mut()
+        .unwrap()
+        .apply_stroke_segment((4.0, 4.0), (8.0, 4.0));
+    assert!(state.mask_editor.is_some());
+    assert!(state.segment_result.is_some());
+
+    let cmd = state
+        .switch_to_full_scene_command()
+        .expect("switch_to_full_scene_command");
+    assert!(matches!(cmd, WorkerCommand::ReconstructFull(_)));
+    assert!(
+        state.mask_editor.is_none(),
+        "switch_to_full_scene_command must drop mask_editor"
+    );
+    assert!(
+        state.segment_result.is_none(),
+        "switch_to_full_scene_command must drop segment_result"
+    );
+
+    // 2. WorkerEvent::SceneFinished clears mask_editor and segment_result after extracting timings.
+    state.busy_task = None;
+    state.mode = AppMode::SubjectFocus;
+    state.handle_worker_event(WorkerEvent::SegmentFinished {
+        photo_path,
+        result: seg,
+    });
+    state
+        .mask_editor
+        .as_mut()
+        .unwrap()
+        .apply_stroke_segment((4.0, 4.0), (8.0, 4.0));
+    let layered_cmd = state
+        .reconstruct_layered_command()
+        .expect("reconstruct_layered_command");
+    assert!(matches!(
+        layered_cmd,
+        WorkerCommand::ReconstructLayered { .. }
+    ));
+    assert!(state.mask_editor.is_some());
+    assert!(state.segment_result.is_some());
+
+    let g = Gaussians3D {
+        means: vec![[0.0, 0.0, 2.0]],
+        scales: vec![[0.1, 0.1, 0.02]],
+        quats: vec![[1.0, 0.0, 0.0, 0.0]],
+        colors_lin: vec![[0.8, 0.2, 0.2]],
+        opacities: vec![0.95],
+    };
+    let packed = pack_scene(&g, 100, (1.0, 1.0), (32, 24, 400.0));
+    state.handle_worker_event(WorkerEvent::SceneFinished {
+        mode: AppMode::SubjectFocus,
+        result: SceneResult {
+            packed,
+            merged: g,
+            timings: Vec::new(),
+            device: ExecutionDevice::DirectMl,
+        },
+    });
+    assert_eq!(state.stage, StageView::Viewport3D);
+    assert!(
+        state.mask_editor.is_none(),
+        "SceneFinished must drop mask_editor"
+    );
+    assert!(
+        state.segment_result.is_none(),
+        "SceneFinished must drop segment_result"
+    );
+    assert!(state.stage_timings.iter().any(|t| t.stage == "segment"));
+}
