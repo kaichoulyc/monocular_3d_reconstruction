@@ -194,6 +194,13 @@ def _slice_vae_skip_acts(vae: Any) -> None:
         vae.decoder.incoming_skip_acts = [block[:1] for block in down_blocks]
 
 
+def _clear_vae_skip_acts(vae: Any) -> None:
+    if hasattr(vae.encoder, "current_down_blocks"):
+        vae.encoder.current_down_blocks = None
+    if hasattr(vae.decoder, "incoming_skip_acts"):
+        vae.decoder.incoming_skip_acts = None
+
+
 def _tensor_to_uint8_rgb(
     decoded: torch.Tensor, orig_hw: tuple[int, int]
 ) -> NDArray[np.uint8]:
@@ -228,7 +235,10 @@ def _run_single_step(
         noise_pred, t_step, latents, return_dict=False
     )[0]
     _slice_vae_skip_acts(comp.vae)
-    decoded = comp.vae.decode(latents[:1] / scaling, return_dict=False)[0]
+    try:
+        decoded = comp.vae.decode(latents[:1] / scaling, return_dict=False)[0]
+    finally:
+        _clear_vae_skip_acts(comp.vae)
     return cast(torch.Tensor, decoded)
 
 
@@ -262,11 +272,13 @@ class DifixRefiner:
         self._timestep = timestep
         self._prompt = prompt
         self._components: DifixComponentsLike | None = None
+        self._device: torch.device | None = None
 
     def _inject_components_for_test(
         self, components: DifixComponentsLike
     ) -> None:
         self._components = components
+        self._device = components.prompt_embeds.device
 
     def load(self, device: torch.device) -> None:
         """Download/resolve and load ``nvidia/difix_ref`` onto ``device``.
@@ -278,12 +290,14 @@ class DifixRefiner:
             device: Target PyTorch device.
         """
         if self._components is not None:
-            if _same_device(self._components.prompt_embeds.device, device):
+            loaded_dev = self._device or self._components.prompt_embeds.device
+            if _same_device(loaded_dev, device):
                 return
             self.unload()
         self._components = _load_difix_components(
             self._model_id, self._prompt, device
         )
+        self._device = device
 
     @torch.no_grad()
     def refine(
@@ -323,6 +337,7 @@ class DifixRefiner:
     def unload(self) -> None:
         """Drop model references, run GC, and clear CUDA cache if available."""
         self._components = None
+        self._device = None
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
