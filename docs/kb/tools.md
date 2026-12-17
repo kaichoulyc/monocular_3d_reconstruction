@@ -1,6 +1,6 @@
 # Tools & Architecture
 
-Verified against: `b841f6d`
+Verified against: `18d37a8` (`main`) + `ba83235` (`standalone_rust_windows_app`)
 
 ## Windows Launcher (`run.ps1`, `run.bat`)
 
@@ -62,7 +62,7 @@ Verified against: `b841f6d`
 ## Python Quality Tooling & Automation (`pyproject.toml`, `Makefile`, `tests/`, `.agents/`)
 
 - **Package & environment**: `pyproject.toml` configures `splat-studio` with `uv` (`>=3.11,<3.13`), `cu128` and `cpu` extras, and `dev` group (`ruff`, `mypy`, `pytest`, `httpx`).
-- **Quality gates**: `Makefile` defines `fmt`, `fmt-check`, `lint`, `mypy`, `typecheck`, `test`, `test-e2e`, `quality`, and `ci` targeting `tests`, `splat_studio`, and `tools`.
+- **Quality gates**: `Makefile` defines `fmt`, `fmt-check`, `lint`, `mypy`, `typecheck`, `test`, `test-e2e`, `quality`, and `ci` targeting `tests`, `splat_studio`, and `tools/export_desktop_onnx.py` (`tools/gs_refine` is excluded from root checks and verified in its own subproject).
 - **Tests**:
   - `tests/test_windows_compat.py`, `tests/test_layered_*.py`, `tests/test_video_mp4.py`, `tests/test_docs_sync_hook.py`, `tests/test_export_desktop_onnx.py` (`pytest -v`; `SPLAT_RUN_E2E=1` for `test_layered_e2e.py`).
   - `tests/viewer_zoom.test.mjs`, `tests/mask_editor.test.mjs`, `tests/video_export.test.mjs` (`node --test`).
@@ -81,3 +81,15 @@ Verified against: `b841f6d`
 - **NSIS Per-User Installer (`desktop/installer/splat-studio.nsi`, `desktop/installer/build_installer.ps1`)**:
   - `build_installer.ps1` builds `cargo build --release -p splat-app`, copies `splat-studio.exe`, `DirectML.dll` (and `onnxruntime.dll` if present), and `manifest.example.json` (when `-UseExampleManifest` is passed, taking precedence over `manifest.local.json`) or `manifest.local.json` as `manifest.json`, compiles `SplatStudio-Setup-<version>-x64.exe` with `SetCompressor /SOLID lzma`, and enforces `< 35 MB`.
   - Installs per-user (`RequestExecutionLevel user`) to `%LOCALAPPDATA%\Programs\SplatStudio\`, adds Start Menu + Desktop shortcuts and HKCU uninstall keys, and provides an uninstaller checkbox to optionally remove `%LOCALAPPDATA%\SplatStudio\models\`.
+
+## Standalone Full-SH 3DGS CLI (`tools/gs_refine/`)
+
+- **Isolated Environment (`tools/gs_refine/pyproject.toml`, `tools/gs_refine/uv.lock`)**: Standalone `uv` subproject pinned to `requires-python = ">=3.10,<3.11"`, `torch==2.4.1` + `torchvision==0.19.1` (`pytorch-cu124`), `gsplat==1.5.3` (`https://docs.gsplat.studio/whl/pt24cu124` prebuilt `cp310-win_amd64` wheel), `diffusers==0.25.1` + `peft`, `moge` (`07444410f1e33f402353b99d6ccd26bd31e469e8`), `setuptools>=68`, `plyfile`, `opencv-python-headless`, `scipy`, `kornia`, `timm==1.0.20`, plus `ruff`, strict `mypy`, and `pytest`.
+- **Entrypoints**: `gs-refine` (`tools/gs_refine/gs_refine/cli.py:main`) and `python -m gs_refine` (`tools/gs_refine/gs_refine/__main__.py`), requiring CUDA (`torch.cuda.is_available()`).
+- **5-Stage Sequential Pipeline** (unloading heavy models + `gc.collect()` + `torch.cuda.empty_cache()` between stages, operating in metric OpenCV camera space):
+  1. **Stage 1 (`image_io.py`, `geom.py`)**: EXIF-transposed RGB load, focal estimation / `--focal-mm` override, 8px-aligned resize to `--max-edge` (default `1024`), `MogeGeometryModel` (`microsoft/moge-2-vitl-normal`) metric 3D points & normals, default `LamaOutpainter` (`models/big-lama.pt`, fallback to bounded-frustum `pad=0` if missing) border outpainting + damped `1/Z` edge extrapolation, and optional `--layered` BiRefNet + Poisson `1/Z` hole stitching preserving occluded behind-subject geometry (`extra_points`, `extra_normals`, `extra_rgb`) and LaMa RGB on dilated halo pixels.
+  2. **Stage 2 (`init.py`)**: Metric OpenCV Gaussian warm-start (`means`, `quats`, `log_scales`, `opacity_logits`, `sh0`, `shN`) lifting primary and `--layered` occluded background points capped at `--init-splats` (default `min(300_000, --max-splats)`, rejecting `--init-splats > --max-splats`).
+  3. **Stage 3 (`optimize.py`, `losses.py`)**: `gsplat` Mip-Splatting anti-aliased (`rasterize_mode="antialiased"`, `render_mode="RGB+ED"`) degree-0 warm fit (`--warm-steps`, default `500`) with pure-PyTorch 11x11 Gaussian SSIM + L1 photometric loss, Huber metric depth anchor (`beta=0.05`), and scale/anisotropy regularization.
+  4. **Stage 4 (`cameras.py`, `difix.py`, `seeding.py`, `optimize.py`)** *(skipped with `--no-difix`, which defaults `--sh-degree 0` unless explicitly set)*: Progressive orbit rounds (`--rounds 2`, `--views-per-round 12`, `--max-tilt 20.0`), self-contained `DifixRefiner` (`nvidia/difix_ref`, single-step `t=199`, `ref_image = source_rgb`), inter-round `seed_hole_gaussians` (`alpha < 0.5` hole detection + Huber inverse-depth alignment on `alpha >= 0.85` pixels within `--max-splats` `600_000`), and progressive full-SH distillation (`--round-steps 800`, `--sh-degree 3`) keeping the unperturbed source photo anchored.
+  5. **Stage 5 (`export.py`, `optimize.py`)**: Corrupt/low-opacity splat filtering, atomic binary full-SH `.ply` export (`f_dc_0..2` + channel-major `f_rest_0..44`), and optional `--preview-dir` diagnostics: streams `iter_novel_renders` (`--turntable-frames 120`, `--turntable-fps 30`, `--preview-edge 1280`) directly over raw RGB24 stdin into `ffmpeg` (`libx264`, `-preset medium`, `-crf 16`, `-profile:v high`) for smooth `turntable.mp4`, while clearing stale PNGs and saving evenly spaced `novel_XXX.png` keyframes, `compare_XXX.png` strips, and `metrics.json`.
+- **Subproject Tests**: Fast CPU unit tests in `tools/gs_refine/tests/test_*.py` plus opt-in live GPU E2E (`GS_REFINE_RUN_E2E=1 uv --directory tools/gs_refine run --no-sync pytest tests/test_e2e_gpu.py -v -s`).
