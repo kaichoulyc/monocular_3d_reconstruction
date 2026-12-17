@@ -1,6 +1,6 @@
 .PHONY: fmt fmt-check lint mypy typecheck test test-e2e quality ci
 
-PY_TARGETS = tests splat_studio tools
+PY_TARGETS = tests splat_studio tools/export_desktop_onnx.py
 
 fmt:
 	uv run ruff format $(PY_TARGETS)

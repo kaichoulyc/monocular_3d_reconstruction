@@ -1,6 +1,6 @@
 # Standing Decisions
 
-Verified against: `b841f6d`
+Verified against: `18d37a8` (`main`) + `ba83235` (`standalone_rust_windows_app`)
 
 1. **Pure MoGe-2 + Self-Contained Gaussian Math (`Splat Studio`)**:
    - All Apple ML-SHARP checkpoints/sources (`third_party/ml-sharp/`), RK3588/RKNN NPU tooling (`tools/`, `rknn*.py`, `Dockerfile.compiler`, `run.sh`), and `push_bg_behind` ("move background to back") options were removed.
@@ -16,7 +16,7 @@ Verified against: `b841f6d`
    - `run.ps1` uses `$BindHost` instead of `$Host` to avoid colliding with PowerShell's read-only `$Host` automatic variable, and prefers `curl.exe` over `Invoke-WebRequest` for downloading `big-lama.pt`.
 
 4. **Quality gate scoping**:
-   - `ruff` (`line-length = 80`) and strict `mypy` are enforced across `splat_studio/`, `tests/`, and `tools/` (with only `splat_studio.server` route wrappers ignored for untyped FastAPI handlers).
+   - `ruff` (`line-length = 80`) and strict `mypy` are enforced across `splat_studio/`, `tests/`, and `tools/export_desktop_onnx.py` (with `tools/gs_refine` excluded from root checks and linted/tested in its own Python 3.10 subproject, and only `splat_studio.server` route wrappers ignored for untyped FastAPI handlers).
 
 5. **3D viewer zoom, pan, and video export**:
    - Uses cursor-anchored lens zoom (`0.5x`–`4.0x`) + 2D screen-space pan (right-drag, middle-drag, `Shift`+left-drag, two-finger pinch/pan) alongside bounded `9°` tilt parallax backed by tilt-matched border outpainting.
@@ -37,3 +37,8 @@ Verified against: `b841f6d`
    - **Sequential ONNX Execution & Fallbacks**: `splat-infer` loads and drops one ONNX session per stage, validates raw BiRefNet, LaMa, and MoGe-2 float outputs for finiteness (`InferError::InvalidOutput`), transparently falls back to CPU EP when DirectML fails or produces non-finite outputs (dropping any DirectML session first), and supports full-resolution (`<= 1536px` multiple-of-8) LaMa CPU EP fallback without downscaling or tiling.
    - **Downloader Validation & Blocking Timeout**: `splat-models` rejects non-single-component filenames (including Windows drive-relative paths like `C:foo.onnx`) in `Manifest::validate()`, and configures `reqwest::blocking::ClientBuilder::timeout(Duration::from_secs(30))` (per-operation connect/send/chunk read timeout without capping total multi-GB streaming time, avoiding `reqwest::ClientBuilder::read_timeout` which panics outside a Tokio reactor during `blocking::Response::read`).
    - **Windows Media Foundation H.264 MP4**: `splat-video` clamps exported video dimensions to even pixels `<= 1280px` and returns `VideoError::MediaFeaturePackMissing` on Windows N installations lacking H.264 Media Foundation codecs without interrupting `.splat`/`.ply` export.
+
+9. **Isolated Python 3.10 Subproject for `gs-refine` (`tools/gs_refine/`)**:
+   - Kept 100% isolated from root `pyproject.toml` / `uv.lock` / `splat_studio/` so `gsplat==1.5.3` (`pt24cu124` prebuilt `cp310-win_amd64` wheel on PyTorch `2.4.1+cu124`), `diffusers==0.25.1` + `peft`, and `setuptools>=68` (imported by `gsplat.cuda._backend`) run on Windows with zero local CUDA/MSVC compilation.
+   - Uses pure-PyTorch 11x11 Gaussian SSIM (`gs_refine/losses.py`) instead of native `fused-ssim`, and self-hosts `nvidia/difix_ref` (`gs_refine/difix.py`) directly from HF components (`AutoencoderKL` with sliced VAE skip acts + `UNet2DConditionModel`) since `pipeline_difix.py` is not shipped on Hugging Face.
+   - Runs end-to-end in metric OpenCV camera space (`+X` right, `+Y` down, `+Z` forward), unloads heavy models with `gc.collect()` + `torch.cuda.empty_cache()` between stages to fit comfortably inside 16 GB VRAM, anchors the unperturbed source photo in RGB and metric depth, and auto-defaults `--sh-degree 0` when `--no-difix` is passed without an explicit `--sh-degree`.

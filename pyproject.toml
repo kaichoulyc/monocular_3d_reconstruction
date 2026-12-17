@@ -67,10 +67,12 @@ torchvision = [
 [tool.ruff]
 line-length = 80
 target-version = "py312"
+exclude = ["tools/gs_refine"]
 
 [tool.mypy]
 python_version = "3.12"
 strict = true
+exclude = ["tools/gs_refine"]
 
 [[tool.mypy.overrides]]
 module = ["splat_studio.server"]
@@ -83,3 +85,4 @@ ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
+testpaths = ["tests"]

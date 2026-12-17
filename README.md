@@ -101,21 +101,48 @@ BiRefNet (`ZhengPeng7/BiRefNet`) and MoGe-2 (`microsoft/moge-2-vitl-normal`) wei
 | `web/` | WebGL 2 `.splat` viewer, mask editor, workflow timeline, MP4 exporter |
 | `desktop/` | Standalone Rust desktop workspace (`splat-core`, `splat-models`, `splat-infer`, `splat-render`, `splat-video`, `splat-app`) and NSIS installer (`desktop/installer/`) |
 | `docs/desktop-build-and-ship.md` | Windows desktop build, ONNX export, Google Drive hosting, and installer shipping guide |
-| `tools/` | Developer ONNX exporter and parity verifier (`export_desktop_onnx.py`) |
+| `tools/export_desktop_onnx.py` | Developer ONNX exporter and parity verifier for the standalone desktop app |
+| `tools/gs_refine/` | Standalone isolated Python 3.10 CLI (`gs-refine`) for full-SH 3DGS optimization |
 | `tests/` | Python (`pytest`) and JavaScript (`node --test`) verification suites |
+
+## Standalone Full-SH 3DGS CLI (`tools/gs_refine/`)
+
+For offline photorealistic, anti-aliased, degree-3 Spherical Harmonics `.ply` generation (`gs-refine`), an isolated `uv` subproject lives under `tools/gs_refine/` (Python 3.10 + PyTorch `2.4.1+cu124` + prebuilt `gsplat==1.5.3` + `nvidia/difix_ref`) without affecting the root Splat Studio environment:
+
+```powershell
+# Sync isolated Python 3.10 CUDA environment
+uv --directory tools/gs_refine sync --python 3.10
+
+# Full 5-stage pipeline (MoGe-2 + LaMa borders + gsplat + Difix + hole seeding -> SH-3 .ply + 30fps 1280px turntable.mp4)
+uv --directory tools/gs_refine run --no-sync gs-refine ../../web/assets/example.webp -o ../../out_3dgs.ply --preview-dir ../../preview
+
+# Fast local mode without diffusion refinement (defaults to SH degree 0)
+uv --directory tools/gs_refine run --no-sync gs-refine ../../photo.jpg --no-difix
+```
+
+Note that `uv --directory tools/gs_refine` runs with `tools/gs_refine/` as the working directory, so relative paths like `../../web/assets/example.webp` resolve relative to `tools/gs_refine/` (or pass absolute paths). Preview flags default to `--preview-edge 1280 --turntable-frames 120 --turntable-fps 30`. Requires a CUDA GPU and `models/big-lama.pt` (downloaded by `.\run.bat -SetupOnly`, or passed via `--lama-checkpoint`; falls back to bounded-frustum mode if omitted). Also invokable via `uv --directory tools/gs_refine run --no-sync python -m gs_refine`.
 
 ## Development & Quality Gates
 
 ```powershell
-uv run --no-sync ruff format --check splat_studio tests tools
-uv run --no-sync ruff check splat_studio tests tools
-uv run --no-sync mypy splat_studio tests tools
+uv run --no-sync ruff format --check splat_studio tests tools/export_desktop_onnx.py
+uv run --no-sync ruff check splat_studio tests tools/export_desktop_onnx.py
+uv run --no-sync mypy splat_studio tests tools/export_desktop_onnx.py
 uv run --no-sync pytest -v
 node --test tests/viewer_zoom.test.mjs tests/mask_editor.test.mjs tests/video_export.test.mjs
 
 cargo fmt --manifest-path desktop/Cargo.toml --check
 cargo clippy --workspace --all-targets --manifest-path desktop/Cargo.toml -- -D warnings
 cargo test --workspace --manifest-path desktop/Cargo.toml
+```
+
+To verify the standalone CLI package:
+
+```powershell
+uv --directory tools/gs_refine run --no-sync ruff format --check gs_refine tests
+uv --directory tools/gs_refine run --no-sync ruff check gs_refine tests
+uv --directory tools/gs_refine run --no-sync mypy gs_refine tests
+uv --directory tools/gs_refine run --no-sync pytest -v
 ```
 
 Where `make` is installed, `make quality` runs formatting, lint, strict type checks, and tests.
