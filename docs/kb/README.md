@@ -1,6 +1,6 @@
 # System Knowledge Base
 
-Verified against: `ba4d7b4`
+Verified against: `55a24db`
 
 This knowledge base documents the architecture, tooling, standing decisions, and verified run history for **Splat Studio**, tracked in [`kaichoulyc/monocular_gausian_splatting`](https://github.com/kaichoulyc/monocular_gausian_splatting).
 
@@ -26,9 +26,9 @@ Check each file's **Verified against** commit against `HEAD` before relying on i
 # Download weights and build UI without starting the server
 .\run.ps1 -SetupOnly
 
-# Sync and run standalone full-SH 3DGS refinement CLI (CUDA required)
+# Sync and run standalone full-SH 3DGS refinement CLI (CUDA required; paths resolve from tools/gs_refine/)
 uv --directory tools/gs_refine sync --python 3.10
-uv --directory tools/gs_refine run --no-sync gs-refine web/assets/example.webp -o out_3dgs.ply
+uv --directory tools/gs_refine run --no-sync gs-refine ../../web/assets/example.webp -o ../../out_3dgs.ply
 ```
 
 ## Quality Gates
