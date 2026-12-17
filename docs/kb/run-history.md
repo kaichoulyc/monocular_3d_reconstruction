@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `2fb42e5` (`macos-apple-silicon-port`)
+Verified against: `fcb8eb9` (`macos-apple-silicon-port`)
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -221,3 +221,8 @@ Verified against: `2fb42e5` (`macos-apple-silicon-port`)
   - Run once weights (and golden fixtures for `test_live_onnx_pipeline_on_example_webp`) are present: `cargo test -p splat-infer --manifest-path desktop/Cargo.toml -- --ignored --nocapture` (or `cargo test -p splat-infer --manifest-path desktop/Cargo.toml test_live_coreml_vs_cpu_benchmark -- --ignored --nocapture` for the CoreML vs. CPU benchmark alone).
 - **macOS DMG Build (`./desktop/installer/build_dmg.sh`)**:
   - Rebuilt after the `splat-core` clippy fix: `desktop/installer/SplatStudio-0.1.0-arm64.dmg`, **`17.45 MB` (`18,293,963` bytes)** (`< 50 MB` limit), verified `arm64` Mach-O architecture, valid `Info.plist`, and ad-hoc `codesign --verify --deep --strict`.
+
+## 2026-12-17 (`fcb8eb9`) — Shipping Docs, KB Sync & Final Gate Check
+- Expanded [docs/desktop-build-and-ship.md](../desktop-build-and-ship.md) and [README.md](../../README.md) from Windows-only to cover both Windows x64 (`SplatStudio-Setup-0.1.0-x64.exe`, DirectML, Media Foundation) and macOS Apple Silicon `arm64` (`SplatStudio-0.1.0-arm64.dmg`, CoreML, Metal, AVFoundation/VideoToolbox, Gatekeeper first-launch options, and clean-profile checklists).
+- Updated [docs/kb/README.md](README.md), [docs/kb/tools.md](tools.md), [docs/kb/decisions.md](decisions.md), and [docs/kb/run-history.md](run-history.md) (`Verified against: fcb8eb9`, macOS `.dmg` & Rust `--all` quick commands).
+- Re-verified `cargo fmt --manifest-path desktop/Cargo.toml --all --check` (passed) alongside the `fcb8eb9` macOS gates (`cargo clippy` 0 warnings, `cargo test` `83 passed, 0 failed, 2 ignored`, `SplatStudio-0.1.0-arm64.dmg` `17.45 MB` / `18,293,963` bytes; live CoreML benchmark skipped pending local `.onnx` / `.bin` fixtures).
