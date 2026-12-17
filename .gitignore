@@ -20,3 +20,9 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.superpowers/
+desktop/target/
+desktop/installer/manifest.local.json
+desktop/installer/*.exe
+models/onnx/
+desktop/crates/splat-core/tests/fixtures/*.bin
