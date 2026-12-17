@@ -827,7 +827,7 @@ impl SplatStudioApp {
             );
             ui.add_space(10.0);
 
-            if self.state.has_placeholder_urls && !self.state.models_ready {
+            if self.state.has_unconfigured_urls && !self.state.models_ready {
                 EguiFrame::new()
                     .fill(Color32::from_rgb(56, 42, 16))
                     .stroke(Stroke::new(1.0, ACCENT_AMBER))
@@ -836,9 +836,9 @@ impl SplatStudioApp {
                     .show(ui, |ui| {
                         ui.label(
                             RichText::new(
-                                "This build uses placeholder Google Drive IDs in manifest.json. \
+                                "No download URLs are configured in manifest.json. \
                                  Click 'Import local models folder' to load birefnet.onnx, lama.onnx, and moge2.onnx, \
-                                 or set real Drive IDs / mirror URLs in config.json and click 'Check / Retry Download'.",
+                                 or set `url` / `mirror_urls` in config.json and click 'Check / Retry Download'.",
                             )
                             .color(TEXT_PRIMARY),
                         );
@@ -888,7 +888,7 @@ impl SplatStudioApp {
                                     .unwrap_or("");
                                 if url.is_empty() {
                                     ui.label(RichText::new("Not configured").color(TEXT_MUTED));
-                                } else if ui.button("Open Drive Link").clicked() {
+                                } else if ui.button("Download in Browser").clicked() {
                                     ctx.open_url(OpenUrl::new_tab(url.to_string()));
                                 }
                                 ui.end_row();

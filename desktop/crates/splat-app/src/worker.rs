@@ -12,7 +12,6 @@ use image::{ImageFormat, ImageReader};
 use splat_core::image_io::MAX_PIXELS;
 use splat_core::{export_metric_ply, read_image};
 use splat_infer::{InferError, InferenceEngine};
-use splat_models::manifest::is_placeholder_gdrive_id;
 use splat_models::{
     ComputeDevice, DownloadProgress, ModelError, ModelId, ModelState, ModelStore, UserConfig,
 };
@@ -72,30 +71,24 @@ pub fn resolve_storage_paths() -> Result<(PathBuf, PathBuf), String> {
 
     let candidate_dirs = dev_installer_candidate_dirs();
     for dir in candidate_dirs {
-        for name in [
-            "manifest.local.json",
-            "manifest.json",
-            "manifest.example.json",
-        ] {
-            let src = dir.join(name);
-            if src.is_file() {
-                let staged_dir = data_dir.join("dev-manifest");
-                fs::create_dir_all(&staged_dir).map_err(|e| {
-                    format!(
-                        "Failed to create staged manifest dir {}: {e}",
-                        staged_dir.display()
-                    )
-                })?;
-                let dst = staged_dir.join("manifest.json");
-                fs::copy(&src, &dst).map_err(|e| {
-                    format!(
-                        "Failed to stage manifest from {} to {}: {e}",
-                        src.display(),
-                        dst.display()
-                    )
-                })?;
-                return Ok((staged_dir, data_dir));
-            }
+        let src = dir.join("manifest.json");
+        if src.is_file() {
+            let staged_dir = data_dir.join("dev-manifest");
+            fs::create_dir_all(&staged_dir).map_err(|e| {
+                format!(
+                    "Failed to create staged manifest dir {}: {e}",
+                    staged_dir.display()
+                )
+            })?;
+            let dst = staged_dir.join("manifest.json");
+            fs::copy(&src, &dst).map_err(|e| {
+                format!(
+                    "Failed to stage manifest from {} to {}: {e}",
+                    src.display(),
+                    dst.display()
+                )
+            })?;
+            return Ok((staged_dir, data_dir));
         }
     }
 
@@ -334,11 +327,9 @@ fn handle_check_or_download(emit: &(dyn Fn(WorkerEvent) + Sync), cancel: &Atomic
 
     let statuses = store.status();
     let all_ready = statuses.iter().all(|(_, st)| *st == ModelState::Ready);
-    let has_placeholders = statuses.iter().any(|(entry, st)| {
-        *st != ModelState::Ready
-            && is_placeholder_gdrive_id(&entry.gdrive_file_id)
-            && entry.mirror_urls.is_empty()
-    });
+    let has_unconfigured_urls = statuses
+        .iter()
+        .any(|(entry, st)| *st != ModelState::Ready && !entry.has_download_url());
     let download_urls: Vec<(ModelId, String)> = ModelId::all()
         .into_iter()
         .map(|id| (id, store.browser_download_url(id)))
@@ -354,13 +345,13 @@ fn handle_check_or_download(emit: &(dyn Fn(WorkerEvent) + Sync), cancel: &Atomic
         statuses,
         all_ready,
         download_urls,
-        has_placeholders,
+        has_unconfigured_urls,
         models_dir,
         config_path,
         compute_device,
     });
 
-    if all_ready || has_placeholders {
+    if all_ready || has_unconfigured_urls {
         return;
     }
 

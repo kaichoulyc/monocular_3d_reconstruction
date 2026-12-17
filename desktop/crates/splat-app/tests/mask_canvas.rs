@@ -582,14 +582,14 @@ fn test_download_cancel_updates_status_message_and_placeholder_allows_retry() {
         statuses: Vec::new(),
         all_ready: false,
         download_urls: Vec::new(),
-        has_placeholders: true,
+        has_unconfigured_urls: true,
         models_dir: PathBuf::from("models"),
         config_path: PathBuf::from("config.json"),
         compute_device: ComputeDevice::Auto,
     });
 
     assert_eq!(state.stage, StageView::ModelSetup);
-    assert!(state.has_placeholder_urls);
+    assert!(state.has_unconfigured_urls);
     assert!(!state.models_ready);
     assert_eq!(state.busy_task, None);
     assert!(
@@ -598,7 +598,7 @@ fn test_download_cancel_updates_status_message_and_placeholder_allows_retry() {
     );
     assert!(
         state.can_check_or_retry_download(),
-        "Check / Retry Download must remain clickable even when has_placeholder_urls is true"
+        "Check / Retry Download must remain clickable even when has_unconfigured_urls is true"
     );
 
     let cmd = state
@@ -637,7 +637,7 @@ fn test_download_cancel_updates_status_message_and_placeholder_allows_retry() {
         statuses: Vec::new(),
         all_ready: true,
         download_urls: Vec::new(),
-        has_placeholders: false,
+        has_unconfigured_urls: false,
         models_dir: PathBuf::from("models"),
         config_path: PathBuf::from("config.json"),
         compute_device: ComputeDevice::Auto,
@@ -695,7 +695,7 @@ fn test_manual_compute_device_selection_propagates_to_commands_and_config_events
         statuses: Vec::new(),
         all_ready: true,
         download_urls: Vec::new(),
-        has_placeholders: false,
+        has_unconfigured_urls: false,
         models_dir: PathBuf::from("models"),
         config_path: PathBuf::from("config.json"),
         compute_device: ComputeDevice::Cpu,

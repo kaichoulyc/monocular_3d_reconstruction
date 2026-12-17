@@ -1,6 +1,6 @@
 # System Knowledge Base
 
-Verified against: `6a02306` (`main`)
+Verified against: `b907000` (`main`)
 
 This knowledge base documents the architecture, tooling, standing decisions, and verified run history for **Splat Studio**, tracked in [`kaichoulyc/monocular_gausian_splatting`](https://github.com/kaichoulyc/monocular_gausian_splatting).
 
@@ -13,7 +13,7 @@ Check each file's **Verified against** commit against `HEAD` before relying on i
 | [tools.md](tools.md) | Launchers, FastAPI server, Python pipeline, native Rust desktop app, NSIS installer, standalone `gs-refine` CLI, and quality tools |
 | [decisions.md](decisions.md) | Standing architectural, packaging, and Windows compatibility decisions |
 | [run-history.md](run-history.md) | Chronological log of verified builds, tests, and GPU inference runs |
-| [desktop-build-and-ship.md](../desktop-build-and-ship.md) | Windows desktop build, ONNX export, Google Drive hosting, and installer shipping guide |
+| [desktop-build-and-ship.md](../desktop-build-and-ship.md) | Windows desktop build, ONNX export, Hugging Face hosting, and installer shipping guide |
 
 ## Quick Commands (Windows)
 
@@ -27,8 +27,8 @@ Check each file's **Verified against** commit against `HEAD` before relying on i
 # Download weights and build UI without starting the server
 .\run.ps1 -SetupOnly
 
-# Build the standalone Rust desktop installer (requires desktop/installer/manifest.local.json, or pass -UseExampleManifest for smoke builds)
-powershell -ExecutionPolicy Bypass -File .\desktop\installer\build_installer.ps1 -UseExampleManifest
+# Build the standalone Rust desktop installer (bundles tracked desktop/installer/manifest.json)
+powershell -ExecutionPolicy Bypass -File .\desktop\installer\build_installer.ps1
 
 # Sync and run standalone full-SH 3DGS refinement CLI (CUDA required; paths resolve from tools/gs_refine/)
 uv --directory tools/gs_refine sync --python 3.10

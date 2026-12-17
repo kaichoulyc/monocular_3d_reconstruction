@@ -108,7 +108,7 @@ pub enum WorkerEvent {
         statuses: Vec<(ModelEntry, ModelState)>,
         all_ready: bool,
         download_urls: Vec<(ModelId, String)>,
-        has_placeholders: bool,
+        has_unconfigured_urls: bool,
         models_dir: PathBuf,
         config_path: PathBuf,
         compute_device: ComputeDevice,
@@ -178,7 +178,7 @@ pub struct AppState {
     pub viewing_photo_in_scene: bool,
     pub model_statuses: Vec<(ModelEntry, ModelState)>,
     pub models_ready: bool,
-    pub has_placeholder_urls: bool,
+    pub has_unconfigured_urls: bool,
     pub download_urls: Vec<(ModelId, String)>,
     pub models_dir: Option<PathBuf>,
     pub config_path: Option<PathBuf>,
@@ -227,7 +227,7 @@ impl AppState {
             viewing_photo_in_scene: false,
             model_statuses: Vec::new(),
             models_ready: false,
-            has_placeholder_urls: false,
+            has_unconfigured_urls: false,
             download_urls: Vec::new(),
             models_dir: None,
             config_path: None,
@@ -539,7 +539,7 @@ impl AppState {
                 statuses,
                 all_ready,
                 download_urls,
-                has_placeholders,
+                has_unconfigured_urls,
                 models_dir,
                 config_path,
                 compute_device,
@@ -547,7 +547,7 @@ impl AppState {
                 self.model_statuses = statuses;
                 self.models_ready = all_ready;
                 self.download_urls = download_urls;
-                self.has_placeholder_urls = has_placeholders;
+                self.has_unconfigured_urls = has_unconfigured_urls;
                 self.models_dir = Some(models_dir);
                 self.config_path = Some(config_path);
                 self.compute_device = compute_device;
@@ -580,7 +580,7 @@ impl AppState {
                     self.status_message = "All ONNX models verified and ready.".to_string();
                 } else {
                     self.stage = StageView::ModelSetup;
-                    if has_placeholders {
+                    if has_unconfigured_urls {
                         self.busy_task = None;
                         self.status_message =
                             "Models missing — import a local ONNX folder or configure config.json."

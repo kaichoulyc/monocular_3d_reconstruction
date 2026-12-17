@@ -259,21 +259,21 @@ fn make_dummy_store(root: &Path) -> ModelStore {
       "filename": "birefnet.onnx",
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-      "gdrive_file_id": "REPLACE_WITH_GDRIVE_FILE_ID_BIREFNET"
+      "url": ""
     },
     {
       "id": "lama",
       "filename": "lama.onnx",
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-      "gdrive_file_id": "REPLACE_WITH_GDRIVE_FILE_ID_LAMA"
+      "url": ""
     },
     {
       "id": "moge2",
       "filename": "moge2.onnx",
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-      "gdrive_file_id": "REPLACE_WITH_GDRIVE_FILE_ID_MOGE2"
+      "url": ""
     }
   ]
 }"#;
@@ -1016,7 +1016,7 @@ fn test_live_onnx_pipeline_on_example_webp() {
         repo_root
             .join("desktop")
             .join("installer")
-            .join("manifest.example.json"),
+            .join("manifest.json"),
         install_dir.join("manifest.json"),
     )
     .unwrap();

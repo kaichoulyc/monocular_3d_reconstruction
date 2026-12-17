@@ -27,7 +27,7 @@ In both modes, the interactive **WebGL 2** preview lets you explore parallax dep
 
 The native Rust desktop app (`splat-studio.exe`) runs **without** Python, Node.js, CUDA toolkit, Visual C++ Build Tools, or `ffmpeg`, using ONNX Runtime (DirectML GPU with automatic CPU fallback and a manual **Auto (GPU → CPU) / CPU Only** toggle persisted in `%LOCALAPPDATA%\SplatStudio\config.json`), `wgpu` (DX12 / Vulkan / WARP), and Windows Media Foundation H.264 encoding.
 
-- **Per-user NSIS Installer:** `SplatStudio-Setup-0.1.0-x64.exe` (~19 MB) installs to `%LOCALAPPDATA%\Programs\SplatStudio\` without administrator privileges and downloads (or imports locally) the three ONNX weights (`birefnet.onnx`, `lama.onnx`, `moge2.onnx`) into `%LOCALAPPDATA%\SplatStudio\models\`.
+- **Per-user NSIS Installer:** `SplatStudio-Setup-0.1.0-x64.exe` (~19 MB) installs to `%LOCALAPPDATA%\Programs\SplatStudio\` without administrator privileges and downloads (no account required, from [`Kaichoulyc/splat-studio-onnx`](https://huggingface.co/Kaichoulyc/splat-studio-onnx)) or imports locally the three ONNX weights (`birefnet.onnx`, `lama.onnx`, `moge2.onnx`) into `%LOCALAPPDATA%\SplatStudio\models\`.
 - **Build from source:**
 
 ```powershell
@@ -37,14 +37,10 @@ cargo build --release -p splat-app --manifest-path desktop/Cargo.toml
 - **Build the NSIS installer** (requires [NSIS](https://nsis.sourceforge.io/) `makensis.exe`):
 
 ```powershell
-# Production installer (requires gitignored desktop/installer/manifest.local.json with Google Drive file IDs)
 powershell -ExecutionPolicy Bypass -File .\desktop\installer\build_installer.ps1
-
-# Local smoke-test installer using placeholder manifest.example.json (use "Import local models folder" in app)
-powershell -ExecutionPolicy Bypass -File .\desktop\installer\build_installer.ps1 -UseExampleManifest
 ```
 
-To export the ONNX models from PyTorch during development, or for the full Google Drive model hosting, versioning, and shipping checklist, see [the Windows Desktop Build & Ship Guide](docs/desktop-build-and-ship.md).
+To export the ONNX models from PyTorch during development, or for Hugging Face model hosting, licensing, versioning, and the shipping checklist, see [the Windows Desktop Build & Ship Guide](docs/desktop-build-and-ship.md).
 
 ### Option B: Python + Web UI (`run.bat` / `run.ps1`)
 
@@ -100,7 +96,7 @@ BiRefNet (`ZhengPeng7/BiRefNet`) and MoGe-2 (`microsoft/moge-2-vitl-normal`) wei
 | `frontend/` | React 19 + Tailwind CSS v4 + Vite UI source |
 | `web/` | WebGL 2 `.splat` viewer, mask editor, workflow timeline, MP4 exporter |
 | `desktop/` | Standalone Rust desktop workspace (`splat-core`, `splat-models`, `splat-infer`, `splat-render`, `splat-video`, `splat-app`) and NSIS installer (`desktop/installer/`) |
-| `docs/desktop-build-and-ship.md` | Windows desktop build, ONNX export, Google Drive hosting, and installer shipping guide |
+| `docs/desktop-build-and-ship.md` | Windows desktop build, ONNX export, Hugging Face hosting, and installer shipping guide |
 | `tools/export_desktop_onnx.py` | Developer ONNX exporter and parity verifier for the standalone desktop app |
 | `tools/gs_refine/` | Standalone isolated Python 3.10 CLI (`gs-refine`) for full-SH 3DGS optimization |
 | `tests/` | Python (`pytest`) and JavaScript (`node --test`) verification suites |

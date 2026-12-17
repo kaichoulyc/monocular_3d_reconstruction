@@ -54,6 +54,7 @@ from splat_studio.model import device_for, read_image
 ONNX_OPSET = 17
 BIREFNET_SIZE = SubjectMattingModel.INPUT_SIZE
 MOGE_DEFAULT_TOKENS = 3600
+DEFAULT_HF_REPO = "Kaichoulyc/splat-studio-onnx"
 _IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 _IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 
@@ -146,18 +147,26 @@ def assert_parity_thresholds(report: ParityReport) -> None:
     _require_metric("moge_normal_cos", report.moge_normal_cos, 0.98, 1.0 + 1e-4)
 
 
-def write_manifest_template(artifacts: list[ModelArtifact], dest: Path) -> None:
-    """Write ``manifest.example.json`` with placeholder Drive IDs."""
+def write_manifest(
+    artifacts: list[ModelArtifact],
+    dest: Path,
+    hf_repo: str = DEFAULT_HF_REPO,
+) -> None:
+    """Write ``manifest.json`` pointing to Hugging Face model resolve URLs."""
+    repo = hf_repo.strip("/")
     models_payload: list[dict[str, object]] = []
     for art in artifacts:
-        placeholder_id = f"REPLACE_WITH_GDRIVE_FILE_ID_{art.id.upper()}"
+        url = (
+            f"https://huggingface.co/{repo}/resolve/main/"
+            f"{art.filename}?download=true"
+        )
         models_payload.append(
             {
                 "id": art.id,
                 "filename": art.filename,
                 "bytes": art.bytes,
                 "sha256": art.sha256,
-                "gdrive_file_id": placeholder_id,
+                "url": url,
                 "mirror_urls": [],
                 "inputs": art.inputs,
                 "outputs": art.outputs,
@@ -1123,6 +1132,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--skip-export", action="store_true")
     parser.add_argument("--emit-fixtures", type=Path, default=None)
     parser.add_argument("--manifest", type=Path, default=None)
+    parser.add_argument("--hf-repo", type=str, default=DEFAULT_HF_REPO)
     return parser.parse_args(argv)
 
 
@@ -1158,7 +1168,7 @@ def main(argv: list[str] | None = None) -> int:
             flush=True,
         )
     if args.manifest is not None:
-        write_manifest_template(artifacts, args.manifest)
+        write_manifest(artifacts, args.manifest, hf_repo=args.hf_repo)
     if args.verify:
         report = verify_onnx_parity(out_dir, args.sample, args.emit_fixtures)
         print(f"PARITY {report}", flush=True)

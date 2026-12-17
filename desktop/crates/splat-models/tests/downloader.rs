@@ -126,17 +126,19 @@ where
     (addr, handle)
 }
 
-fn write_manifest(install_dir: &Path, entries: &[(&str, &str, &[u8], &str)]) {
+struct ManifestSeed<'a>(&'a str, &'a str, &'a [u8], &'a str, Vec<String>);
+
+fn write_manifest(install_dir: &Path, entries: &[ManifestSeed<'_>]) {
     let models_json: Vec<serde_json::Value> = entries
         .iter()
-        .map(|(id, filename, payload, gdrive_id)| {
+        .map(|ManifestSeed(id, filename, payload, url, mirror_urls)| {
             serde_json::json!({
                 "id": id,
                 "filename": filename,
                 "bytes": payload.len() as u64,
                 "sha256": sha256_hex(payload),
-                "gdrive_file_id": gdrive_id,
-                "mirror_urls": [],
+                "url": url,
+                "mirror_urls": mirror_urls,
                 "inputs": ["input"],
                 "outputs": ["output"]
             })
@@ -154,8 +156,8 @@ fn write_manifest(install_dir: &Path, entries: &[(&str, &str, &[u8], &str)]) {
 }
 
 #[test]
-fn test_gdrive_confirmation_redirect_succeeds_and_verifies_sha256() {
-    let temp = TempDir::new("confirm_ok");
+fn test_http_redirect_download_succeeds_and_verifies_sha256() {
+    let temp = TempDir::new("redirect_ok");
     let install_dir = temp.path().join("install");
     let data_dir = temp.path().join("data");
     std::fs::create_dir_all(&install_dir).unwrap();
@@ -165,70 +167,22 @@ fn test_gdrive_confirmation_redirect_succeeds_and_verifies_sha256() {
     let lama_bytes = b"LAMA_ONNX_PAYLOAD_BYTES_ABCDEFGHIJ".to_vec();
     let moge_bytes = b"MOGE2_ONNX_PAYLOAD_BYTES_ZYXWVUTSRQ".to_vec();
 
-    write_manifest(
-        &install_dir,
-        &[
-            ("birefnet", "birefnet.onnx", &biref_bytes, "fid_biref"),
-            ("lama", "lama.onnx", &lama_bytes, "fid_lama"),
-            ("moge2", "moge2.onnx", &moge_bytes, "fid_moge"),
-        ],
-    );
-
     let payloads: HashMap<String, Vec<u8>> = HashMap::from([
-        ("fid_biref".to_string(), biref_bytes.clone()),
-        ("fid_lama".to_string(), lama_bytes.clone()),
-        ("fid_moge".to_string(), moge_bytes.clone()),
+        ("birefnet.onnx".to_string(), biref_bytes.clone()),
+        ("lama.onnx".to_string(), lama_bytes.clone()),
+        ("moge2.onnx".to_string(), moge_bytes.clone()),
     ]);
 
     let (addr, server) = spawn_mock_server(6, move |_idx, req| {
-        if req.target.starts_with("/uc?") {
-            let file_id = req
-                .target
-                .split("id=")
-                .nth(1)
-                .unwrap_or("")
-                .split('&')
-                .next()
-                .unwrap_or("")
-                .to_string();
-            let html = format!(
-                r#"<!DOCTYPE html><html><body>
-                <form id="download-form" action="/download" method="get">
-                    <input type="hidden" name="id" value="{file_id}">
-                    <input type="hidden" name="export" value="download">
-                    <input type="hidden" name="confirm" value="t">
-                    <input type="hidden" name="uuid" value="123">
-                </form>
-                </body></html>"#
-            );
+        if let Some(rest) = req.target.strip_prefix("/resolve/main/") {
+            let filename = rest.split('?').next().unwrap_or("");
             HttpResponse {
-                status: "200 OK",
-                headers: vec![
-                    ("Content-Type".into(), "text/html; charset=utf-8".into()),
-                    ("Set-Cookie".into(), "download_warning=ok; Path=/".into()),
-                ],
-                body: html.into_bytes(),
+                status: "302 Found",
+                headers: vec![("Location".into(), format!("/cdn/{filename}"))],
+                body: Vec::new(),
             }
-        } else if req.target.starts_with("/download?") {
-            assert!(
-                req.target.contains("confirm=t"),
-                "missing confirm=t in {}",
-                req.target
-            );
-            assert!(
-                req.target.contains("uuid=123"),
-                "missing uuid=123 in {}",
-                req.target
-            );
-            let file_id = req
-                .target
-                .split("id=")
-                .nth(1)
-                .unwrap_or("")
-                .split('&')
-                .next()
-                .unwrap_or("");
-            let body = payloads.get(file_id).cloned().expect("known file id");
+        } else if let Some(filename) = req.target.strip_prefix("/cdn/") {
+            let body = payloads.get(filename).cloned().expect("known filename");
             HttpResponse {
                 status: "200 OK",
                 headers: vec![("Content-Type".into(), "application/octet-stream".into())],
@@ -243,9 +197,27 @@ fn test_gdrive_confirmation_redirect_succeeds_and_verifies_sha256() {
         }
     });
 
-    let store = ModelStore::new(install_dir, data_dir)
-        .expect("create store")
-        .with_gdrive_base_url(format!("http://{addr}"));
+    let base = format!("http://{addr}/resolve/main");
+    let biref_url = format!("{base}/birefnet.onnx?download=true");
+    let lama_url = format!("{base}/lama.onnx?download=true");
+    let moge_url = format!("{base}/moge2.onnx?download=true");
+    write_manifest(
+        &install_dir,
+        &[
+            ManifestSeed(
+                "birefnet",
+                "birefnet.onnx",
+                &biref_bytes,
+                &biref_url,
+                vec![],
+            ),
+            ManifestSeed("lama", "lama.onnx", &lama_bytes, &lama_url, vec![]),
+            ManifestSeed("moge2", "moge2.onnx", &moge_bytes, &moge_url, vec![]),
+        ],
+    );
+
+    let store = ModelStore::new(install_dir, data_dir).expect("create store");
+    assert_eq!(store.browser_download_url(ModelId::BiRefNet), biref_url);
 
     let progress_events = std::sync::Mutex::new(Vec::<DownloadProgress>::new());
     let cancel = AtomicBool::new(false);
@@ -278,29 +250,33 @@ fn test_gdrive_confirmation_redirect_succeeds_and_verifies_sha256() {
 }
 
 #[test]
-fn test_gdrive_html_quota_page_rejected_without_corrupting_part() {
-    let temp = TempDir::new("quota_html");
+fn test_html_error_page_rejected_without_corrupting_part() {
+    let temp = TempDir::new("html_error");
     let install_dir = temp.path().join("install");
     let data_dir = temp.path().join("data");
     std::fs::create_dir_all(&install_dir).unwrap();
     std::fs::create_dir_all(&data_dir).unwrap();
 
     let payload = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-    write_manifest(
-        &install_dir,
-        &[("birefnet", "birefnet.onnx", payload, "fid_quota")],
-    );
-
     let (addr, server) = spawn_mock_server(1, |_idx, _req| HttpResponse {
         status: "200 OK",
         headers: vec![("Content-Type".into(), "text/html; charset=utf-8".into())],
-        body: b"<html><body>Download quota exceeded for this file.</body></html>".to_vec(),
+        body: b"<html><body>Service temporarily unavailable.</body></html>".to_vec(),
     });
 
-    let store = ModelStore::new(install_dir, data_dir)
-        .expect("create store")
-        .with_gdrive_base_url(format!("http://{addr}"));
+    let url = format!("http://{addr}/birefnet.onnx");
+    write_manifest(
+        &install_dir,
+        &[ManifestSeed(
+            "birefnet",
+            "birefnet.onnx",
+            payload,
+            &url,
+            vec![],
+        )],
+    );
 
+    let store = ModelStore::new(install_dir, data_dir).expect("create store");
     let final_path = store.model_path(ModelId::BiRefNet);
     std::fs::create_dir_all(final_path.parent().unwrap()).unwrap();
     let part_path = PathBuf::from(format!("{}.part", final_path.display()));
@@ -310,12 +286,12 @@ fn test_gdrive_html_quota_page_rejected_without_corrupting_part() {
     let cancel = AtomicBool::new(false);
     let err = store
         .download_missing(|_| {}, &cancel)
-        .expect_err("quota html page must fail");
+        .expect_err("html error page must fail");
     server.join().expect("server thread");
 
     assert!(
-        matches!(err, ModelError::DriveQuotaOrHtml(_)),
-        "expected DriveQuotaOrHtml, got {err:?}"
+        matches!(err, ModelError::UnexpectedHtmlResponse(_)),
+        "expected UnexpectedHtmlResponse, got {err:?}"
     );
     assert_eq!(
         std::fs::read(&part_path).unwrap(),
@@ -326,7 +302,7 @@ fn test_gdrive_html_quota_page_rejected_without_corrupting_part() {
 }
 
 #[test]
-fn test_gdrive_part_resume_with_range_header() {
+fn test_http_part_resume_with_range_header() {
     let temp = TempDir::new("part_resume");
     let install_dir = temp.path().join("install");
     let data_dir = temp.path().join("data");
@@ -337,11 +313,6 @@ fn test_gdrive_part_resume_with_range_header() {
     let split = 20usize;
     let first_half = full_payload[..split].to_vec();
     let second_half = full_payload[split..].to_vec();
-
-    write_manifest(
-        &install_dir,
-        &[("lama", "lama.onnx", full_payload, "fid_resume")],
-    );
 
     let expected_total = full_payload.len();
     let (addr, server) = spawn_mock_server(1, move |_idx, req| {
@@ -364,10 +335,19 @@ fn test_gdrive_part_resume_with_range_header() {
         }
     });
 
-    let store = ModelStore::new(install_dir, data_dir)
-        .expect("create store")
-        .with_gdrive_base_url(format!("http://{addr}"));
+    let url = format!("http://{addr}/lama.onnx");
+    write_manifest(
+        &install_dir,
+        &[ManifestSeed(
+            "lama",
+            "lama.onnx",
+            full_payload,
+            &url,
+            vec![],
+        )],
+    );
 
+    let store = ModelStore::new(install_dir, data_dir).expect("create store");
     let final_path = store.model_path(ModelId::LaMa);
     std::fs::create_dir_all(final_path.parent().unwrap()).unwrap();
     let part_path = PathBuf::from(format!("{}.part", final_path.display()));
@@ -401,14 +381,9 @@ fn test_import_local_folder_validates_sha256_and_copies_ready() {
     write_manifest(
         &install_dir,
         &[
-            (
-                "birefnet",
-                "birefnet.onnx",
-                biref_bytes,
-                "REPLACE_WITH_BIREF",
-            ),
-            ("lama", "lama.onnx", lama_bytes, "REPLACE_WITH_LAMA"),
-            ("moge2", "moge2.onnx", moge_bytes, "REPLACE_WITH_MOGE"),
+            ManifestSeed("birefnet", "birefnet.onnx", biref_bytes, "", vec![]),
+            ManifestSeed("lama", "lama.onnx", lama_bytes, "", vec![]),
+            ManifestSeed("moge2", "moge2.onnx", moge_bytes, "", vec![]),
         ],
     );
 
@@ -451,7 +426,7 @@ fn test_import_local_folder_validates_sha256_and_copies_ready() {
 }
 
 #[test]
-fn test_manifest_config_override_and_placeholder_id_rejected() {
+fn test_manifest_config_override_and_missing_url_rejected() {
     let temp = TempDir::new("config_override");
     let install_dir = temp.path().join("install");
     let data_dir = temp.path().join("data");
@@ -461,40 +436,62 @@ fn test_manifest_config_override_and_placeholder_id_rejected() {
     let payload = b"OVERRIDDEN_BIREFNET_PAYLOAD";
     write_manifest(
         &install_dir,
-        &[(
+        &[ManifestSeed(
             "birefnet",
             "birefnet.onnx",
             payload,
-            "REPLACE_WITH_GDRIVE_FILE_ID_BIREFNET",
+            "",
+            vec![],
         )],
     );
 
-    // Without config.json override, download_missing rejects placeholder IDs clearly.
+    // Without config.json override, download_missing rejects missing URL clearly.
     let store_no_cfg = ModelStore::new(install_dir.clone(), data_dir.clone()).unwrap();
+    assert_eq!(store_no_cfg.browser_download_url(ModelId::BiRefNet), "");
     let cancel = AtomicBool::new(false);
     let err = store_no_cfg
         .download_missing(|_| {}, &cancel)
-        .expect_err("placeholder gdrive_file_id must be rejected");
+        .expect_err("missing URL must be rejected");
+    assert!(
+        matches!(
+            err,
+            ModelError::MissingDownloadUrl {
+                model: ModelId::BiRefNet
+            }
+        ),
+        "expected MissingDownloadUrl, got {err:?}"
+    );
     let msg = err.to_string();
     assert!(
-        msg.contains("import_local_folder") || msg.contains("manifest.local.json"),
-        "placeholder error should guide user to local import or manifest.local.json, got: {msg}"
+        msg.contains("import_local_folder") && msg.contains("config.json"),
+        "missing URL error should guide user to local import or config.json, got: {msg}"
     );
 
-    // With data_dir/config.json overriding gdrive_file_id, download succeeds via mock server.
-    let (addr, server) = spawn_mock_server(1, move |_idx, req| {
-        assert!(req.target.contains("id=real_custom_id"));
-        HttpResponse {
-            status: "200 OK",
-            headers: vec![("Content-Type".into(), "application/octet-stream".into())],
-            body: payload.to_vec(),
+    // With data_dir/config.json overriding url (primary fails -> mirror_urls fallback succeeds).
+    let (addr, server) = spawn_mock_server(2, move |_idx, req| {
+        if req.target == "/primary.onnx" {
+            HttpResponse {
+                status: "503 Service Unavailable",
+                headers: vec![],
+                body: Vec::new(),
+            }
+        } else {
+            assert_eq!(req.target, "/mirror.onnx");
+            HttpResponse {
+                status: "200 OK",
+                headers: vec![("Content-Type".into(), "application/octet-stream".into())],
+                body: payload.to_vec(),
+            }
         }
     });
 
+    let primary_url = format!("http://{addr}/primary.onnx");
+    let mirror_url = format!("http://{addr}/mirror.onnx");
     let config = serde_json::json!({
         "models": {
             "birefnet": {
-                "gdrive_file_id": "real_custom_id"
+                "url": primary_url,
+                "mirror_urls": [mirror_url]
             }
         }
     });
@@ -504,22 +501,20 @@ fn test_manifest_config_override_and_placeholder_id_rejected() {
     )
     .unwrap();
 
-    let store_with_cfg = ModelStore::new(install_dir, data_dir)
-        .unwrap()
-        .with_gdrive_base_url(format!("http://{addr}"));
+    let store_with_cfg = ModelStore::new(install_dir, data_dir).unwrap();
     assert_eq!(
         store_with_cfg.browser_download_url(ModelId::BiRefNet),
-        format!("http://{addr}/uc?export=download&id=real_custom_id")
+        primary_url
     );
     store_with_cfg
         .download_missing(|_| {}, &cancel)
-        .expect("config.json override should enable download");
+        .expect("config.json override with mirror fallback should enable download");
     server.join().expect("server thread");
     assert_eq!(store_with_cfg.status()[0].1, ModelState::Ready);
 
-    // Verify Manifest deserialization matches exact manifest.example.json enum lowercase ruling.
+    // Verify Manifest deserialization matches exact manifest.json enum lowercase ruling.
     let parsed: Manifest = serde_json::from_str(
-        r#"{"version":1,"models":[{"id":"moge2","filename":"moge2.onnx","bytes":1,"sha256":"00","gdrive_file_id":"abc","mirror_urls":[]}]}"#,
+        r#"{"version":1,"models":[{"id":"moge2","filename":"moge2.onnx","bytes":1,"sha256":"00","url":"https://huggingface.co/Kaichoulyc/splat-studio-onnx/resolve/main/moge2.onnx?download=true","mirror_urls":[]}]}"#,
     )
     .unwrap();
     assert_eq!(parsed.models[0].id, ModelId::MoGe2);
@@ -534,21 +529,26 @@ fn test_download_cancellation_returns_cancelled_and_keeps_part() {
     std::fs::create_dir_all(&data_dir).unwrap();
 
     let payload = vec![b'X'; 65_536];
-    write_manifest(
-        &install_dir,
-        &[("birefnet", "birefnet.onnx", &payload, "fid_cancel")],
-    );
-
+    let payload_for_srv = payload.clone();
     let (addr, server) = spawn_mock_server(1, move |_idx, _req| HttpResponse {
         status: "200 OK",
         headers: vec![("Content-Type".into(), "application/octet-stream".into())],
-        body: payload.clone(),
+        body: payload_for_srv.clone(),
     });
 
-    let store = ModelStore::new(install_dir, data_dir)
-        .unwrap()
-        .with_gdrive_base_url(format!("http://{addr}"));
+    let url = format!("http://{addr}/birefnet.onnx");
+    write_manifest(
+        &install_dir,
+        &[ManifestSeed(
+            "birefnet",
+            "birefnet.onnx",
+            &payload,
+            &url,
+            vec![],
+        )],
+    );
 
+    let store = ModelStore::new(install_dir, data_dir).unwrap();
     let cancel = AtomicBool::new(false);
     let err = store
         .download_missing(
@@ -571,7 +571,7 @@ fn test_download_cancellation_returns_cancelled_and_keeps_part() {
 }
 
 #[test]
-fn test_gdrive_checksum_mismatch_rejected_without_creating_final_file() {
+fn test_checksum_mismatch_rejected_without_creating_final_file() {
     let temp = TempDir::new("bad_sha");
     let install_dir = temp.path().join("install");
     let data_dir = temp.path().join("data");
@@ -580,20 +580,25 @@ fn test_gdrive_checksum_mismatch_rejected_without_creating_final_file() {
 
     let expected_payload = b"EXPECTED_ONNX_BYTES_1234";
     let corrupt_payload = b"CORRUPTD_ONNX_BYTES_9999";
-    write_manifest(
-        &install_dir,
-        &[("moge2", "moge2.onnx", expected_payload, "fid_badsha")],
-    );
-
     let (addr, server) = spawn_mock_server(1, move |_idx, _req| HttpResponse {
         status: "200 OK",
         headers: vec![("Content-Type".into(), "application/octet-stream".into())],
         body: corrupt_payload.to_vec(),
     });
 
-    let store = ModelStore::new(install_dir, data_dir)
-        .unwrap()
-        .with_gdrive_base_url(format!("http://{addr}"));
+    let url = format!("http://{addr}/moge2.onnx");
+    write_manifest(
+        &install_dir,
+        &[ManifestSeed(
+            "moge2",
+            "moge2.onnx",
+            expected_payload,
+            &url,
+            vec![],
+        )],
+    );
+
+    let store = ModelStore::new(install_dir, data_dir).unwrap();
     let cancel = AtomicBool::new(false);
     let err = store
         .download_missing(|_| {}, &cancel)
@@ -616,19 +621,31 @@ fn test_gdrive_checksum_mismatch_rejected_without_creating_final_file() {
 }
 
 #[test]
-fn test_parses_repo_manifest_example_json_schema() {
-    let example_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+fn test_parses_repo_manifest_json_schema() {
+    let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..")
         .join("installer")
-        .join("manifest.example.json");
-    let raw = std::fs::read_to_string(&example_path).expect("read manifest.example.json");
-    let parsed: Manifest = serde_json::from_str(&raw).expect("deserialize manifest.example.json");
+        .join("manifest.json");
+    let raw = std::fs::read_to_string(&manifest_path).expect("read manifest.json");
+    let parsed: Manifest = serde_json::from_str(&raw).expect("deserialize manifest.json");
     assert_eq!(parsed.version, 1);
     assert_eq!(parsed.models.len(), 3);
     assert_eq!(parsed.models[0].id, ModelId::BiRefNet);
     assert_eq!(parsed.models[1].id, ModelId::LaMa);
     assert_eq!(parsed.models[2].id, ModelId::MoGe2);
+    for entry in &parsed.models {
+        assert!(
+            entry
+                .url
+                .starts_with("https://huggingface.co/Kaichoulyc/splat-studio-onnx/resolve/main/"),
+            "unexpected url for {}: {}",
+            entry.id,
+            entry.url
+        );
+        assert_eq!(entry.sha256.len(), 64);
+        assert!(entry.has_download_url());
+    }
     assert!(!parsed.models[2].inputs.is_empty());
     assert!(!parsed.models[2].outputs.is_empty());
 }
@@ -655,7 +672,7 @@ fn test_manifest_rejects_drive_relative_and_invalid_filenames() {
 
         write_manifest(
             &install_dir,
-            &[("birefnet", bad_name, payload, "fid_bad_name")],
+            &[ManifestSeed("birefnet", bad_name, payload, "", vec![])],
         );
         let err = ModelStore::new(install_dir, data_dir)
             .expect_err(&format!("expected filename {bad_name:?} to be rejected"));
@@ -673,7 +690,13 @@ fn test_manifest_rejects_drive_relative_and_invalid_filenames() {
     std::fs::create_dir_all(&data_dir).unwrap();
     write_manifest(
         &install_dir,
-        &[("birefnet", "birefnet.onnx", payload, "fid_ok")],
+        &[ManifestSeed(
+            "birefnet",
+            "birefnet.onnx",
+            payload,
+            "",
+            vec![],
+        )],
     );
     let config = serde_json::json!({
         "models": {
@@ -705,7 +728,13 @@ fn test_user_config_compute_device_roundtrip_preserves_overrides() {
 
     write_manifest(
         &install_dir,
-        &[("birefnet", "birefnet.onnx", b"MODEL", "fid_ok")],
+        &[ManifestSeed(
+            "birefnet",
+            "birefnet.onnx",
+            b"MODEL",
+            "",
+            vec![],
+        )],
     );
 
     // 1. Missing config.json defaults to ComputeDevice::Auto.
@@ -716,7 +745,7 @@ fn test_user_config_compute_device_roundtrip_preserves_overrides() {
     let existing = serde_json::json!({
         "models": {
             "birefnet": {
-                "gdrive_file_id": "custom_override_id"
+                "url": "https://example.invalid/custom.onnx"
             }
         }
     });
@@ -747,8 +776,8 @@ fn test_user_config_compute_device_roundtrip_preserves_overrides() {
         reloaded
             .models
             .get(&ModelId::BiRefNet)
-            .and_then(|o| o.gdrive_file_id.as_deref()),
-        Some("custom_override_id")
+            .and_then(|o| o.url.as_deref()),
+        Some("https://example.invalid/custom.onnx")
     );
     assert!(!data_dir.join("config.json.tmp").exists());
 

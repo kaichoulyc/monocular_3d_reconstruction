@@ -6,7 +6,7 @@
       "filename": "birefnet.onnx",
       "bytes": 939128418,
       "sha256": "e3cedc747390f952691d61bb12228336706592fee9eb6dd43251c4f9926c26ec",
-      "gdrive_file_id": "REPLACE_WITH_GDRIVE_FILE_ID_BIREFNET",
+      "url": "https://huggingface.co/Kaichoulyc/splat-studio-onnx/resolve/main/birefnet.onnx?download=true",
       "mirror_urls": [],
       "inputs": [
         "input"
@@ -20,7 +20,7 @@
       "filename": "lama.onnx",
       "bytes": 204767117,
       "sha256": "81e7c0e451b63582f21c7e8eb072479c8a9fa281051d240e8ca0edeb2535d8e9",
-      "gdrive_file_id": "REPLACE_WITH_GDRIVE_FILE_ID_LAMA",
+      "url": "https://huggingface.co/Kaichoulyc/splat-studio-onnx/resolve/main/lama.onnx?download=true",
       "mirror_urls": [],
       "inputs": [
         "image",
@@ -35,7 +35,7 @@
       "filename": "moge2.onnx",
       "bytes": 1324268895,
       "sha256": "6a9caee4053c596f9514f89ffc15cf9ddd53c28f774a17b867a7a4d525b3adbc",
-      "gdrive_file_id": "REPLACE_WITH_GDRIVE_FILE_ID_MOGE2",
+      "url": "https://huggingface.co/Kaichoulyc/splat-studio-onnx/resolve/main/moge2.onnx?download=true",
       "mirror_urls": [],
       "inputs": [
         "image",
