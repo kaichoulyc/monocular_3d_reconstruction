@@ -104,7 +104,7 @@ pub fn dilate_inpaint_mask(alpha: &MaskF32) -> GrayImage {
     let half_widths = ellipse_row_half_widths(radius);
 
     // Precompute horizontal distance in each row to nearest pixel with alpha > 0.05.
-    let inf = w + 1;
+    let inf = usize::MAX;
     let mut h_dist = vec![inf; w * h];
     for y in 0..h {
         let row_off = y * w;
@@ -570,6 +570,25 @@ mod tests {
             .max()
             .unwrap();
         assert_eq!(max_x_large - 2000, 32);
+    }
+
+    #[test]
+    fn test_dilate_inpaint_mask_narrow_all_zero_stays_zero() {
+        let narrow_small = MaskF32 {
+            width: 4,
+            height: 100,
+            data: vec![0.0; 4 * 100],
+        };
+        let out_small = dilate_inpaint_mask(&narrow_small);
+        assert!(out_small.data.iter().all(|&v| v == 0));
+
+        let narrow_tall = MaskF32 {
+            width: 24,
+            height: 3200,
+            data: vec![0.0; 24 * 3200],
+        };
+        let out_tall = dilate_inpaint_mask(&narrow_tall);
+        assert!(out_tall.data.iter().all(|&v| v == 0));
     }
 
     #[test]
