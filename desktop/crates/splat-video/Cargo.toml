@@ -9,8 +9,13 @@ splat-core = { path = "../splat-core" }
 splat-render = { path = "../splat-render" }
 thiserror = "2"
 wgpu = { workspace = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Media_MediaFoundation",
     "Win32_System_Com",
 ] }
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"

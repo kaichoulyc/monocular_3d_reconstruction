@@ -3,7 +3,7 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use windows::core::{Error as WinError, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{E_FAIL, REGDB_E_CLASSNOTREG, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
@@ -18,7 +18,7 @@ use windows::Win32::Media::MediaFoundation::{
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
-use crate::{VideoConfig, VideoError};
+use crate::{validate_dimensions_and_config, VideoConfig, VideoError};
 
 const HNS_PER_SECOND: i64 = 10_000_000;
 const HRESULT_ERROR_MOD_NOT_FOUND: i32 = 0x8007_007E_u32 as i32;
@@ -46,34 +46,6 @@ fn win_err(context: &str, err: WinError) -> VideoError {
 
 fn pack_u32_pair(high: u32, low: u32) -> u64 {
     (u64::from(high) << 32) | u64::from(low)
-}
-
-pub(crate) fn temp_mp4_path(out_path: &Path) -> PathBuf {
-    let mut os = out_path.as_os_str().to_os_string();
-    os.push(".tmp");
-    PathBuf::from(os)
-}
-
-pub(crate) struct TempFileGuard {
-    path: Option<PathBuf>,
-}
-
-impl TempFileGuard {
-    pub(crate) fn new(path: PathBuf) -> Self {
-        Self { path: Some(path) }
-    }
-
-    pub(crate) fn disarm(&mut self) {
-        self.path = None;
-    }
-}
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        if let Some(path) = self.path.take() {
-            let _ = fs::remove_file(path);
-        }
-    }
 }
 
 struct ComMfGuard {
@@ -233,7 +205,7 @@ fn open_sink_writer(
     Ok((writer, stream_index))
 }
 
-/// Streaming Media Foundation H.264 writer writing into a `.mp4.tmp` file.
+/// Streaming Media Foundation H.264 writer writing into a `.tmp.mp4` file.
 pub(crate) struct MfH264Writer {
     width: u32,
     height: u32,
@@ -363,63 +335,13 @@ impl MfH264Writer {
     }
 }
 
-fn validate_dimensions_and_config(
-    width: u32,
-    height: u32,
-    cfg: &VideoConfig,
-) -> Result<(), VideoError> {
-    if width < 2 || height < 2 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
-        return Err(VideoError::Encode(format!(
-            "video dimensions must be even and >= 2, got {width}x{height}"
-        )));
-    }
-    if cfg.fps == 0 || cfg.duration_ms == 0 || cfg.bitrate == 0 {
-        return Err(VideoError::Encode(format!(
-            "fps ({}), duration_ms ({}), and bitrate ({}) must be > 0",
-            cfg.fps, cfg.duration_ms, cfg.bitrate
-        )));
-    }
-    Ok(())
-}
-
-/// Encode pre-rendered top-down RGBA8 frames (`width x height`) to an H.264 `.mp4` file via Media Foundation.
-pub fn encode_rgba_frames_to_mp4(
-    frames: &[Vec<u8>],
-    width: u32,
-    height: u32,
-    out_path: &Path,
-    cfg: &VideoConfig,
-) -> Result<(), VideoError> {
-    if frames.is_empty() {
-        return Err(VideoError::Encode("cannot encode zero frames".into()));
-    }
-    if let Some(parent) = out_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-
-    let tmp_path = temp_mp4_path(out_path);
-    let _ = fs::remove_file(&tmp_path);
-    let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
-
-    {
-        let mut writer = MfH264Writer::new(&tmp_path, width, height, cfg)?;
-        for frame in frames {
-            writer.write_rgba_frame(frame)?;
-        }
-        writer.finish()?;
-    }
-
-    fs::rename(&tmp_path, out_path)?;
-    tmp_guard.disarm();
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    use crate::{encode_rgba_frames_to_mp4, TempFileGuard};
     use windows::Win32::Media::MediaFoundation::{
         MFCreateSourceReaderFromURL, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
         MF_SOURCE_READER_FIRST_VIDEO_STREAM,
