@@ -5,9 +5,11 @@ use std::sync::Mutex;
 
 use splat_core::{pack_scene, Gaussians3D};
 use splat_render::{create_headless_device, SplatRenderer};
+#[cfg(target_os = "windows")]
+use splat_video::map_mf_hresult;
 use splat_video::{
-    encode_rgba_frames_to_mp4, export_loop_mp4, export_video_size, loop_orbit_angles,
-    map_mf_hresult, VideoConfig, VideoError,
+    encode_rgba_frames_to_mp4, export_loop_mp4, export_video_size, loop_orbit_angles, VideoConfig,
+    VideoError,
 };
 
 struct TempDir {
@@ -97,7 +99,7 @@ fn test_loop_orbit_angles_parity() {
 fn test_mf_encodes_valid_ftyp_mp4_from_synthetic_frames() {
     let tmp = TempDir::new("synthetic_mp4");
     let out_path = tmp.path().join("orbit.mp4");
-    let tmp_file = tmp.path().join("orbit.mp4.tmp");
+    let tmp_file = tmp.path().join("orbit.tmp.mp4");
 
     let frames: Vec<Vec<u8>> = (0..6)
         .map(|i| synthetic_quadrant_frame(64, 64, i))
@@ -122,13 +124,14 @@ fn test_mf_encodes_valid_ftyp_mp4_from_synthetic_frames() {
                 bytes.windows(4).any(|w| w == b"moov"),
                 "expected MP4 moov atom"
             );
-            assert!(!tmp_file.exists(), ".mp4.tmp must be cleaned up");
+            assert!(!tmp_file.exists(), ".tmp.mp4 must be cleaned up");
         }
         Err(VideoError::MediaFeaturePackMissing(_)) => {}
         Err(other) => panic!("unexpected encode error: {other}"),
     }
 }
 
+#[cfg(target_os = "windows")]
 #[test]
 fn test_mf_missing_codec_maps_to_media_feature_pack_error() {
     const MF_E_TOPO_CODEC_NOT_FOUND_RAW: i32 = 0xC00D5212_u32 as i32;
@@ -174,7 +177,7 @@ fn test_export_loop_mp4_with_renderer_and_cancel_cleanup() {
 
     let tmp = TempDir::new("export_loop");
     let cancel_path = tmp.path().join("cancelled.mp4");
-    let cancel_tmp = tmp.path().join("cancelled.mp4.tmp");
+    let cancel_tmp = tmp.path().join("cancelled.tmp.mp4");
     let cancel_flag = AtomicBool::new(false);
     let cancel_res = export_loop_mp4(
         &device,
@@ -198,13 +201,13 @@ fn test_export_loop_mp4_with_renderer_and_cancel_cleanup() {
     match cancel_res {
         Err(VideoError::Cancelled) | Err(VideoError::MediaFeaturePackMissing(_)) => {
             assert!(!cancel_path.exists(), "cancelled output must not exist");
-            assert!(!cancel_tmp.exists(), "cancelled .mp4.tmp must be deleted");
+            assert!(!cancel_tmp.exists(), "cancelled .tmp.mp4 must be deleted");
         }
         other => panic!("expected Cancelled or MediaFeaturePackMissing, got {other:?}"),
     }
 
     let ok_path = tmp.path().join("loop.mp4");
-    let ok_tmp = tmp.path().join("loop.mp4.tmp");
+    let ok_tmp = tmp.path().join("loop.tmp.mp4");
     let progress = Mutex::new(Vec::new());
     let no_cancel = AtomicBool::new(false);
     let ok_res = export_loop_mp4(
@@ -233,7 +236,7 @@ fn test_export_loop_mp4_with_renderer_and_cancel_cleanup() {
                 bytes.windows(4).any(|w| w == b"moov"),
                 "expected MP4 moov atom"
             );
-            assert!(!ok_tmp.exists(), ".mp4.tmp must be renamed away");
+            assert!(!ok_tmp.exists(), ".tmp.mp4 must be renamed away");
             assert_eq!(
                 *progress.lock().expect("lock"),
                 vec![(1, 3), (2, 3), (3, 3)]

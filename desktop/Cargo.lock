@@ -3584,6 +3584,7 @@ dependencies = [
 name = "splat-video"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "splat-core",
  "splat-render",
  "thiserror 2.0.21",
