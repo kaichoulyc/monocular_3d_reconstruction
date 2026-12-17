@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import math
 import sys
+from collections.abc import Iterator
 from dataclasses import dataclass
 from types import ModuleType
 from typing import Any, Protocol
@@ -394,6 +395,33 @@ def _render_single_novel(
     )
 
 
+def iter_novel_renders(
+    request: RenderViewsRequest,
+    rasterizer: RasterizerFn = gsplat_rasterize,
+) -> Iterator[NovelRender]:
+    """Stream ``RGB+ED`` novel views one pose at a time.
+
+    Args:
+        request: Batch novel-view rendering parameters and target poses.
+        rasterizer: Differentiable rasterizer callable (defaults to
+            ``gsplat_rasterize``).
+
+    Yields:
+        ``NovelRender`` objects matching ``request.poses`` order.
+
+    Raises:
+        ValueError: If dimensions, ``focal_px``, ``sh_degree``, or poses are
+            invalid.
+    """
+    height, width = _validate_render_request(request)
+    intrinsics = _build_intrinsics(
+        width, height, request.focal_px, request.params.means.device
+    )
+    with torch.no_grad():
+        for pose in request.poses:
+            yield _render_single_novel(request, pose, intrinsics, rasterizer)
+
+
 def render_novel_views(
     request: RenderViewsRequest,
     rasterizer: RasterizerFn = gsplat_rasterize,
@@ -412,15 +440,7 @@ def render_novel_views(
         ValueError: If dimensions, ``focal_px``, ``sh_degree``, or poses are
             invalid.
     """
-    height, width = _validate_render_request(request)
-    intrinsics = _build_intrinsics(
-        width, height, request.focal_px, request.params.means.device
-    )
-    with torch.no_grad():
-        return [
-            _render_single_novel(request, pose, intrinsics, rasterizer)
-            for pose in request.poses
-        ]
+    return list(iter_novel_renders(request, rasterizer))
 
 
 def _trim_excess_splats(

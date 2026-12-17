@@ -34,6 +34,9 @@ class RefineConfig:
         focal_mm: Optional 35mm-equivalent focal length override in mm.
         lama_checkpoint: Path to TorchScript ``big-lama.pt`` checkpoint.
         preview_dir: Optional directory for diagnostic preview artifacts.
+        turntable_fps: Frame rate for preview ``turntable.mp4``.
+        turntable_frames: Number of orbit frames in preview ``turntable.mp4``.
+        preview_edge: Long-edge pixel resolution for preview renders.
         seed: Random seed for reproducible optimization and diffusion.
     """
 
@@ -52,6 +55,9 @@ class RefineConfig:
     focal_mm: float | None = None
     lama_checkpoint: Path = DEFAULT_LAMA_CHECKPOINT
     preview_dir: Path | None = None
+    turntable_fps: int = 30
+    turntable_frames: int = 120
+    preview_edge: int = 1280
     seed: int = 42
 
 
