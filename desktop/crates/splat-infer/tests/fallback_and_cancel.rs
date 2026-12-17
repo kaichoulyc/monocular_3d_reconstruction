@@ -10,7 +10,8 @@ use splat_core::{
 };
 use splat_infer::{
     ComputeDevice, EpBackend, ExecutionDevice, InferError, InferenceEngine, LamaEpPolicy,
-    ModelSession, MogeRawOutput, PipelineEvent, SegmentResult, SessionRunner,
+    ModelEpPolicy, ModelSession, MogeRawOutput, OrtSessionRunner, PipelineEvent, SegmentResult,
+    SessionRunner,
 };
 use splat_models::{ModelId, ModelStore};
 
@@ -106,11 +107,11 @@ impl ModelSession for FakeSession {
         assert_eq!(input_nchw.len(), (3 * height * width) as usize);
         self.runner
             .record_invocation(self.model, self.backend, width, height);
-        if self.backend == EpBackend::DirectMl
+        if self.backend.is_gpu()
             && (self.runner.cfg.fail_all_dml
                 || self.runner.cfg.fail_run_dml.contains(&ModelId::BiRefNet))
         {
-            return Err(InferError::Runtime("BiRefNet DirectML run failure".into()));
+            return Err(InferError::Runtime("BiRefNet GPU run failure".into()));
         }
         let n = (height * width) as usize;
         let mut logits = vec![-6.0f32; n];
@@ -119,7 +120,7 @@ impl ModelSession for FakeSession {
                 logits[(y * width + x) as usize] = 6.0;
             }
         }
-        let emit_nan = (self.backend == EpBackend::DirectMl
+        let emit_nan = (self.backend.is_gpu()
             && self.runner.cfg.nan_dml.contains(&ModelId::BiRefNet))
             || (self.backend == EpBackend::Cpu
                 && self.runner.cfg.nan_cpu.contains(&ModelId::BiRefNet));
@@ -140,20 +141,19 @@ impl ModelSession for FakeSession {
         assert_eq!(mask_nchw.len(), (height * width) as usize);
         self.runner
             .record_invocation(self.model, self.backend, width, height);
-        if self.backend == EpBackend::DirectMl
+        if self.backend.is_gpu()
             && (self.runner.cfg.fail_all_dml
                 || self.runner.cfg.fail_run_dml.contains(&ModelId::LaMa))
         {
             return Err(InferError::Runtime(
-                "DirectML rejected LaMa FFT/DFT op".into(),
+                "GPU EP rejected LaMa FFT/DFT op".into(),
             ));
         }
         if let Some(flag) = &self.runner.cfg.cancel_on_lama {
             flag.store(true, Ordering::Relaxed);
         }
         let mut out = image_nchw.to_vec();
-        let emit_nan = (self.backend == EpBackend::DirectMl
-            && self.runner.cfg.nan_dml.contains(&ModelId::LaMa))
+        let emit_nan = (self.backend.is_gpu() && self.runner.cfg.nan_dml.contains(&ModelId::LaMa))
             || (self.backend == EpBackend::Cpu && self.runner.cfg.nan_cpu.contains(&ModelId::LaMa));
         if emit_nan && !out.is_empty() {
             out[0] = f32::INFINITY;
@@ -171,11 +171,11 @@ impl ModelSession for FakeSession {
         assert_eq!(image_nchw.len(), (3 * height * width) as usize);
         self.runner
             .record_invocation(self.model, self.backend, width, height);
-        if self.backend == EpBackend::DirectMl
+        if self.backend.is_gpu()
             && (self.runner.cfg.fail_all_dml
                 || self.runner.cfg.fail_run_dml.contains(&ModelId::MoGe2))
         {
-            return Err(InferError::Runtime("MoGe2 DirectML run failure".into()));
+            return Err(InferError::Runtime("MoGe2 GPU run failure".into()));
         }
         let n = (height * width) as usize;
         let mut points = Vec::with_capacity(n * 3);
@@ -190,19 +190,17 @@ impl ModelSession for FakeSession {
                 normals.extend_from_slice(&[0.0, 0.0, -1.0]);
             }
         }
-        let emit_nan = (self.backend == EpBackend::DirectMl
-            && self.runner.cfg.nan_dml.contains(&ModelId::MoGe2))
+        let emit_nan = (self.backend.is_gpu() && self.runner.cfg.nan_dml.contains(&ModelId::MoGe2))
             || (self.backend == EpBackend::Cpu
                 && self.runner.cfg.nan_cpu.contains(&ModelId::MoGe2));
         if emit_nan && !points.is_empty() {
             points[0] = f32::NAN;
         }
-        let metric_scale =
-            if self.backend == EpBackend::DirectMl && self.runner.cfg.nan_moge_metric_scale_dml {
-                f32::NAN
-            } else {
-                1.0
-            };
+        let metric_scale = if self.backend.is_gpu() && self.runner.cfg.nan_moge_metric_scale_dml {
+            f32::NAN
+        } else {
+            1.0
+        };
         Ok(MogeRawOutput {
             points,
             normals,
@@ -222,11 +220,11 @@ impl SessionRunner for ArcRunner {
         _model_path: &Path,
         backend: EpBackend,
     ) -> Result<Box<dyn ModelSession>, InferError> {
-        if backend == EpBackend::DirectMl
+        if backend.is_gpu()
             && (self.0.cfg.fail_all_dml || self.0.cfg.fail_open_dml.contains(&model))
         {
             return Err(InferError::Runtime(format!(
-                "DirectML unavailable for {model}"
+                "GPU EP unavailable for {model}"
             )));
         }
         Ok(Box::new(FakeSession::enter(
@@ -527,8 +525,8 @@ fn test_directml_run_failure_drops_session_before_cpu_fallback() {
     let invs = fake.invocations();
     assert!(
         invs.iter()
-            .any(|i| i.model == ModelId::BiRefNet && i.backend == EpBackend::DirectMl),
-        "expected BiRefNet DirectML run attempt before fallback: {invs:?}"
+            .any(|i| i.model == ModelId::BiRefNet && i.backend == EpBackend::platform_gpu()),
+        "expected BiRefNet GPU run attempt before fallback: {invs:?}"
     );
     assert!(
         invs.iter()
@@ -537,8 +535,8 @@ fn test_directml_run_failure_drops_session_before_cpu_fallback() {
     );
     assert!(
         invs.iter()
-            .any(|i| i.model == ModelId::MoGe2 && i.backend == EpBackend::DirectMl),
-        "expected MoGe2 DirectML run attempt before fallback: {invs:?}"
+            .any(|i| i.model == ModelId::MoGe2 && i.backend == EpBackend::platform_gpu()),
+        "expected MoGe2 GPU run attempt before fallback: {invs:?}"
     );
     assert!(
         invs.iter()
@@ -576,7 +574,7 @@ fn test_lama_routes_to_cpu_ep_at_full_resolution() {
         )
         .expect("reconstruct_layered should route LaMa to CPU at full resolution");
 
-    assert_eq!(scene.device, ExecutionDevice::DirectMl);
+    assert_eq!(scene.device, ExecutionDevice::platform_gpu());
     let invs = fake_reject.invocations();
     let lama_cpu: Vec<&Invocation> = invs
         .iter()
@@ -597,8 +595,8 @@ fn test_lama_routes_to_cpu_ep_at_full_resolution() {
     );
     assert!(
         invs.iter()
-            .any(|i| i.model == ModelId::MoGe2 && i.backend == EpBackend::DirectMl),
-        "MoGe2 should still run on DirectML"
+            .any(|i| i.model == ModelId::MoGe2 && i.backend == EpBackend::platform_gpu()),
+        "MoGe2 should still run on platform GPU"
     );
 
     // Case 2: ForceCpu policy + oversized image (>1536 after tilt pad) caps at 1536 multiple-of-8.
@@ -621,8 +619,8 @@ fn test_lama_routes_to_cpu_ep_at_full_resolution() {
     assert!(
         !big_invs
             .iter()
-            .any(|i| i.model == ModelId::LaMa && i.backend == EpBackend::DirectMl),
-        "ForceCpu must not attempt DirectML for LaMa"
+            .any(|i| i.model == ModelId::LaMa && i.backend.is_gpu()),
+        "ForceCpu must not attempt GPU EP for LaMa"
     );
     let lama_big = big_invs
         .iter()
@@ -976,22 +974,8 @@ fn test_reconstruct_full_records_prepare_stage_timing() {
     let _ = fs::remove_dir_all(&root);
 }
 
-#[test]
-#[ignore = "requires local models/onnx/*.onnx and DirectML GPU"]
-fn test_live_onnx_pipeline_on_example_webp() {
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("..");
+fn stage_live_model_store(repo_root: &Path, tmp_name: &str) -> (PathBuf, ModelStore) {
     let onnx_dir = repo_root.join("models").join("onnx");
-    let webp_path = repo_root.join("web").join("assets").join("example.webp");
-    let fixtures_dir = repo_root
-        .join("desktop")
-        .join("crates")
-        .join("splat-core")
-        .join("tests")
-        .join("fixtures");
-
     for file in ["birefnet.onnx", "lama.onnx", "moge2.onnx"] {
         assert!(
             onnx_dir.join(file).is_file(),
@@ -999,13 +983,9 @@ fn test_live_onnx_pipeline_on_example_webp() {
             onnx_dir.join(file).display()
         );
     }
-    assert!(webp_path.is_file(), "missing {}", webp_path.display());
 
-    // Stage a test ModelStore inside target/tmp on the same NTFS volume using hard links (0 extra disk copy).
-    let store_root = repo_root
-        .join("desktop")
-        .join("target")
-        .join("tmp_live_infer_store");
+    // Stage a test ModelStore inside desktop/target using hard links (0 extra disk copy).
+    let store_root = repo_root.join("desktop").join("target").join(tmp_name);
     let _ = fs::remove_dir_all(&store_root);
     let install_dir = store_root.join("install");
     let data_dir = store_root.join("data");
@@ -1027,8 +1007,28 @@ fn test_live_onnx_pipeline_on_example_webp() {
             fs::copy(&src, &dst).unwrap();
         }
     }
-
     let store = ModelStore::new(install_dir, data_dir).unwrap();
+    (store_root, store)
+}
+
+#[test]
+#[ignore = "requires local models/onnx/*.onnx and GPU EP (DirectML/CoreML)"]
+fn test_live_onnx_pipeline_on_example_webp() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("..");
+    let webp_path = repo_root.join("web").join("assets").join("example.webp");
+    let fixtures_dir = repo_root
+        .join("desktop")
+        .join("crates")
+        .join("splat-core")
+        .join("tests")
+        .join("fixtures");
+
+    assert!(webp_path.is_file(), "missing {}", webp_path.display());
+
+    let (store_root, store) = stage_live_model_store(&repo_root, "tmp_live_infer_store");
     let engine = InferenceEngine::new(store);
     let cancel = AtomicBool::new(false);
 
@@ -1045,16 +1045,16 @@ fn test_live_onnx_pipeline_on_example_webp() {
             .open_session(
                 ModelId::MoGe2,
                 &engine.store().model_path(ModelId::MoGe2),
-                EpBackend::DirectMl,
+                EpBackend::platform_gpu(),
             )
-            .expect("open moge2.onnx on DirectML");
+            .expect("open moge2.onnx on platform GPU");
         sess.run_moge2(
             &moge_inp.tensor_chw,
             moge_inp.height,
             moge_inp.width,
             moge_inp.num_tokens,
         )
-        .expect("run moge2.onnx on DirectML")
+        .expect("run moge2.onnx on platform GPU")
     };
     let (moge_pts, moge_nrm) = moge_postprocess(
         &raw_moge.points,
@@ -1171,7 +1171,7 @@ fn test_live_onnx_pipeline_on_example_webp() {
         layered.packed.center_depth,
         layered.timings
     );
-    assert_eq!(layered.device, ExecutionDevice::DirectMl);
+    assert_eq!(layered.device, ExecutionDevice::platform_gpu());
     assert!(layered.packed.splat_count > 100_000);
     assert!(layered.packed.center_depth.is_finite() && layered.packed.center_depth > 0.0);
 
@@ -1191,7 +1191,7 @@ fn test_live_onnx_pipeline_on_example_webp() {
         full.packed.center_depth,
         full.timings
     );
-    assert_eq!(full.device, ExecutionDevice::DirectMl);
+    assert_eq!(full.device, ExecutionDevice::platform_gpu());
     assert!(full.packed.splat_count > 100_000);
     assert!(full.packed.center_depth.is_finite() && full.packed.center_depth > 0.0);
 
@@ -1257,4 +1257,329 @@ fn force_cpu_never_attempts_directml_across_all_pipelines() {
     assert_eq!(runner.peak_sessions(), 1);
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_platform_gpu_helpers_match_target_os() {
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(ExecutionDevice::platform_gpu(), ExecutionDevice::CoreMl);
+        assert_eq!(EpBackend::platform_gpu(), EpBackend::CoreMl);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        assert_eq!(ExecutionDevice::platform_gpu(), ExecutionDevice::DirectMl);
+        assert_eq!(EpBackend::platform_gpu(), EpBackend::DirectMl);
+    }
+    assert!(ExecutionDevice::DirectMl.is_gpu());
+    assert!(ExecutionDevice::CoreMl.is_gpu());
+    assert!(!ExecutionDevice::CpuForced.is_gpu());
+    assert!(!ExecutionDevice::CpuFallback("err".into()).is_gpu());
+    assert!(EpBackend::DirectMl.is_gpu());
+    assert!(EpBackend::CoreMl.is_gpu());
+    assert!(!EpBackend::Cpu.is_gpu());
+}
+
+#[test]
+fn test_per_model_force_cpu_policy_isolates_single_model() {
+    let root = make_temp_dir("per_model_force_cpu");
+    let store = make_dummy_store(&root);
+    let img_path = root.join("input.png");
+    write_test_png(&img_path, 96, 72);
+
+    let fake = Arc::new(FakeRunner::new(FakeConfig {
+        fail_all_dml: false,
+        ..Default::default()
+    }));
+    let engine = InferenceEngine::with_runner(store, Arc::new(ArcRunner(Arc::clone(&fake))))
+        .with_model_policy(ModelId::BiRefNet, ModelEpPolicy::ForceCpu);
+    let cancel = AtomicBool::new(false);
+
+    let seg_events = Mutex::new(Vec::new());
+    let seg = engine
+        .segment(
+            &img_path,
+            &|ev| seg_events.lock().unwrap().push(ev),
+            &cancel,
+        )
+        .expect("segment with ForceCpu on BiRefNet should succeed");
+    assert_eq!((seg.source_rgb.width, seg.source_rgb.height), (96, 72));
+    assert!(
+        !seg_events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|ev| matches!(ev, PipelineEvent::DeviceChanged(_))),
+        "per-model ForceCpu on BiRefNet must not emit DeviceChanged"
+    );
+    let seg_invs = fake.invocations();
+    assert!(
+        seg_invs
+            .iter()
+            .any(|i| i.model == ModelId::BiRefNet && i.backend == EpBackend::Cpu),
+        "BiRefNet must run on EpBackend::Cpu: {seg_invs:?}"
+    );
+    assert!(
+        !seg_invs
+            .iter()
+            .any(|i| i.model == ModelId::BiRefNet && i.backend.is_gpu()),
+        "BiRefNet with ForceCpu must never attempt GPU EP: {seg_invs:?}"
+    );
+
+    let full_events = Mutex::new(Vec::new());
+    let full = engine
+        .reconstruct_full(
+            &img_path,
+            20_000,
+            &|ev| full_events.lock().unwrap().push(ev),
+            &cancel,
+        )
+        .expect("reconstruct_full should succeed on platform GPU");
+    assert_eq!(full.device, ExecutionDevice::platform_gpu());
+    assert!(
+        !full_events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|ev| matches!(ev, PipelineEvent::DeviceChanged(_))),
+        "reconstruct_full should not emit DeviceChanged when GPU succeeds"
+    );
+    let all_invs = fake.invocations();
+    assert!(
+        all_invs
+            .iter()
+            .any(|i| i.model == ModelId::MoGe2 && i.backend == EpBackend::platform_gpu()),
+        "MoGe2 must run on EpBackend::platform_gpu(): {all_invs:?}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_per_model_force_cpu_on_moge2_isolates_and_avoids_fallback() {
+    let root = make_temp_dir("moge2_force_cpu");
+    let store = make_dummy_store(&root);
+    let img_path = root.join("input.png");
+    write_test_png(&img_path, 96, 72);
+
+    // MoGe2 ForceCpu must run MoGe2 on Cpu while LaMa still runs on platform_gpu(), without DeviceChanged.
+    let fake = Arc::new(FakeRunner::new(FakeConfig::default()));
+    let engine =
+        InferenceEngine::with_runner(store.clone(), Arc::new(ArcRunner(Arc::clone(&fake))))
+            .with_model_policy(ModelId::MoGe2, ModelEpPolicy::ForceCpu);
+    let cancel = AtomicBool::new(false);
+    let events = Mutex::new(Vec::new());
+
+    let full = engine
+        .reconstruct_full(
+            &img_path,
+            20_000,
+            &|ev| events.lock().unwrap().push(ev),
+            &cancel,
+        )
+        .expect("reconstruct_full with ForceCpu on MoGe2 should succeed");
+    assert_eq!(full.device, ExecutionDevice::platform_gpu());
+    assert!(
+        !events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|ev| matches!(ev, PipelineEvent::DeviceChanged(_))),
+        "ForceCpu on MoGe2 must not emit DeviceChanged"
+    );
+    let invs = fake.invocations();
+    assert!(
+        invs.iter()
+            .any(|i| i.model == ModelId::MoGe2 && i.backend == EpBackend::Cpu),
+        "MoGe2 must run on Cpu: {invs:?}"
+    );
+    assert!(
+        !invs
+            .iter()
+            .any(|i| i.model == ModelId::MoGe2 && i.backend.is_gpu()),
+        "MoGe2 with ForceCpu must never attempt GPU EP: {invs:?}"
+    );
+
+    // If MoGe2 is ForceCpu and produces NaN on CPU, it must fail directly without emitting DeviceChanged.
+    let fake_nan = Arc::new(FakeRunner::new(FakeConfig {
+        nan_cpu: vec![ModelId::MoGe2],
+        ..Default::default()
+    }));
+    let engine_nan =
+        InferenceEngine::with_runner(store, Arc::new(ArcRunner(Arc::clone(&fake_nan))))
+            .with_model_policy(ModelId::MoGe2, ModelEpPolicy::ForceCpu);
+    let nan_events = Mutex::new(Vec::new());
+    let err = engine_nan
+        .reconstruct_full(
+            &img_path,
+            20_000,
+            &|ev| nan_events.lock().unwrap().push(ev),
+            &cancel,
+        )
+        .expect_err("NaN on ForceCpu MoGe2 must return InvalidOutput");
+    assert!(matches!(err, InferError::InvalidOutput(_)), "got {err:?}");
+    assert!(
+        !nan_events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|ev| matches!(ev, PipelineEvent::DeviceChanged(_))),
+        "ForceCpu MoGe2 failure must not emit DeviceChanged(CpuFallback)"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_unsupported_os_gpu_backend_returns_runtime_error() {
+    let root = make_temp_dir("unsupported_os_backend");
+    let dummy_path = root.join("dummy.onnx");
+    fs::write(&dummy_path, b"").unwrap();
+    let runner = OrtSessionRunner::default();
+
+    #[cfg(target_os = "macos")]
+    {
+        let err = match runner.open_session(ModelId::BiRefNet, &dummy_path, EpBackend::DirectMl) {
+            Ok(_) => panic!("DirectML must fail on macOS"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, InferError::Runtime(_)), "got {err:?}");
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let err = match runner.open_session(ModelId::BiRefNet, &dummy_path, EpBackend::CoreMl) {
+            Ok(_) => panic!("CoreML must fail on Windows"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, InferError::Runtime(_)), "got {err:?}");
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires local models/onnx/*.onnx and macOS CoreML"]
+fn test_live_coreml_vs_cpu_benchmark() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("..");
+    let webp_path = repo_root.join("web").join("assets").join("example.webp");
+    assert!(webp_path.is_file(), "missing {}", webp_path.display());
+
+    let (store_root, store) = stage_live_model_store(&repo_root, "tmp_live_coreml_bench_store");
+    let cancel = AtomicBool::new(false);
+
+    let coreml_engine =
+        InferenceEngine::new(store.clone()).with_compute_device(ComputeDevice::Auto);
+    let t_seg_coreml = std::time::Instant::now();
+    let seg_coreml = coreml_engine
+        .segment(&webp_path, &|_| {}, &cancel)
+        .expect("CoreML segment");
+    let seg_coreml_s = t_seg_coreml.elapsed().as_secs_f32();
+
+    let t_lay_coreml = std::time::Instant::now();
+    let lay_coreml = coreml_engine
+        .reconstruct_layered(
+            &seg_coreml,
+            &seg_coreml.mask,
+            &MaskSettings::default(),
+            1_000_000,
+            &|_| {},
+            &cancel,
+        )
+        .expect("CoreML reconstruct_layered");
+    let lay_coreml_s = t_lay_coreml.elapsed().as_secs_f32();
+
+    let t_full_coreml = std::time::Instant::now();
+    let full_coreml = coreml_engine
+        .reconstruct_full(&webp_path, 1_000_000, &|_| {}, &cancel)
+        .expect("CoreML reconstruct_full");
+    let full_coreml_s = t_full_coreml.elapsed().as_secs_f32();
+
+    let cpu_engine = InferenceEngine::new(store).with_compute_device(ComputeDevice::Cpu);
+    let t_seg_cpu = std::time::Instant::now();
+    let seg_cpu = cpu_engine
+        .segment(&webp_path, &|_| {}, &cancel)
+        .expect("CPU segment");
+    let seg_cpu_s = t_seg_cpu.elapsed().as_secs_f32();
+
+    let t_lay_cpu = std::time::Instant::now();
+    let lay_cpu = cpu_engine
+        .reconstruct_layered(
+            &seg_cpu,
+            &seg_cpu.mask,
+            &MaskSettings::default(),
+            1_000_000,
+            &|_| {},
+            &cancel,
+        )
+        .expect("CPU reconstruct_layered");
+    let lay_cpu_s = t_lay_cpu.elapsed().as_secs_f32();
+
+    let t_full_cpu = std::time::Instant::now();
+    let full_cpu = cpu_engine
+        .reconstruct_full(&webp_path, 1_000_000, &|_| {}, &cancel)
+        .expect("CPU reconstruct_full");
+    let full_cpu_s = t_full_cpu.elapsed().as_secs_f32();
+
+    eprintln!("=== CoreML vs CPU Benchmark (example.webp) ===");
+    eprintln!(
+        "{:<22} | {:>10} | {:>10} | {:>8}",
+        "Pipeline", "CoreML (s)", "CPU (s)", "Speedup"
+    );
+    eprintln!(
+        "{:<22} | {:>10.3} | {:>10.3} | {:>7.2}x",
+        "segment",
+        seg_coreml_s,
+        seg_cpu_s,
+        cpu_speedup(seg_cpu_s, seg_coreml_s)
+    );
+    eprintln!(
+        "{:<22} | {:>10.3} | {:>10.3} | {:>7.2}x",
+        "reconstruct_layered",
+        lay_coreml_s,
+        lay_cpu_s,
+        cpu_speedup(lay_cpu_s, lay_coreml_s)
+    );
+    eprintln!(
+        "{:<22} | {:>10.3} | {:>10.3} | {:>7.2}x",
+        "reconstruct_full",
+        full_coreml_s,
+        full_cpu_s,
+        cpu_speedup(full_cpu_s, full_coreml_s)
+    );
+    eprintln!(
+        "CoreML layered device={:?} timings={:?}",
+        lay_coreml.device, lay_coreml.timings
+    );
+    eprintln!(
+        "CoreML full    device={:?} timings={:?}",
+        full_coreml.device, full_coreml.timings
+    );
+    eprintln!(
+        "CPU    layered device={:?} timings={:?}",
+        lay_cpu.device, lay_cpu.timings
+    );
+    eprintln!(
+        "CPU    full    device={:?} timings={:?}",
+        full_cpu.device, full_cpu.timings
+    );
+
+    assert!(lay_coreml.packed.splat_count > 100_000);
+    assert!(full_coreml.packed.splat_count > 100_000);
+    assert_eq!(lay_cpu.device, ExecutionDevice::CpuForced);
+    assert_eq!(full_cpu.device, ExecutionDevice::CpuForced);
+
+    let _ = fs::remove_dir_all(&store_root);
+}
+
+#[cfg(target_os = "macos")]
+fn cpu_speedup(cpu_s: f32, gpu_s: f32) -> f32 {
+    if gpu_s > 0.0 {
+        cpu_s / gpu_s
+    } else {
+        0.0
+    }
 }

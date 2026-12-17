@@ -1,4 +1,4 @@
-//! ONNX Runtime session builder, DirectML/CPU fallback policy, and runner traits.
+//! ONNX Runtime session builder, GPU/CPU fallback policy, and runner traits.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -19,26 +19,77 @@ static ORT_ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecutionDevice {
     DirectMl,
+    CoreMl,
     CpuForced,
     CpuFallback(String),
+}
+
+impl ExecutionDevice {
+    /// Return the primary GPU execution device for the current target OS.
+    pub fn platform_gpu() -> Self {
+        #[cfg(target_os = "windows")]
+        {
+            Self::DirectMl
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Self::CoreMl
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            Self::CpuForced
+        }
+    }
+
+    /// Return `true` when this device represents hardware GPU acceleration (`DirectMl` or `CoreMl`).
+    pub fn is_gpu(&self) -> bool {
+        matches!(self, Self::DirectMl | Self::CoreMl)
+    }
 }
 
 /// Execution provider backend requested for an individual ONNX session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EpBackend {
     DirectMl,
+    CoreMl,
     Cpu,
 }
 
-/// Policy controlling Execution Provider selection for full-resolution LaMa inpainting.
+impl EpBackend {
+    /// Return the primary GPU execution provider backend for the current target OS.
+    pub fn platform_gpu() -> Self {
+        #[cfg(target_os = "windows")]
+        {
+            Self::DirectMl
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Self::CoreMl
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            Self::Cpu
+        }
+    }
+
+    /// Return `true` when this backend targets GPU execution (`DirectMl` or `CoreMl`).
+    pub fn is_gpu(self) -> bool {
+        matches!(self, Self::DirectMl | Self::CoreMl)
+    }
+}
+
+/// Policy controlling Execution Provider selection for an ONNX model stage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum LamaEpPolicy {
-    /// Attempt DirectML first; if session creation or execution fails, route full-res LaMa to CPU EP.
+pub enum ModelEpPolicy {
+    /// Attempt the platform GPU EP first; if session creation or execution fails, fall back to CPU EP.
     #[default]
-    DirectMlWithCpuFallback,
-    /// Always route full-resolution LaMa directly to CPU EP without attempting DirectML.
+    GpuWithCpuFallback,
+    /// Always route this model directly to CPU EP without attempting GPU acceleration.
     ForceCpu,
 }
+
+/// Backward-compatible alias for [`ModelEpPolicy`].
+pub type LamaEpPolicy = ModelEpPolicy;
 
 /// Errors produced during ONNX Runtime initialization, model loading, or pipeline execution.
 #[derive(Debug, Error)]
@@ -64,7 +115,7 @@ pub enum InferError {
 }
 
 impl InferError {
-    /// Returns `true` when falling back from DirectML to CPU EP makes sense.
+    /// Returns `true` when falling back from GPU EP to CPU EP makes sense.
     pub(crate) fn is_fallback_eligible(&self) -> bool {
         matches!(self, Self::Runtime(_) | Self::InvalidOutput(_))
     }
@@ -217,7 +268,7 @@ pub trait ModelSession: Send {
     ) -> Result<MogeRawOutput, InferError>;
 }
 
-/// Factory creating one ONNX session per stage on either DirectML or CPU EP.
+/// Factory creating one ONNX session per stage on GPU (DirectML/CoreML) or CPU EP.
 pub trait SessionRunner: Send + Sync {
     /// Load `model` from `model_path` using the requested execution provider backend.
     fn open_session(
@@ -228,9 +279,21 @@ pub trait SessionRunner: Send + Sync {
     ) -> Result<Box<dyn ModelSession>, InferError>;
 }
 
-/// Default production [`SessionRunner`] backed by `ort` (ONNX Runtime + DirectML/CPU).
+/// Default production [`SessionRunner`] backed by `ort` (ONNX Runtime + DirectML/CoreML/CPU).
 #[derive(Debug, Default, Clone)]
-pub struct OrtSessionRunner;
+pub struct OrtSessionRunner {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    coreml_cache_dir: Option<PathBuf>,
+}
+
+impl OrtSessionRunner {
+    /// Construct an [`OrtSessionRunner`] configured with a CoreML compiled-model cache directory.
+    pub fn with_coreml_cache_dir(cache_dir: PathBuf) -> Self {
+        Self {
+            coreml_cache_dir: Some(cache_dir),
+        }
+    }
+}
 
 fn ort_environment() -> Result<&'static Environment, InferError> {
     let env_res = ORT_ENV.get_or_init(|| {
@@ -268,20 +331,58 @@ impl SessionRunner for OrtSessionRunner {
 
         match backend {
             EpBackend::DirectMl => {
-                let dml = ep::DirectML::default()
-                    .with_device_filter(ep::directml::DeviceFilter::Gpu)
-                    .with_performance_preference(
-                        ep::directml::PerformancePreference::HighPerformance,
-                    )
-                    .build()
-                    .error_on_failure();
-                builder = builder
-                    .with_memory_pattern(false)
-                    .map_err(|e| InferError::Runtime(format!("disable mem pattern failed: {e}")))?
-                    .with_execution_providers([dml])
-                    .map_err(|e| {
-                        InferError::Runtime(format!("DirectML EP unavailable for {model}: {e}"))
+                #[cfg(target_os = "windows")]
+                {
+                    let dml = ep::DirectML::default()
+                        .with_device_filter(ep::directml::DeviceFilter::Gpu)
+                        .with_performance_preference(
+                            ep::directml::PerformancePreference::HighPerformance,
+                        )
+                        .build()
+                        .error_on_failure();
+                    builder = builder
+                        .with_memory_pattern(false)
+                        .map_err(|e| {
+                            InferError::Runtime(format!("disable mem pattern failed: {e}"))
+                        })?
+                        .with_execution_providers([dml])
+                        .map_err(|e| {
+                            InferError::Runtime(format!("DirectML EP unavailable for {model}: {e}"))
+                        })?;
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    return Err(InferError::Runtime(
+                        "DirectML EP is only supported on Windows".to_string(),
+                    ));
+                }
+            }
+            EpBackend::CoreMl => {
+                #[cfg(target_os = "macos")]
+                {
+                    let mut coreml = ep::CoreML::default()
+                        .with_compute_units(ep::coreml::ComputeUnits::All)
+                        .with_model_format(ep::coreml::ModelFormat::MLProgram);
+                    if let Some(cache_dir) = &self.coreml_cache_dir {
+                        std::fs::create_dir_all(cache_dir).map_err(|e| {
+                            InferError::Runtime(format!(
+                                "failed to create CoreML cache dir {}: {e}",
+                                cache_dir.display()
+                            ))
+                        })?;
+                        coreml = coreml.with_model_cache_dir(cache_dir.display());
+                    }
+                    let coreml_ep = coreml.build().error_on_failure();
+                    builder = builder.with_execution_providers([coreml_ep]).map_err(|e| {
+                        InferError::Runtime(format!("CoreML EP unavailable for {model}: {e}"))
                     })?;
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    return Err(InferError::Runtime(
+                        "CoreML EP is only supported on macOS".to_string(),
+                    ));
+                }
             }
             EpBackend::Cpu => {
                 let cpu = ep::CPU::default().with_arena_allocator(true).build();

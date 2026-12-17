@@ -1,6 +1,6 @@
 # Tools & Architecture
 
-Verified against: `b907000` (`main`)
+Verified against: `6b4c505` (`macos-apple-silicon-port`)
 
 ## Windows Launcher (`run.ps1`, `run.bat`)
 
@@ -74,7 +74,7 @@ Verified against: `b907000` (`main`)
 - **Workspace (`desktop/Cargo.toml`)**:
   - `splat-core`: Pure-Rust EXIF-aware image loading (`<10 mm` focal `8.4x` fallback), mask post-processing & tilt padding, MoGe-2 pre/post-processing, damped Poisson `1/Z` background depth alignment, SVD Gaussian lifting, `.splat` budget packer, and binary metric `.ply` writer.
   - `splat-models`: `manifest.json` + `%LOCALAPPDATA%\SplatStudio\config.json` loader/saver (`ComputeDevice::Auto` / `ComputeDevice::Cpu`, single-component filename validation blocking drive-relative/path-traversal entries), resumable HTTPS `.part` downloader (`download.rs`) supporting HTTP `Range` resume and fallback `mirror_urls` with HTML response rejection, 30s per-operation socket timeout, SHA-256 verification, and local ONNX folder import.
-  - `splat-infer`: Sequential `ort` (`2.0.0-rc.15`, statically linked ONNX Runtime + `DirectML.dll`) inference engine with `ExecutionDevice::DirectMl`, `ExecutionDevice::CpuForced`, and automatic DirectML-to-CPU fallback (including non-finite raw tensor output guards across BiRefNet, LaMa, and MoGe-2), `LaMa` full-res EP routing, stage progress/timings (`prepare`, `predict`, `inpaint`, `pack` for full scene), and cancellation.
+  - `splat-infer`: Sequential `ort` (`2.0.0-rc.15`, target-scoped `ndarray` everywhere, `directml` on Windows, `coreml` on macOS) inference engine with `ExecutionDevice::{DirectMl, CoreMl, CpuForced, CpuFallback}`, `EpBackend::{DirectMl, CoreMl, Cpu}` (`platform_gpu()` / `is_gpu()` helpers), CoreML EP configuration (`ComputeUnits::All`, `ModelFormat::MLProgram`, and `OrtSessionRunner::with_coreml_cache_dir(<data_dir>/coreml-cache)` on macOS), per-model `ModelEpPolicy::{GpuWithCpuFallback, ForceCpu}` (`LamaEpPolicy` alias, `InferenceEngine::with_model_policy`), generalized GPU-to-CPU fallback (including non-finite raw tensor output guards across BiRefNet, LaMa, and MoGe-2), `LaMa` full-res EP routing, stage progress/timings (`prepare`, `predict`, `inpaint`, `pack` for full scene), and cancellation.
   - `splat-render`: `wgpu` 3D Gaussian splat renderer (`+0.1` EWA low-pass, 2.8σ quads, premultiplied alpha, DX12/Vulkan/WARP), clamped tilt/zoom/pan camera math, and offscreen RGBA readback.
   - `splat-video`: Elliptical orbit angle generator (`loop_orbit_angles`), even `<= 1280px` clamping (`export_video_size`), and Windows Media Foundation (`IMFSinkWriter`) H.264 `.mp4` encoder (`VideoError::MediaFeaturePackMissing` on codec absence).
   - `splat-app` (`splat-studio.exe`): Native `eframe`/`egui` + `egui-wgpu` desktop studio with background worker thread (`PreviewFailed` isolated error banner, `Check / Retry Download` config reload, **Compute Device** `Auto (GPU → CPU)` / `CPU Only` toggle persisted to `config.json`), 2D Mask Editor (2048px proxy preview + native-res mask export, idle-guarded `Ctrl+Z` 20-step undo), 3D viewport, embedded `example.webp`, drag-and-drop, and atomic `.splat`/`.ply`/`.mp4` export.

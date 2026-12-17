@@ -6,10 +6,16 @@ license.workspace = true
 
 [dependencies]
 ndarray = "0.17"
-ort = { version = "2.0.0-rc.15", features = ["directml", "ndarray"] }
+ort = { version = "2.0.0-rc.15", features = ["ndarray"] }
 splat-core = { path = "../splat-core" }
 splat-models = { path = "../splat-models" }
 thiserror = "2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+ort = { version = "2.0.0-rc.15", features = ["directml"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+ort = { version = "2.0.0-rc.15", features = ["coreml"] }
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }
