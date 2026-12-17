@@ -169,6 +169,21 @@ def test_depth_anchor_loss_huber_and_masking() -> None:
     )
     assert float(no_valid) == pytest.approx(0.0)
 
+    bad_rendered = torch.full((4, 4), 1.0)
+    bad_rendered[0, 0] = float("nan")
+    bad_rendered[0, 1] = float("inf")
+    bad_rendered.requires_grad_(True)
+    empty_loss = depth_anchor_loss(
+        bad_rendered,
+        torch.ones((4, 4)),
+        torch.zeros((4, 4), dtype=torch.bool),
+    )
+    empty_loss.backward()  # type: ignore[no-untyped-call]
+    assert float(empty_loss) == pytest.approx(0.0)
+    assert bad_rendered.grad is not None
+    assert torch.isfinite(bad_rendered.grad).all()
+    assert torch.all(bad_rendered.grad == 0.0)
+
 
 def test_scale_anisotropy_and_sh_reg_penalize_outliers() -> None:
     spiky = torch.tensor([[0.0, -5.0, -5.0]], requires_grad=True)

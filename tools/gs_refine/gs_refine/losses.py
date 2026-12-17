@@ -159,7 +159,7 @@ def depth_anchor_loss(
     mask = torch.broadcast_to(mask, rendered_depth.shape)
     mask = mask & torch.isfinite(target_depth) & (target_depth > 0.0)
     if not bool(mask.any()):
-        return rendered_depth.to(torch.float32).sum() * 0.0
+        return rendered_depth[mask].to(torch.float32).sum() * 0.0
     return F.smooth_l1_loss(
         rendered_depth[mask].to(torch.float32),
         target_depth[mask].to(torch.float32),
