@@ -18,7 +18,7 @@ use splat_render::{
 };
 use splat_video::VideoConfig;
 
-use crate::mask_canvas::{MaskTool, MaskView};
+use crate::mask_canvas::{compute_preview_dims, MaskTool, MaskView, MAX_PREVIEW_EDGE};
 use crate::state::{
     ActiveTask, AppMode, AppState, StageView, WorkerCommand, EXAMPLE_DISPLAY_NAME,
     EXAMPLE_WEBP_BYTES,
@@ -34,7 +34,7 @@ const TEXT_MUTED: Color32 = Color32::from_rgb(148, 160, 184);
 const ACCENT_EMERALD: Color32 = Color32::from_rgb(52, 211, 153);
 const ACCENT_AMBER: Color32 = Color32::from_rgb(245, 158, 11);
 const ACCENT_RED: Color32 = Color32::from_rgb(239, 68, 68);
-const MAX_UI_TEXTURE_EDGE: u32 = 2048;
+pub const MAX_UI_TEXTURE_EDGE: u32 = MAX_PREVIEW_EDGE;
 
 struct SplatGpuResource {
     renderer: SplatRenderer,
@@ -950,18 +950,7 @@ impl SplatStudioApp {
     }
 
     fn render_empty_stage(&mut self, ui: &mut egui::Ui) {
-        if let Some(preview) = self.state.preview_photo.clone() {
-            let tex = self.ensure_preview_texture(ui.ctx(), &preview);
-            let avail = ui.available_rect_before_wrap();
-            let draw_rect = fit_aspect_rect(avail, preview.width, preview.height);
-            ui.painter().rect_filled(avail, 8.0, BG_DARK);
-            ui.painter().image(
-                tex.id(),
-                draw_rect,
-                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                Color32::WHITE,
-            );
-            ui.allocate_rect(avail, Sense::hover());
+        if self.draw_preview_photo(ui, 8.0) {
             return;
         }
 
@@ -1056,7 +1045,6 @@ impl SplatStudioApp {
         let canvas_avail = ui.available_rect_before_wrap();
 
         let mut stroke_ended = false;
-        let mut tex_upload: Option<(u32, u32, u64, Vec<u8>)> = None;
         let mut img_dims = (1u32, 1u32);
         let mut hover_tool = MaskTool::Add;
         let mut hover_brush = 24.0_f32;
@@ -1067,19 +1055,20 @@ impl SplatStudioApp {
             hover_brush = editor.brush_size();
             let rev = editor.preview_revision();
             if self.mask_texture.is_none() || self.mask_tex_revision != rev {
-                let rgba = editor.render_preview_rgba().to_vec();
-                tex_upload = Some((editor.width(), editor.height(), rev, rgba));
+                let (pw, ph) = editor.preview_dims();
+                let rgba = editor.render_preview_rgba();
+                let img = build_preview_color_image(pw, ph, rgba);
+                if let Some(tex) = &mut self.mask_texture {
+                    tex.set(img, TextureOptions::LINEAR);
+                } else {
+                    self.mask_texture = Some(ui.ctx().load_texture(
+                        "mask_editor_preview",
+                        img,
+                        TextureOptions::LINEAR,
+                    ));
+                }
+                self.mask_tex_revision = rev;
             }
-        }
-
-        if let Some((w, h, rev, rgba)) = tex_upload {
-            let img = build_preview_color_image(w, h, &rgba);
-            let tex = self.mask_texture.get_or_insert_with(|| {
-                ui.ctx()
-                    .load_texture("mask_editor_preview", img.clone(), TextureOptions::LINEAR)
-            });
-            tex.set(img, TextureOptions::LINEAR);
-            self.mask_tex_revision = rev;
         }
 
         let img_rect = fit_aspect_rect(canvas_avail, img_dims.0, img_dims.1);
@@ -1319,19 +1308,7 @@ impl SplatStudioApp {
         ui.add_space(6.0);
 
         if self.state.viewing_photo_in_scene {
-            if let Some(preview) = self.state.preview_photo.clone() {
-                let tex = self.ensure_preview_texture(ui.ctx(), &preview);
-                let avail = ui.available_rect_before_wrap();
-                let draw_rect = fit_aspect_rect(avail, preview.width, preview.height);
-                ui.painter().rect_filled(avail, 6.0, BG_DARK);
-                ui.painter().image(
-                    tex.id(),
-                    draw_rect,
-                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-                ui.allocate_rect(avail, Sense::hover());
-            }
+            self.draw_preview_photo(ui, 6.0);
             return;
         }
 
@@ -1518,18 +1495,38 @@ impl SplatStudioApp {
         }
     }
 
-    fn ensure_preview_texture(&mut self, ctx: &egui::Context, rgb: &RgbImage) -> &TextureHandle {
+    fn draw_preview_photo(&mut self, ui: &mut egui::Ui, rounding: f32) -> bool {
+        let Some(preview) = self.state.preview_photo.as_ref() else {
+            return false;
+        };
         if self.preview_texture.is_none()
             || self.preview_tex_revision != self.state.preview_revision
         {
-            let img = build_rgb_color_image(rgb);
-            let tex = self.preview_texture.get_or_insert_with(|| {
-                ctx.load_texture("source_photo_preview", img.clone(), TextureOptions::LINEAR)
-            });
-            tex.set(img, TextureOptions::LINEAR);
+            let img = build_rgb_color_image(preview);
+            if let Some(tex) = &mut self.preview_texture {
+                tex.set(img, TextureOptions::LINEAR);
+            } else {
+                self.preview_texture = Some(ui.ctx().load_texture(
+                    "source_photo_preview",
+                    img,
+                    TextureOptions::LINEAR,
+                ));
+            }
             self.preview_tex_revision = self.state.preview_revision;
         }
-        self.preview_texture.as_ref().expect("preview texture set")
+        let avail = ui.available_rect_before_wrap();
+        let draw_rect = fit_aspect_rect(avail, preview.width, preview.height);
+        ui.painter().rect_filled(avail, rounding, BG_DARK);
+        if let Some(tex) = &self.preview_texture {
+            ui.painter().image(
+                tex.id(),
+                draw_rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+        ui.allocate_rect(avail, Sense::hover());
+        true
     }
 }
 
@@ -1548,6 +1545,15 @@ impl eframe::App for SplatStudioApp {
         self.render_mask_footer_bar(ui);
         self.render_footer_export_bar(ui);
         self.render_main_stage(ui);
+
+        if self.state.mask_editor.is_none() && self.mask_texture.is_some() {
+            self.mask_texture = None;
+            self.mask_tex_revision = 0;
+        }
+        if self.state.preview_photo.is_none() && self.preview_texture.is_some() {
+            self.preview_texture = None;
+            self.preview_tex_revision = 0;
+        }
     }
 
     fn on_exit(&mut self) {
@@ -1581,51 +1587,65 @@ fn fit_aspect_rect(bounds: Rect, width: u32, height: u32) -> Rect {
     Rect::from_center_size(bounds.center(), Vec2::new(dw, dh))
 }
 
-fn build_rgb_color_image(rgb: &RgbImage) -> ColorImage {
-    let w = rgb.width as usize;
-    let h = rgb.height as usize;
-    let pixels: Vec<Color32> = rgb
-        .data
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .map(|c| Color32::from_rgb(c[0], c[1], c[2]))
-        .collect();
-    if pixels.len() == w * h {
-        ColorImage::new([w, h], pixels)
-    } else {
-        ColorImage::filled([1, 1], BG_DARK)
+fn downsample_color_image(
+    w: usize,
+    h: usize,
+    dw: usize,
+    dh: usize,
+    channels: usize,
+    data: &[u8],
+    map_pixel: impl Fn(&[u8]) -> Color32,
+) -> ColorImage {
+    let mut pixels = Vec::with_capacity(dw * dh);
+    for dy in 0..dh {
+        let sy = ((dy * h) / dh).min(h - 1);
+        let row = sy * w;
+        for dx in 0..dw {
+            let sx = ((dx * w) / dw).min(w - 1);
+            let off = (row + sx) * channels;
+            pixels.push(map_pixel(&data[off..off + channels]));
+        }
     }
+    ColorImage::new([dw, dh], pixels)
 }
 
-fn build_preview_color_image(width: u32, height: u32, rgba: &[u8]) -> ColorImage {
+/// Convert an [`RgbImage`] into an `egui::ColorImage` clamped to [`MAX_UI_TEXTURE_EDGE`].
+pub fn build_rgb_color_image(rgb: &RgbImage) -> ColorImage {
+    let w = rgb.width as usize;
+    let h = rgb.height as usize;
+    if w == 0 || h == 0 || rgb.data.len() != w * h * 3 {
+        return ColorImage::filled([1, 1], BG_DARK);
+    }
+    let (dw_u32, dh_u32) = compute_preview_dims(rgb.width, rgb.height, MAX_UI_TEXTURE_EDGE);
+    if (dw_u32, dh_u32) == (rgb.width, rgb.height) {
+        let pixels: Vec<Color32> = rgb
+            .data
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|c| Color32::from_rgb(c[0], c[1], c[2]))
+            .collect();
+        return ColorImage::new([w, h], pixels);
+    }
+    downsample_color_image(w, h, dw_u32 as usize, dh_u32 as usize, 3, &rgb.data, |c| {
+        Color32::from_rgb(c[0], c[1], c[2])
+    })
+}
+
+/// Convert an RGBA8 buffer into an `egui::ColorImage` clamped to [`MAX_UI_TEXTURE_EDGE`].
+pub fn build_preview_color_image(width: u32, height: u32, rgba: &[u8]) -> ColorImage {
     let w = width as usize;
     let h = height as usize;
     if w == 0 || h == 0 || rgba.len() != w * h * 4 {
         return ColorImage::filled([1, 1], BG_DARK);
     }
-    let max_dim = width.max(height);
-    if max_dim <= MAX_UI_TEXTURE_EDGE {
+    let (dw_u32, dh_u32) = compute_preview_dims(width, height, MAX_UI_TEXTURE_EDGE);
+    if (dw_u32, dh_u32) == (width, height) {
         return ColorImage::from_rgba_unmultiplied([w, h], rgba);
     }
-    let stride = max_dim.div_ceil(MAX_UI_TEXTURE_EDGE) as usize;
-    let dw = w.div_ceil(stride);
-    let dh = h.div_ceil(stride);
-    let mut pixels = Vec::with_capacity(dw * dh);
-    for dy in 0..dh {
-        let sy = (dy * stride).min(h - 1);
-        for dx in 0..dw {
-            let sx = (dx * stride).min(w - 1);
-            let off = (sy * w + sx) * 4;
-            pixels.push(Color32::from_rgba_unmultiplied(
-                rgba[off],
-                rgba[off + 1],
-                rgba[off + 2],
-                rgba[off + 3],
-            ));
-        }
-    }
-    ColorImage::new([dw, dh], pixels)
+    downsample_color_image(w, h, dw_u32 as usize, dh_u32 as usize, 4, rgba, |c| {
+        Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
+    })
 }
 
 fn format_bytes(bytes: u64) -> String {

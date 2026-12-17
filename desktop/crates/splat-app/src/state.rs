@@ -10,10 +10,13 @@ use splat_models::{DownloadProgress, ModelEntry, ModelId, ModelState};
 use splat_render::CameraState;
 use splat_video::VideoConfig;
 
-use crate::mask_canvas::MaskEditorState;
+use crate::mask_canvas::{downscale_rgb_preview, MaskEditorState};
 
 /// Default maximum Gaussian splats packed into interactive scenes.
 pub const DEFAULT_SPLAT_LIMIT: usize = 1_000_000;
+
+/// Maximum edge length in pixels for sidebar/viewport photo preview thumbnails.
+pub const PREVIEW_MAX_EDGE: u32 = 1400;
 
 /// Built-in sample image (`web/assets/example.webp`) embedded directly into the desktop binary.
 pub const EXAMPLE_WEBP_BYTES: &[u8] = include_bytes!("../../../../web/assets/example.webp");
@@ -271,7 +274,13 @@ impl AppState {
         self.active_photo_name = display_name.unwrap_or(fallback_name);
         self.active_photo_path = Some(photo_path);
         self.active_photo_dims = dims;
-        self.preview_photo = preview;
+        self.preview_photo = preview.map(|rgb| {
+            if rgb.width.max(rgb.height) > PREVIEW_MAX_EDGE {
+                downscale_rgb_preview(&rgb, PREVIEW_MAX_EDGE)
+            } else {
+                rgb
+            }
+        });
         self.preview_revision = self.preview_revision.wrapping_add(1);
         self.segment_result = None;
         self.mask_editor = None;
@@ -383,6 +392,8 @@ impl AppState {
         let path = self.active_photo_path.clone()?;
         self.mode = AppMode::FullScene;
         self.last_pipeline_mode = Some(AppMode::FullScene);
+        self.mask_editor = None;
+        self.segment_result = None;
         self.show_no_subject_banner = false;
         self.error_banner = None;
         self.info_banner = None;
@@ -413,22 +424,26 @@ impl AppState {
             .and_then(|n| n.to_str())
             .unwrap_or("photo")
             .to_string();
-        if self.active_photo_path.as_ref() != Some(&photo_path) {
+        let same_photo = self.active_photo_path.as_ref() == Some(&photo_path);
+        if !same_photo {
             self.active_photo_name = fallback_name;
             self.active_photo_path = Some(photo_path);
+            self.preview_photo = None;
         }
         self.active_photo_dims = Some((result.source_rgb.width, result.source_rgb.height));
-        self.preview_photo = Some(result.source_rgb.clone());
-        self.preview_revision = self.preview_revision.wrapping_add(1);
+        if self.preview_photo.is_none() {
+            self.preview_photo = Some(downscale_rgb_preview(&result.source_rgb, PREVIEW_MAX_EDGE));
+            self.preview_revision = self.preview_revision.wrapping_add(1);
+        }
         self.show_no_subject_banner = result.no_subject_detected || is_no_subject(&result.mask);
         self.segment_elapsed_s = Some(result.elapsed_s);
         self.stage_timings = vec![StageTiming {
             stage: "segment".to_string(),
             seconds: result.elapsed_s,
         }];
-        self.mask_editor = Some(MaskEditorState::new(
-            result.source_rgb.clone(),
-            result.mask.clone(),
+        self.mask_editor = Some(MaskEditorState::from_source(
+            &result.source_rgb,
+            &result.mask,
         ));
         self.segment_result = Some(Arc::new(result));
         self.stage = StageView::MaskEditor;
@@ -573,7 +588,12 @@ impl AppState {
             } => {
                 if self.active_photo_path.as_ref() == Some(&photo_path) {
                     self.active_photo_dims = Some((orig_width, orig_height));
-                    self.preview_photo = Some(preview_rgb);
+                    let bounded = if preview_rgb.width.max(preview_rgb.height) > PREVIEW_MAX_EDGE {
+                        downscale_rgb_preview(&preview_rgb, PREVIEW_MAX_EDGE)
+                    } else {
+                        preview_rgb
+                    };
+                    self.preview_photo = Some(bounded);
                     self.preview_revision = self.preview_revision.wrapping_add(1);
                 }
             }
@@ -598,6 +618,8 @@ impl AppState {
                 self.stage_timings = combined_timings;
                 let count = result.packed.splat_count;
                 self.scene_result = Some(Arc::new(result));
+                self.mask_editor = None;
+                self.segment_result = None;
                 self.scene_id = self.scene_id.wrapping_add(1);
                 self.camera = CameraState::default();
                 self.viewing_photo_in_scene = false;
