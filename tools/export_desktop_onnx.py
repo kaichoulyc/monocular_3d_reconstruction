@@ -46,6 +46,7 @@ from splat_studio.layered.matting import (
     compute_coverage,
     dilate_inpaint_mask,
     is_no_subject,
+    postprocess_mask,
 )
 from splat_studio.layered.pipeline import LayeredRunner, ReconstructRequest
 from splat_studio.model import device_for, read_image
@@ -116,6 +117,7 @@ class _FixtureBundle:
     aligned_pts: npt.NDArray[np.float32]
     aligned_nrm: npt.NDArray[np.float32]
     pad: int
+    # Reconstruction metadata holds heterogeneous scalar and nested timings.
     splat_meta: dict[str, Any]
 
 
@@ -128,37 +130,34 @@ def compute_sha256(path: Path) -> str:
     return hasher.hexdigest()
 
 
+def _require_metric(name: str, value: float, low: float, high: float) -> None:
+    """Raise ``ValueError`` when ``value`` is non-finite or outside bounds."""
+    if not math.isfinite(value) or value < low or value > high:
+        raise ValueError(f"{name} {value:.4f} outside [{low}, {high}]")
+
+
 def assert_parity_thresholds(report: ParityReport) -> None:
     """Raise ``ValueError`` if any Phase 0 parity metric fails thresholds."""
-    if report.birefnet_iou < 0.98:
-        raise ValueError(
-            f"BiRefNet IoU {report.birefnet_iou:.4f} below 0.98 threshold"
-        )
+    _require_metric("birefnet_iou", report.birefnet_iou, 0.98, 1.0 + 1e-4)
     if report.lama_fullres_ep not in {"DirectML", "CPU"}:
         raise ValueError(f"Unsupported LaMa EP: {report.lama_fullres_ep}")
-    if not math.isfinite(report.lama_psnr) or report.lama_psnr < 25.0:
-        raise ValueError(f"LaMa PSNR {report.lama_psnr:.2f} below 25.0 dB")
-    if report.moge_depth_rel_err > 0.02:
-        raise ValueError(
-            f"MoGe-2 rel err {report.moge_depth_rel_err:.4f} exceeds 0.02"
-        )
-    if report.moge_normal_cos < 0.98:
-        raise ValueError(
-            f"MoGe-2 normal cos {report.moge_normal_cos:.4f} below 0.98"
-        )
+    _require_metric("lama_psnr", report.lama_psnr, 25.0, float("inf"))
+    _require_metric("moge_depth_rel_err", report.moge_depth_rel_err, 0.0, 0.02)
+    _require_metric("moge_normal_cos", report.moge_normal_cos, 0.98, 1.0 + 1e-4)
 
 
 def write_manifest_template(artifacts: list[ModelArtifact], dest: Path) -> None:
     """Write ``manifest.example.json`` with placeholder Drive IDs."""
     models_payload: list[dict[str, object]] = []
     for art in artifacts:
+        placeholder_id = f"REPLACE_WITH_GDRIVE_FILE_ID_{art.id.upper()}"
         models_payload.append(
             {
                 "id": art.id,
                 "filename": art.filename,
                 "bytes": art.bytes,
                 "sha256": art.sha256,
-                "gdrive_file_id": f"REPLACE_WITH_GDRIVE_FILE_ID_{art.id.upper()}",
+                "gdrive_file_id": placeholder_id,
                 "mirror_urls": [],
                 "inputs": art.inputs,
                 "outputs": art.outputs,
@@ -169,6 +168,7 @@ def write_manifest_template(artifacts: list[ModelArtifact], dest: Path) -> None:
     dest.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
 
+# Optional onnxruntime package is dynamically imported and lacks type stubs.
 def _import_ort() -> Any:
     """Import ``onnxruntime`` lazily for developer export/parity commands."""
     try:
@@ -700,6 +700,7 @@ def export_moge2(out_path: Path) -> ModelArtifact:
     )
 
 
+# Returns an onnxruntime.InferenceSession (optional dep without stubs).
 def _create_ort_session(onnx_path: Path, provider: str) -> Any:
     """Instantiate an ONNX Runtime InferenceSession on ``provider``."""
     ort = _import_ort()
@@ -756,6 +757,7 @@ def _compute_psnr(
     return 10.0 * math.log10(1.0 / max(mse, 1e-12))
 
 
+# Accepts onnxruntime.InferenceSession (optional dep without stubs).
 def _probe_lama_fullres(sess: Any) -> float:
     """Smoke-check LaMa at full 1536x1536 resolution and return PSNR vs JIT."""
     jit_m = torch.jit.load(  # type: ignore[no-untyped-call]
@@ -774,6 +776,7 @@ def _probe_lama_fullres(sess: Any) -> float:
     return _compute_psnr(out, np.asarray(ref, dtype=np.float32))
 
 
+# Accepts onnxruntime.InferenceSession (optional dep without stubs).
 def _run_lama_onnx_inpaint(
     sess: Any,
     work_rgb: npt.NDArray[np.uint8],
@@ -897,6 +900,7 @@ def _postprocess_moge_raw(
     return pts, nrm
 
 
+# Accepts onnxruntime.InferenceSession (optional dep without stubs).
 def _predict_moge_onnx(
     sess: Any, rgb: npt.NDArray[np.uint8], fov_x_deg: float
 ) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32]]:
@@ -980,6 +984,7 @@ def _emit_golden_fixtures(
     )
 
 
+# Returns LayeredRunner.reconstruct metadata dict with mixed field types.
 def _compute_layered_meta(
     sample_path: Path,
     mask_u8: npt.NDArray[np.uint8],
@@ -1074,7 +1079,7 @@ def verify_onnx_parity(
     """Verify DirectML/CPU ONNX parity vs. PyTorch oracle on ``sample_path``.
 
     Args:
-        models_dir: Directory with ``birefnet.onnx``, ``lama.onnx``, ``moge2.onnx``.
+        models_dir: Dir with ``birefnet.onnx``, ``lama.onnx``, ``moge2.onnx``.
         sample_path: Path to reference image (``web/assets/example.webp``).
         fixtures_dir: Optional directory for golden binary/JSON fixtures.
 
@@ -1088,7 +1093,8 @@ def verify_onnx_parity(
         models_dir / "birefnet.onnx", sample.rgb, oracle_dev
     )
     pad = compute_tilt_border_pad(width, height, sample.focal_px)
-    hole_mask = dilate_inpaint_mask(mask_u8.astype(np.float32) / 255.0)
+    alpha = postprocess_mask(mask_u8, MaskSettings())
+    hole_mask = dilate_inpaint_mask(alpha)
     work_rgb, work_mask = pad_for_outpaint(sample.rgb, hole_mask, pad)
     lama_ep, lama_psnr, inpainted_rgb = _check_lama_parity(
         models_dir / "lama.onnx", work_rgb, work_mask, oracle_dev
@@ -1121,7 +1127,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Run ONNX export, optional parity verification, and manifest generation."""
+    """Export ONNX models, verify parity, and emit manifest template."""
     args = _parse_args(argv)
     out_dir: Path = args.out
     specs = (

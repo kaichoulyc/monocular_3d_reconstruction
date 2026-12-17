@@ -55,7 +55,7 @@ def test_write_manifest_template_uses_placeholders_only(
 
 
 def test_parity_thresholds_reject_regression() -> None:
-    """Verify parity threshold gate passes valid reports and rejects bad ones."""
+    """Verify parity thresholds accept valid reports and reject regressions."""
     ok = ParityReport(0.99, "CPU", 35.0, 0.01, 0.995)
     assert_parity_thresholds(ok)
     ok_dml = ParityReport(0.99, "DirectML", 42.0, 0.01, 0.995)
@@ -65,8 +65,14 @@ def test_parity_thresholds_reject_regression() -> None:
         ParityReport(0.95, "CPU", 35.0, 0.01, 0.995),
         ParityReport(0.99, "Vulkan", 35.0, 0.01, 0.995),
         ParityReport(0.99, "CPU", 35.0, 0.05, 0.995),
+        ParityReport(0.99, "CPU", 35.0, -0.01, 0.995),
         ParityReport(0.99, "CPU", 35.0, 0.01, 0.90),
         ParityReport(0.99, "CPU", 10.0, 0.01, 0.995),
+        ParityReport(float("nan"), "CPU", 35.0, 0.01, 0.995),
+        ParityReport(0.99, "CPU", float("nan"), 0.01, 0.995),
+        ParityReport(0.99, "CPU", 35.0, float("nan"), 0.995),
+        ParityReport(0.99, "CPU", 35.0, 0.01, float("nan")),
+        ParityReport(0.99, "CPU", float("inf"), 0.01, 0.995),
     ]
     for bad in regressions:
         with pytest.raises(ValueError):
