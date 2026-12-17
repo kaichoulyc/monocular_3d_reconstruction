@@ -18,12 +18,12 @@
   "backend": "cuda",
   "mode": "layered",
   "timings": {
-    "inpaint": 1.07,
-    "predict_bg": 2.736,
-    "predict_fg": 1.404,
-    "predict": 5.21,
-    "merge": 0.015,
-    "pack": 0.118
+    "inpaint": 1.057,
+    "predict_bg": 2.728,
+    "predict_fg": 1.301,
+    "predict": 5.086,
+    "merge": 0.016,
+    "pack": 0.105
   },
   "splat_sha256": "33fa4fc8e64b244d990dbe0ff8b530912d7f0ca98e29c91ca87958f2d999244c"
 }

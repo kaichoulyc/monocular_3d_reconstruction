@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `8a99d4a`
+Verified against: `e97a575`
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -125,7 +125,7 @@ Verified against: `8a99d4a`
 - **LaMa Full-Resolution EP Routing**: Empirical probe on `1536×1536` confirmed `DmlExecutionProvider` executes the `MatMul` DFT decomposition natively (`1.17 s`, `102.98 dB` PSNR vs. TorchScript); `lama_fullres_ep = "DirectML"` (with `CPUExecutionProvider` fallback also verified at `1536×1536`, `9.41 s`, `104.11 dB` PSNR).
 - **DirectML Parity Gate (`web/assets/example.webp`, `512×512`, `focal_px=502.057`, `pad=92`, `ext=696×696`)**:
   - `birefnet_iou`: **`1.000000`** (`>= 0.98`)
-  - `lama_fullres_ep`: **`DirectML`**, `lama_psnr`: **`59.53 dB`** (uint8 outpainted `(696, 696, 3)` vs. PyTorch CUDA oracle)
+  - `lama_fullres_ep`: **`DirectML`**, `lama_psnr`: **`60.25 dB`** (uint8 outpainted `(696, 696, 3)` vs. PyTorch CUDA oracle, using `postprocess_mask(..., MaskSettings())` before `dilate_inpaint_mask`)
   - `moge_depth_rel_err`: **`0.000967`** (`<= 0.02`)
   - `moge_normal_cos`: **`0.999997`** (`>= 0.98`)
 - **Outputs & Verification**: Emitted placeholder `desktop/installer/manifest.example.json` (`REPLACE_WITH_GDRIVE_FILE_ID_<MODEL>`) and golden fixtures under `desktop/crates/splat-core/tests/fixtures/` (`*.bin` gitignored + `example_splat_meta.json`: `341,569` splats, `141,760` FG, `199,809` BG); verified `ruff format --check`, `ruff check`, strict `mypy` (25 source files), `pytest -v` (51 passed, 1 skipped E2E), and `node --test` (14/14 passed).
