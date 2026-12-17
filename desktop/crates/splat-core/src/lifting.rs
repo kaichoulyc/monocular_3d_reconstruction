@@ -571,12 +571,17 @@ fn downsample_inputs<'a>(
     let mut rgb_ds_data = vec![0_u8; dst_n * 3];
     let mut chan_buf = vec![0.0_f32; src_n];
     for c in 0..3 {
-        for i in 0..src_n {
-            chan_buf[i] = f32::from(rgb.data[i * 3 + c]);
+        for (dst, px) in chan_buf.iter_mut().zip(rgb.data.as_chunks::<3>().0.iter()) {
+            *dst = f32::from(px[c]);
         }
         let resized = resize_area_f32(&chan_buf, src_w, src_h, w_ds, h_ds);
-        for i in 0..dst_n {
-            rgb_ds_data[i * 3 + c] = resized[i].clamp(0.0, 255.0).round_ties_even() as u8;
+        for (dst, &val) in rgb_ds_data
+            .as_chunks_mut::<3>()
+            .0
+            .iter_mut()
+            .zip(resized.iter())
+        {
+            dst[c] = val.clamp(0.0, 255.0).round_ties_even() as u8;
         }
     }
 
@@ -603,18 +608,17 @@ fn downsample_inputs<'a>(
     // Area-resize normals and re-normalize.
     let mut nrm_chans = [Vec::new(), Vec::new(), Vec::new()];
     for (c, slot) in nrm_chans.iter_mut().enumerate() {
-        for i in 0..src_n {
-            chan_buf[i] = nrm.nrm[i][c];
+        for (dst, nr) in chan_buf.iter_mut().zip(nrm.nrm.iter()) {
+            *dst = nr[c];
         }
         *slot = resize_area_f32(&chan_buf, src_w, src_h, w_ds, h_ds);
     }
-    let mut nrm_ds_vec = Vec::with_capacity(dst_n);
-    for i in 0..dst_n {
-        nrm_ds_vec.push(normalize_vec3(
-            [nrm_chans[0][i], nrm_chans[1][i], nrm_chans[2][i]],
-            [0.0, 0.0, 1.0],
-        ));
-    }
+    let nrm_ds_vec: Vec<[f32; 3]> = nrm_chans[0]
+        .iter()
+        .zip(nrm_chans[1].iter())
+        .zip(nrm_chans[2].iter())
+        .map(|((&nx, &ny), &nz)| normalize_vec3([nx, ny, nz], [0.0, 0.0, 1.0]))
+        .collect();
 
     (
         Cow::Owned(RgbImage {
