@@ -18,7 +18,8 @@ use splat_models::{ComputeDevice, ModelId, ModelStore};
 
 use crate::session::{
     validate_birefnet_output, validate_lama_output, validate_moge_output, EpBackend,
-    ExecutionDevice, InferError, LamaEpPolicy, ModelSession, OrtSessionRunner, SessionRunner,
+    ExecutionDevice, InferError, LamaEpPolicy, ModelEpPolicy, ModelSession, OrtSessionRunner,
+    SessionRunner,
 };
 
 const BIREFNET_INPUT_SIZE: u32 = 1024;
@@ -64,37 +65,69 @@ pub struct SceneResult {
     pub device: ExecutionDevice,
 }
 
+struct PlatformPolicies {
+    birefnet: ModelEpPolicy,
+    lama: ModelEpPolicy,
+    moge2: ModelEpPolicy,
+}
+
+fn default_platform_policies() -> PlatformPolicies {
+    PlatformPolicies {
+        birefnet: ModelEpPolicy::GpuWithCpuFallback,
+        lama: ModelEpPolicy::GpuWithCpuFallback,
+        moge2: ModelEpPolicy::GpuWithCpuFallback,
+    }
+}
+
 /// Sequential ONNX Runtime inference engine keeping at most one model loaded in VRAM at a time.
 pub struct InferenceEngine {
     store: ModelStore,
     runner: Arc<dyn SessionRunner>,
-    lama_policy: LamaEpPolicy,
+    birefnet_policy: ModelEpPolicy,
+    lama_policy: ModelEpPolicy,
+    moge2_policy: ModelEpPolicy,
     compute_device: ComputeDevice,
 }
 
 impl InferenceEngine {
     /// Create a production inference engine backed by [`OrtSessionRunner`] and [`ModelStore`].
     pub fn new(store: ModelStore) -> Self {
-        Self::with_runner(store, Arc::new(OrtSessionRunner))
+        #[cfg(target_os = "macos")]
+        let runner = OrtSessionRunner::with_coreml_cache_dir(store.data_dir().join("coreml-cache"));
+        #[cfg(not(target_os = "macos"))]
+        let runner = OrtSessionRunner::default();
+        Self::with_runner(store, Arc::new(runner))
     }
 
     /// Create an inference engine with an injected [`SessionRunner`] (used for mock fallback tests).
     pub fn with_runner(store: ModelStore, runner: Arc<dyn SessionRunner>) -> Self {
+        let policies = default_platform_policies();
         Self {
             store,
             runner,
-            lama_policy: LamaEpPolicy::DirectMlWithCpuFallback,
+            birefnet_policy: policies.birefnet,
+            lama_policy: policies.lama,
+            moge2_policy: policies.moge2,
             compute_device: ComputeDevice::Auto,
         }
     }
 
-    /// Override the Execution Provider routing policy used for LaMa inpainting.
-    pub fn with_lama_policy(mut self, policy: LamaEpPolicy) -> Self {
-        self.lama_policy = policy;
+    /// Override the Execution Provider routing policy used for a specific ONNX model.
+    pub fn with_model_policy(mut self, model: ModelId, policy: ModelEpPolicy) -> Self {
+        match model {
+            ModelId::BiRefNet => self.birefnet_policy = policy,
+            ModelId::LaMa => self.lama_policy = policy,
+            ModelId::MoGe2 => self.moge2_policy = policy,
+        }
         self
     }
 
-    /// Configure whether inference attempts DirectML (`Auto`) or stays strictly on CPU (`Cpu`).
+    /// Override the Execution Provider routing policy used for LaMa inpainting.
+    pub fn with_lama_policy(self, policy: LamaEpPolicy) -> Self {
+        self.with_model_policy(ModelId::LaMa, policy)
+    }
+
+    /// Configure whether inference attempts GPU acceleration (`Auto`) or stays strictly on CPU (`Cpu`).
     pub fn with_compute_device(mut self, device: ComputeDevice) -> Self {
         self.compute_device = device;
         self
@@ -102,8 +135,23 @@ impl InferenceEngine {
 
     fn initial_device(&self) -> ExecutionDevice {
         match self.compute_device {
-            ComputeDevice::Auto => ExecutionDevice::DirectMl,
+            ComputeDevice::Auto => ExecutionDevice::platform_gpu(),
             ComputeDevice::Cpu => ExecutionDevice::CpuForced,
+        }
+    }
+
+    fn policy_for(&self, model: ModelId) -> ModelEpPolicy {
+        match model {
+            ModelId::BiRefNet => self.birefnet_policy,
+            ModelId::LaMa => self.lama_policy,
+            ModelId::MoGe2 => self.moge2_policy,
+        }
+    }
+
+    fn effective_backend(&self, model: ModelId, device: &ExecutionDevice) -> EpBackend {
+        match self.policy_for(model) {
+            ModelEpPolicy::ForceCpu => EpBackend::Cpu,
+            ModelEpPolicy::GpuWithCpuFallback => backend_for(device),
         }
     }
 
@@ -630,7 +678,7 @@ impl InferenceEngine {
     where
         F: FnMut(&mut dyn ModelSession) -> Result<T, InferError>,
     {
-        let backend = backend_for(device);
+        let backend = self.effective_backend(model, device);
         let attempt = (|| -> Result<T, InferError> {
             let mut sess = self.runner.open_session(model, model_path, backend)?;
             let out = exec(sess.as_mut());
@@ -640,7 +688,7 @@ impl InferenceEngine {
 
         match attempt {
             Ok(val) => Ok(val),
-            Err(err) if backend == EpBackend::DirectMl && err.is_fallback_eligible() => {
+            Err(err) if backend.is_gpu() && err.is_fallback_eligible() => {
                 let reason = err.to_string();
                 *device = ExecutionDevice::CpuFallback(reason.clone());
                 on_event(PipelineEvent::DeviceChanged(ExecutionDevice::CpuFallback(
@@ -663,13 +711,13 @@ impl InferenceEngine {
         on_event: &(dyn Fn(PipelineEvent) + Sync),
     ) -> Result<Box<dyn ModelSession>, InferError> {
         let model_path = self.store.model_path(ModelId::MoGe2);
-        let backend = backend_for(device);
+        let backend = self.effective_backend(ModelId::MoGe2, device);
         match self
             .runner
             .open_session(ModelId::MoGe2, &model_path, backend)
         {
             Ok(sess) => Ok(sess),
-            Err(err) if backend == EpBackend::DirectMl && err.is_fallback_eligible() => {
+            Err(err) if backend.is_gpu() && err.is_fallback_eligible() => {
                 let reason = err.to_string();
                 *device = ExecutionDevice::CpuFallback(reason.clone());
                 on_event(PipelineEvent::DeviceChanged(ExecutionDevice::CpuFallback(
@@ -700,15 +748,14 @@ impl InferenceEngine {
                 validate_moge_output(&raw)?;
                 Ok(raw)
             });
+        let can_fallback = self.effective_backend(ModelId::MoGe2, device).is_gpu();
         let raw = match attempt {
             Ok(raw) => {
                 *sess = Some(active);
                 raw
             }
-            Err(err)
-                if matches!(device, ExecutionDevice::DirectMl) && err.is_fallback_eligible() =>
-            {
-                // Release the failing DirectML session before opening the CPU fallback session.
+            Err(err) if can_fallback && err.is_fallback_eligible() => {
+                // Release the failing GPU session before opening the CPU fallback session.
                 drop(active);
                 let reason = err.to_string();
                 *device = ExecutionDevice::CpuFallback(reason.clone());
@@ -757,13 +804,7 @@ impl InferenceEngine {
 
         let (img_nchw, msk_nchw) = pack_lama_tensors(&pad_rgb, &pad_mask);
         let model_path = self.store.model_path(ModelId::LaMa);
-        let initial_backend = match (self.lama_policy, active_device) {
-            (LamaEpPolicy::ForceCpu, _)
-            | (_, ExecutionDevice::CpuForced | ExecutionDevice::CpuFallback(_)) => EpBackend::Cpu,
-            (LamaEpPolicy::DirectMlWithCpuFallback, ExecutionDevice::DirectMl) => {
-                EpBackend::DirectMl
-            }
-        };
+        let initial_backend = self.effective_backend(ModelId::LaMa, active_device);
 
         let expected_lama = 3 * (pad_rgb.width as usize) * (pad_rgb.height as usize);
         let pred_nchw = {
@@ -780,9 +821,7 @@ impl InferenceEngine {
 
             match attempt {
                 Ok(out) => out,
-                Err(err)
-                    if initial_backend == EpBackend::DirectMl && err.is_fallback_eligible() =>
-                {
+                Err(err) if initial_backend.is_gpu() && err.is_fallback_eligible() => {
                     let mut cpu_sess =
                         self.runner
                             .open_session(ModelId::LaMa, &model_path, EpBackend::Cpu)?;
@@ -822,6 +861,7 @@ impl InferenceEngine {
 fn backend_for(device: &ExecutionDevice) -> EpBackend {
     match device {
         ExecutionDevice::DirectMl => EpBackend::DirectMl,
+        ExecutionDevice::CoreMl => EpBackend::CoreMl,
         ExecutionDevice::CpuForced | ExecutionDevice::CpuFallback(_) => EpBackend::Cpu,
     }
 }
