@@ -20,6 +20,7 @@ from gs_refine.config import (
 from gs_refine.geom import MogeGeometryModel
 from gs_refine.init import rgb_to_sh0
 from gs_refine.seeding import (
+    SeedHoleRequest,
     align_inverse_depth,
     detect_hole_mask,
     seed_hole_gaussians,
@@ -241,12 +242,14 @@ def test_seed_hole_gaussians_skips_small_holes_and_none_fixed_rgb() -> None:
     no_fixed_render = _dummy_novel_render_with_hole(32, 32, with_fixed=False)
 
     updated, added = seed_hole_gaussians(
-        [small_render, no_fixed_render],
-        params,
-        focal_px=50.0,
-        moge=moge,
-        config=cfg,
-        device=torch.device("cpu"),
+        SeedHoleRequest(
+            renders=[small_render, no_fixed_render],
+            params=params,
+            focal_px=50.0,
+            moge=moge,
+            config=cfg,
+            device=torch.device("cpu"),
+        )
     )
     assert added == 0
     assert updated.means.shape[0] == 20
@@ -258,40 +261,28 @@ def test_seed_hole_gaussians_respects_max_splats_headroom() -> None:
     params = _dummy_params(n=95, sh_degree=3)
     cfg = RefineConfig(max_splats=100, sh_degree=3)
     moge = _FakeMoge()
+    cpu = torch.device("cpu")
+    render = _dummy_novel_render_with_hole()
     updated, added = seed_hole_gaussians(
-        [_dummy_novel_render_with_hole()],
-        params,
-        focal_px=50.0,
-        moge=moge,
-        config=cfg,
-        device=torch.device("cpu"),
+        SeedHoleRequest([render], params, 50.0, moge, cfg, cpu)
     )
-    assert added == 5
-    assert updated.means.shape[0] == 100
+    assert added == 5 and updated.means.shape[0] == 100
     assert updated.sh_n.shape == (100, 15, 3)
     assert torch.allclose(
         updated.sh_n[95:], torch.zeros((5, 15, 3), dtype=torch.float32)
     )
-    expected_logit = math.log(0.8 / 0.2)
     assert torch.allclose(
         updated.opacity_logits[95:],
-        torch.full((5,), expected_logit, dtype=torch.float32),
+        torch.full((5,), math.log(0.8 / 0.2), dtype=torch.float32),
         atol=1e-5,
     )
     assert moge.unloaded
 
-    # Zero headroom -> no-op without calling MoGe.
     moge_zero = _FakeMoge()
     same, added_zero = seed_hole_gaussians(
-        [_dummy_novel_render_with_hole()],
-        updated,
-        focal_px=50.0,
-        moge=moge_zero,
-        config=cfg,
-        device=torch.device("cpu"),
+        SeedHoleRequest([render], updated, 50.0, moge_zero, cfg, cpu)
     )
-    assert added_zero == 0
-    assert same.means.shape[0] == 100
+    assert added_zero == 0 and same.means.shape[0] == 100
     assert moge_zero.predict_calls == 0
 
 
@@ -305,12 +296,14 @@ def test_seed_hole_gaussians_world_space_unprojection_non_identity_pose() -> (
     params = _dummy_params(n=4, sh_degree=0, requires_grad=True)
     moge = _FakeMoge()
     updated, added = seed_hole_gaussians(
-        [render],
-        params,
-        focal_px=50.0,
-        moge=moge,
-        config=RefineConfig(max_splats=500, sh_degree=0),
-        device=torch.device("cpu"),
+        SeedHoleRequest(
+            renders=[render],
+            params=params,
+            focal_px=50.0,
+            moge=moge,
+            config=RefineConfig(max_splats=500, sh_degree=0),
+            device=torch.device("cpu"),
+        )
     )
     assert added == 32 and updated.means.shape == (36, 3)
     assert updated.sh_n.shape == (36, 0, 3)
@@ -339,12 +332,14 @@ def test_seed_hole_gaussians_world_space_quaternion_orientation() -> None:
     )[0]
     render = _dummy_novel_render_with_hole(32, 32, pose=pose, with_fixed=True)
     updated, added = seed_hole_gaussians(
-        [render],
-        _dummy_params(n=2, sh_degree=3),
-        focal_px=50.0,
-        moge=_FakeMoge(),
-        config=RefineConfig(max_splats=500, sh_degree=3),
-        device=torch.device("cpu"),
+        SeedHoleRequest(
+            renders=[render],
+            params=_dummy_params(n=2, sh_degree=3),
+            focal_px=50.0,
+            moge=_FakeMoge(),
+            config=RefineConfig(max_splats=500, sh_degree=3),
+            device=torch.device("cpu"),
+        )
     )
     assert added == 32
     seeded_means = updated.means[2:].detach().numpy()
@@ -368,12 +363,14 @@ def test_seed_hole_gaussians_unloads_moge_when_alignment_fails() -> None:
     )
     moge = _FakeMoge()
     updated, added = seed_hole_gaussians(
-        [render],
-        _dummy_params(n=5, sh_degree=1),
-        focal_px=40.0,
-        moge=moge,
-        config=RefineConfig(max_splats=200, sh_degree=1),
-        device=torch.device("cpu"),
+        SeedHoleRequest(
+            renders=[render],
+            params=_dummy_params(n=5, sh_degree=1),
+            focal_px=40.0,
+            moge=moge,
+            config=RefineConfig(max_splats=200, sh_degree=1),
+            device=torch.device("cpu"),
+        )
     )
     assert added == 0 and updated.means.shape[0] == 5
     assert moge.predict_calls == 1 and moge.unloaded
@@ -383,12 +380,14 @@ def test_seed_hole_gaussians_unloads_moge_when_predict_errors() -> None:
     moge_err = _FakeMoge(raise_on_predict=True)
     with pytest.raises(RuntimeError, match="MoGe inference failure"):
         seed_hole_gaussians(
-            [_dummy_novel_render_with_hole()],
-            _dummy_params(n=5, sh_degree=1),
-            focal_px=40.0,
-            moge=moge_err,
-            config=RefineConfig(max_splats=200, sh_degree=1),
-            device=torch.device("cpu"),
+            SeedHoleRequest(
+                renders=[_dummy_novel_render_with_hole()],
+                params=_dummy_params(n=5, sh_degree=1),
+                focal_px=40.0,
+                moge=moge_err,
+                config=RefineConfig(max_splats=200, sh_degree=1),
+                device=torch.device("cpu"),
+            )
         )
     assert moge_err.unloaded
 
@@ -423,12 +422,14 @@ def test_seed_hole_gaussians_grazing_stretch_in_novel_camera() -> None:
     render_a = _dummy_novel_render_with_hole(32, 32, pose=pose_a)
     moge_graz = _GrazingMoge()
     updated, added = seed_hole_gaussians(
-        [render_a],
-        _dummy_params(n=2, sh_degree=2),
-        50.0,
-        moge_graz,
-        RefineConfig(max_splats=200, sh_degree=2),
-        torch.device("cpu"),
+        SeedHoleRequest(
+            renders=[render_a],
+            params=_dummy_params(n=2, sh_degree=2),
+            focal_px=50.0,
+            moge=moge_graz,
+            config=RefineConfig(max_splats=200, sh_degree=2),
+            device=torch.device("cpu"),
+        )
     )
     assert added == 32 and moge_graz.unloaded
     scales = torch.exp(updated.log_scales[2:])
@@ -438,9 +439,7 @@ def test_seed_hole_gaussians_grazing_stretch_in_novel_camera() -> None:
 def test_seed_hole_gaussians_multiview_even_subsample_and_one_headroom() -> (
     None
 ):
-    pose_a, pose_b = generate_orbit_poses(
-        pivot_depth=2.0, angle_deg=25.0, num_views=2, round_idx=1
-    )
+    pose_a, pose_b = generate_orbit_poses(2.0, 25.0, 2, round_idx=1)
     render_a = _dummy_novel_render_with_hole(32, 32, pose=pose_a)
     render_b = _dummy_novel_render_with_hole(32, 32, pose=pose_b)
     assert render_a.fixed_rgb is not None and render_b.fixed_rgb is not None
@@ -450,13 +449,16 @@ def test_seed_hole_gaussians_multiview_even_subsample_and_one_headroom() -> (
 
     moge_multi = _FakeMoge()
     params_cap = _dummy_params(n=90, sh_degree=2)
+    cpu = torch.device("cpu")
     sub_updated, sub_added = seed_hole_gaussians(
-        [render_a, skipped, render_b],
-        params_cap,
-        50.0,
-        moge_multi,
-        RefineConfig(max_splats=100, sh_degree=2),
-        torch.device("cpu"),
+        SeedHoleRequest(
+            [render_a, skipped, render_b],
+            params_cap,
+            50.0,
+            moge_multi,
+            RefineConfig(max_splats=100, sh_degree=2),
+            cpu,
+        )
     )
     assert moge_multi.predict_calls == 2 and moge_multi.unloaded
     assert sub_added == 10 and sub_updated.means.shape[0] == 100
@@ -464,12 +466,14 @@ def test_seed_hole_gaussians_multiview_even_subsample_and_one_headroom() -> (
     assert torch.any(sub_updated.sh0[90:, 0, 2] > 0.5)
 
     one_updated, one_added = seed_hole_gaussians(
-        [render_a],
-        params_cap,
-        50.0,
-        _FakeMoge(),
-        RefineConfig(max_splats=91, sh_degree=2),
-        torch.device("cpu"),
+        SeedHoleRequest(
+            [render_a],
+            params_cap,
+            50.0,
+            _FakeMoge(),
+            RefineConfig(max_splats=91, sh_degree=2),
+            cpu,
+        )
     )
     assert one_added == 1 and one_updated.means.shape[0] == 91
 
@@ -478,31 +482,26 @@ def test_seed_hole_gaussians_validation_errors() -> None:
     params = _dummy_params(n=5, sh_degree=3)
     cfg = RefineConfig(max_splats=20, sh_degree=3)
     moge = _FakeMoge()
+    cpu = torch.device("cpu")
     with pytest.raises(ValueError, match="focal_px"):
-        seed_hole_gaussians([], params, 0.0, moge, cfg, torch.device("cpu"))
+        seed_hole_gaussians(SeedHoleRequest([], params, 0.0, moge, cfg, cpu))
     with pytest.raises(ValueError, match="sh_degree"):
         seed_hole_gaussians(
-            [],
-            params,
-            50.0,
-            moge,
-            RefineConfig(sh_degree=4),
-            torch.device("cpu"),
+            SeedHoleRequest(
+                [], params, 50.0, moge, RefineConfig(sh_degree=4), cpu
+            )
         )
     with pytest.raises(ValueError, match="inconsistent"):
         seed_hole_gaussians(
-            [],
-            _dummy_params(n=5, sh_degree=1),
-            50.0,
-            moge,
-            cfg,
-            torch.device("cpu"),
+            SeedHoleRequest(
+                [], _dummy_params(n=5, sh_degree=1), 50.0, moge, cfg, cpu
+            )
         )
     bad_pose = CameraPose(np.zeros((4, 4), dtype=np.float32), 0.0, "singular")
     bad_render = _dummy_novel_render_with_hole(32, 32, pose=bad_pose)
     with pytest.raises(ValueError, match="invertible"):
         seed_hole_gaussians(
-            [bad_render], params, 50.0, moge, cfg, torch.device("cpu")
+            SeedHoleRequest([bad_render], params, 50.0, moge, cfg, cpu)
         )
     assert moge.unloaded
     with pytest.raises(ValueError, match="shape"):
