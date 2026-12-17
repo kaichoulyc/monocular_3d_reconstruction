@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `fcb8eb9` (`macos-apple-silicon-port`)
+Verified against: `0cd20e4` (`main`)
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -226,3 +226,15 @@ Verified against: `fcb8eb9` (`macos-apple-silicon-port`)
 - Expanded [docs/desktop-build-and-ship.md](../desktop-build-and-ship.md) and [README.md](../../README.md) from Windows-only to cover both Windows x64 (`SplatStudio-Setup-0.1.0-x64.exe`, DirectML, Media Foundation) and macOS Apple Silicon `arm64` (`SplatStudio-0.1.0-arm64.dmg`, CoreML, Metal, AVFoundation/VideoToolbox, Gatekeeper first-launch options, and clean-profile checklists).
 - Updated [docs/kb/README.md](README.md), [docs/kb/tools.md](tools.md), [docs/kb/decisions.md](decisions.md), and [docs/kb/run-history.md](run-history.md) (`Verified against: fcb8eb9`, macOS `.dmg` & Rust `--all` quick commands).
 - Re-verified `cargo fmt --manifest-path desktop/Cargo.toml --all --check` (passed) alongside the `fcb8eb9` macOS gates (`cargo clippy` 0 warnings, `cargo test` `83 passed, 0 failed, 2 ignored`, `SplatStudio-0.1.0-arm64.dmg` `17.45 MB` / `18,293,963` bytes; live CoreML benchmark skipped pending local `.onnx` / `.bin` fixtures).
+
+## Expanded Desktop Image Format Support, `.jpg` Picker Fix & `Info.plist` Metadata
+- **Image Decoding & Validation (`splat-core`, `splat-app`)**:
+  - Enabled `image` features `jpeg`, `png`, `webp`, `bmp`, `gif`, `tiff`, `ico`, `tga`, `qoi`, and `pnm` cross-platform in `splat-core` (removing duplicate direct `image` dep from `splat-app`).
+  - Added macOS ARC Objective-C `ImageIO`/`CoreGraphics` fallback (`desktop/crates/splat-core/src/macos_image.m` compiled via `build.rs` into `splat_macos_image`, wrapped in `macos_image.rs`) so `HEIC`, `HEIF`, `AVIF`, `JP2`, and CMYK/unusual `JPEG` files (including HEIC/AVIF files with a `.jpg` extension) probe and decode cleanly.
+  - Unified worker validation on `splat_core::validate_image_header` and updated `rfd` photo dialogs in `splat-app/src/ui.rs` to pass `"public.image"` plus lowercase/uppercase extensions (`"jpg"`, `"JPG"`, `"jpeg"`, `"JPEG"`, `"heic"`, `"HEIC"`, etc.) on macOS.
+- **`Info.plist` Metadata (`desktop/installer/build_dmg.sh`)**: Added `CFBundleInfoDictionaryVersion` (`6.0`), `NSPrincipalClass` (`NSApplication`), and `LSApplicationCategoryType` (`public.app-category.graphics-design`).
+- **Verification**:
+  - `cargo fmt --manifest-path desktop/Cargo.toml --all --check` — passed.
+  - `cargo clippy --workspace --all-targets --manifest-path desktop/Cargo.toml -- -D warnings` — passed (`0` warnings).
+  - `cargo test --workspace --manifest-path desktop/Cargo.toml` — **`85` passed, `0` failed, `2` ignored** (`splat-app`: `2` + `13`, `splat-core`: `26` + `7`, `splat-infer`: `13` + `2` ignored live ONNX tests, `splat-models`: `2` + `10`, `splat-render`: `5`, `splat-video`: `3` + `4`).
+  - `cargo check -p splat-core -p splat-render -p splat-video --all-targets --target x86_64-pc-windows-msvc --manifest-path desktop/Cargo.toml` — passed (`0` errors, `0` warnings).

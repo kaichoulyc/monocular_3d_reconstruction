@@ -3,13 +3,17 @@
 pub mod bg_align;
 pub mod image_io;
 pub mod lifting;
+#[cfg(target_os = "macos")]
+mod macos_image;
 pub mod mask;
 pub mod moge_post;
 pub mod pack;
 pub mod ply;
 
 pub use bg_align::{align_moge_background, extrapolate_border_inv_depth};
-pub use image_io::{read_image, read_image_bytes, CoreError, GrayImage, RgbImage};
+pub use image_io::{
+    read_image, read_image_bytes, validate_image_header, CoreError, GrayImage, RgbImage,
+};
 pub use lifting::{
     clean_foreground_edge_depth, decontaminate_edge_colors, lift_gaussians, Gaussians3D, LiftConfig,
 };

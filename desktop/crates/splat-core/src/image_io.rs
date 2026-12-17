@@ -13,7 +13,7 @@ pub const MAX_PIXELS: u64 = 32_000_000;
 /// Errors produced by `splat-core` image and geometry operations.
 #[derive(Debug, Error)]
 pub enum CoreError {
-    #[error("Choose a JPEG, PNG, or WebP image.")]
+    #[error("Unsupported image format. Choose a common image file (JPEG, PNG, WebP, HEIC, AVIF, TIFF, BMP, GIF, ICO, TGA, QOI, or PNM).")]
     UnsupportedFormat,
     #[error("Choose an image under 32 megapixels.")]
     TooManyPixels,
@@ -39,22 +39,115 @@ pub struct GrayImage {
     pub data: Vec<u8>,
 }
 
-/// Load a JPEG, PNG, or WebP image from `path`, apply EXIF orientation, and estimate focal length in pixels.
-pub fn read_image(path: &Path) -> Result<(RgbImage, f32), CoreError> {
-    let bytes = std::fs::read(path)?;
-    read_image_bytes(&bytes)
+fn is_supported_image_format(format: ImageFormat) -> bool {
+    matches!(
+        format,
+        ImageFormat::Jpeg
+            | ImageFormat::Png
+            | ImageFormat::WebP
+            | ImageFormat::Bmp
+            | ImageFormat::Gif
+            | ImageFormat::Tiff
+            | ImageFormat::Ico
+            | ImageFormat::Tga
+            | ImageFormat::Qoi
+            | ImageFormat::Pnm
+    )
 }
 
-/// Decode a JPEG, PNG, or WebP image from raw file bytes, apply EXIF orientation, and estimate focal length in pixels.
-pub fn read_image_bytes(bytes: &[u8]) -> Result<(RgbImage, f32), CoreError> {
-    let format = image::guess_format(bytes).map_err(|_| CoreError::UnsupportedFormat)?;
-    if !matches!(
-        format,
-        ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::WebP
-    ) {
-        return Err(CoreError::UnsupportedFormat);
+/// Fast header-only validation rejecting unsupported formats, zero dimensions, and >32 MP photos.
+pub fn validate_image_header(path: &Path) -> Result<(u32, u32), CoreError> {
+    let reader = ImageReader::open(path)?.with_guessed_format()?;
+    if let Some(fmt) = reader.format() {
+        if is_supported_image_format(fmt) {
+            match reader.into_dimensions() {
+                Ok((w, h)) => {
+                    if w == 0 || h == 0 {
+                        return Err(CoreError::InvalidInput("Image has zero dimensions.".into()));
+                    }
+                    if u64::from(w) * u64::from(h) > MAX_PIXELS {
+                        return Err(CoreError::TooManyPixels);
+                    }
+                    return Ok((w, h));
+                }
+                Err(err) => {
+                    #[cfg(target_os = "macos")]
+                    {
+                        let _ = err;
+                        let bytes = std::fs::read(path)?;
+                        return crate::macos_image::probe_image_header(&bytes);
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    return Err(CoreError::InvalidInput(format!(
+                        "Invalid image header: {err}"
+                    )));
+                }
+            }
+        }
     }
 
+    #[cfg(target_os = "macos")]
+    {
+        let bytes = std::fs::read(path)?;
+        crate::macos_image::probe_image_header(&bytes)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err(CoreError::UnsupportedFormat)
+    }
+}
+
+/// Load a supported image from `path`, apply EXIF orientation, and estimate focal length in pixels.
+pub fn read_image(path: &Path) -> Result<(RgbImage, f32), CoreError> {
+    let bytes = std::fs::read(path)?;
+    read_image_bytes_with_hint(&bytes, Some(path))
+}
+
+/// Decode a supported image from raw file bytes, apply EXIF orientation, and estimate focal length in pixels.
+pub fn read_image_bytes(bytes: &[u8]) -> Result<(RgbImage, f32), CoreError> {
+    read_image_bytes_with_hint(bytes, None)
+}
+
+fn read_image_bytes_with_hint(
+    bytes: &[u8],
+    path_hint: Option<&Path>,
+) -> Result<(RgbImage, f32), CoreError> {
+    let guessed = image::guess_format(bytes)
+        .ok()
+        .or_else(|| path_hint.and_then(|p| ImageFormat::from_path(p).ok()));
+
+    if let Some(format) = guessed.filter(|&fmt| is_supported_image_format(fmt)) {
+        match decode_with_image_crate(bytes, format) {
+            Ok(res) => return Ok(res),
+            Err(err @ (CoreError::TooManyPixels | CoreError::UnsupportedFormat)) => {
+                return Err(err)
+            }
+            Err(err) => {
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = err;
+                    return crate::macos_image::decode_image(bytes);
+                }
+                #[cfg(not(target_os = "macos"))]
+                return Err(err);
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_image::decode_image(bytes)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err(CoreError::UnsupportedFormat)
+    }
+}
+
+fn decode_with_image_crate(
+    bytes: &[u8],
+    format: ImageFormat,
+) -> Result<(RgbImage, f32), CoreError> {
     let dim_reader = ImageReader::with_format(Cursor::new(bytes), format);
     let (raw_w, raw_h) = dim_reader
         .into_dimensions()
@@ -80,8 +173,7 @@ pub fn read_image_bytes(bytes: &[u8]) -> Result<(RgbImage, f32), CoreError> {
     let rgb = oriented.to_rgb8();
     let (width, height) = rgb.dimensions();
 
-    let focal =
-        (focal_35 * f64::from(width).hypot(f64::from(height)) / 36.0_f64.hypot(24.0)) as f32;
+    let focal = focal_px_for_size(focal_35, width, height);
     Ok((
         RgbImage {
             width,
@@ -119,25 +211,33 @@ fn exif_field_as_f64(field: &exif::Field) -> Option<f64> {
     }
 }
 
-fn extract_focal_35mm(exif: Option<&Exif>) -> f64 {
-    let mut focal_35 = exif
-        .and_then(|ex| find_exif_field(ex, Tag::FocalLengthIn35mmFilm))
-        .and_then(exif_field_as_f64)
-        .unwrap_or(0.0);
-
-    if !focal_35.is_finite() || focal_35 < 1.0 {
-        focal_35 = exif
-            .and_then(|ex| find_exif_field(ex, Tag::FocalLength))
-            .and_then(exif_field_as_f64)
-            .unwrap_or(30.0);
-        if !focal_35.is_finite() || focal_35 <= 0.0 {
-            focal_35 = 30.0;
-        }
-        if focal_35 < 10.0 {
-            focal_35 *= 8.4;
-        }
+pub(crate) fn focal_35mm_from_raw(focal_35: Option<f64>, focal_mm: Option<f64>) -> f64 {
+    let f35 = focal_35.unwrap_or(0.0);
+    if f35.is_finite() && f35 >= 1.0 {
+        return f35;
     }
-    focal_35
+    let mut fmm = focal_mm.unwrap_or(30.0);
+    if !fmm.is_finite() || fmm <= 0.0 {
+        fmm = 30.0;
+    }
+    if fmm < 10.0 {
+        fmm *= 8.4;
+    }
+    fmm
+}
+
+pub(crate) fn focal_px_for_size(focal_35: f64, width: u32, height: u32) -> f32 {
+    (focal_35 * f64::from(width).hypot(f64::from(height)) / 36.0_f64.hypot(24.0)) as f32
+}
+
+fn extract_focal_35mm(exif: Option<&Exif>) -> f64 {
+    let focal_35 = exif
+        .and_then(|ex| find_exif_field(ex, Tag::FocalLengthIn35mmFilm))
+        .and_then(exif_field_as_f64);
+    let focal_mm = exif
+        .and_then(|ex| find_exif_field(ex, Tag::FocalLength))
+        .and_then(exif_field_as_f64);
+    focal_35mm_from_raw(focal_35, focal_mm)
 }
 
 fn extract_orientation(exif: Option<&Exif>) -> u32 {
@@ -146,7 +246,7 @@ fn extract_orientation(exif: Option<&Exif>) -> u32 {
         .unwrap_or(1)
 }
 
-fn apply_exif_orientation(img: DynamicImage, orientation: u32) -> DynamicImage {
+pub(crate) fn apply_exif_orientation(img: DynamicImage, orientation: u32) -> DynamicImage {
     match orientation {
         2 => img.fliph(),
         3 => img.rotate180(),
@@ -339,19 +439,121 @@ mod tests {
         let err_mp = read_image_bytes(&png).unwrap_err();
         assert!(matches!(err_mp, CoreError::TooManyPixels), "got {err_mp:?}");
 
-        let bmp = b"BM\x46\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00";
-        let err_bmp = read_image_bytes(bmp).unwrap_err();
+        let bad_bin = b"\x00\x01\x02\x03NOT_AN_IMAGE_HEADER";
+        let err_bin = read_image_bytes(bad_bin).unwrap_err();
         assert!(
-            matches!(err_bmp, CoreError::UnsupportedFormat),
-            "got {err_bmp:?}"
+            matches!(err_bin, CoreError::UnsupportedFormat),
+            "got {err_bin:?}"
         );
 
-        let gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!";
-        let err_gif = read_image_bytes(gif).unwrap_err();
+        let text = b"plain text file without image headers";
+        let err_text = read_image_bytes(text).unwrap_err();
         assert!(
-            matches!(err_gif, CoreError::UnsupportedFormat),
-            "got {err_gif:?}"
+            matches!(err_text, CoreError::UnsupportedFormat),
+            "got {err_text:?}"
         );
+    }
+
+    #[test]
+    fn test_decodes_common_formats_bmp_gif_tiff_tga_qoi_pnm() {
+        let mut img = image::RgbaImage::new(10, 8);
+        img.put_pixel(0, 0, image::Rgba([240, 30, 40, 255]));
+        let dyn_img = DynamicImage::ImageRgba8(img);
+
+        let dir =
+            std::env::temp_dir().join(format!("splat_core_common_fmts_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        for (ext, fmt) in [
+            ("bmp", ImageFormat::Bmp),
+            ("gif", ImageFormat::Gif),
+            ("tiff", ImageFormat::Tiff),
+            ("ico", ImageFormat::Ico),
+            ("tga", ImageFormat::Tga),
+            ("qoi", ImageFormat::Qoi),
+            ("ppm", ImageFormat::Pnm),
+        ] {
+            let mut bytes = Vec::new();
+            dyn_img
+                .write_to(&mut Cursor::new(&mut bytes), fmt)
+                .unwrap_or_else(|e| panic!("encode {ext}: {e}"));
+
+            let path = dir.join(format!("sample.{ext}"));
+            std::fs::write(&path, &bytes).unwrap();
+
+            assert_eq!(
+                validate_image_header(&path).unwrap_or_else(|e| panic!("header {ext}: {e}")),
+                (10, 8)
+            );
+            let (decoded, focal) =
+                read_image(&path).unwrap_or_else(|e| panic!("read_image {ext}: {e}"));
+            assert_eq!((decoded.width, decoded.height), (10, 8));
+            assert!(focal > 0.0 && focal.is_finite());
+
+            if fmt != ImageFormat::Tga {
+                let (from_bytes, _) = read_image_bytes(&bytes)
+                    .unwrap_or_else(|e| panic!("read_image_bytes {ext}: {e}"));
+                assert_eq!((from_bytes.width, from_bytes.height), (10, 8));
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_macos_imageio_decodes_heic_and_jpeg_fallback() {
+        let width = 16u32;
+        let height = 12u32;
+        let mut rgb = vec![0u8; (width * height * 3) as usize];
+        for y in 0..height {
+            for x in 0..width {
+                let idx = ((y * width + x) * 3) as usize;
+                if x < width / 2 && y < height / 2 {
+                    rgb[idx] = 240;
+                    rgb[idx + 1] = 20;
+                    rgb[idx + 2] = 20;
+                } else {
+                    rgb[idx] = 20;
+                    rgb[idx + 1] = 60;
+                    rgb[idx + 2] = 220;
+                }
+            }
+        }
+
+        // Direct macOS ImageIO JPEG decode roundtrip.
+        let jpeg_bytes =
+            crate::macos_image::encode_test_image_for_uti(&rgb, width, height, "public.jpeg")
+                .expect("encode public.jpeg via ImageIO");
+        assert_eq!(
+            crate::macos_image::probe_image_header(&jpeg_bytes).unwrap(),
+            (width, height)
+        );
+        let (decoded_jpeg, focal_jpeg) = crate::macos_image::decode_image(&jpeg_bytes).unwrap();
+        assert_eq!((decoded_jpeg.width, decoded_jpeg.height), (width, height));
+        assert!(focal_jpeg > 0.0 && focal_jpeg.is_finite());
+        assert!(decoded_jpeg.data[0] > 180 && decoded_jpeg.data[2] < 80);
+
+        // HEIC encode -> validate_image_header -> read_image (exercises ImageIO fallback path).
+        if let Some(heic_bytes) =
+            crate::macos_image::encode_test_image_for_uti(&rgb, width, height, "public.heic")
+        {
+            let dir =
+                std::env::temp_dir().join(format!("splat_core_macos_heic_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let heic_path = dir.join("sample.heic");
+            std::fs::write(&heic_path, &heic_bytes).unwrap();
+
+            assert_eq!(validate_image_header(&heic_path).unwrap(), (width, height));
+            let (decoded_heic, focal_heic) = read_image(&heic_path).unwrap();
+            assert_eq!((decoded_heic.width, decoded_heic.height), (width, height));
+            assert!(focal_heic > 0.0 && focal_heic.is_finite());
+            assert!(decoded_heic.data[0] > 180 && decoded_heic.data[2] < 80);
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

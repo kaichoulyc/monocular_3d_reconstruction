@@ -1,6 +1,6 @@
 # System Knowledge Base
 
-Verified against: `fcb8eb9` (`macos-apple-silicon-port`)
+Verified against: `0cd20e4` (`main`)
 
 This knowledge base documents the architecture, tooling, standing decisions, and verified run history for **Splat Studio**, tracked in [`kaichoulyc/monocular_gausian_splatting`](https://github.com/kaichoulyc/monocular_gausian_splatting).
 

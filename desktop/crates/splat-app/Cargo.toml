@@ -17,7 +17,6 @@ directories = "6"
 eframe = { version = "0.38.1", default-features = false, features = ["wgpu", "default_fonts", "accesskit", "links", "clipboard"] }
 egui = { version = "0.38.1", default-features = false }
 egui-wgpu = { version = "0.38.1", default-features = false }
-image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 rfd = { version = "0.18", default-features = false }
 splat-core = { path = "../splat-core" }
 splat-infer = { path = "../splat-infer" }

@@ -4,7 +4,7 @@ Local monocular 3D Gaussian Splatting workbench for turning single photos into i
 
 ## Overview
 
-Splat Studio provides two reconstruction workflows from a single JPEG, PNG, or WebP photograph:
+Splat Studio provides two reconstruction workflows from a single photograph (JPEG, PNG, or WebP in the Python Web UI; the native Desktop app also supports BMP, GIF, TIFF, ICO, TGA, QOI, PNM, plus HEIC, HEIF, AVIF, and JP2 on macOS):
 
 - **Subject Focus (Layered Mode):** Segments the foreground subject with **BiRefNet**, allows interactive mask refinement (`Overlay`/`Cutout`, brush add/erase, edge grow/softness, optional LaMa background inpainting), reconstructs unified metric geometry for foreground and background with **MoGe-2**, aligns inpainted holes and outpainted borders seamlessly via inverse-depth Poisson stitching, and lifts both layers into a merged 3D Gaussian scene.
 - **Full Scene:** Runs single-pass **MoGe-2** depth and surface normal estimation with tilt-aware **LaMa** border outpainting and packs a budget-sized 3D Gaussian scene.
