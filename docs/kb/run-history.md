@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `0cd20e4` (`main`)
+Verified against: `d4789ab` (`main`)
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -238,3 +238,32 @@ Verified against: `0cd20e4` (`main`)
   - `cargo clippy --workspace --all-targets --manifest-path desktop/Cargo.toml -- -D warnings` — passed (`0` warnings).
   - `cargo test --workspace --manifest-path desktop/Cargo.toml` — **`85` passed, `0` failed, `2` ignored** (`splat-app`: `2` + `13`, `splat-core`: `26` + `7`, `splat-infer`: `13` + `2` ignored live ONNX tests, `splat-models`: `2` + `10`, `splat-render`: `5`, `splat-video`: `3` + `4`).
   - `cargo check -p splat-core -p splat-render -p splat-video --all-targets --target x86_64-pc-windows-msvc --manifest-path desktop/Cargo.toml` — passed (`0` errors, `0` warnings).
+
+## 2026-12-17 — macOS CoreML Segmentation Hang & Cancel/Quit Freeze Fix
+- **Environment**: Apple M4 Pro (12 cores, 24 GB unified RAM), macOS `26.5.2` (`25F84`), `aarch64-apple-darwin`.
+- **Root Causes Diagnosed**:
+  1. `CoreMLExecutionProvider` (`ComputeUnits::All` + `ModelFormat::MLProgram`) fragmented `birefnet.onnx` into 73+ dynamic subgraphs where `ANECompiler::ValidateUnits` burned 100% CPU / 5.4 GB peak RAM for ~11 minutes inside `OrtApis::CreateSession` (`sample 72447`).
+  2. `ort = 2.0.0-rc.15` defaults `SessionBuilder` to `AutoDevicePolicy::MaxEfficiency`, silently registering an unconfigured CoreML EP on macOS even when only `EpBackend::Cpu` is selected; fixed with `.with_auto_device(AutoDevicePolicy::PreferCPU)`.
+  3. Empirical M4 Pro (`CPUAndGPU` + `MLProgram` vs. CPU EP `MLAS/NEON`) benchmarks:
+     - **BiRefNet (`1024×1024`)**: CPU `1.442s open + 5.801s run = 7.243s` vs. CoreML `>60s` cold compile stall across 70+ subgraphs.
+     - **LaMa (`512×512`)**: CPU `0.729s open + 0.634s run = 1.363s` vs. CoreML `8.421s open + 3.125s run = 11.546s` cold / `5.096s open + 1.975s run = 7.072s` warm (`psnr=120.00dB`, 5.2–8.5x slower).
+     - **MoGe-2 (`512×512`)**: CPU `0.880s open + 5.782s run = 6.662s` vs. CoreML uncatchable `SIGABRT` in `MPSGraphExecutable.mm:1484` (`'mps.matmul' op contracting dimensions differ 1 & 1024`).
+  4. `WorkerHandle::drop` blocked `-[NSApplication terminate:]` in `_pthread_join` / `__ulock_wait` while `splat-worker` was inside ORT C++, and `OrtSessionRunner` / `OrtModelSession` lacked `LoadCanceler::cancel()` / `RunOptions::terminate()` + cancel-before-fallback checks; fixed with bounded `shutdown_with_timeout(500ms)`, `on_exit` `request_shutdown()`, and ORT load/run termination.
+- **Fixes Applied**:
+  - Updated `splat-infer` (`session.rs`, `pipeline.rs`): set `AutoDevicePolicy::PreferCPU`, macOS `ComputeUnits::CPUAndGPU` + cache subdir `coreml-cache/cpu-and-gpu-mlprogram`, macOS `default_platform_policies()` defaulting all 3 models to `ModelEpPolicy::ForceCpu` with `ExecutionDevice::CpuDefault` (`platform_default()`), `LoadCanceler::cancel()` + `RunOptions::terminate()` 25ms `Condvar` watchers, cancel checks before/after `open_session` and before CPU fallback, and deduplicated `PipelineEvent::Cancelled`.
+  - Updated `splat-app` (`worker.rs`, `state.rs`, `ui.rs`): added `"CPU (Apple Silicon)"` badge for `ExecutionDevice::CpuDefault`, `AppState.cancelling` (`"Cancelling…"`), `SplatStudioApp::on_exit` calling `worker.request_shutdown()`, and `WorkerHandle::shutdown_with_timeout(500ms)` detaching blocked threads on timeout.
+- **Live `--release` E2E Verification (`cargo test -p splat-infer --release --manifest-path desktop/Cargo.toml test_live_coreml_vs_cpu_benchmark -- --ignored --nocapture`)**:
+  - `web/assets/example.webp` (`512×512`):
+    - `segment`: `7.822s` (`coverage=0.5345`, `no_subject=false`)
+    - `layered`: `15.013s` (`device=CpuDefault`, `splats=341,569`, `center_depth=1.1136`; `inpaint=1.846s`, `predict_bg=6.641s`, `predict_fg=6.493s`, `merge=0.001s`, `pack=0.026s`)
+    - `full`: `7.609s` (`device=CpuDefault`, `splats=484,416`, `center_depth=1.1050`; `prepare=0.005s`, `predict=5.496s`, `inpaint=1.936s`, `pack=0.172s`)
+  - `eyyuperten-cat-9720087.png` (`3397×5095`):
+    - `segment`: `6.109s` (`coverage=0.2909`, `no_subject=false`) — down from ~11 minutes
+    - `layered`: `25.416s` (`device=CpuDefault`, `splats=975,789`, `center_depth=1.6768`; `inpaint=4.747s`, `predict_bg=6.216s`, `predict_fg=13.857s`, `merge=0.006s`, `pack=0.069s`)
+    - `full`: `18.539s` (`device=CpuDefault`, `splats=968,709`, `center_depth=1.6752`; `prepare=0.033s`, `predict=7.480s`, `inpaint=8.799s`, `pack=2.227s`)
+- **Quality Gates & DMG Rebuild**:
+  - `cargo fmt --manifest-path desktop/Cargo.toml --all --check` — passed.
+  - `cargo clippy --workspace --all-targets --manifest-path desktop/Cargo.toml -- -D warnings` — passed (`0` warnings).
+  - `cargo test --workspace --manifest-path desktop/Cargo.toml` — **`91` passed, `0` failed, `2` ignored** (`splat-app`: `4` + `14`, `splat-core`: `26` + `7`, `splat-infer`: `16` + `2` ignored, `splat-models`: `2` + `10`, `splat-render`: `5`, `splat-video`: `3` + `4`).
+  - `cargo check -p splat-core -p splat-render -p splat-video --all-targets --target x86_64-pc-windows-msvc --manifest-path desktop/Cargo.toml` — passed (`0` errors, `0` warnings).
+  - `./desktop/installer/build_dmg.sh` — built `desktop/installer/SplatStudio-0.1.0-arm64.dmg` (**`17.49 MB` / `18,343,316` bytes**, `< 50 MB`, `arm64`, valid `Info.plist`, ad-hoc `codesign --verify --deep --strict`).

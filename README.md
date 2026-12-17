@@ -1,6 +1,6 @@
 # Splat Studio
 
-Local monocular 3D Gaussian Splatting workbench for turning single photos into interactive, tilt-explorable 3D scenes on Windows (x64, DirectML/CUDA/CPU) and macOS Apple Silicon (`arm64`, CoreML/Metal/CPU).
+Local monocular 3D Gaussian Splatting workbench for turning single photos into interactive, tilt-explorable 3D scenes on Windows (x64, DirectML/CUDA/CPU) and macOS Apple Silicon (`arm64`, Apple Silicon CPU/Metal).
 
 ## Overview
 
@@ -28,7 +28,7 @@ In both modes, the interactive **WebGL 2** preview lets you explore parallax dep
 The native Rust desktop app runs **without** Python, Node.js, CUDA toolkit, Visual C++ Build Tools, Xcode Command Line Tools, or `ffmpeg`, downloading or importing the three ONNX weights (`birefnet.onnx`, `lama.onnx`, `moge2.onnx`) on first launch (anonymously from [`Kaichoulyc/splat-studio-onnx`](https://huggingface.co/Kaichoulyc/splat-studio-onnx) or via local folder import) and providing a manual **Auto (GPU → CPU) / CPU Only** toggle persisted in `config.json`.
 
 - **Windows x64 (`splat-studio.exe`):** Uses ONNX Runtime **DirectML** GPU acceleration (with automatic CPU fallback), `wgpu` (DX12 / Vulkan / WARP), and Windows **Media Foundation** H.264 encoding. The per-user NSIS installer (`SplatStudio-Setup-0.1.0-x64.exe`, ~19.2 MB) installs to `%LOCALAPPDATA%\Programs\SplatStudio\` without administrator privileges and stores models/config in `%LOCALAPPDATA%\SplatStudio\`.
-- **macOS Apple Silicon (`Splat Studio.app`, `arm64`, macOS 13.0+):** Uses ONNX Runtime **CoreML** acceleration (with automatic CPU fallback), `wgpu` (**Metal**), and native **AVFoundation / VideoToolbox** H.264 encoding. The drag-to-Applications disk image (`SplatStudio-0.1.0-arm64.dmg`, ~17.5 MB) packages `Splat Studio.app` and stores models/config in `~/Library/Application Support/SplatStudio/`.
+- **macOS Apple Silicon (`Splat Studio.app`, `arm64`, macOS 13.0+):** Uses ONNX Runtime **Apple Silicon CPU (MLAS/NEON)** inference (fast & reliable across BiRefNet, LaMa, and MoGe-2 without CoreML dynamic-subgraph stalls), `wgpu` (**Metal**) 3D rendering, and native **AVFoundation / VideoToolbox** H.264 encoding. The drag-to-Applications disk image (`SplatStudio-0.1.0-arm64.dmg`, ~17.5 MB) packages `Splat Studio.app` and stores models/config in `~/Library/Application Support/SplatStudio/`.
 
 **Windows build & installer (`PowerShell`, requires [NSIS](https://nsis.sourceforge.io/) `makensis.exe`):**
 

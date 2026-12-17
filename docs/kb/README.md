@@ -1,6 +1,6 @@
 # System Knowledge Base
 
-Verified against: `0cd20e4` (`main`)
+Verified against: `d4789ab` (`main`)
 
 This knowledge base documents the architecture, tooling, standing decisions, and verified run history for **Splat Studio**, tracked in [`kaichoulyc/monocular_gausian_splatting`](https://github.com/kaichoulyc/monocular_gausian_splatting).
 
@@ -49,8 +49,8 @@ cargo fmt --manifest-path desktop/Cargo.toml --all --check
 cargo clippy --workspace --all-targets --manifest-path desktop/Cargo.toml -- -D warnings
 cargo test --workspace --manifest-path desktop/Cargo.toml
 
-# Run live CoreML ONNX E2E & benchmark (requires models/onnx/*.onnx and golden *.bin fixtures)
-cargo test -p splat-infer --manifest-path desktop/Cargo.toml -- --ignored --nocapture
+# Run live macOS ONNX E2E & benchmark (reads models/onnx/*.onnx or ~/Library/Application Support/SplatStudio/models/*.onnx)
+cargo test -p splat-infer --release --manifest-path desktop/Cargo.toml test_live_coreml_vs_cpu_benchmark -- --ignored --nocapture
 ```
 
 ## Quality Gates

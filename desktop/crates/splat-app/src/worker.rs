@@ -4,9 +4,11 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+const WORKER_DROP_JOIN_TIMEOUT: Duration = Duration::from_millis(500);
 
 use splat_core::{
     export_metric_ply, read_image, validate_image_header as core_validate_image_header,
@@ -159,7 +161,19 @@ pub struct WorkerHandle {
     event_rx: mpsc::Receiver<WorkerEvent>,
     active_cancel: Option<Arc<AtomicBool>>,
     join_handle: Option<JoinHandle<()>>,
+    finished: Arc<(Mutex<bool>, Condvar)>,
     data_dir: PathBuf,
+}
+
+struct WorkerExitGuard(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *done = true;
+        cvar.notify_all();
+    }
 }
 
 impl WorkerHandle {
@@ -168,14 +182,27 @@ impl WorkerHandle {
         egui_ctx: Option<egui::Context>,
         gpu: Option<(wgpu::Device, wgpu::Queue)>,
     ) -> Self {
+        Self::spawn_with_loop(move |cmd_rx, event_tx| {
+            worker_loop(cmd_rx, event_tx, egui_ctx, gpu);
+        })
+    }
+
+    fn spawn_with_loop(
+        loop_fn: impl FnOnce(mpsc::Receiver<(WorkerCommand, Arc<AtomicBool>)>, mpsc::Sender<WorkerEvent>)
+            + Send
+            + 'static,
+    ) -> Self {
         let data_dir = resolve_data_dir();
         let (cmd_tx, cmd_rx) = mpsc::channel::<(WorkerCommand, Arc<AtomicBool>)>();
         let (event_tx, event_rx) = mpsc::channel::<WorkerEvent>();
+        let finished = Arc::new((Mutex::new(false), Condvar::new()));
+        let finished_bg = Arc::clone(&finished);
 
         let join_handle = std::thread::Builder::new()
             .name("splat-worker".to_string())
             .spawn(move || {
-                worker_loop(cmd_rx, event_tx, egui_ctx, gpu);
+                let _exit_guard = WorkerExitGuard(finished_bg);
+                loop_fn(cmd_rx, event_tx);
             })
             .expect("failed to spawn splat-worker thread");
 
@@ -184,6 +211,7 @@ impl WorkerHandle {
             event_rx,
             active_cancel: None,
             join_handle: Some(join_handle),
+            finished,
             data_dir,
         }
     }
@@ -209,6 +237,45 @@ impl WorkerHandle {
         }
     }
 
+    /// Signal cancellation and close the worker command channel without blocking.
+    pub fn request_shutdown(&mut self) {
+        self.cancel_active();
+        drop(self.cmd_tx.take());
+    }
+
+    /// Wait up to `timeout` for the worker to exit, joining if finished or detaching if blocked.
+    pub fn shutdown_with_timeout(&mut self, timeout: Duration) -> bool {
+        self.request_shutdown();
+        let (lock, cvar) = &*self.finished;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = Instant::now() + timeout;
+        while !*guard {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let (next, res) = cvar
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next;
+            if res.timed_out() {
+                break;
+            }
+        }
+        let done = *guard;
+        drop(guard);
+        if done {
+            if let Some(handle) = self.join_handle.take() {
+                let _ = handle.join();
+            }
+            true
+        } else {
+            // Detach a worker stuck in native FFI/I/O so the UI thread never deadlocks on quit.
+            let _ = self.join_handle.take();
+            false
+        }
+    }
+
     /// Drain the next pending worker event without blocking.
     pub fn try_recv(&self) -> Option<WorkerEvent> {
         self.event_rx.try_recv().ok()
@@ -217,11 +284,7 @@ impl WorkerHandle {
 
 impl Drop for WorkerHandle {
     fn drop(&mut self) {
-        self.cancel_active();
-        drop(self.cmd_tx.take());
-        if let Some(handle) = self.join_handle.take() {
-            let _ = handle.join();
-        }
+        let _ = self.shutdown_with_timeout(WORKER_DROP_JOIN_TIMEOUT);
     }
 }
 
@@ -831,5 +894,43 @@ mod tests {
         let empty_dir = tmp.0.join("empty").join("bin");
         fs::create_dir_all(&empty_dir).expect("create empty dir");
         assert_eq!(resolve_manifest_dir_from_exe(&empty_dir), None);
+    }
+
+    #[test]
+    fn shutdown_with_timeout_detaches_blocked_worker_without_freezing() {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_worker = Arc::clone(&gate);
+        let mut handle = WorkerHandle::spawn_with_loop(move |_cmd_rx, _event_tx| {
+            let (lock, cvar) = &*gate_worker;
+            let mut release = lock.lock().unwrap();
+            while !*release {
+                release = cvar.wait(release).unwrap();
+            }
+        });
+
+        let t0 = Instant::now();
+        let joined = handle.shutdown_with_timeout(Duration::from_millis(50));
+        let elapsed = t0.elapsed();
+        assert!(
+            !joined,
+            "blocked worker should time out instead of hanging drop"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "shutdown_with_timeout took too long: {elapsed:?}"
+        );
+
+        // Release the blocked background thread cleanly before test exit.
+        {
+            let (lock, cvar) = &*gate;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+    }
+
+    #[test]
+    fn idle_worker_shutdown_joins_cleanly() {
+        let mut handle = WorkerHandle::spawn(None, None);
+        assert!(handle.shutdown_with_timeout(Duration::from_secs(1)));
     }
 }
