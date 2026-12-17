@@ -24,5 +24,7 @@ __pycache__/
 .worktrees/
 desktop/target/
 desktop/installer/*.exe
+desktop/installer/*.dmg
+desktop/installer/*.app/
 models/onnx/
 desktop/crates/splat-core/tests/fixtures/*.bin
