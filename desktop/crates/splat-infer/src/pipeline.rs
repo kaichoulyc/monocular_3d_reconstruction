@@ -1,0 +1,1140 @@
+//! Sequential ONNX pipeline orchestrating BiRefNet, LaMa, MoGe-2, and `splat-core`.
+
+use std::borrow::Cow;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+use splat_core::{
+    align_moge_background, clean_foreground_edge_depth, compute_coverage, compute_tilt_border_pad,
+    decontaminate_edge_colors, dilate_inpaint_mask, is_no_subject, lift_gaussians, merge_gaussians,
+    moge_postprocess, moge_preprocess, pack_budgeted_scene, pack_scene, pad_for_outpaint,
+    pad_to_multiple_8_gray, pad_to_multiple_8_rgb, postprocess_mask, push_in_hole_bg_behind_fg,
+    read_image, unpad_rgb, Gaussians3D, GrayImage, LiftConfig, MaskF32, MaskSettings, NormalMap,
+    PackedScene, PointMap, RgbImage, FG_BUDGET_FRACTION, MOGE_DEFAULT_TOKENS,
+};
+use splat_models::{ModelId, ModelStore};
+
+use crate::session::{
+    EpBackend, ExecutionDevice, InferError, LamaEpPolicy, ModelSession, OrtSessionRunner,
+    SessionRunner,
+};
+
+const BIREFNET_INPUT_SIZE: u32 = 1024;
+const MAX_INPAINT_DIM: u32 = 1536;
+const IMAGENET_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
+const IMAGENET_STD: [f32; 3] = [0.229, 0.224, 0.225];
+
+/// Wall-clock duration recorded for a completed pipeline stage.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StageTiming {
+    pub stage: String,
+    pub seconds: f32,
+}
+
+/// Live progress and status notifications emitted by [`InferenceEngine`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PipelineEvent {
+    StageStarted(String),
+    Progress(u8),
+    DeviceChanged(ExecutionDevice),
+    Completed,
+    Cancelled,
+    Error(String),
+}
+
+/// Output from Phase 1 BiRefNet subject segmentation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SegmentResult {
+    pub source_rgb: RgbImage,
+    pub focal: f32,
+    pub mask: GrayImage,
+    pub coverage: f32,
+    pub no_subject_detected: bool,
+    pub elapsed_s: f32,
+}
+
+/// Output from Phase 2 layered or full-scene 3D Gaussian reconstruction.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SceneResult {
+    pub packed: PackedScene,
+    pub merged: Gaussians3D,
+    pub timings: Vec<StageTiming>,
+    pub device: ExecutionDevice,
+}
+
+/// Sequential ONNX Runtime inference engine keeping at most one model loaded in VRAM at a time.
+pub struct InferenceEngine {
+    store: ModelStore,
+    runner: Arc<dyn SessionRunner>,
+    lama_policy: LamaEpPolicy,
+}
+
+impl InferenceEngine {
+    /// Create a production inference engine backed by [`OrtSessionRunner`] and [`ModelStore`].
+    pub fn new(store: ModelStore) -> Self {
+        Self::with_runner(store, Arc::new(OrtSessionRunner))
+    }
+
+    /// Create an inference engine with an injected [`SessionRunner`] (used for mock fallback tests).
+    pub fn with_runner(store: ModelStore, runner: Arc<dyn SessionRunner>) -> Self {
+        Self {
+            store,
+            runner,
+            lama_policy: LamaEpPolicy::DirectMlWithCpuFallback,
+        }
+    }
+
+    /// Override the Execution Provider routing policy used for LaMa inpainting.
+    pub fn with_lama_policy(mut self, policy: LamaEpPolicy) -> Self {
+        self.lama_policy = policy;
+        self
+    }
+
+    /// Borrow the underlying [`ModelStore`].
+    pub fn store(&self) -> &ModelStore {
+        &self.store
+    }
+
+    /// Borrow the active [`SessionRunner`].
+    pub fn runner(&self) -> &dyn SessionRunner {
+        self.runner.as_ref()
+    }
+
+    /// Run Phase 1 BiRefNet matting on `image_path`.
+    pub fn segment(
+        &self,
+        image_path: &Path,
+        on_event: &(dyn Fn(PipelineEvent) + Sync),
+        cancel: &AtomicBool,
+    ) -> Result<SegmentResult, InferError> {
+        match self.segment_inner(image_path, on_event, cancel) {
+            Ok(res) => Ok(res),
+            Err(err) => {
+                if !matches!(err, InferError::Cancelled) {
+                    on_event(PipelineEvent::Error(err.to_string()));
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn segment_inner(
+        &self,
+        image_path: &Path,
+        on_event: &(dyn Fn(PipelineEvent) + Sync),
+        cancel: &AtomicBool,
+    ) -> Result<SegmentResult, InferError> {
+        check_cancel(cancel, on_event)?;
+        let t0 = Instant::now();
+        let (source_rgb, focal) = read_image(image_path)?;
+        check_cancel(cancel, on_event)?;
+
+        on_event(PipelineEvent::StageStarted("segment".to_string()));
+        on_event(PipelineEvent::Progress(15));
+        check_cancel(cancel, on_event)?;
+
+        let input_chw = prepare_birefnet_input(&source_rgb, BIREFNET_INPUT_SIZE);
+        let mut active_device = ExecutionDevice::DirectMl;
+        let model_path = self.store.model_path(ModelId::BiRefNet);
+        let logits = self.run_stage_with_fallback(
+            ModelId::BiRefNet,
+            &model_path,
+            &mut active_device,
+            on_event,
+            |sess| sess.run_birefnet(&input_chw, BIREFNET_INPUT_SIZE, BIREFNET_INPUT_SIZE),
+        )?;
+        check_cancel(cancel, on_event)?;
+
+        let expected_logits = (BIREFNET_INPUT_SIZE as usize) * (BIREFNET_INPUT_SIZE as usize);
+        if logits.len() != expected_logits {
+            return Err(InferError::InvalidOutput(format!(
+                "BiRefNet returned {} logits, expected {expected_logits}",
+                logits.len()
+            )));
+        }
+
+        let mask = postprocess_birefnet_logits(
+            &logits,
+            BIREFNET_INPUT_SIZE,
+            BIREFNET_INPUT_SIZE,
+            source_rgb.width,
+            source_rgb.height,
+        );
+        let coverage = compute_coverage(&mask);
+        let no_subject_detected = is_no_subject(&mask);
+        let elapsed_s = round_ms(t0.elapsed().as_secs_f32());
+
+        on_event(PipelineEvent::Progress(100));
+        on_event(PipelineEvent::Completed);
+        Ok(SegmentResult {
+            source_rgb,
+            focal,
+            mask,
+            coverage,
+            no_subject_detected,
+            elapsed_s,
+        })
+    }
+
+    /// Run Phase 2 layered reconstruction from a prior [`SegmentResult`] and edited grayscale mask.
+    pub fn reconstruct_layered(
+        &self,
+        seg: &SegmentResult,
+        edited_mask: &GrayImage,
+        settings: &MaskSettings,
+        splat_limit: usize,
+        on_event: &(dyn Fn(PipelineEvent) + Sync),
+        cancel: &AtomicBool,
+    ) -> Result<SceneResult, InferError> {
+        match self.reconstruct_layered_inner(
+            seg,
+            edited_mask,
+            settings,
+            splat_limit,
+            on_event,
+            cancel,
+        ) {
+            Ok(res) => Ok(res),
+            Err(err) => {
+                if !matches!(err, InferError::Cancelled) {
+                    on_event(PipelineEvent::Error(err.to_string()));
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn reconstruct_layered_inner(
+        &self,
+        seg: &SegmentResult,
+        edited_mask: &GrayImage,
+        settings: &MaskSettings,
+        splat_limit: usize,
+        on_event: &(dyn Fn(PipelineEvent) + Sync),
+        cancel: &AtomicBool,
+    ) -> Result<SceneResult, InferError> {
+        check_cancel(cancel, on_event)?;
+
+        let rgb = &seg.source_rgb;
+        let width = rgb.width;
+        let height = rgb.height;
+        let focal = seg.focal;
+
+        let resized_mask = resize_gray_bilinear(edited_mask, width, height);
+        let alpha = postprocess_mask(resized_mask.as_ref(), settings);
+        let hole_mask = dilate_inpaint_mask(&alpha);
+
+        let mut timings = Vec::new();
+        let mut device = ExecutionDevice::DirectMl;
+
+        let (bg_rgb, cutout_mask) = if settings.inpaint_bg {
+            on_event(PipelineEvent::StageStarted("inpaint".to_string()));
+            on_event(PipelineEvent::Progress(15));
+            check_cancel(cancel, on_event)?;
+
+            let t_inpaint = Instant::now();
+            let pad = compute_tilt_border_pad(width, height, focal);
+            let (work_rgb, work_mask) = pad_for_outpaint(rgb, &hole_mask, pad);
+            let inpainted = self.run_lama_inpaint(&work_rgb, &work_mask, &device)?;
+            timings.push(StageTiming {
+                stage: "inpaint".to_string(),
+                seconds: round_ms(t_inpaint.elapsed().as_secs_f32()),
+            });
+            check_cancel(cancel, on_event)?;
+            (inpainted, None)
+        } else {
+            let (blackout_rgb, cutout) = blackout_subject(rgb, &alpha);
+            (blackout_rgb, Some(cutout))
+        };
+
+        let (fg_g, mut bg_g) = self.run_moge_bg_and_fg(
+            rgb,
+            &alpha,
+            &hole_mask,
+            &bg_rgb,
+            cutout_mask.as_ref(),
+            focal,
+            splat_limit,
+            &mut device,
+            &mut timings,
+            on_event,
+            cancel,
+        )?;
+
+        let camera_xy = (
+            width as f32 / (2.0 * focal.max(1e-3)),
+            height as f32 / (2.0 * focal.max(1e-3)),
+        );
+        if cutout_mask.is_none() {
+            push_in_hole_bg_behind_fg(&mut bg_g, &fg_g, &hole_mask, camera_xy);
+        }
+
+        check_cancel(cancel, on_event)?;
+        on_event(PipelineEvent::StageStarted("merge".to_string()));
+        on_event(PipelineEvent::Progress(80));
+        check_cancel(cancel, on_event)?;
+        let t_merge = Instant::now();
+        let merged = merge_gaussians(&fg_g, &bg_g);
+        timings.push(StageTiming {
+            stage: "merge".to_string(),
+            seconds: round_ms(t_merge.elapsed().as_secs_f32()),
+        });
+
+        check_cancel(cancel, on_event)?;
+        on_event(PipelineEvent::StageStarted("pack".to_string()));
+        on_event(PipelineEvent::Progress(90));
+        check_cancel(cancel, on_event)?;
+        let t_pack = Instant::now();
+        let packed =
+            pack_budgeted_scene(&fg_g, &bg_g, splat_limit, camera_xy, (width, height, focal));
+        timings.push(StageTiming {
+            stage: "pack".to_string(),
+            seconds: round_ms(t_pack.elapsed().as_secs_f32()),
+        });
+
+        on_event(PipelineEvent::Progress(100));
+        on_event(PipelineEvent::Completed);
+        Ok(SceneResult {
+            packed,
+            merged,
+            timings,
+            device,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_moge_bg_and_fg(
+        &self,
+        rgb: &RgbImage,
+        alpha: &MaskF32,
+        hole_mask: &GrayImage,
+        bg_rgb: &RgbImage,
+        cutout_mask: Option<&GrayImage>,
+        focal: f32,
+        splat_limit: usize,
+        device: &mut ExecutionDevice,
+        timings: &mut Vec<StageTiming>,
+        on_event: &(dyn Fn(PipelineEvent) + Sync),
+        cancel: &AtomicBool,
+    ) -> Result<(Gaussians3D, Gaussians3D), InferError> {
+        let width = rgb.width;
+        let height = rgb.height;
+        let fov_x_deg = fov_x_from_focal(width, focal);
+        let fg_frac = ((splat_limit as f64) * FG_BUDGET_FRACTION).round_ties_even() as usize;
+        let bg_budget = splat_limit.saturating_sub(fg_frac).max(1);
+
+        let (bg_pts, bg_nrm, fg_pts, fg_nrm, bg_alpha, t_fg_start) =
+            if let Some(cutout) = cutout_mask {
+                check_cancel(cancel, on_event)?;
+                on_event(PipelineEvent::StageStarted("predict_bg".to_string()));
+                on_event(PipelineEvent::Progress(40));
+                check_cancel(cancel, on_event)?;
+
+                let t_bg = Instant::now();
+                let (fg_pts, fg_nrm) = {
+                    let mut sess = self.open_moge_session(device, on_event)?;
+                    let res =
+                        self.predict_moge_with_sess(&mut sess, rgb, fov_x_deg, device, on_event)?;
+                    drop(sess);
+                    res
+                };
+                timings.push(StageTiming {
+                    stage: "predict_bg".to_string(),
+                    seconds: round_ms(t_bg.elapsed().as_secs_f32()),
+                });
+
+                check_cancel(cancel, on_event)?;
+                on_event(PipelineEvent::StageStarted("predict_fg".to_string()));
+                on_event(PipelineEvent::Progress(65));
+                check_cancel(cancel, on_event)?;
+
+                let t_fg = Instant::now();
+                let bg_alpha = MaskF32 {
+                    width,
+                    height,
+                    data: cutout
+                        .data
+                        .iter()
+                        .map(|&v| if v == 0 { 1.0 } else { 0.0 })
+                        .collect(),
+                };
+                (
+                    fg_pts.clone(),
+                    fg_nrm.clone(),
+                    fg_pts,
+                    fg_nrm,
+                    bg_alpha,
+                    t_fg,
+                )
+            } else {
+                let pad = infer_border_pad(bg_rgb.width, bg_rgb.height, width, height);
+                let bg_inner = crop_rgb(bg_rgb, pad, pad, width, height);
+
+                check_cancel(cancel, on_event)?;
+                on_event(PipelineEvent::StageStarted("predict_bg".to_string()));
+                on_event(PipelineEvent::Progress(40));
+                check_cancel(cancel, on_event)?;
+
+                let t_bg = Instant::now();
+                let mut moge_sess = self.open_moge_session(device, on_event)?;
+                let (bg_pts_inner, bg_nrm_inner) = self.predict_moge_with_sess(
+                    &mut moge_sess,
+                    bg_inner.as_ref(),
+                    fov_x_deg,
+                    device,
+                    on_event,
+                )?;
+                timings.push(StageTiming {
+                    stage: "predict_bg".to_string(),
+                    seconds: round_ms(t_bg.elapsed().as_secs_f32()),
+                });
+
+                if check_cancel(cancel, on_event).is_err() {
+                    drop(moge_sess);
+                    return Err(InferError::Cancelled);
+                }
+                on_event(PipelineEvent::StageStarted("predict_fg".to_string()));
+                on_event(PipelineEvent::Progress(65));
+                if check_cancel(cancel, on_event).is_err() {
+                    drop(moge_sess);
+                    return Err(InferError::Cancelled);
+                }
+
+                let t_fg = Instant::now();
+                let (fg_pts, fg_nrm) =
+                    self.predict_moge_with_sess(&mut moge_sess, rgb, fov_x_deg, device, on_event)?;
+                drop(moge_sess);
+                check_cancel(cancel, on_event)?;
+
+                let (aligned_pts, aligned_nrm) = align_moge_background(
+                    &bg_pts_inner,
+                    &bg_nrm_inner,
+                    &fg_pts,
+                    &fg_nrm,
+                    hole_mask,
+                    pad,
+                );
+                let bg_alpha = MaskF32 {
+                    width: bg_rgb.width,
+                    height: bg_rgb.height,
+                    data: vec![1.0; (bg_rgb.width as usize) * (bg_rgb.height as usize)],
+                };
+                (aligned_pts, aligned_nrm, fg_pts, fg_nrm, bg_alpha, t_fg)
+            };
+
+        let bg_cfg = LiftConfig::default_bg(bg_budget, (bg_rgb.height, bg_rgb.width));
+        let bg_g = lift_gaussians(
+            bg_rgb,
+            &bg_alpha,
+            &bg_pts,
+            &bg_nrm,
+            focal,
+            Some((width as f32, height as f32)),
+            &bg_cfg,
+        );
+
+        let (clean_pts, clean_nrm) = clean_foreground_edge_depth(&fg_pts, &fg_nrm, alpha);
+        let fg_rgb = decontaminate_edge_colors(rgb, alpha);
+        let fg_budget = splat_limit.min(fg_frac.max(splat_limit.saturating_sub(bg_g.len())));
+        let fg_cfg = LiftConfig::default_fg().budget_fg(alpha, fg_budget.max(1));
+        let fg_g = lift_gaussians(&fg_rgb, alpha, &clean_pts, &clean_nrm, focal, None, &fg_cfg);
+        timings.push(StageTiming {
+            stage: "predict_fg".to_string(),
+            seconds: round_ms(t_fg_start.elapsed().as_secs_f32()),
+        });
+
+        Ok((fg_g, bg_g))
+    }
+
+    /// Run single-pass MoGe-2 full-scene reconstruction with tilt-aware LaMa border outpainting.
+    pub fn reconstruct_full(
+        &self,
+        image_path: &Path,
+        splat_limit: usize,
+        on_event: &(dyn Fn(PipelineEvent) + Sync),
+        cancel: &AtomicBool,
+    ) -> Result<SceneResult, InferError> {
+        match self.reconstruct_full_inner(image_path, splat_limit, on_event, cancel) {
+            Ok(res) => Ok(res),
+            Err(err) => {
+                if !matches!(err, InferError::Cancelled) {
+                    on_event(PipelineEvent::Error(err.to_string()));
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn reconstruct_full_inner(
+        &self,
+        image_path: &Path,
+        splat_limit: usize,
+        on_event: &(dyn Fn(PipelineEvent) + Sync),
+        cancel: &AtomicBool,
+    ) -> Result<SceneResult, InferError> {
+        check_cancel(cancel, on_event)?;
+        on_event(PipelineEvent::StageStarted("prepare".to_string()));
+        on_event(PipelineEvent::Progress(20));
+        check_cancel(cancel, on_event)?;
+
+        let (rgb, focal) = read_image(image_path)?;
+        let (width, height) = (rgb.width, rgb.height);
+        let fov_x_deg = fov_x_from_focal(width, focal);
+
+        let mut timings = Vec::new();
+        let mut device = ExecutionDevice::DirectMl;
+
+        check_cancel(cancel, on_event)?;
+        on_event(PipelineEvent::StageStarted("predict".to_string()));
+        on_event(PipelineEvent::Progress(35));
+        check_cancel(cancel, on_event)?;
+
+        let t_pred = Instant::now();
+        let (pts, nrm) = {
+            let mut sess = self.open_moge_session(&mut device, on_event)?;
+            let res =
+                self.predict_moge_with_sess(&mut sess, &rgb, fov_x_deg, &mut device, on_event)?;
+            drop(sess);
+            res
+        };
+        timings.push(StageTiming {
+            stage: "predict".to_string(),
+            seconds: round_ms(t_pred.elapsed().as_secs_f32()),
+        });
+
+        let pad = compute_tilt_border_pad(width, height, focal);
+        let (work_rgb, work_pts, work_nrm) = if pad > 0 {
+            check_cancel(cancel, on_event)?;
+            on_event(PipelineEvent::StageStarted("inpaint".to_string()));
+            on_event(PipelineEvent::Progress(60));
+            check_cancel(cancel, on_event)?;
+
+            let t_inp = Instant::now();
+            let zero_mask = GrayImage {
+                width,
+                height,
+                data: vec![0; (width as usize) * (height as usize)],
+            };
+            let (padded_rgb, padded_mask) = pad_for_outpaint(&rgb, &zero_mask, pad);
+            let ext_rgb = self.run_lama_inpaint(&padded_rgb, &padded_mask, &device)?;
+            let (ext_pts, ext_nrm) = align_moge_background(&pts, &nrm, &pts, &nrm, &zero_mask, pad);
+            timings.push(StageTiming {
+                stage: "inpaint".to_string(),
+                seconds: round_ms(t_inp.elapsed().as_secs_f32()),
+            });
+            (ext_rgb, ext_pts, ext_nrm)
+        } else {
+            (rgb, pts, nrm)
+        };
+
+        check_cancel(cancel, on_event)?;
+        on_event(PipelineEvent::StageStarted("pack".to_string()));
+        on_event(PipelineEvent::Progress(82));
+        check_cancel(cancel, on_event)?;
+
+        let t_pack = Instant::now();
+        let work_alpha = MaskF32 {
+            width: work_rgb.width,
+            height: work_rgb.height,
+            data: vec![1.0; (work_rgb.width as usize) * (work_rgb.height as usize)],
+        };
+        let cfg = LiftConfig::full_scene((work_rgb.height, work_rgb.width), splat_limit);
+        let gaussians = lift_gaussians(
+            &work_rgb,
+            &work_alpha,
+            &work_pts,
+            &work_nrm,
+            focal,
+            Some((width as f32, height as f32)),
+            &cfg,
+        );
+        let camera_xy = (
+            width as f32 / (2.0 * focal.max(1e-3)),
+            height as f32 / (2.0 * focal.max(1e-3)),
+        );
+        let packed = pack_scene(&gaussians, splat_limit, camera_xy, (width, height, focal));
+        timings.push(StageTiming {
+            stage: "pack".to_string(),
+            seconds: round_ms(t_pack.elapsed().as_secs_f32()),
+        });
+
+        on_event(PipelineEvent::Progress(100));
+        on_event(PipelineEvent::Completed);
+        Ok(SceneResult {
+            packed,
+            merged: gaussians,
+            timings,
+            device,
+        })
+    }
+
+    fn run_stage_with_fallback<T, F>(
+        &self,
+        model: ModelId,
+        model_path: &Path,
+        device: &mut ExecutionDevice,
+        on_event: &(dyn Fn(PipelineEvent) + Sync),
+        mut exec: F,
+    ) -> Result<T, InferError>
+    where
+        F: FnMut(&mut dyn ModelSession) -> Result<T, InferError>,
+    {
+        let backend = backend_for(device);
+        let attempt = (|| -> Result<T, InferError> {
+            let mut sess = self.runner.open_session(model, model_path, backend)?;
+            let out = exec(sess.as_mut());
+            drop(sess);
+            out
+        })();
+
+        match attempt {
+            Ok(val) => Ok(val),
+            Err(err) if backend == EpBackend::DirectMl && err.is_fallback_eligible() => {
+                let reason = err.to_string();
+                *device = ExecutionDevice::CpuFallback(reason.clone());
+                on_event(PipelineEvent::DeviceChanged(ExecutionDevice::CpuFallback(
+                    reason,
+                )));
+                let mut cpu_sess = self
+                    .runner
+                    .open_session(model, model_path, EpBackend::Cpu)?;
+                let out = exec(cpu_sess.as_mut());
+                drop(cpu_sess);
+                out
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn open_moge_session(
+        &self,
+        device: &mut ExecutionDevice,
+        on_event: &(dyn Fn(PipelineEvent) + Sync),
+    ) -> Result<Box<dyn ModelSession>, InferError> {
+        let model_path = self.store.model_path(ModelId::MoGe2);
+        let backend = backend_for(device);
+        match self
+            .runner
+            .open_session(ModelId::MoGe2, &model_path, backend)
+        {
+            Ok(sess) => Ok(sess),
+            Err(err) if backend == EpBackend::DirectMl && err.is_fallback_eligible() => {
+                let reason = err.to_string();
+                *device = ExecutionDevice::CpuFallback(reason.clone());
+                on_event(PipelineEvent::DeviceChanged(ExecutionDevice::CpuFallback(
+                    reason,
+                )));
+                self.runner
+                    .open_session(ModelId::MoGe2, &model_path, EpBackend::Cpu)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn predict_moge_with_sess(
+        &self,
+        sess: &mut Box<dyn ModelSession>,
+        rgb: &RgbImage,
+        fov_x_deg: f32,
+        device: &mut ExecutionDevice,
+        on_event: &(dyn Fn(PipelineEvent) + Sync),
+    ) -> Result<(PointMap, NormalMap), InferError> {
+        let inp = moge_preprocess(rgb, MOGE_DEFAULT_TOKENS);
+        let raw = match sess.run_moge2(&inp.tensor_chw, inp.height, inp.width, inp.num_tokens) {
+            Ok(raw) => raw,
+            Err(err)
+                if matches!(device, ExecutionDevice::DirectMl) && err.is_fallback_eligible() =>
+            {
+                let reason = err.to_string();
+                *device = ExecutionDevice::CpuFallback(reason.clone());
+                on_event(PipelineEvent::DeviceChanged(ExecutionDevice::CpuFallback(
+                    reason,
+                )));
+                let model_path = self.store.model_path(ModelId::MoGe2);
+                let cpu_sess =
+                    self.runner
+                        .open_session(ModelId::MoGe2, &model_path, EpBackend::Cpu)?;
+                *sess = cpu_sess;
+                sess.run_moge2(&inp.tensor_chw, inp.height, inp.width, inp.num_tokens)?
+            }
+            Err(err) => return Err(err),
+        };
+
+        Ok(moge_postprocess(
+            &raw.points,
+            &raw.normals,
+            &raw.mask,
+            raw.raw_hw,
+            raw.metric_scale,
+            (rgb.height, rgb.width),
+            fov_x_deg,
+        ))
+    }
+
+    fn run_lama_inpaint(
+        &self,
+        work_rgb: &RgbImage,
+        hole_mask: &GrayImage,
+        active_device: &ExecutionDevice,
+    ) -> Result<RgbImage, InferError> {
+        if !hole_mask.data.iter().any(|&v| v > 0) {
+            return Ok(work_rgb.clone());
+        }
+
+        let orig_w = work_rgb.width;
+        let orig_h = work_rgb.height;
+        let (resized_rgb, resized_mask) = resize_for_lama(work_rgb, hole_mask);
+        let (pad_rgb, work_hw) = pad_to_multiple_8_rgb(resized_rgb.as_ref());
+        let (pad_mask, _) = pad_to_multiple_8_gray(resized_mask.as_ref());
+
+        let (img_nchw, msk_nchw) = pack_lama_tensors(&pad_rgb, &pad_mask);
+        let model_path = self.store.model_path(ModelId::LaMa);
+        let initial_backend = match (self.lama_policy, active_device) {
+            (LamaEpPolicy::ForceCpu, _) | (_, ExecutionDevice::CpuFallback(_)) => EpBackend::Cpu,
+            (LamaEpPolicy::DirectMlWithCpuFallback, ExecutionDevice::DirectMl) => {
+                EpBackend::DirectMl
+            }
+        };
+
+        let pred_nchw = {
+            let attempt = (|| -> Result<Vec<f32>, InferError> {
+                let mut sess =
+                    self.runner
+                        .open_session(ModelId::LaMa, &model_path, initial_backend)?;
+                let res = sess.run_lama(&img_nchw, &msk_nchw, pad_rgb.height, pad_rgb.width);
+                drop(sess);
+                res
+            })();
+
+            match attempt {
+                Ok(out) => out,
+                Err(err)
+                    if initial_backend == EpBackend::DirectMl && err.is_fallback_eligible() =>
+                {
+                    let mut cpu_sess =
+                        self.runner
+                            .open_session(ModelId::LaMa, &model_path, EpBackend::Cpu)?;
+                    let res =
+                        cpu_sess.run_lama(&img_nchw, &msk_nchw, pad_rgb.height, pad_rgb.width);
+                    drop(cpu_sess);
+                    res?
+                }
+                Err(err) => return Err(err),
+            }
+        };
+
+        let expected_lama = 3 * (pad_rgb.width as usize) * (pad_rgb.height as usize);
+        if pred_nchw.len() != expected_lama {
+            return Err(InferError::InvalidOutput(format!(
+                "LaMa returned {} values, expected {expected_lama}",
+                pred_nchw.len()
+            )));
+        }
+        let inpainted_padded = unpack_lama_output(&pred_nchw, pad_rgb.width, pad_rgb.height);
+        let inpainted_work = unpad_rgb(&inpainted_padded, work_hw);
+        let inpainted_full = if inpainted_work.width != orig_w || inpainted_work.height != orig_h {
+            resize_rgb_bilinear(&inpainted_work, orig_w, orig_h)
+        } else {
+            inpainted_work
+        };
+
+        let mut out_data = work_rgb.data.clone();
+        for (i, &m) in hole_mask.data.iter().enumerate() {
+            if m > 0 {
+                let base = i * 3;
+                out_data[base..base + 3].copy_from_slice(&inpainted_full.data[base..base + 3]);
+            }
+        }
+        Ok(RgbImage {
+            width: orig_w,
+            height: orig_h,
+            data: out_data,
+        })
+    }
+}
+
+fn backend_for(device: &ExecutionDevice) -> EpBackend {
+    match device {
+        ExecutionDevice::DirectMl => EpBackend::DirectMl,
+        ExecutionDevice::CpuFallback(_) => EpBackend::Cpu,
+    }
+}
+
+fn check_cancel(
+    cancel: &AtomicBool,
+    on_event: &(dyn Fn(PipelineEvent) + Sync),
+) -> Result<(), InferError> {
+    if cancel.load(Ordering::Relaxed) {
+        on_event(PipelineEvent::Cancelled);
+        return Err(InferError::Cancelled);
+    }
+    Ok(())
+}
+
+fn round_ms(seconds: f32) -> f32 {
+    (seconds * 1000.0).round_ties_even() / 1000.0
+}
+
+fn fov_x_from_focal(width: u32, focal: f32) -> f32 {
+    let denom = 2.0 * f64::from(focal.max(1e-3));
+    (2.0 * (f64::from(width) / denom).atan().to_degrees()) as f32
+}
+
+fn infer_border_pad(bg_w: u32, bg_h: u32, orig_w: u32, orig_h: u32) -> u32 {
+    let dw = bg_w.saturating_sub(orig_w);
+    let dh = bg_h.saturating_sub(orig_h);
+    if dh > 0 && dh == dw && dh.is_multiple_of(2) {
+        dh / 2
+    } else {
+        0
+    }
+}
+
+fn crop_rgb(img: &RgbImage, x0: u32, y0: u32, w: u32, h: u32) -> Cow<'_, RgbImage> {
+    if x0 == 0 && y0 == 0 && w == img.width && h == img.height {
+        return Cow::Borrowed(img);
+    }
+    let src_w = img.width as usize;
+    let dst_w = w as usize;
+    let dst_h = h as usize;
+    let mut data = vec![0u8; dst_w * dst_h * 3];
+    for y in 0..dst_h {
+        let src_start = ((y0 as usize + y) * src_w + x0 as usize) * 3;
+        let dst_start = y * dst_w * 3;
+        data[dst_start..dst_start + dst_w * 3]
+            .copy_from_slice(&img.data[src_start..src_start + dst_w * 3]);
+    }
+    Cow::Owned(RgbImage {
+        width: w,
+        height: h,
+        data,
+    })
+}
+
+fn blackout_subject(rgb: &RgbImage, alpha: &MaskF32) -> (RgbImage, GrayImage) {
+    let mut bg_data = rgb.data.clone();
+    let mut cutout = Vec::with_capacity(alpha.data.len());
+    for (i, &a) in alpha.data.iter().enumerate() {
+        if a > 0.5 {
+            cutout.push(255u8);
+            let base = i * 3;
+            bg_data[base] = 0;
+            bg_data[base + 1] = 0;
+            bg_data[base + 2] = 0;
+        } else {
+            cutout.push(0u8);
+        }
+    }
+    (
+        RgbImage {
+            width: rgb.width,
+            height: rgb.height,
+            data: bg_data,
+        },
+        GrayImage {
+            width: rgb.width,
+            height: rgb.height,
+            data: cutout,
+        },
+    )
+}
+
+fn prepare_birefnet_input(rgb: &RgbImage, size: u32) -> Vec<f32> {
+    let resized = resize_rgb_bilinear(rgb, size, size);
+    let n = (size as usize) * (size as usize);
+    let mut chw = vec![0.0_f32; 3 * n];
+    let (r_plane, rest) = chw.split_at_mut(n);
+    let (g_plane, b_plane) = rest.split_at_mut(n);
+    for i in 0..n {
+        let base = i * 3;
+        r_plane[i] = (f32::from(resized.data[base]) / 255.0 - IMAGENET_MEAN[0]) / IMAGENET_STD[0];
+        g_plane[i] =
+            (f32::from(resized.data[base + 1]) / 255.0 - IMAGENET_MEAN[1]) / IMAGENET_STD[1];
+        b_plane[i] =
+            (f32::from(resized.data[base + 2]) / 255.0 - IMAGENET_MEAN[2]) / IMAGENET_STD[2];
+    }
+    chw
+}
+
+fn postprocess_birefnet_logits(
+    logits: &[f32],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> GrayImage {
+    let prob: Vec<f32> = logits
+        .iter()
+        .map(|&l| 1.0_f32 / (1.0_f32 + (-l).exp()))
+        .collect();
+    let resized = resize_linear_f32(
+        &prob,
+        src_w as usize,
+        src_h as usize,
+        dst_w as usize,
+        dst_h as usize,
+        1,
+    );
+    let data = resized
+        .into_iter()
+        .map(|p| (p * 255.0).clamp(0.0, 255.0).round_ties_even() as u8)
+        .collect();
+    GrayImage {
+        width: dst_w,
+        height: dst_h,
+        data,
+    }
+}
+
+fn resize_gray_bilinear(mask: &GrayImage, dst_w: u32, dst_h: u32) -> Cow<'_, GrayImage> {
+    if mask.width == dst_w && mask.height == dst_h {
+        return Cow::Borrowed(mask);
+    }
+    let src_f: Vec<f32> = mask.data.iter().map(|&v| f32::from(v)).collect();
+    let dst_f = resize_linear_f32(
+        &src_f,
+        mask.width as usize,
+        mask.height as usize,
+        dst_w as usize,
+        dst_h as usize,
+        1,
+    );
+    let data = dst_f
+        .into_iter()
+        .map(|v| v.clamp(0.0, 255.0).round_ties_even() as u8)
+        .collect();
+    Cow::Owned(GrayImage {
+        width: dst_w,
+        height: dst_h,
+        data,
+    })
+}
+
+fn resize_rgb_bilinear(rgb: &RgbImage, dst_w: u32, dst_h: u32) -> RgbImage {
+    if rgb.width == dst_w && rgb.height == dst_h {
+        return rgb.clone();
+    }
+    let src_f: Vec<f32> = rgb.data.iter().map(|&v| f32::from(v)).collect();
+    let dst_f = resize_linear_f32(
+        &src_f,
+        rgb.width as usize,
+        rgb.height as usize,
+        dst_w as usize,
+        dst_h as usize,
+        3,
+    );
+    let data = dst_f
+        .into_iter()
+        .map(|v| v.clamp(0.0, 255.0).round_ties_even() as u8)
+        .collect();
+    RgbImage {
+        width: dst_w,
+        height: dst_h,
+        data,
+    }
+}
+
+fn resize_linear_f32(
+    src: &[f32],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    channels: usize,
+) -> Vec<f32> {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return Vec::new();
+    }
+    if src_w == dst_w && src_h == dst_h {
+        return src[..src_w * src_h * channels].to_vec();
+    }
+    let mut x_coords = Vec::with_capacity(dst_w);
+    let sx_scale = src_w as f64 / dst_w as f64;
+    for dx in 0..dst_w {
+        let sx = (dx as f64 + 0.5) * sx_scale - 0.5;
+        let ix = sx.floor() as isize;
+        let fx = (sx - ix as f64) as f32;
+        let x0 = ix.clamp(0, src_w as isize - 1) as usize;
+        let x1 = (ix + 1).clamp(0, src_w as isize - 1) as usize;
+        x_coords.push((x0, x1, fx));
+    }
+
+    let mut dst = vec![0.0_f32; dst_w * dst_h * channels];
+    let sy_scale = src_h as f64 / dst_h as f64;
+    for dy in 0..dst_h {
+        let sy = (dy as f64 + 0.5) * sy_scale - 0.5;
+        let iy = sy.floor() as isize;
+        let fy = (sy - iy as f64) as f32;
+        let wy0 = 1.0 - fy;
+        let y0 = iy.clamp(0, src_h as isize - 1) as usize;
+        let y1 = (iy + 1).clamp(0, src_h as isize - 1) as usize;
+        let row0 = y0 * src_w * channels;
+        let row1 = y1 * src_w * channels;
+        let dst_row = dy * dst_w * channels;
+        for (dx, &(x0, x1, fx)) in x_coords.iter().enumerate() {
+            let wx0 = 1.0 - fx;
+            let i00 = row0 + x0 * channels;
+            let i01 = row0 + x1 * channels;
+            let i10 = row1 + x0 * channels;
+            let i11 = row1 + x1 * channels;
+            let out_base = dst_row + dx * channels;
+            for c in 0..channels {
+                let top = src[i00 + c] * wx0 + src[i01 + c] * fx;
+                let bot = src[i10 + c] * wx0 + src[i11 + c] * fx;
+                dst[out_base + c] = top * wy0 + bot * fy;
+            }
+        }
+    }
+    dst
+}
+
+fn resize_for_lama<'a>(
+    rgb: &'a RgbImage,
+    hole_mask: &'a GrayImage,
+) -> (Cow<'a, RgbImage>, Cow<'a, GrayImage>) {
+    let max_dim = rgb.width.max(rgb.height);
+    if max_dim <= MAX_INPAINT_DIM {
+        return (Cow::Borrowed(rgb), Cow::Borrowed(hole_mask));
+    }
+    let scale = f64::from(MAX_INPAINT_DIM) / f64::from(max_dim);
+    let work_w = ((f64::from(rgb.width) * scale).round_ties_even() as u32).max(1);
+    let work_h = ((f64::from(rgb.height) * scale).round_ties_even() as u32).max(1);
+    (
+        Cow::Owned(resize_rgb_area(rgb, work_w, work_h)),
+        Cow::Owned(resize_gray_nearest(hole_mask, work_w, work_h)),
+    )
+}
+
+fn resize_rgb_area(rgb: &RgbImage, dst_w: u32, dst_h: u32) -> RgbImage {
+    let src_w = rgb.width as usize;
+    let src_h = rgb.height as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let sx = src_w as f64 / dw as f64;
+    let sy = src_h as f64 / dh as f64;
+
+    let mut tmp = vec![0.0_f64; src_h * dw * 3];
+    for dx in 0..dw {
+        let x0 = dx as f64 * sx;
+        let x1 = (dx + 1) as f64 * sx;
+        let ix0 = (x0.floor() as usize).min(src_w - 1);
+        let ix1 = (x1.ceil() as usize).min(src_w);
+        let mut w_sum = 0.0_f64;
+        for ix in ix0..ix1 {
+            let w_x = x1.min((ix + 1) as f64) - x0.max(ix as f64);
+            if w_x <= 0.0 {
+                continue;
+            }
+            w_sum += w_x;
+            for y in 0..src_h {
+                let s = (y * src_w + ix) * 3;
+                let d = (y * dw + dx) * 3;
+                for c in 0..3 {
+                    tmp[d + c] += f64::from(rgb.data[s + c]) * w_x;
+                }
+            }
+        }
+        if w_sum > 0.0 {
+            let inv = 1.0 / w_sum;
+            for y in 0..src_h {
+                let d = (y * dw + dx) * 3;
+                for c in 0..3 {
+                    tmp[d + c] *= inv;
+                }
+            }
+        }
+    }
+
+    let mut data = vec![0u8; dw * dh * 3];
+    for dy in 0..dh {
+        let y0 = dy as f64 * sy;
+        let y1 = (dy + 1) as f64 * sy;
+        let iy0 = (y0.floor() as usize).min(src_h - 1);
+        let iy1 = (y1.ceil() as usize).min(src_h);
+        let mut acc = vec![0.0_f64; dw * 3];
+        let mut w_sum = 0.0_f64;
+        for iy in iy0..iy1 {
+            let w_y = y1.min((iy + 1) as f64) - y0.max(iy as f64);
+            if w_y <= 0.0 {
+                continue;
+            }
+            w_sum += w_y;
+            let row = iy * dw * 3;
+            for k in 0..(dw * 3) {
+                acc[k] += tmp[row + k] * w_y;
+            }
+        }
+        let inv = if w_sum > 0.0 { 1.0 / w_sum } else { 1.0 };
+        let dst_row = dy * dw * 3;
+        for k in 0..(dw * 3) {
+            data[dst_row + k] = (acc[k] * inv).clamp(0.0, 255.0).round_ties_even() as u8;
+        }
+    }
+
+    RgbImage {
+        width: dst_w,
+        height: dst_h,
+        data,
+    }
+}
+
+fn resize_gray_nearest(mask: &GrayImage, dst_w: u32, dst_h: u32) -> GrayImage {
+    let sw = mask.width as usize;
+    let sh = mask.height as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let mut data = Vec::with_capacity(dw * dh);
+    for dy in 0..dh {
+        let sy = ((dy * sh) / dh).min(sh - 1);
+        let row = sy * sw;
+        for dx in 0..dw {
+            let sx = ((dx * sw) / dw).min(sw - 1);
+            data.push(mask.data[row + sx]);
+        }
+    }
+    GrayImage {
+        width: dst_w,
+        height: dst_h,
+        data,
+    }
+}
+
+fn pack_lama_tensors(rgb: &RgbImage, mask: &GrayImage) -> (Vec<f32>, Vec<f32>) {
+    let n = (rgb.width as usize) * (rgb.height as usize);
+    let mut img_chw = vec![0.0_f32; 3 * n];
+    let (r_plane, rest) = img_chw.split_at_mut(n);
+    let (g_plane, b_plane) = rest.split_at_mut(n);
+    for i in 0..n {
+        let base = i * 3;
+        r_plane[i] = f32::from(rgb.data[base]) / 255.0;
+        g_plane[i] = f32::from(rgb.data[base + 1]) / 255.0;
+        b_plane[i] = f32::from(rgb.data[base + 2]) / 255.0;
+    }
+    let msk_chw = mask
+        .data
+        .iter()
+        .map(|&v| if v > 0 { 1.0_f32 } else { 0.0_f32 })
+        .collect();
+    (img_chw, msk_chw)
+}
+
+fn unpack_lama_output(pred_nchw: &[f32], width: u32, height: u32) -> RgbImage {
+    let n = (width as usize) * (height as usize);
+    let r_plane = &pred_nchw[..n];
+    let g_plane = &pred_nchw[n..2 * n];
+    let b_plane = &pred_nchw[2 * n..3 * n];
+    let mut data = vec![0u8; 3 * n];
+    for i in 0..n {
+        let base = i * 3;
+        data[base] = (r_plane[i] * 255.0).clamp(0.0, 255.0).round_ties_even() as u8;
+        data[base + 1] = (g_plane[i] * 255.0).clamp(0.0, 255.0).round_ties_even() as u8;
+        data[base + 2] = (b_plane[i] * 255.0).clamp(0.0, 255.0).round_ties_even() as u8;
+    }
+    RgbImage {
+        width,
+        height,
+        data,
+    }
+}

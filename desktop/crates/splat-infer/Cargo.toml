@@ -5,3 +5,11 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+ndarray = "0.17"
+ort = { version = "2.0.0-rc.15", features = ["directml", "ndarray"] }
+splat-core = { path = "../splat-core" }
+splat-models = { path = "../splat-models" }
+thiserror = "2"
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
