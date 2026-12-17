@@ -1,6 +1,6 @@
 # System Knowledge Base
 
-Verified against: `7760a94`
+Verified against: `b841f6d`
 
 This knowledge base documents the architecture, tooling, standing decisions, and verified run history for **Splat Studio**, tracked in [`kaichoulyc/monocular_gausian_splatting`](https://github.com/kaichoulyc/monocular_gausian_splatting).
 
@@ -44,4 +44,4 @@ cargo clippy --workspace --all-targets --manifest-path desktop/Cargo.toml -- -D 
 cargo test --workspace --manifest-path desktop/Cargo.toml
 ```
 
-Where `make` is available, `make quality` runs the Python `ruff`, `mypy`, and `pytest` gates across `tests` and `splat_studio`.
+Where `make` is available, `make quality` runs the Python `ruff`, `mypy`, and `pytest` gates across `tests`, `splat_studio`, and `tools`.
