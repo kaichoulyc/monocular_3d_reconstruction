@@ -86,13 +86,13 @@ For offline photorealistic, anti-aliased, degree-3 Spherical Harmonics `.ply` ge
 uv --directory tools/gs_refine sync --python 3.10
 
 # Full 5-stage pipeline (MoGe-2 + LaMa borders + gsplat + Difix + hole seeding -> SH-3 .ply)
-uv --directory tools/gs_refine run --no-sync gs-refine web/assets/example.webp -o out_3dgs.ply --preview-dir preview
+uv --directory tools/gs_refine run --no-sync gs-refine ../../web/assets/example.webp -o ../../out_3dgs.ply --preview-dir ../../preview
 
 # Fast local mode without diffusion refinement (defaults to SH degree 0)
-uv --directory tools/gs_refine run --no-sync gs-refine photo.jpg --no-difix
+uv --directory tools/gs_refine run --no-sync gs-refine ../../photo.jpg --no-difix
 ```
 
-Requires a CUDA GPU and `models/big-lama.pt` (downloaded by `.\run.bat -SetupOnly`, or passed via `--lama-checkpoint`; falls back to bounded-frustum mode if omitted). Also invokable via `uv --directory tools/gs_refine run --no-sync python -m gs_refine`.
+Note that `uv --directory tools/gs_refine` runs with `tools/gs_refine/` as the working directory, so relative paths like `../../web/assets/example.webp` resolve relative to `tools/gs_refine/` (or pass absolute paths). Requires a CUDA GPU and `models/big-lama.pt` (downloaded by `.\run.bat -SetupOnly`, or passed via `--lama-checkpoint`; falls back to bounded-frustum mode if omitted). Also invokable via `uv --directory tools/gs_refine run --no-sync python -m gs_refine`.
 
 ## Development & Quality Gates
 
