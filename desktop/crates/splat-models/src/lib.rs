@@ -7,7 +7,7 @@ pub mod store;
 use std::path::PathBuf;
 use thiserror::Error;
 
-pub use manifest::{Manifest, ModelEntry, ModelId, ModelOverride, UserConfig};
+pub use manifest::{ComputeDevice, Manifest, ModelEntry, ModelId, ModelOverride, UserConfig};
 pub use store::{DownloadProgress, ModelState, ModelStore};
 
 /// Errors produced while loading model manifests, verifying files, or downloading weights.

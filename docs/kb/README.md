@@ -1,6 +1,6 @@
 # System Knowledge Base
 
-Verified against: `18d37a8` (`main`) + `ba83235` (`standalone_rust_windows_app`)
+Verified against: `6a02306` (`main`)
 
 This knowledge base documents the architecture, tooling, standing decisions, and verified run history for **Splat Studio**, tracked in [`kaichoulyc/monocular_gausian_splatting`](https://github.com/kaichoulyc/monocular_gausian_splatting).
 

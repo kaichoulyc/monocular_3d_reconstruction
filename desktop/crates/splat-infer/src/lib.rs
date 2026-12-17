@@ -8,3 +8,4 @@ pub use session::{
     EpBackend, ExecutionDevice, InferError, LamaEpPolicy, ModelSession, MogeRawOutput,
     OrtSessionRunner, SessionRunner,
 };
+pub use splat_models::ComputeDevice;

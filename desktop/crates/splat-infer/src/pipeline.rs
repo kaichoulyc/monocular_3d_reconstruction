@@ -14,7 +14,7 @@ use splat_core::{
     read_image, unpad_rgb, CoreError, Gaussians3D, GrayImage, LiftConfig, MaskF32, MaskSettings,
     NormalMap, PackedScene, PointMap, RgbImage, FG_BUDGET_FRACTION, MOGE_DEFAULT_TOKENS,
 };
-use splat_models::{ModelId, ModelStore};
+use splat_models::{ComputeDevice, ModelId, ModelStore};
 
 use crate::session::{
     validate_birefnet_output, validate_lama_output, validate_moge_output, EpBackend,
@@ -69,6 +69,7 @@ pub struct InferenceEngine {
     store: ModelStore,
     runner: Arc<dyn SessionRunner>,
     lama_policy: LamaEpPolicy,
+    compute_device: ComputeDevice,
 }
 
 impl InferenceEngine {
@@ -83,6 +84,7 @@ impl InferenceEngine {
             store,
             runner,
             lama_policy: LamaEpPolicy::DirectMlWithCpuFallback,
+            compute_device: ComputeDevice::Auto,
         }
     }
 
@@ -90,6 +92,19 @@ impl InferenceEngine {
     pub fn with_lama_policy(mut self, policy: LamaEpPolicy) -> Self {
         self.lama_policy = policy;
         self
+    }
+
+    /// Configure whether inference attempts DirectML (`Auto`) or stays strictly on CPU (`Cpu`).
+    pub fn with_compute_device(mut self, device: ComputeDevice) -> Self {
+        self.compute_device = device;
+        self
+    }
+
+    fn initial_device(&self) -> ExecutionDevice {
+        match self.compute_device {
+            ComputeDevice::Auto => ExecutionDevice::DirectMl,
+            ComputeDevice::Cpu => ExecutionDevice::CpuForced,
+        }
     }
 
     /// Borrow the underlying [`ModelStore`].
@@ -136,7 +151,7 @@ impl InferenceEngine {
         check_cancel(cancel, on_event)?;
 
         let input_chw = prepare_birefnet_input(&source_rgb, BIREFNET_INPUT_SIZE);
-        let mut active_device = ExecutionDevice::DirectMl;
+        let mut active_device = self.initial_device();
         let model_path = self.store.model_path(ModelId::BiRefNet);
         let expected_logits = (BIREFNET_INPUT_SIZE as usize) * (BIREFNET_INPUT_SIZE as usize);
         let logits = self.run_stage_with_fallback(
@@ -256,7 +271,7 @@ impl InferenceEngine {
         let hole_mask = dilate_inpaint_mask(&alpha);
 
         let mut timings = Vec::new();
-        let mut device = ExecutionDevice::DirectMl;
+        let mut device = self.initial_device();
 
         let (bg_rgb, cutout_mask) = if settings.inpaint_bg {
             on_event(PipelineEvent::StageStarted("inpaint".to_string()));
@@ -517,7 +532,7 @@ impl InferenceEngine {
             stage: "prepare".to_string(),
             seconds: round_ms(t_prepare.elapsed().as_secs_f32()),
         }];
-        let mut device = ExecutionDevice::DirectMl;
+        let mut device = self.initial_device();
 
         check_cancel(cancel, on_event)?;
         on_event(PipelineEvent::StageStarted("predict".to_string()));
@@ -743,7 +758,8 @@ impl InferenceEngine {
         let (img_nchw, msk_nchw) = pack_lama_tensors(&pad_rgb, &pad_mask);
         let model_path = self.store.model_path(ModelId::LaMa);
         let initial_backend = match (self.lama_policy, active_device) {
-            (LamaEpPolicy::ForceCpu, _) | (_, ExecutionDevice::CpuFallback(_)) => EpBackend::Cpu,
+            (LamaEpPolicy::ForceCpu, _)
+            | (_, ExecutionDevice::CpuForced | ExecutionDevice::CpuFallback(_)) => EpBackend::Cpu,
             (LamaEpPolicy::DirectMlWithCpuFallback, ExecutionDevice::DirectMl) => {
                 EpBackend::DirectMl
             }
@@ -806,7 +822,7 @@ impl InferenceEngine {
 fn backend_for(device: &ExecutionDevice) -> EpBackend {
     match device {
         ExecutionDevice::DirectMl => EpBackend::DirectMl,
-        ExecutionDevice::CpuFallback(_) => EpBackend::Cpu,
+        ExecutionDevice::CpuForced | ExecutionDevice::CpuFallback(_) => EpBackend::Cpu,
     }
 }
 

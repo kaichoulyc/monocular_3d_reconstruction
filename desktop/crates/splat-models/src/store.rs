@@ -9,7 +9,9 @@ use crate::gdrive::{
     self, build_gdrive_url, build_http_client, download_to_path, part_path_for, sha256_file,
     DEFAULT_GDRIVE_BASE_URL,
 };
-use crate::manifest::{is_placeholder_gdrive_id, Manifest, ModelEntry, ModelId};
+use crate::manifest::{
+    is_placeholder_gdrive_id, ComputeDevice, Manifest, ModelEntry, ModelId, UserConfig,
+};
 use crate::ModelError;
 
 /// Verification status of an ONNX model on disk.
@@ -73,6 +75,18 @@ impl ModelStore {
     /// Returns the loaded manifest (with any `config.json` overrides applied).
     pub fn manifest(&self) -> &Manifest {
         &self.manifest
+    }
+
+    /// Loads `data_dir/config.json`, returning defaults when no config file exists.
+    pub fn load_user_config(&self) -> Result<UserConfig, ModelError> {
+        UserConfig::load(&self.data_dir)
+    }
+
+    /// Updates `compute_device` in `data_dir/config.json` while preserving model overrides.
+    pub fn save_compute_device(&self, device: ComputeDevice) -> Result<(), ModelError> {
+        let mut cfg = self.load_user_config()?;
+        cfg.compute_device = device;
+        cfg.save(&self.data_dir)
     }
 
     /// Returns the expected local filesystem path for `id`.

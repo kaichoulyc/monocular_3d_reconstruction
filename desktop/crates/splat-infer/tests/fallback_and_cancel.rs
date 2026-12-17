@@ -9,8 +9,8 @@ use splat_core::{
     MOGE_DEFAULT_TOKENS,
 };
 use splat_infer::{
-    EpBackend, ExecutionDevice, InferError, InferenceEngine, LamaEpPolicy, ModelSession,
-    MogeRawOutput, PipelineEvent, SegmentResult, SessionRunner,
+    ComputeDevice, EpBackend, ExecutionDevice, InferError, InferenceEngine, LamaEpPolicy,
+    ModelSession, MogeRawOutput, PipelineEvent, SegmentResult, SessionRunner,
 };
 use splat_models::{ModelId, ModelStore};
 
@@ -1196,4 +1196,65 @@ fn test_live_onnx_pipeline_on_example_webp() {
     assert!(full.packed.center_depth.is_finite() && full.packed.center_depth > 0.0);
 
     let _ = fs::remove_dir_all(&store_root);
+}
+
+#[test]
+fn force_cpu_never_attempts_directml_across_all_pipelines() {
+    let root = make_temp_dir("force_cpu");
+    let store = make_dummy_store(&root);
+    let img_path = root.join("photo.png");
+    write_test_png(&img_path, 64, 48);
+
+    // `fail_all_dml = true` guarantees any attempt to open or run a DirectML session fails immediately.
+    let runner = Arc::new(FakeRunner::new(FakeConfig {
+        fail_all_dml: true,
+        ..Default::default()
+    }));
+    let engine = InferenceEngine::with_runner(store, Arc::new(ArcRunner(Arc::clone(&runner))))
+        .with_compute_device(ComputeDevice::Cpu);
+    let cancel = AtomicBool::new(false);
+    let events = Mutex::new(Vec::<PipelineEvent>::new());
+
+    let seg = engine
+        .segment(&img_path, &|ev| events.lock().unwrap().push(ev), &cancel)
+        .expect("segment in forced CPU mode must succeed");
+    let layered = engine
+        .reconstruct_layered(
+            &seg,
+            &seg.mask,
+            &MaskSettings::default(),
+            10_000,
+            &|ev| events.lock().unwrap().push(ev),
+            &cancel,
+        )
+        .expect("reconstruct_layered in forced CPU mode must succeed");
+    let full = engine
+        .reconstruct_full(
+            &img_path,
+            10_000,
+            &|ev| events.lock().unwrap().push(ev),
+            &cancel,
+        )
+        .expect("reconstruct_full in forced CPU mode must succeed");
+
+    assert_eq!(layered.device, ExecutionDevice::CpuForced);
+    assert_eq!(full.device, ExecutionDevice::CpuForced);
+    let invs = runner.invocations();
+    assert!(!invs.is_empty());
+    assert!(
+        invs.iter().all(|inv| inv.backend == EpBackend::Cpu),
+        "forced CPU mode must never invoke DirectML: {invs:?}"
+    );
+    assert!(
+        !events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|ev| matches!(ev, PipelineEvent::DeviceChanged(_))),
+        "forced CPU mode must not emit fallback DeviceChanged events"
+    );
+    assert_eq!(runner.active_sessions(), 0);
+    assert_eq!(runner.peak_sessions(), 1);
+
+    let _ = fs::remove_dir_all(&root);
 }

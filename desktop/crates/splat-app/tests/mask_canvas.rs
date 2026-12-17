@@ -10,7 +10,7 @@ use splat_core::{
     pack_scene, read_image, read_image_bytes, Gaussians3D, GrayImage, MaskSettings, RgbImage,
 };
 use splat_infer::{ExecutionDevice, PipelineEvent, SceneResult, SegmentResult};
-use splat_models::{DownloadProgress, ModelId};
+use splat_models::{ComputeDevice, DownloadProgress, ModelId};
 
 fn synthetic_rgb(width: u32, height: u32) -> RgbImage {
     let mut data = Vec::with_capacity((width * height * 3) as usize);
@@ -187,7 +187,7 @@ fn test_no_subject_state_shows_warning_and_allows_switch_to_full() {
     assert_eq!(state.mode, AppMode::FullScene);
     assert!(!state.show_no_subject_banner);
     assert!(
-        matches!(cmd, WorkerCommand::ReconstructFull(ref p) if p == &photo_path),
+        matches!(cmd, WorkerCommand::ReconstructFull { ref path, .. } if path == &photo_path),
         "expected ReconstructFull({photo_path:?}), got {cmd:?}"
     );
 
@@ -497,7 +497,7 @@ fn test_switch_to_full_and_scene_finished_clear_mask_editor_and_segment() {
     let cmd = state
         .switch_to_full_scene_command()
         .expect("switch_to_full_scene_command");
-    assert!(matches!(cmd, WorkerCommand::ReconstructFull(_)));
+    assert!(matches!(cmd, WorkerCommand::ReconstructFull { .. }));
     assert!(
         state.mask_editor.is_none(),
         "switch_to_full_scene_command must drop mask_editor"
@@ -585,6 +585,7 @@ fn test_download_cancel_updates_status_message_and_placeholder_allows_retry() {
         has_placeholders: true,
         models_dir: PathBuf::from("models"),
         config_path: PathBuf::from("config.json"),
+        compute_device: ComputeDevice::Auto,
     });
 
     assert_eq!(state.stage, StageView::ModelSetup);
@@ -639,6 +640,7 @@ fn test_download_cancel_updates_status_message_and_placeholder_allows_retry() {
         has_placeholders: false,
         models_dir: PathBuf::from("models"),
         config_path: PathBuf::from("config.json"),
+        compute_device: ComputeDevice::Auto,
     });
     assert!(state.models_ready);
     assert!(state.can_toggle_model_setup());
@@ -680,4 +682,101 @@ fn test_undo_mask_edit_guarded_when_busy() {
     state.busy_task = None;
     assert!(state.undo_mask_edit());
     assert!(!state.mask_editor.as_ref().unwrap().can_undo());
+}
+
+#[test]
+fn test_manual_compute_device_selection_propagates_to_commands_and_config_events() {
+    let mut state = AppState::new();
+    assert_eq!(state.compute_device, ComputeDevice::Auto);
+    assert_eq!(state.device, ExecutionDevice::DirectMl);
+
+    // Loading config from ModelsChecked applies saved Cpu preference.
+    state.handle_worker_event(WorkerEvent::ModelsChecked {
+        statuses: Vec::new(),
+        all_ready: true,
+        download_urls: Vec::new(),
+        has_placeholders: false,
+        models_dir: PathBuf::from("models"),
+        config_path: PathBuf::from("config.json"),
+        compute_device: ComputeDevice::Cpu,
+    });
+    assert_eq!(state.compute_device, ComputeDevice::Cpu);
+    assert_eq!(state.device, ExecutionDevice::CpuForced);
+
+    // Switching back to Auto while idle returns a persistence command and resets badge.
+    let cmd = state
+        .set_compute_device(ComputeDevice::Auto)
+        .expect("set_compute_device(Auto)");
+    assert!(matches!(
+        cmd,
+        WorkerCommand::SetComputeDevice(ComputeDevice::Auto)
+    ));
+    assert_eq!(state.compute_device, ComputeDevice::Auto);
+    assert_eq!(state.device, ExecutionDevice::DirectMl);
+
+    // Blocked while a background task is active.
+    state.busy_task = Some(ActiveTask::Segmenting);
+    assert!(state.set_compute_device(ComputeDevice::Cpu).is_none());
+    assert_eq!(state.compute_device, ComputeDevice::Auto);
+    state.busy_task = None;
+
+    // Switching to Cpu carries ComputeDevice::Cpu into SegmentPhoto, ReconstructLayered, ReconstructFull.
+    let cmd = state
+        .set_compute_device(ComputeDevice::Cpu)
+        .expect("set_compute_device(Cpu)");
+    assert!(matches!(
+        cmd,
+        WorkerCommand::SetComputeDevice(ComputeDevice::Cpu)
+    ));
+    state.select_photo(PathBuf::from("sample.jpg"), None, Some((64, 64)), None);
+    let seg_cmd = state
+        .generate_scene_command()
+        .expect("generate_scene_command");
+    assert!(matches!(
+        seg_cmd,
+        WorkerCommand::SegmentPhoto {
+            compute_device: ComputeDevice::Cpu,
+            ..
+        }
+    ));
+    state.busy_task = None;
+
+    state.mode = AppMode::FullScene;
+    let full_cmd = state
+        .generate_scene_command()
+        .expect("generate_scene_command full");
+    assert!(matches!(
+        full_cmd,
+        WorkerCommand::ReconstructFull {
+            compute_device: ComputeDevice::Cpu,
+            ..
+        }
+    ));
+    state.busy_task = None;
+
+    state.handle_worker_event(WorkerEvent::SegmentFinished {
+        photo_path: PathBuf::from("sample.jpg"),
+        result: SegmentResult {
+            source_rgb: synthetic_rgb(16, 16),
+            focal: 200.0,
+            mask: GrayImage {
+                width: 16,
+                height: 16,
+                data: vec![255u8; 16 * 16],
+            },
+            coverage: 1.0,
+            no_subject_detected: false,
+            elapsed_s: 0.1,
+        },
+    });
+    let layered_cmd = state
+        .reconstruct_layered_command()
+        .expect("reconstruct_layered_command");
+    assert!(matches!(
+        layered_cmd,
+        WorkerCommand::ReconstructLayered {
+            compute_device: ComputeDevice::Cpu,
+            ..
+        }
+    ));
 }

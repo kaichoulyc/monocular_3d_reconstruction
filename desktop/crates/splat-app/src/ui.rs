@@ -11,7 +11,7 @@ use egui::{
 };
 use splat_core::RgbImage;
 use splat_infer::{ExecutionDevice, SceneResult};
-use splat_models::ModelState;
+use splat_models::{ComputeDevice, ModelState};
 use splat_render::{
     clamp_dpr, clamp_pan, clamp_tilt, fit_scale, zoom_around_point, CameraState, SplatRenderer,
     MAX_ZOOM, MIN_ZOOM,
@@ -313,6 +313,12 @@ impl SplatStudioApp {
                 "ONNX Runtime DirectML GPU acceleration (full-resolution LaMa falls back to CPU EP automatically if needed)."
                     .to_string(),
             ),
+            ExecutionDevice::CpuForced => (
+                Color32::from_rgb(96, 165, 250),
+                "CPU only (manual)".to_string(),
+                "Manual CPU mode selected in Compute Device. ONNX inference runs on CPU without attempting DirectML GPU."
+                    .to_string(),
+            ),
             ExecutionDevice::CpuFallback(reason) => (
                 ACCENT_AMBER,
                 "CPU fallback — DirectML unavailable".to_string(),
@@ -433,6 +439,33 @@ impl SplatStudioApp {
                 ui.selectable_value(&mut self.state.mode, AppMode::FullScene, "Full Scene");
             });
         });
+
+        ui.add_space(8.0);
+        ui.label(RichText::new("Compute Device").strong().color(TEXT_PRIMARY));
+        ui.add_space(4.0);
+        let mut selected_device = self.state.compute_device;
+        ui.add_enabled_ui(self.state.busy_task.is_none(), |ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(
+                    &mut selected_device,
+                    ComputeDevice::Auto,
+                    "Auto (GPU → CPU)",
+                );
+                ui.selectable_value(&mut selected_device, ComputeDevice::Cpu, "CPU Only");
+            });
+        });
+        if selected_device != self.state.compute_device {
+            if let Some(cmd) = self.state.set_compute_device(selected_device) {
+                self.worker.send(cmd);
+            }
+        }
+        if self.state.compute_device == ComputeDevice::Cpu {
+            ui.label(
+                RichText::new("Forces CPU for all models (slower, avoids low-VRAM GPU issues).")
+                    .size(11.0)
+                    .color(TEXT_MUTED),
+            );
+        }
 
         ui.add_space(8.0);
         if let Some(active) = self.state.busy_task {

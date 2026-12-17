@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `18d37a8` (`main`) + `ba83235` (`standalone_rust_windows_app`)
+Verified against: `6a02306` (`main`)
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -192,3 +192,7 @@ Verified against: `18d37a8` (`main`) + `ba83235` (`standalone_rust_windows_app`)
   - Live DirectML E2E (`cargo test -p splat-infer -- --ignored --nocapture`): `1/1` passed in `22.87s` (`birefnet_iou=0.999950`, `med_rel_err=0.000981`, `mean_normal_cos=0.999997`, `LIVE_FULL` `prepare=0.041s`, `predict=2.986s`, `inpaint=2.293s`, `pack=0.843s`).
   - NSIS installer (`build_installer.ps1 -UseExampleManifest`): `SplatStudio-Setup-0.1.0-x64.exe`, **`19.19 MB` (`20,121,074` bytes)** (`< 35 MB`).
   - Python + JS gates: `ruff format --check` (`26` files), `ruff check`, strict `mypy` (`26` files), `pytest -v` (`51` passed, `1` skipped `test_layered_e2e.py`), `node --test` (`14/14` passed).
+
+## Manual Compute Device Toggle (`Auto` / `CPU Only`) on `main`
+- Added `ComputeDevice::{Auto, Cpu}` + atomic `UserConfig::load`/`save` in `splat-models`, `ExecutionDevice::CpuForced` + `InferenceEngine::with_compute_device` in `splat-infer`, and the sidebar **Compute Device (`Auto (GPU → CPU)` / `CPU Only`)** selector + `"CPU only (manual)"` top-bar badge in `splat-app`.
+- **Rust quality gates**: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`77` passed, `1` ignored live DirectML E2E, `0` failed).

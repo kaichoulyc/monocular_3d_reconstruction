@@ -198,9 +198,10 @@ Before distributing `SplatStudio-Setup-<version>-x64.exe`:
 
 - **Windows SmartScreen:** Because the installer is currently unsigned, Windows Defender SmartScreen may display *"Windows protected your PC"*. Instruct recipients to click **More info → Run anyway** (or sign `splat-studio.exe`, `Uninstall.exe`, and `SplatStudio-Setup-*.exe` with an Authenticode certificate before broad public release).
 - **First-run download & Google Drive quotas:** First launch downloads ~2.30 GiB once into `%LOCALAPPDATA%\SplatStudio\models\` using resumable `.part` transfers. If Google Drive hits a temporary per-file quota limit, the app shows clickable browser download links and an **Import local models folder** button so users can supply the `.onnx` files manually.
-- **Custom model URL override without rebuilding:** Advanced users or admins can place `%LOCALAPPDATA%\SplatStudio\config.json` and click **Check / Retry Download** in the UI to override `gdrive_file_id` or `mirror_urls` per model:
+- **Custom model URL override & CPU-only config without rebuilding:** Advanced users or admins can place `%LOCALAPPDATA%\SplatStudio\config.json` and click **Check / Retry Download** in the UI to override `gdrive_file_id`, `mirror_urls`, or `compute_device` (`"auto"` or `"cpu"`, also editable via the **Compute Device** toggle in the sidebar):
   ```json
   {
+    "compute_device": "auto",
     "models": {
       "birefnet": { "gdrive_file_id": "...", "mirror_urls": ["https://..."] },
       "lama": { "gdrive_file_id": "...", "mirror_urls": ["https://..."] },
@@ -208,4 +209,4 @@ Before distributing `SplatStudio-Setup-<version>-x64.exe`:
     }
   }
   ```
-- **GPU fallback & Windows N editions:** Runs on NVIDIA, AMD, and Intel GPUs via DirectML and falls back automatically to CPU execution if DirectML is unavailable. On Windows 10/11 **N** editions missing the Media Feature Pack, H.264 `.mp4` export surfaces an actionable message while `.splat` and `.ply` exports continue working normally.
+- **GPU fallback & Windows N editions:** Runs on NVIDIA, AMD, and Intel GPUs via DirectML and falls back automatically to CPU execution if DirectML is unavailable (or users on low-VRAM / weak GPUs can switch **Compute Device** to **CPU Only** manually in the sidebar). On Windows 10/11 **N** editions missing the Media Feature Pack, H.264 `.mp4` export surfaces an actionable message while `.splat` and `.ply` exports continue working normally.

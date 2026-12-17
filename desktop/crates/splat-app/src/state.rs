@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use splat_core::{is_no_subject, Gaussians3D, GrayImage, MaskSettings, PackedScene, RgbImage};
 use splat_infer::{ExecutionDevice, PipelineEvent, SceneResult, SegmentResult, StageTiming};
-use splat_models::{DownloadProgress, ModelEntry, ModelId, ModelState};
+use splat_models::{ComputeDevice, DownloadProgress, ModelEntry, ModelId, ModelState};
 use splat_render::CameraState;
 use splat_video::VideoConfig;
 
@@ -65,16 +65,24 @@ pub enum ExportKind {
 #[derive(Debug, Clone)]
 pub enum WorkerCommand {
     CheckOrDownloadModels,
+    SetComputeDevice(ComputeDevice),
     ImportModelsFolder(PathBuf),
     LoadPreview(PathBuf),
-    SegmentPhoto(PathBuf),
+    SegmentPhoto {
+        path: PathBuf,
+        compute_device: ComputeDevice,
+    },
     ReconstructLayered {
         segment: Arc<SegmentResult>,
         edited_mask: GrayImage,
         settings: MaskSettings,
         splat_limit: usize,
+        compute_device: ComputeDevice,
     },
-    ReconstructFull(PathBuf),
+    ReconstructFull {
+        path: PathBuf,
+        compute_device: ComputeDevice,
+    },
     ExportSplat {
         scene: Arc<PackedScene>,
         out_path: PathBuf,
@@ -103,7 +111,9 @@ pub enum WorkerEvent {
         has_placeholders: bool,
         models_dir: PathBuf,
         config_path: PathBuf,
+        compute_device: ComputeDevice,
     },
+    ConfigSaveFailed(String),
     DownloadProgress(DownloadProgress),
     ModelsDownloadFinished {
         statuses: Vec<(ModelEntry, ModelState)>,
@@ -176,6 +186,7 @@ pub struct AppState {
     pub download_speed_bps: Option<f64>,
     pub download_eta_s: Option<f64>,
     download_sample: Option<(ModelId, Instant, u64)>,
+    pub compute_device: ComputeDevice,
     pub device: ExecutionDevice,
     pub busy_task: Option<ActiveTask>,
     pub progress_pct: Option<u8>,
@@ -224,6 +235,7 @@ impl AppState {
             download_speed_bps: None,
             download_eta_s: None,
             download_sample: None,
+            compute_device: ComputeDevice::Auto,
             device: ExecutionDevice::DirectMl,
             busy_task: None,
             progress_pct: None,
@@ -321,6 +333,7 @@ impl AppState {
         self.segment_elapsed_s = None;
         self.last_pipeline_mode = Some(self.mode);
         self.stage = StageView::Empty;
+        self.device = initial_execution_device(self.compute_device);
         self.stage_started_at = Some(Instant::now());
 
         match self.mode {
@@ -329,14 +342,20 @@ impl AppState {
                 self.current_stage = Some("segment".to_string());
                 self.progress_pct = Some(5);
                 self.status_message = "Segmenting subject…".to_string();
-                Some(WorkerCommand::SegmentPhoto(path))
+                Some(WorkerCommand::SegmentPhoto {
+                    path,
+                    compute_device: self.compute_device,
+                })
             }
             AppMode::FullScene => {
                 self.busy_task = Some(ActiveTask::Reconstructing);
                 self.current_stage = Some("prepare".to_string());
                 self.progress_pct = Some(5);
                 self.status_message = "Starting full-scene 3D reconstruction…".to_string();
-                Some(WorkerCommand::ReconstructFull(path))
+                Some(WorkerCommand::ReconstructFull {
+                    path,
+                    compute_device: self.compute_device,
+                })
             }
         }
     }
@@ -353,6 +372,7 @@ impl AppState {
 
         self.mode = AppMode::SubjectFocus;
         self.last_pipeline_mode = Some(AppMode::SubjectFocus);
+        self.device = initial_execution_device(self.compute_device);
         self.error_banner = None;
         self.info_banner = None;
         self.scene_result = None;
@@ -382,6 +402,7 @@ impl AppState {
             edited_mask,
             settings,
             splat_limit: DEFAULT_SPLAT_LIMIT,
+            compute_device: self.compute_device,
         })
     }
 
@@ -393,6 +414,7 @@ impl AppState {
         let path = self.active_photo_path.clone()?;
         self.mode = AppMode::FullScene;
         self.last_pipeline_mode = Some(AppMode::FullScene);
+        self.device = initial_execution_device(self.compute_device);
         self.mask_editor = None;
         self.segment_result = None;
         self.show_no_subject_banner = false;
@@ -407,7 +429,20 @@ impl AppState {
         self.stage_started_at = Some(Instant::now());
         self.progress_pct = Some(5);
         self.status_message = "Switching to Full Scene reconstruction…".to_string();
-        Some(WorkerCommand::ReconstructFull(path))
+        Some(WorkerCommand::ReconstructFull {
+            path,
+            compute_device: self.compute_device,
+        })
+    }
+
+    /// Update the preferred compute device when idle and return a persistence command for the worker.
+    pub fn set_compute_device(&mut self, device: ComputeDevice) -> Option<WorkerCommand> {
+        if self.busy_task.is_some() || self.compute_device == device {
+            return None;
+        }
+        self.compute_device = device;
+        self.device = initial_execution_device(device);
+        Some(WorkerCommand::SetComputeDevice(device))
     }
 
     /// Re-evaluate the no-subject banner from the current `MaskEditorState`.
@@ -507,6 +542,7 @@ impl AppState {
                 has_placeholders,
                 models_dir,
                 config_path,
+                compute_device,
             } => {
                 self.model_statuses = statuses;
                 self.models_ready = all_ready;
@@ -514,6 +550,16 @@ impl AppState {
                 self.has_placeholder_urls = has_placeholders;
                 self.models_dir = Some(models_dir);
                 self.config_path = Some(config_path);
+                self.compute_device = compute_device;
+                match compute_device {
+                    ComputeDevice::Cpu => {
+                        self.device = ExecutionDevice::CpuForced;
+                    }
+                    ComputeDevice::Auto if matches!(self.device, ExecutionDevice::CpuForced) => {
+                        self.device = ExecutionDevice::DirectMl;
+                    }
+                    ComputeDevice::Auto => {}
+                }
                 self.progress_pct = None;
                 if all_ready {
                     self.busy_task = None;
@@ -645,7 +691,7 @@ impl AppState {
                     self.preview_revision = self.preview_revision.wrapping_add(1);
                 }
             }
-            WorkerEvent::PreviewFailed(error) => {
+            WorkerEvent::PreviewFailed(error) | WorkerEvent::ConfigSaveFailed(error) => {
                 self.error_banner = Some(error);
             }
             WorkerEvent::Pipeline(pev) => self.handle_pipeline_event(pev),
@@ -845,6 +891,13 @@ impl AppState {
                 self.download_eta_s = None;
             }
         }
+    }
+}
+
+fn initial_execution_device(device: ComputeDevice) -> ExecutionDevice {
+    match device {
+        ComputeDevice::Auto => ExecutionDevice::DirectMl,
+        ComputeDevice::Cpu => ExecutionDevice::CpuForced,
     }
 }
 
