@@ -273,14 +273,14 @@ impl SplatRenderer {
 
     /// Issue draw commands into `pass` using previously prepared uniforms.
     /// Useful in `egui_wgpu::CallbackTrait::paint` where `queue` is unavailable.
-    pub fn draw_pass<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
+    pub fn draw_pass(&self, pass: &mut wgpu::RenderPass<'_>) {
         self.draw_with_pipeline(pass, &self.pipeline);
     }
 
     /// Prepare uniforms and render the uploaded scene into `pass`.
-    pub fn render_to_pass<'a>(
-        &'a self,
-        pass: &mut wgpu::RenderPass<'a>,
+    pub fn render_to_pass(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
         queue: &wgpu::Queue,
         camera: &CameraState,
         viewport_px: (u32, u32),
@@ -420,11 +420,7 @@ impl SplatRenderer {
         Ok(rgba)
     }
 
-    fn draw_with_pipeline<'a>(
-        &'a self,
-        pass: &mut wgpu::RenderPass<'a>,
-        pipeline: &'a wgpu::RenderPipeline,
-    ) {
+    fn draw_with_pipeline(&self, pass: &mut wgpu::RenderPass<'_>, pipeline: &wgpu::RenderPipeline) {
         if self.splat_count == 0 || self.scene_meta.is_none() {
             return;
         }
