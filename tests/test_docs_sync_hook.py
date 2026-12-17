@@ -29,6 +29,8 @@ def test_path_classification() -> None:
     assert hook.is_code_path("web/viewer.js")
     assert hook.is_code_path("splat_studio/server.py")
     assert hook.is_code_path("tests/test_windows_compat.py")
+    assert hook.is_code_path("desktop/crates/splat-app/src/ui.rs")
+    assert hook.is_code_path("tools/export_desktop_onnx.py")
     assert hook.is_code_path("run.ps1")
     assert not hook.is_code_path("docs/kb/tools.md")
 

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Component, Path};
 
 use serde::{Deserialize, Serialize};
 
@@ -160,10 +160,16 @@ impl Manifest {
             ));
         }
         for entry in &self.models {
-            if entry.filename.is_empty()
+            let mut components = Path::new(&entry.filename).components();
+            let single_normal = matches!(
+                (components.next(), components.next()),
+                (Some(Component::Normal(_)), None)
+            );
+            if !single_normal
                 || entry.filename.contains('/')
                 || entry.filename.contains('\\')
                 || entry.filename.contains("..")
+                || entry.filename.contains(':')
             {
                 return Err(ModelError::InvalidManifest(format!(
                     "invalid filename {:?} for model {}",

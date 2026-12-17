@@ -10,7 +10,14 @@ import subprocess
 import sys
 from pathlib import Path
 
-CODE_PREFIXES = ("splat_studio/", "web/", "frontend/", "tests/")
+CODE_PREFIXES = (
+    "splat_studio/",
+    "web/",
+    "frontend/",
+    "tests/",
+    "desktop/",
+    "tools/",
+)
 CODE_FILES = frozenset({"run.ps1", "run.bat", "pyproject.toml", "Makefile"})
 DOC_PREFIXES = ("docs/kb/",)
 DOC_FILES = frozenset({"README.md"})

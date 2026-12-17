@@ -38,15 +38,15 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
 $LocalManifest = Join-Path $InstallerDir "manifest.local.json"
 $ExampleManifest = Join-Path $InstallerDir "manifest.example.json"
 
-if (Test-Path $LocalManifest) {
-    $ManifestSource = $LocalManifest
-    Write-Host "Using manifest: $LocalManifest"
-} elseif ($UseExampleManifest) {
+if ($UseExampleManifest) {
     if (-not (Test-Path $ExampleManifest)) {
         throw "Example manifest not found at $ExampleManifest"
     }
     $ManifestSource = $ExampleManifest
     Write-Warning "Using placeholder manifest.example.json (-UseExampleManifest). First-run Google Drive download will require manual local folder import or config.json overrides."
+} elseif (Test-Path $LocalManifest) {
+    $ManifestSource = $LocalManifest
+    Write-Host "Using manifest: $LocalManifest"
 } else {
     throw @"
 Missing $LocalManifest.

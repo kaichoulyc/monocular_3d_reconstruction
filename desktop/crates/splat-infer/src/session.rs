@@ -69,6 +69,114 @@ impl InferError {
     }
 }
 
+/// Validate BiRefNet raw logit tensor length and finiteness (`InferError::InvalidOutput` is fallback-eligible).
+pub(crate) fn validate_birefnet_output(
+    data: &[f32],
+    expected_len: usize,
+) -> Result<(), InferError> {
+    if data.len() != expected_len {
+        return Err(InferError::InvalidOutput(format!(
+            "BiRefNet output has {} elements, expected {expected_len}",
+            data.len()
+        )));
+    }
+    if !data.iter().all(|v| v.is_finite()) {
+        return Err(InferError::InvalidOutput(
+            "BiRefNet output contains non-finite values".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate LaMa raw RGB tensor length and finiteness (`InferError::InvalidOutput` is fallback-eligible).
+pub(crate) fn validate_lama_output(data: &[f32], expected_len: usize) -> Result<(), InferError> {
+    if data.len() != expected_len {
+        return Err(InferError::InvalidOutput(format!(
+            "LaMa output has {} elements, expected {expected_len}",
+            data.len()
+        )));
+    }
+    if !data.iter().all(|v| v.is_finite()) {
+        return Err(InferError::InvalidOutput(
+            "LaMa output contains non-finite values".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate MoGe-2 raw tensor shapes and finiteness (`InferError::InvalidOutput` is fallback-eligible).
+pub(crate) fn validate_moge_slices(
+    points: &[f32],
+    normals: &[f32],
+    mask: &[f32],
+    raw_h: u32,
+    raw_w: u32,
+    metric_scale: f32,
+) -> Result<(), InferError> {
+    if raw_h == 0 || raw_w == 0 {
+        return Err(InferError::InvalidOutput(format!(
+            "MoGe-2 output has zero spatial dimensions ({raw_h}x{raw_w})"
+        )));
+    }
+    let raw_n = (raw_h as usize)
+        .checked_mul(raw_w as usize)
+        .ok_or_else(|| InferError::InvalidOutput("MoGe-2 spatial dimensions overflow".into()))?;
+    let expected_vec = raw_n
+        .checked_mul(3)
+        .ok_or_else(|| InferError::InvalidOutput("MoGe-2 tensor length overflow".into()))?;
+    if points.len() != expected_vec {
+        return Err(InferError::InvalidOutput(format!(
+            "MoGe-2 points len {} != expected {expected_vec}",
+            points.len()
+        )));
+    }
+    if normals.len() != expected_vec {
+        return Err(InferError::InvalidOutput(format!(
+            "MoGe-2 normal len {} != expected {expected_vec}",
+            normals.len()
+        )));
+    }
+    if !mask.is_empty() && mask.len() != raw_n {
+        return Err(InferError::InvalidOutput(format!(
+            "MoGe-2 mask len {} != expected {raw_n}",
+            mask.len()
+        )));
+    }
+    if !points.iter().all(|v| v.is_finite()) {
+        return Err(InferError::InvalidOutput(
+            "MoGe-2 points output contains non-finite values".to_string(),
+        ));
+    }
+    if !normals.iter().all(|v| v.is_finite()) {
+        return Err(InferError::InvalidOutput(
+            "MoGe-2 normal output contains non-finite values".to_string(),
+        ));
+    }
+    if !mask.iter().all(|v| v.is_finite()) {
+        return Err(InferError::InvalidOutput(
+            "MoGe-2 mask output contains non-finite values".to_string(),
+        ));
+    }
+    if !metric_scale.is_finite() {
+        return Err(InferError::InvalidOutput(format!(
+            "MoGe-2 metric_scale is non-finite ({metric_scale})"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate a [`MogeRawOutput`] struct using [`validate_moge_slices`].
+pub(crate) fn validate_moge_output(raw: &MogeRawOutput) -> Result<(), InferError> {
+    validate_moge_slices(
+        &raw.points,
+        &raw.normals,
+        &raw.mask,
+        raw.raw_hw.0,
+        raw.raw_hw.1,
+        raw.metric_scale,
+    )
+}
+
 /// Raw outputs produced by `moge2.onnx` before `splat_core::moge_postprocess`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MogeRawOutput {
@@ -218,16 +326,11 @@ impl ModelSession for OrtModelSession {
             .or_else(|| (outputs.len() > 0).then(|| &outputs[0]))
             .ok_or_else(|| InferError::InvalidOutput("BiRefNet returned zero outputs".into()))?;
 
-        let (out_shape, data) = out_val
+        let (_out_shape, data) = out_val
             .try_extract_tensor::<f32>()
             .map_err(|e| InferError::InvalidOutput(format!("BiRefNet extract output: {e}")))?;
         let expected = (height as usize) * (width as usize);
-        if data.len() != expected {
-            return Err(InferError::InvalidOutput(format!(
-                "BiRefNet output shape {out_shape:?} has {} elements, expected {expected}",
-                data.len()
-            )));
-        }
+        validate_birefnet_output(data, expected)?;
         Ok(data.to_vec())
     }
 
@@ -260,16 +363,11 @@ impl ModelSession for OrtModelSession {
             .or_else(|| (outputs.len() > 0).then(|| &outputs[0]))
             .ok_or_else(|| InferError::InvalidOutput("LaMa returned zero outputs".into()))?;
 
-        let (out_shape, data) = out_val
+        let (_out_shape, data) = out_val
             .try_extract_tensor::<f32>()
             .map_err(|e| InferError::InvalidOutput(format!("LaMa extract output: {e}")))?;
         let expected = 3 * h * w;
-        if data.len() != expected {
-            return Err(InferError::InvalidOutput(format!(
-                "LaMa output shape {out_shape:?} has {} elements, expected {expected}",
-                data.len()
-            )));
-        }
+        validate_lama_output(data, expected)?;
         Ok(data.to_vec())
     }
 
@@ -333,12 +431,12 @@ impl ModelSession for OrtModelSession {
             )));
         }
 
-        let (msk_shape, msk_data) = mask_val
+        let (_msk_shape, msk_data) = mask_val
             .try_extract_tensor::<f32>()
             .map_err(|e| InferError::InvalidOutput(format!("MoGe-2 mask extract: {e}")))?;
         if msk_data.len() != raw_n {
             return Err(InferError::InvalidOutput(format!(
-                "MoGe-2 mask shape {msk_shape:?} len {} != expected {raw_n}",
+                "MoGe-2 mask len {} != expected {raw_n}",
                 msk_data.len()
             )));
         }
@@ -346,6 +444,8 @@ impl ModelSession for OrtModelSession {
         let metric_scale = scale_val
             .try_extract_scalar::<f32>()
             .map_err(|e| InferError::InvalidOutput(format!("MoGe-2 metric_scale extract: {e}")))?;
+
+        validate_moge_slices(pts_data, nrm_data, msk_data, raw_h, raw_w, metric_scale)?;
 
         Ok(MogeRawOutput {
             points: pts_data.to_vec(),

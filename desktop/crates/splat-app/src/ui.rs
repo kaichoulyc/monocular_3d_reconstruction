@@ -280,8 +280,7 @@ impl SplatStudioApp {
                             "Models"
                         };
                         let setup_btn = ui.add_enabled(
-                            self.state.busy_task.is_none()
-                                || self.state.stage == StageView::ModelSetup,
+                            self.state.can_toggle_model_setup(),
                             egui::Button::new(setup_label),
                         );
                         if setup_btn.clicked() {
@@ -806,7 +805,7 @@ impl SplatStudioApp {
                             RichText::new(
                                 "This build uses placeholder Google Drive IDs in manifest.json. \
                                  Click 'Import local models folder' to load birefnet.onnx, lama.onnx, and moge2.onnx, \
-                                 or set real Drive IDs / mirror URLs in config.json.",
+                                 or set real Drive IDs / mirror URLs in config.json and click 'Check / Retry Download'.",
                             )
                             .color(TEXT_PRIMARY),
                         );
@@ -899,14 +898,14 @@ impl SplatStudioApp {
             ui.add_space(12.0);
             let idle = self.state.busy_task.is_none();
             ui.horizontal(|ui| {
-                let can_download = idle && !self.state.models_ready && !self.state.has_placeholder_urls;
+                let can_download = self.state.can_check_or_retry_download();
                 if ui
-                    .add_enabled(can_download, egui::Button::new("Retry Download"))
+                    .add_enabled(can_download, egui::Button::new("Check / Retry Download"))
                     .clicked()
                 {
-                    self.state.busy_task = Some(ActiveTask::DownloadingModels);
-                    self.state.error_banner = None;
-                    self.worker.send(WorkerCommand::CheckOrDownloadModels);
+                    if let Some(cmd) = self.state.retry_model_check_command() {
+                        self.worker.send(cmd);
+                    }
                 }
 
                 if ui
@@ -1033,13 +1032,11 @@ impl SplatStudioApp {
             }
         }
 
-        // Ctrl+Z undo shortcut while mask editor is active
-        if ui.input(|i| i.modifiers.command && i.key_pressed(Key::Z)) {
-            if let Some(editor) = &mut self.state.mask_editor {
-                if editor.undo() {
-                    self.state.update_no_subject_from_editor();
-                }
-            }
+        // Ctrl+Z undo shortcut while mask editor is active and idle
+        if self.state.busy_task.is_none()
+            && ui.input(|i| i.modifiers.command && i.key_pressed(Key::Z))
+        {
+            self.state.undo_mask_edit();
         }
 
         let canvas_avail = ui.available_rect_before_wrap();

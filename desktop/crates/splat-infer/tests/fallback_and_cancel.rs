@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use image::{DynamicImage, ImageFormat, RgbImage as ImgRgb};
 use splat_core::{
-    moge_postprocess, moge_preprocess, read_image, GrayImage, MaskSettings, RgbImage,
+    moge_postprocess, moge_preprocess, read_image, CoreError, GrayImage, MaskSettings, RgbImage,
     MOGE_DEFAULT_TOKENS,
 };
 use splat_infer::{
@@ -27,6 +27,10 @@ struct FakeConfig {
     fail_open_dml: Vec<ModelId>,
     fail_run_dml: Vec<ModelId>,
     fail_all_dml: bool,
+    nan_dml: Vec<ModelId>,
+    nan_cpu: Vec<ModelId>,
+    nan_moge_metric_scale_dml: bool,
+    cancel_on_lama: Option<Arc<AtomicBool>>,
 }
 
 struct FakeRunner {
@@ -115,6 +119,13 @@ impl ModelSession for FakeSession {
                 logits[(y * width + x) as usize] = 6.0;
             }
         }
+        let emit_nan = (self.backend == EpBackend::DirectMl
+            && self.runner.cfg.nan_dml.contains(&ModelId::BiRefNet))
+            || (self.backend == EpBackend::Cpu
+                && self.runner.cfg.nan_cpu.contains(&ModelId::BiRefNet));
+        if emit_nan && !logits.is_empty() {
+            logits[0] = f32::NAN;
+        }
         Ok(logits)
     }
 
@@ -137,7 +148,17 @@ impl ModelSession for FakeSession {
                 "DirectML rejected LaMa FFT/DFT op".into(),
             ));
         }
-        Ok(image_nchw.to_vec())
+        if let Some(flag) = &self.runner.cfg.cancel_on_lama {
+            flag.store(true, Ordering::Relaxed);
+        }
+        let mut out = image_nchw.to_vec();
+        let emit_nan = (self.backend == EpBackend::DirectMl
+            && self.runner.cfg.nan_dml.contains(&ModelId::LaMa))
+            || (self.backend == EpBackend::Cpu && self.runner.cfg.nan_cpu.contains(&ModelId::LaMa));
+        if emit_nan && !out.is_empty() {
+            out[0] = f32::INFINITY;
+        }
+        Ok(out)
     }
 
     fn run_moge2(
@@ -169,12 +190,25 @@ impl ModelSession for FakeSession {
                 normals.extend_from_slice(&[0.0, 0.0, -1.0]);
             }
         }
+        let emit_nan = (self.backend == EpBackend::DirectMl
+            && self.runner.cfg.nan_dml.contains(&ModelId::MoGe2))
+            || (self.backend == EpBackend::Cpu
+                && self.runner.cfg.nan_cpu.contains(&ModelId::MoGe2));
+        if emit_nan && !points.is_empty() {
+            points[0] = f32::NAN;
+        }
+        let metric_scale =
+            if self.backend == EpBackend::DirectMl && self.runner.cfg.nan_moge_metric_scale_dml {
+                f32::NAN
+            } else {
+                1.0
+            };
         Ok(MogeRawOutput {
             points,
             normals,
             mask: vec![1.0f32; n],
             raw_hw: (height, width),
-            metric_scale: 1.0,
+            metric_scale,
         })
     }
 }
@@ -671,6 +705,273 @@ fn test_cancellation_stops_between_stages() {
             .any(|i| i.model == ModelId::MoGe2),
         "MoGe2 must not run when cancelled at predict_bg"
     );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_reconstruct_layered_rejects_zero_dimension_and_mismatched_lengths() {
+    let root = make_temp_dir("zero_dim_guard");
+    let store = make_dummy_store(&root);
+    let fake = Arc::new(FakeRunner::new(FakeConfig::default()));
+    let engine = InferenceEngine::with_runner(store, Arc::new(ArcRunner(Arc::clone(&fake))));
+    let cancel = AtomicBool::new(false);
+
+    let zero_seg = SegmentResult {
+        source_rgb: RgbImage {
+            width: 0,
+            height: 16,
+            data: Vec::new(),
+        },
+        focal: 100.0,
+        mask: GrayImage {
+            width: 0,
+            height: 16,
+            data: Vec::new(),
+        },
+        coverage: 0.0,
+        no_subject_detected: true,
+        elapsed_s: 0.0,
+    };
+    let err = engine
+        .reconstruct_layered(
+            &zero_seg,
+            &zero_seg.mask,
+            &MaskSettings::default(),
+            10_000,
+            &|_| {},
+            &cancel,
+        )
+        .expect_err("zero-width source_rgb must return Err without underflow");
+    assert!(
+        matches!(
+            err,
+            InferError::InvalidOutput(_) | InferError::Core(CoreError::InvalidInput(_))
+        ),
+        "unexpected error: {err:?}"
+    );
+
+    let valid_seg = make_synthetic_segment(32, 24, 50.0);
+    let bad_mask = GrayImage {
+        width: 0,
+        height: 24,
+        data: Vec::new(),
+    };
+    let err_mask = engine
+        .reconstruct_layered(
+            &valid_seg,
+            &bad_mask,
+            &MaskSettings::default(),
+            10_000,
+            &|_| {},
+            &cancel,
+        )
+        .expect_err("zero-width edited_mask must return Err");
+    assert!(
+        matches!(
+            err_mask,
+            InferError::InvalidOutput(_) | InferError::Core(CoreError::InvalidInput(_))
+        ),
+        "unexpected error: {err_mask:?}"
+    );
+
+    let bad_len_seg = SegmentResult {
+        source_rgb: RgbImage {
+            width: 32,
+            height: 24,
+            data: vec![0u8; 10],
+        },
+        ..valid_seg.clone()
+    };
+    let err_len = engine
+        .reconstruct_layered(
+            &bad_len_seg,
+            &valid_seg.mask,
+            &MaskSettings::default(),
+            10_000,
+            &|_| {},
+            &cancel,
+        )
+        .expect_err("mismatched source_rgb length must return Err");
+    assert!(
+        matches!(
+            err_len,
+            InferError::InvalidOutput(_) | InferError::Core(CoreError::InvalidInput(_))
+        ),
+        "unexpected error: {err_len:?}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_reconstruct_full_cancel_after_lama_skips_align_and_pack() {
+    let root = make_temp_dir("full_cancel_after_lama");
+    let store = make_dummy_store(&root);
+    let img_path = root.join("input.png");
+    write_test_png(&img_path, 96, 72);
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let fake = Arc::new(FakeRunner::new(FakeConfig {
+        cancel_on_lama: Some(Arc::clone(&cancel)),
+        ..Default::default()
+    }));
+    let engine = InferenceEngine::with_runner(store, Arc::new(ArcRunner(Arc::clone(&fake))));
+
+    let events = Mutex::new(Vec::new());
+    let err = engine
+        .reconstruct_full(
+            &img_path,
+            20_000,
+            &|ev| events.lock().unwrap().push(ev),
+            &cancel,
+        )
+        .expect_err("cancel during LaMa in reconstruct_full must return Cancelled");
+    assert!(matches!(err, InferError::Cancelled), "got {err:?}");
+    let evs = events.lock().unwrap();
+    assert!(evs.contains(&PipelineEvent::Cancelled));
+    assert!(
+        !evs.iter()
+            .any(|ev| matches!(ev, PipelineEvent::StageStarted(s) if s == "pack")),
+        "pack stage must not run after cancellation during inpaint: {evs:?}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_non_finite_directml_output_triggers_cpu_fallback() {
+    let root = make_temp_dir("nan_dml_fallback");
+    let store = make_dummy_store(&root);
+    let img_path = root.join("input.png");
+    write_test_png(&img_path, 96, 72);
+    let cancel = AtomicBool::new(false);
+
+    // 1. BiRefNet NaN on DirectML triggers CPU fallback cleanly.
+    let fake_biref = Arc::new(FakeRunner::new(FakeConfig {
+        nan_dml: vec![ModelId::BiRefNet],
+        ..Default::default()
+    }));
+    let eng_biref =
+        InferenceEngine::with_runner(store.clone(), Arc::new(ArcRunner(Arc::clone(&fake_biref))));
+    let biref_evs = Mutex::new(Vec::new());
+    let seg = eng_biref
+        .segment(&img_path, &|ev| biref_evs.lock().unwrap().push(ev), &cancel)
+        .expect("BiRefNet NaN on DirectML must fall back to CPU EP");
+    assert!(biref_evs.lock().unwrap().iter().any(|ev| matches!(
+        ev,
+        PipelineEvent::DeviceChanged(ExecutionDevice::CpuFallback(_))
+    )));
+    assert!(fake_biref
+        .invocations()
+        .iter()
+        .any(|i| i.model == ModelId::BiRefNet && i.backend == EpBackend::Cpu));
+
+    // 2. LaMa +Inf on DirectML triggers CPU fallback for LaMa without failing reconstruction.
+    let fake_lama = Arc::new(FakeRunner::new(FakeConfig {
+        nan_dml: vec![ModelId::LaMa],
+        ..Default::default()
+    }));
+    let eng_lama =
+        InferenceEngine::with_runner(store.clone(), Arc::new(ArcRunner(Arc::clone(&fake_lama))));
+    let scene_lama = eng_lama
+        .reconstruct_layered(
+            &seg,
+            &seg.mask,
+            &MaskSettings::default(),
+            20_000,
+            &|_| {},
+            &cancel,
+        )
+        .expect("LaMa non-finite DirectML output must fall back to CPU EP");
+    assert!(scene_lama.packed.splat_count > 0);
+    assert!(fake_lama
+        .invocations()
+        .iter()
+        .any(|i| i.model == ModelId::LaMa && i.backend == EpBackend::Cpu));
+
+    // 3. MoGe-2 NaN (points or metric_scale) on DirectML drops DirectML session and falls back to CPU EP.
+    for cfg in [
+        FakeConfig {
+            nan_dml: vec![ModelId::MoGe2],
+            ..Default::default()
+        },
+        FakeConfig {
+            nan_moge_metric_scale_dml: true,
+            ..Default::default()
+        },
+    ] {
+        let fake_moge = Arc::new(FakeRunner::new(cfg));
+        let eng_moge = InferenceEngine::with_runner(
+            store.clone(),
+            Arc::new(ArcRunner(Arc::clone(&fake_moge))),
+        );
+        let moge_evs = Mutex::new(Vec::new());
+        let full = eng_moge
+            .reconstruct_full(
+                &img_path,
+                20_000,
+                &|ev| moge_evs.lock().unwrap().push(ev),
+                &cancel,
+            )
+            .expect("MoGe2 NaN on DirectML must fall back to CPU EP");
+        assert!(matches!(full.device, ExecutionDevice::CpuFallback(_)));
+        assert!(full.packed.splat_count > 0);
+        assert_eq!(fake_moge.peak_sessions(), 1);
+        assert_eq!(fake_moge.active_sessions(), 0);
+        assert!(moge_evs.lock().unwrap().iter().any(|ev| matches!(
+            ev,
+            PipelineEvent::DeviceChanged(ExecutionDevice::CpuFallback(_))
+        )));
+    }
+
+    // 4. Non-finite output on CPU too returns Err(InferError::InvalidOutput(_)).
+    let fake_both = Arc::new(FakeRunner::new(FakeConfig {
+        nan_dml: vec![ModelId::MoGe2],
+        nan_cpu: vec![ModelId::MoGe2],
+        ..Default::default()
+    }));
+    let eng_both = InferenceEngine::with_runner(store, Arc::new(ArcRunner(Arc::clone(&fake_both))));
+    let err = eng_both
+        .reconstruct_full(&img_path, 20_000, &|_| {}, &cancel)
+        .expect_err("non-finite CPU fallback output must fail with InvalidOutput");
+    assert!(matches!(err, InferError::InvalidOutput(_)), "got {err:?}");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_reconstruct_full_records_prepare_stage_timing() {
+    let root = make_temp_dir("full_prepare_timing");
+    let store = make_dummy_store(&root);
+    let img_path = root.join("input.png");
+    write_test_png(&img_path, 96, 72);
+
+    let fake = Arc::new(FakeRunner::new(FakeConfig::default()));
+    let engine = InferenceEngine::with_runner(store, Arc::new(ArcRunner(Arc::clone(&fake))));
+    let cancel = AtomicBool::new(false);
+    let started = Mutex::new(Vec::new());
+
+    let full = engine
+        .reconstruct_full(
+            &img_path,
+            20_000,
+            &|ev| {
+                if let PipelineEvent::StageStarted(stage) = ev {
+                    started.lock().unwrap().push(stage);
+                }
+            },
+            &cancel,
+        )
+        .expect("reconstruct_full succeeds");
+
+    let timing_stages: Vec<&str> = full.timings.iter().map(|t| t.stage.as_str()).collect();
+    let started_stages = started.lock().unwrap().clone();
+    assert_eq!(timing_stages, started_stages);
+    assert!(timing_stages.contains(&"prepare"));
+    assert!(timing_stages.contains(&"predict"));
+    assert!(timing_stages.contains(&"inpaint"));
+    assert!(timing_stages.contains(&"pack"));
 
     let _ = fs::remove_dir_all(&root);
 }
