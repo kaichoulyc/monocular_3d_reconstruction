@@ -439,11 +439,7 @@ fn handle_load_preview(path: &Path, emit: &(dyn Fn(WorkerEvent) + Sync)) {
             });
         }
         Err(err) => {
-            emit(WorkerEvent::TaskFailed {
-                task: ActiveTask::Segmenting,
-                error: err.to_string(),
-                media_feature_pack_missing: false,
-            });
+            emit(WorkerEvent::PreviewFailed(err.to_string()));
         }
     }
 }
@@ -731,5 +727,23 @@ impl Drop for TempGuard {
         if let Some(p) = self.0.take() {
             let _ = fs::remove_file(p);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handle_load_preview_emits_preview_failed_on_error() {
+        let missing = std::env::temp_dir().join("splat_app_missing_preview_file_xyz.png");
+        let events = Mutex::new(Vec::new());
+        handle_load_preview(&missing, &|ev| events.lock().unwrap().push(ev));
+        let evs = events.into_inner().unwrap();
+        assert_eq!(evs.len(), 1);
+        assert!(
+            matches!(&evs[0], WorkerEvent::PreviewFailed(msg) if !msg.is_empty()),
+            "expected PreviewFailed, got {evs:?}"
+        );
     }
 }

@@ -632,3 +632,65 @@ fn test_parses_repo_manifest_example_json_schema() {
     assert!(!parsed.models[2].inputs.is_empty());
     assert!(!parsed.models[2].outputs.is_empty());
 }
+
+#[test]
+fn test_manifest_rejects_drive_relative_and_invalid_filenames() {
+    let payload = b"MODEL_BYTES";
+    for bad_name in [
+        "C:foo.onnx",
+        "c:birefnet.onnx",
+        "C:\\foo.onnx",
+        "sub/foo.onnx",
+        "sub\\foo.onnx",
+        "..",
+        ".",
+        "",
+        "foo.onnx:ads",
+    ] {
+        let temp = TempDir::new("bad_filename");
+        let install_dir = temp.path().join("install");
+        let data_dir = temp.path().join("data");
+        std::fs::create_dir_all(&install_dir).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        write_manifest(
+            &install_dir,
+            &[("birefnet", bad_name, payload, "fid_bad_name")],
+        );
+        let err = ModelStore::new(install_dir, data_dir)
+            .expect_err(&format!("expected filename {bad_name:?} to be rejected"));
+        assert!(
+            matches!(err, ModelError::InvalidManifest(_)),
+            "expected InvalidManifest for {bad_name:?}, got {err:?}"
+        );
+    }
+
+    // Also verify config.json filename override cannot inject C:foo.onnx.
+    let temp = TempDir::new("bad_cfg_filename");
+    let install_dir = temp.path().join("install");
+    let data_dir = temp.path().join("data");
+    std::fs::create_dir_all(&install_dir).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+    write_manifest(
+        &install_dir,
+        &[("birefnet", "birefnet.onnx", payload, "fid_ok")],
+    );
+    let config = serde_json::json!({
+        "models": {
+            "birefnet": {
+                "filename": "C:foo.onnx"
+            }
+        }
+    });
+    std::fs::write(
+        data_dir.join("config.json"),
+        serde_json::to_vec_pretty(&config).unwrap(),
+    )
+    .unwrap();
+    let err = ModelStore::new(install_dir, data_dir)
+        .expect_err("expected config.json C:foo.onnx override to be rejected");
+    assert!(
+        matches!(err, ModelError::InvalidManifest(_)),
+        "expected InvalidManifest for config.json override, got {err:?}"
+    );
+}

@@ -11,14 +11,14 @@ use splat_core::{
     decontaminate_edge_colors, dilate_inpaint_mask, is_no_subject, lift_gaussians, merge_gaussians,
     moge_postprocess, moge_preprocess, pack_budgeted_scene, pack_scene, pad_for_outpaint,
     pad_to_multiple_8_gray, pad_to_multiple_8_rgb, postprocess_mask, push_in_hole_bg_behind_fg,
-    read_image, unpad_rgb, Gaussians3D, GrayImage, LiftConfig, MaskF32, MaskSettings, NormalMap,
-    PackedScene, PointMap, RgbImage, FG_BUDGET_FRACTION, MOGE_DEFAULT_TOKENS,
+    read_image, unpad_rgb, CoreError, Gaussians3D, GrayImage, LiftConfig, MaskF32, MaskSettings,
+    NormalMap, PackedScene, PointMap, RgbImage, FG_BUDGET_FRACTION, MOGE_DEFAULT_TOKENS,
 };
 use splat_models::{ModelId, ModelStore};
 
 use crate::session::{
-    EpBackend, ExecutionDevice, InferError, LamaEpPolicy, ModelSession, OrtSessionRunner,
-    SessionRunner,
+    validate_birefnet_output, validate_lama_output, validate_moge_output, EpBackend,
+    ExecutionDevice, InferError, LamaEpPolicy, ModelSession, OrtSessionRunner, SessionRunner,
 };
 
 const BIREFNET_INPUT_SIZE: u32 = 1024;
@@ -138,22 +138,20 @@ impl InferenceEngine {
         let input_chw = prepare_birefnet_input(&source_rgb, BIREFNET_INPUT_SIZE);
         let mut active_device = ExecutionDevice::DirectMl;
         let model_path = self.store.model_path(ModelId::BiRefNet);
+        let expected_logits = (BIREFNET_INPUT_SIZE as usize) * (BIREFNET_INPUT_SIZE as usize);
         let logits = self.run_stage_with_fallback(
             ModelId::BiRefNet,
             &model_path,
             &mut active_device,
             on_event,
-            |sess| sess.run_birefnet(&input_chw, BIREFNET_INPUT_SIZE, BIREFNET_INPUT_SIZE),
+            |sess| {
+                let out =
+                    sess.run_birefnet(&input_chw, BIREFNET_INPUT_SIZE, BIREFNET_INPUT_SIZE)?;
+                validate_birefnet_output(&out, expected_logits)?;
+                Ok(out)
+            },
         )?;
         check_cancel(cancel, on_event)?;
-
-        let expected_logits = (BIREFNET_INPUT_SIZE as usize) * (BIREFNET_INPUT_SIZE as usize);
-        if logits.len() != expected_logits {
-            return Err(InferError::InvalidOutput(format!(
-                "BiRefNet returned {} logits, expected {expected_logits}",
-                logits.len()
-            )));
-        }
 
         let mask = postprocess_birefnet_logits(
             &logits,
@@ -220,6 +218,37 @@ impl InferenceEngine {
         let rgb = &seg.source_rgb;
         let width = rgb.width;
         let height = rgb.height;
+        if width == 0 || height == 0 {
+            return Err(CoreError::InvalidInput("source_rgb has zero dimensions".into()).into());
+        }
+        let expected_rgb_len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(3))
+            .ok_or_else(|| CoreError::InvalidInput("source_rgb dimensions overflow".into()))?;
+        if rgb.data.len() != expected_rgb_len {
+            return Err(CoreError::InvalidInput(format!(
+                "source_rgb buffer length {} does not match {}x{}x3",
+                rgb.data.len(),
+                width,
+                height
+            ))
+            .into());
+        }
+        if edited_mask.width == 0 || edited_mask.height == 0 {
+            return Err(CoreError::InvalidInput("edited_mask has zero dimensions".into()).into());
+        }
+        let expected_mask_len = (edited_mask.width as usize)
+            .checked_mul(edited_mask.height as usize)
+            .ok_or_else(|| CoreError::InvalidInput("edited_mask dimensions overflow".into()))?;
+        if edited_mask.data.len() != expected_mask_len {
+            return Err(CoreError::InvalidInput(format!(
+                "edited_mask buffer length {} does not match {}x{}",
+                edited_mask.data.len(),
+                edited_mask.width,
+                edited_mask.height
+            ))
+            .into());
+        }
         let focal = seg.focal;
 
         let resized_mask = resize_gray_bilinear(edited_mask, width, height);
@@ -479,11 +508,15 @@ impl InferenceEngine {
         on_event(PipelineEvent::Progress(20));
         check_cancel(cancel, on_event)?;
 
+        let t_prepare = Instant::now();
         let (rgb, focal) = read_image(image_path)?;
         let (width, height) = (rgb.width, rgb.height);
         let fov_x_deg = fov_x_from_focal(width, focal);
 
-        let mut timings = Vec::new();
+        let mut timings = vec![StageTiming {
+            stage: "prepare".to_string(),
+            seconds: round_ms(t_prepare.elapsed().as_secs_f32()),
+        }];
         let mut device = ExecutionDevice::DirectMl;
 
         check_cancel(cancel, on_event)?;
@@ -519,6 +552,7 @@ impl InferenceEngine {
             };
             let (padded_rgb, padded_mask) = pad_for_outpaint(&rgb, &zero_mask, pad);
             let ext_rgb = self.run_lama_inpaint(&padded_rgb, &padded_mask, &device)?;
+            check_cancel(cancel, on_event)?;
             let (ext_pts, ext_nrm) = align_moge_background(&pts, &nrm, &pts, &nrm, &zero_mask, pad);
             timings.push(StageTiming {
                 stage: "inpaint".to_string(),
@@ -645,7 +679,13 @@ impl InferenceEngine {
         let mut active = sess
             .take()
             .ok_or_else(|| InferError::Runtime("MoGe-2 session not open".to_string()))?;
-        let raw = match active.run_moge2(&inp.tensor_chw, inp.height, inp.width, inp.num_tokens) {
+        let attempt = active
+            .run_moge2(&inp.tensor_chw, inp.height, inp.width, inp.num_tokens)
+            .and_then(|raw| {
+                validate_moge_output(&raw)?;
+                Ok(raw)
+            });
+        let raw = match attempt {
             Ok(raw) => {
                 *sess = Some(active);
                 raw
@@ -666,6 +706,7 @@ impl InferenceEngine {
                         .open_session(ModelId::MoGe2, &model_path, EpBackend::Cpu)?;
                 let raw =
                     cpu_sess.run_moge2(&inp.tensor_chw, inp.height, inp.width, inp.num_tokens)?;
+                validate_moge_output(&raw)?;
                 *sess = Some(cpu_sess);
                 raw
             }
@@ -708,6 +749,7 @@ impl InferenceEngine {
             }
         };
 
+        let expected_lama = 3 * (pad_rgb.width as usize) * (pad_rgb.height as usize);
         let pred_nchw = {
             let attempt = (|| -> Result<Vec<f32>, InferError> {
                 let mut sess =
@@ -715,7 +757,9 @@ impl InferenceEngine {
                         .open_session(ModelId::LaMa, &model_path, initial_backend)?;
                 let res = sess.run_lama(&img_nchw, &msk_nchw, pad_rgb.height, pad_rgb.width);
                 drop(sess);
-                res
+                let out = res?;
+                validate_lama_output(&out, expected_lama)?;
+                Ok(out)
             })();
 
             match attempt {
@@ -729,19 +773,13 @@ impl InferenceEngine {
                     let res =
                         cpu_sess.run_lama(&img_nchw, &msk_nchw, pad_rgb.height, pad_rgb.width);
                     drop(cpu_sess);
-                    res?
+                    let out = res?;
+                    validate_lama_output(&out, expected_lama)?;
+                    out
                 }
                 Err(err) => return Err(err),
             }
         };
-
-        let expected_lama = 3 * (pad_rgb.width as usize) * (pad_rgb.height as usize);
-        if pred_nchw.len() != expected_lama {
-            return Err(InferError::InvalidOutput(format!(
-                "LaMa returned {} values, expected {expected_lama}",
-                pred_nchw.len()
-            )));
-        }
         let inpainted_padded = unpack_lama_output(&pred_nchw, pad_rgb.width, pad_rgb.height);
         let inpainted_work = unpad_rgb(&inpainted_padded, work_hw);
         let inpainted_full = if inpainted_work.width != orig_w || inpainted_work.height != orig_h {

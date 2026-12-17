@@ -123,6 +123,7 @@ pub enum WorkerEvent {
         orig_width: u32,
         orig_height: u32,
     },
+    PreviewFailed(String),
     Pipeline(PipelineEvent),
     SegmentFinished {
         photo_path: PathBuf,
@@ -417,6 +418,44 @@ impl AppState {
         }
     }
 
+    /// Return whether the top-bar `Models` / `Close Setup` toggle button should be enabled.
+    pub fn can_toggle_model_setup(&self) -> bool {
+        self.busy_task.is_none() && (self.stage != StageView::ModelSetup || self.models_ready)
+    }
+
+    /// Return whether `Check / Retry Download` should be enabled in Model Setup.
+    pub fn can_check_or_retry_download(&self) -> bool {
+        self.busy_task.is_none() && !self.models_ready
+    }
+
+    /// Prepare a `WorkerCommand::CheckOrDownloadModels` to reload config.json/local models and retry download.
+    pub fn retry_model_check_command(&mut self) -> Option<WorkerCommand> {
+        if !self.can_check_or_retry_download() {
+            return None;
+        }
+        self.busy_task = Some(ActiveTask::CheckingModels);
+        self.error_banner = None;
+        self.info_banner = None;
+        self.progress_pct = None;
+        self.status_message = "Checking local ONNX models…".to_string();
+        Some(WorkerCommand::CheckOrDownloadModels)
+    }
+
+    /// Undo the most recent mask brush stroke when idle.
+    pub fn undo_mask_edit(&mut self) -> bool {
+        if self.busy_task.is_some() {
+            return false;
+        }
+        let undone = self
+            .mask_editor
+            .as_mut()
+            .is_some_and(|editor| editor.undo());
+        if undone {
+            self.update_no_subject_from_editor();
+        }
+        undone
+    }
+
     /// Populate mask editor state after Phase 1 BiRefNet segmentation finishes.
     pub fn apply_segment_result(&mut self, photo_path: PathBuf, result: SegmentResult) {
         let fallback_name = photo_path
@@ -475,14 +514,22 @@ impl AppState {
                 self.has_placeholder_urls = has_placeholders;
                 self.models_dir = Some(models_dir);
                 self.config_path = Some(config_path);
+                self.progress_pct = None;
                 if all_ready {
                     self.busy_task = None;
+                    self.error_banner = None;
                     self.download_progress = None;
                     self.download_speed_bps = None;
                     self.download_eta_s = None;
                     self.download_sample = None;
                     if self.stage == StageView::ModelSetup {
-                        self.stage = StageView::Empty;
+                        self.stage = if self.scene_result.is_some() {
+                            StageView::Viewport3D
+                        } else if self.mask_editor.is_some() {
+                            StageView::MaskEditor
+                        } else {
+                            StageView::Empty
+                        };
                     }
                     self.status_message = "All ONNX models verified and ready.".to_string();
                 } else {
@@ -542,6 +589,7 @@ impl AppState {
                     self.stage = StageView::ModelSetup;
                     self.info_banner =
                         Some("Download paused — partial .part files preserved.".to_string());
+                    self.status_message = "Download paused.".to_string();
                 } else if let Some(err) = error {
                     self.stage = StageView::ModelSetup;
                     self.error_banner = Some(err);
@@ -596,6 +644,9 @@ impl AppState {
                     self.preview_photo = Some(bounded);
                     self.preview_revision = self.preview_revision.wrapping_add(1);
                 }
+            }
+            WorkerEvent::PreviewFailed(error) => {
+                self.error_banner = Some(error);
             }
             WorkerEvent::Pipeline(pev) => self.handle_pipeline_event(pev),
             WorkerEvent::SegmentFinished { photo_path, result } => {

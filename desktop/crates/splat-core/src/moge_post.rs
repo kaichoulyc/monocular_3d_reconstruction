@@ -226,7 +226,7 @@ fn recover_shift_known_fov(
             let sx = (ix * width) / ds;
             let sidx = sy * width + sx;
             if let Some(mask) = raw_mask {
-                if mask[sidx] <= 0.5 {
+                if !mask[sidx].is_finite() || mask[sidx] <= 0.5 {
                     continue;
                 }
             }
@@ -596,5 +596,44 @@ mod tests {
             .nrm
             .iter()
             .all(|v| ((v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt() - 1.0).abs() < 1e-5));
+    }
+
+    #[test]
+    fn test_recover_shift_ignores_nan_mask_pixels() {
+        let (w, h) = (64u32, 48u32);
+        let fov_x_deg = 60.0f32;
+        let shift = 0.75f32;
+        let (mut raw_pts, z_true) = make_raw_affine_scene(w, h, fov_x_deg, shift, |x, y| {
+            2.0 + 0.3 * (x as f32 / w as f32) - 0.15 * (y as f32 / h as f32)
+        });
+        let mut raw_mask = vec![0.9f32; (w * h) as usize];
+        // Corrupt a sampled corner patch with NaN mask and extreme invalid point values.
+        for y in 0..4usize {
+            for x in 0..4usize {
+                let idx = y * w as usize + x;
+                raw_mask[idx] = f32::NAN;
+                raw_pts[idx * 3] = 500.0;
+                raw_pts[idx * 3 + 1] = -500.0;
+                raw_pts[idx * 3 + 2] = -50.0;
+            }
+        }
+        let raw_nrm: Vec<f32> = (0..(w * h)).flat_map(|_| [0.0f32, 0.0, -1.0]).collect();
+
+        let (pts, _) = moge_postprocess(
+            &raw_pts,
+            &raw_nrm,
+            &raw_mask,
+            (h, w),
+            1.0,
+            (h, w),
+            fov_x_deg,
+        );
+        let check_idx = 24usize * w as usize + 32;
+        assert!(
+            (pts.xyz[check_idx][2] - z_true[check_idx]).abs() < 1e-3,
+            "NaN mask pixels corrupted shift recovery: z={} expected={}",
+            pts.xyz[check_idx][2],
+            z_true[check_idx]
+        );
     }
 }

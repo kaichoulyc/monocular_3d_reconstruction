@@ -10,6 +10,7 @@ use splat_core::{
     pack_scene, read_image, read_image_bytes, Gaussians3D, GrayImage, MaskSettings, RgbImage,
 };
 use splat_infer::{ExecutionDevice, PipelineEvent, SceneResult, SegmentResult};
+use splat_models::{DownloadProgress, ModelId};
 
 fn synthetic_rgb(width: u32, height: u32) -> RgbImage {
     let mut data = Vec::with_capacity((width * height * 3) as usize);
@@ -555,4 +556,128 @@ fn test_switch_to_full_and_scene_finished_clear_mask_editor_and_segment() {
         "SceneFinished must drop segment_result"
     );
     assert!(state.stage_timings.iter().any(|t| t.stage == "segment"));
+}
+
+#[test]
+fn test_preview_failed_preserves_model_setup_and_busy_task() {
+    let mut state = AppState::new();
+    state.stage = StageView::ModelSetup;
+    state.models_ready = false;
+    state.busy_task = Some(ActiveTask::DownloadingModels);
+    state.status_message = "Downloading birefnet…".to_string();
+
+    state.handle_worker_event(WorkerEvent::PreviewFailed(
+        "Corrupt WebP header".to_string(),
+    ));
+
+    assert_eq!(state.stage, StageView::ModelSetup);
+    assert_eq!(state.busy_task, Some(ActiveTask::DownloadingModels));
+    assert_eq!(state.error_banner.as_deref(), Some("Corrupt WebP header"));
+}
+
+#[test]
+fn test_download_cancel_updates_status_message_and_placeholder_allows_retry() {
+    let mut state = AppState::new();
+    state.handle_worker_event(WorkerEvent::ModelsChecked {
+        statuses: Vec::new(),
+        all_ready: false,
+        download_urls: Vec::new(),
+        has_placeholders: true,
+        models_dir: PathBuf::from("models"),
+        config_path: PathBuf::from("config.json"),
+    });
+
+    assert_eq!(state.stage, StageView::ModelSetup);
+    assert!(state.has_placeholder_urls);
+    assert!(!state.models_ready);
+    assert_eq!(state.busy_task, None);
+    assert!(
+        !state.can_toggle_model_setup(),
+        "Close Setup must be disabled while !models_ready"
+    );
+    assert!(
+        state.can_check_or_retry_download(),
+        "Check / Retry Download must remain clickable even when has_placeholder_urls is true"
+    );
+
+    let cmd = state
+        .retry_model_check_command()
+        .expect("retry_model_check_command must queue CheckOrDownloadModels");
+    assert!(matches!(cmd, WorkerCommand::CheckOrDownloadModels));
+    assert_eq!(state.busy_task, Some(ActiveTask::CheckingModels));
+    assert!(!state.can_toggle_model_setup());
+
+    // Simulate download progress followed by cancellation.
+    state.handle_worker_event(WorkerEvent::DownloadProgress(DownloadProgress {
+        model: ModelId::BiRefNet,
+        downloaded_bytes: 1024,
+        total_bytes: 4096,
+    }));
+    assert!(state.status_message.contains("Downloading"));
+    assert!(!state.can_toggle_model_setup());
+
+    state.handle_worker_event(WorkerEvent::ModelsDownloadFinished {
+        statuses: Vec::new(),
+        all_ready: false,
+        error: None,
+        cancelled: true,
+    });
+    assert_eq!(state.stage, StageView::ModelSetup);
+    assert_eq!(state.busy_task, None);
+    assert!(
+        !state.status_message.contains("Downloading"),
+        "cancelled download must update status_message, got {:?}",
+        state.status_message
+    );
+    assert_eq!(state.status_message, "Download paused.");
+
+    // Completing ModelsChecked with all_ready unlocks Close Setup.
+    state.handle_worker_event(WorkerEvent::ModelsChecked {
+        statuses: Vec::new(),
+        all_ready: true,
+        download_urls: Vec::new(),
+        has_placeholders: false,
+        models_dir: PathBuf::from("models"),
+        config_path: PathBuf::from("config.json"),
+    });
+    assert!(state.models_ready);
+    assert!(state.can_toggle_model_setup());
+}
+
+#[test]
+fn test_undo_mask_edit_guarded_when_busy() {
+    let mut state = AppState::new();
+    state.models_ready = true;
+    state.handle_worker_event(WorkerEvent::SegmentFinished {
+        photo_path: PathBuf::from("photo.png"),
+        result: SegmentResult {
+            source_rgb: synthetic_rgb(16, 16),
+            focal: 200.0,
+            mask: GrayImage {
+                width: 16,
+                height: 16,
+                data: vec![0u8; 16 * 16],
+            },
+            coverage: 0.0,
+            no_subject_detected: true,
+            elapsed_s: 0.1,
+        },
+    });
+    state
+        .mask_editor
+        .as_mut()
+        .unwrap()
+        .apply_stroke_segment((4.0, 4.0), (8.0, 4.0));
+    assert!(state.mask_editor.as_ref().unwrap().can_undo());
+
+    state.busy_task = Some(ActiveTask::Reconstructing);
+    assert!(
+        !state.undo_mask_edit(),
+        "undo_mask_edit must be blocked while a background task is active"
+    );
+    assert!(state.mask_editor.as_ref().unwrap().can_undo());
+
+    state.busy_task = None;
+    assert!(state.undo_mask_edit());
+    assert!(!state.mask_editor.as_ref().unwrap().can_undo());
 }

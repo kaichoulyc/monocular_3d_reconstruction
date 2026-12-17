@@ -34,12 +34,20 @@ pub(crate) fn build_gdrive_url(base_url: &str, file_id: &str) -> String {
     )
 }
 
-/// Builds a blocking `reqwest` client with rustls-tls and cookie jar enabled.
+/// Builds a blocking `reqwest` client with rustls-tls, cookie jar, and per-operation read/connect timeouts.
+///
+/// Note: in `reqwest::blocking::ClientBuilder`, `.timeout(d)` applies per blocking operation (`send()` and each
+/// `Response::read()` chunk) without imposing a total-transfer cap on multi-gigabyte streaming downloads, whereas
+/// `reqwest::ClientBuilder::read_timeout` requires a Tokio reactor during `blocking::Response::read`.
 pub(crate) fn build_http_client() -> Result<Client, ModelError> {
+    build_http_client_with_read_timeout(Duration::from_secs(30))
+}
+
+fn build_http_client_with_read_timeout(read_timeout: Duration) -> Result<Client, ModelError> {
     Ok(Client::builder()
         .cookie_store(true)
         .connect_timeout(Duration::from_secs(30))
-        .timeout(None)
+        .timeout(read_timeout)
         .user_agent("SplatStudio/0.1")
         .build()?)
 }
@@ -462,5 +470,76 @@ mod tests {
         let html = "<html><body><p>Download quota exceeded for this file.</p></body></html>";
         let base = Url::parse("https://drive.google.com/uc?export=download&id=abc123").unwrap();
         assert!(parse_download_form(html, &base).is_none());
+    }
+
+    #[test]
+    fn http_client_builds_with_read_timeout_and_times_out_stalled_socket() {
+        assert!(build_http_client().is_ok());
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\nConnection: close\r\n\r\nhello",
+                );
+                let _ = stream.flush();
+                let _ = done_rx.recv_timeout(Duration::from_secs(5));
+            }
+        });
+
+        let client = build_http_client_with_read_timeout(Duration::from_millis(120)).unwrap();
+        let mut resp = client
+            .get(format!("http://{addr}/model.onnx"))
+            .send()
+            .unwrap();
+        let mut buf = [0u8; 64];
+        let n = resp.read(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"hello");
+
+        let err = resp
+            .read(&mut buf)
+            .expect_err("stalled socket read must time out");
+        let is_reqwest_timeout = err
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<reqwest::Error>())
+            .is_some_and(|re| re.is_timeout());
+        assert!(
+            err.kind() == std::io::ErrorKind::TimedOut || is_reqwest_timeout,
+            "expected timeout error, got {err:?}"
+        );
+        let _ = done_tx.send(());
+        let _ = server.join();
+
+        // Also verify multi-chunk streaming whose total duration exceeds per-read timeout succeeds.
+        let listener2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let server2 = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener2.accept() {
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\n",
+                );
+                let _ = stream.flush();
+                for chunk in [b"12345", b"67890", b"abcde", b"fghij"] {
+                    std::thread::sleep(Duration::from_millis(55));
+                    let _ = stream.write_all(chunk);
+                    let _ = stream.flush();
+                }
+            }
+        });
+        let client2 = build_http_client_with_read_timeout(Duration::from_millis(120)).unwrap();
+        let mut resp2 = client2
+            .get(format!("http://{addr2}/slow_ok.onnx"))
+            .send()
+            .unwrap();
+        let mut body = Vec::new();
+        resp2.read_to_end(&mut body).unwrap();
+        assert_eq!(&body, b"1234567890abcdefghij");
+        let _ = server2.join();
     }
 }
