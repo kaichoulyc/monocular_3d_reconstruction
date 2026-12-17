@@ -74,7 +74,25 @@ BiRefNet (`ZhengPeng7/BiRefNet`) and MoGe-2 (`microsoft/moge-2-vitl-normal`) wei
 | `splat_studio/layered/` | BiRefNet matting, LaMa inpainting/outpainting, MoGe-2 lifting, depth alignment, packing, video |
 | `frontend/` | React 19 + Tailwind CSS v4 + Vite UI source |
 | `web/` | WebGL 2 `.splat` viewer, mask editor, workflow timeline, MP4 exporter |
+| `tools/gs_refine/` | Standalone isolated Python 3.10 CLI (`gs-refine`) for full-SH 3DGS optimization |
 | `tests/` | Python (`pytest`) and JavaScript (`node --test`) verification suites |
+
+## Standalone Full-SH 3DGS CLI (`tools/gs_refine/`)
+
+For offline photorealistic, anti-aliased, degree-3 Spherical Harmonics `.ply` generation (`gs-refine`), an isolated `uv` subproject lives under `tools/gs_refine/` (Python 3.10 + PyTorch `2.4.1+cu124` + prebuilt `gsplat==1.5.3` + `nvidia/difix_ref`) without affecting the root Splat Studio environment:
+
+```powershell
+# Sync isolated Python 3.10 CUDA environment
+uv --directory tools/gs_refine sync --python 3.10
+
+# Full 5-stage pipeline (MoGe-2 + LaMa borders + gsplat + Difix + hole seeding -> SH-3 .ply)
+uv --directory tools/gs_refine run --no-sync gs-refine web/assets/example.webp -o out_3dgs.ply --preview-dir preview
+
+# Fast local mode without diffusion refinement (defaults to SH degree 0)
+uv --directory tools/gs_refine run --no-sync gs-refine photo.jpg --no-difix
+```
+
+Requires a CUDA GPU and `models/big-lama.pt` (downloaded by `.\run.bat -SetupOnly`, or passed via `--lama-checkpoint`; falls back to bounded-frustum mode if omitted). Also invokable via `uv --directory tools/gs_refine run --no-sync python -m gs_refine`.
 
 ## Development & Quality Gates
 
@@ -84,6 +102,15 @@ uv run --no-sync ruff check splat_studio tests
 uv run --no-sync mypy splat_studio tests
 uv run --no-sync pytest -v
 node --test tests/viewer_zoom.test.mjs tests/mask_editor.test.mjs tests/video_export.test.mjs
+```
+
+To verify the standalone CLI package:
+
+```powershell
+uv --directory tools/gs_refine run --no-sync ruff format --check gs_refine tests
+uv --directory tools/gs_refine run --no-sync ruff check gs_refine tests
+uv --directory tools/gs_refine run --no-sync mypy gs_refine tests
+uv --directory tools/gs_refine run --no-sync pytest -v
 ```
 
 Where `make` is installed, `make quality` runs formatting, lint, strict type checks, and tests.

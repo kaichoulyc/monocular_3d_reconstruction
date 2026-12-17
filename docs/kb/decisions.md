@@ -1,6 +1,6 @@
 # Standing Decisions
 
-Verified against: `3bb1354`
+Verified against: `ba4d7b4`
 
 1. **Pure MoGe-2 + Self-Contained Gaussian Math (`Splat Studio`)**:
    - All Apple ML-SHARP checkpoints/sources (`third_party/ml-sharp/`), RK3588/RKNN NPU tooling (`tools/`, `rknn*.py`, `Dockerfile.compiler`, `run.sh`), and `push_bg_behind` ("move background to back") options were removed.
@@ -28,3 +28,8 @@ Verified against: `3bb1354`
 7. **Layered & Full-Scene MoGe-2 Architecture**:
    - **Subject Focus** (`mode="layered"`) pauses at `awaiting_mask` after BiRefNet matting, then runs sequential LaMa inpainting/outpainting, two-pass MoGe-2 geometry + inverse-depth alignment (`bg_align.py`), in-hole occlusion protection (`push_in_hole_bg_behind_fg`), native-budget FG lifting, and `.splat` / `.pt` packing with explicit CUDA cache clears between stages.
    - **Full Scene** (`mode="full"`) runs single-pass MoGe-2 with optional tilt-aware LaMa border outpainting via `LayeredRunner.reconstruct_full`.
+
+8. **Isolated Python 3.10 Subproject for `gs-refine` (`tools/gs_refine/`)**:
+   - Kept 100% isolated from root `pyproject.toml` / `uv.lock` / `splat_studio/` so `gsplat==1.5.3` (`pt24cu124` prebuilt `cp310-win_amd64` wheel on PyTorch `2.4.1+cu124`), `diffusers==0.25.1` + `peft`, and `setuptools>=68` (imported by `gsplat.cuda._backend`) run on Windows with zero local CUDA/MSVC compilation.
+   - Uses pure-PyTorch 11x11 Gaussian SSIM (`gs_refine/losses.py`) instead of native `fused-ssim`, and self-hosts `nvidia/difix_ref` (`gs_refine/difix.py`) directly from HF components (`AutoencoderKL` with sliced VAE skip acts + `UNet2DConditionModel`) since `pipeline_difix.py` is not shipped on Hugging Face.
+   - Runs end-to-end in metric OpenCV camera space (`+X` right, `+Y` down, `+Z` forward), unloads heavy models with `gc.collect()` + `torch.cuda.empty_cache()` between stages to fit comfortably inside 16 GB VRAM, anchors the unperturbed source photo in RGB and metric depth, and auto-defaults `--sh-degree 0` when `--no-difix` is passed without an explicit `--sh-degree`.

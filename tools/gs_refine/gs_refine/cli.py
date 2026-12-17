@@ -1,0 +1,701 @@
+"""Command-line interface and sequential 5-stage pipeline orchestrator."""
+
+from __future__ import annotations
+
+import argparse
+import gc
+import math
+import random
+import sys
+import time
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+import numpy as np
+import torch
+from numpy.typing import NDArray
+
+from gs_refine.cameras import compute_pivot_depth, generate_orbit_poses
+from gs_refine.config import (
+    DEFAULT_LAMA_CHECKPOINT,
+    GaussianParams,
+    GeometryData,
+    NovelRender,
+    RefineConfig,
+    StageMetrics,
+)
+from gs_refine.difix import DifixRefiner
+from gs_refine.export import export_preview_artifacts, save_full_sh_ply
+from gs_refine.geom import MogeGeometryModel, prepare_scene_geometry
+from gs_refine.image_io import load_and_prepare_image
+from gs_refine.init import initialize_gaussians
+from gs_refine.losses import ssim_loss
+from gs_refine.optimize import (
+    DistillRoundRequest,
+    RasterizeRequest,
+    RenderViewsRequest,
+    gsplat_rasterize,
+    render_novel_views,
+    run_distillation_round,
+    run_warm_fit,
+)
+from gs_refine.seeding import SeedHoleRequest, seed_hole_gaussians
+
+
+@dataclass(frozen=True)
+class _MetricsInput:
+    """Bundled inputs for building the final JSON-serializable summary."""
+
+    input_path: Path
+    output_ply: Path
+    config: RefineConfig
+    geom: GeometryData
+    splat_count: int
+    pivot_depth: float
+    warm_psnr: float
+    source_psnr: float
+    source_ssim: float | None
+    seeded_total: int
+    stage_metrics: list[StageMetrics]
+    total_elapsed_s: float
+
+
+def _add_io_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "input_image", type=Path, help="Input photo (JPEG, PNG, or WebP)."
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        default=None,
+        help="Output .ply path (default: <input_stem>_3dgs.ply).",
+    )
+    parser.add_argument(
+        "--preview-dir",
+        type=Path,
+        default=None,
+        help="Optional directory for diagnostic renders, metrics, and MP4.",
+    )
+    parser.add_argument(
+        "--lama-checkpoint",
+        type=Path,
+        default=DEFAULT_LAMA_CHECKPOINT,
+        help="Path to TorchScript big-lama.pt checkpoint.",
+    )
+    parser.add_argument(
+        "--focal-mm",
+        type=float,
+        default=None,
+        help="Optional 35mm-equivalent focal length override in mm.",
+    )
+
+
+def _add_pipeline_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--no-difix",
+        action="store_true",
+        help="Skip Stage 4 nvidia/difix_ref refinement (defaults SH to 0).",
+    )
+    parser.add_argument(
+        "--no-border-outpaint",
+        action="store_true",
+        help="Disable Stage 1 LaMa border outpainting.",
+    )
+    parser.add_argument(
+        "--layered",
+        action="store_true",
+        help="Enable BiRefNet layered background inpainting in Stage 1.",
+    )
+    parser.add_argument(
+        "--max-edge", type=int, default=1024, help="Max working long edge (px)."
+    )
+    parser.add_argument(
+        "--max-tilt",
+        type=float,
+        default=20.0,
+        help="Maximum novel-view orbit tilt angle in degrees.",
+    )
+    parser.add_argument(
+        "--seed", type=int, default=42, help="Random seed for reproducibility."
+    )
+
+
+def _add_opt_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--rounds", type=int, default=2, help="Progressive Difix rounds."
+    )
+    parser.add_argument(
+        "--views-per-round",
+        type=int,
+        default=12,
+        help="Novel views rendered and refined per round.",
+    )
+    parser.add_argument(
+        "--warm-steps", type=int, default=500, help="Stage 3 warm steps."
+    )
+    parser.add_argument(
+        "--round-steps", type=int, default=800, help="Stage 4 round steps."
+    )
+    parser.add_argument(
+        "--sh-degree",
+        type=int,
+        choices=(0, 1, 2, 3),
+        default=None,
+        help="SH degree 0..3 (default 3, or 0 with --no-difix).",
+    )
+    parser.add_argument(
+        "--init-splats", type=int, default=300_000, help="Initial splats cap."
+    )
+    parser.add_argument(
+        "--max-splats", type=int, default=600_000, help="Hard max splats cap."
+    )
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="gs-refine",
+        description=(
+            "Convert a single photo into anti-aliased full-SH 3D Gaussian "
+            "Splats via MoGe-2, gsplat, and progressive Difix refinement."
+        ),
+    )
+    _add_io_args(parser)
+    _add_pipeline_args(parser)
+    _add_opt_args(parser)
+    return parser
+
+
+def _validate_parsed_args(
+    parser: argparse.ArgumentParser, ns: argparse.Namespace
+) -> None:
+    checks = [
+        (ns.max_edge < 8, "--max-edge must be at least 8."),
+        (
+            not math.isfinite(ns.max_tilt) or ns.max_tilt < 0.0,
+            "--max-tilt must be finite and >= 0.",
+        ),
+        (ns.rounds < 0, "--rounds must be >= 0."),
+        (ns.views_per_round < 1, "--views-per-round must be >= 1."),
+        (ns.warm_steps < 0, "--warm-steps must be >= 0."),
+        (ns.round_steps < 0, "--round-steps must be >= 0."),
+        (ns.init_splats < 1, "--init-splats must be >= 1."),
+        (ns.max_splats < 1, "--max-splats must be >= 1."),
+        (
+            ns.focal_mm is not None
+            and (not math.isfinite(ns.focal_mm) or ns.focal_mm <= 0.0),
+            "--focal-mm must be finite and > 0.",
+        ),
+    ]
+    for invalid, msg in checks:
+        if invalid:
+            parser.error(msg)
+
+
+def _config_from_ns(ns: argparse.Namespace) -> RefineConfig:
+    sh_degree = (
+        int(ns.sh_degree)
+        if ns.sh_degree is not None
+        else (0 if ns.no_difix else 3)
+    )
+    return RefineConfig(
+        max_edge=int(ns.max_edge),
+        max_tilt_deg=float(ns.max_tilt),
+        rounds=int(ns.rounds),
+        views_per_round=int(ns.views_per_round),
+        warm_steps=int(ns.warm_steps),
+        round_steps=int(ns.round_steps),
+        sh_degree=sh_degree,
+        init_splats=int(ns.init_splats),
+        max_splats=int(ns.max_splats),
+        use_difix=not bool(ns.no_difix),
+        border_outpaint=not bool(ns.no_border_outpaint),
+        layered=bool(ns.layered),
+        focal_mm=None if ns.focal_mm is None else float(ns.focal_mm),
+        lama_checkpoint=ns.lama_checkpoint,
+        preview_dir=ns.preview_dir,
+        seed=int(ns.seed),
+    )
+
+
+def parse_args(
+    argv: list[str] | None = None,
+) -> tuple[Path, Path, RefineConfig]:
+    """Parse CLI arguments into input path, output PLY path, and RefineConfig.
+
+    Args:
+        argv: Optional list of CLI strings (defaults to ``sys.argv[1:]``).
+
+    Returns:
+        Tuple ``(input_path, output_ply, config)``.
+    """
+    parser = _build_parser()
+    ns = parser.parse_args(argv)
+    _validate_parsed_args(parser, ns)
+    input_path: Path = ns.input_image
+    output_ply: Path = (
+        ns.output
+        if ns.output is not None
+        else input_path.with_name(f"{input_path.stem}_3dgs.ply")
+    )
+    return input_path, output_ply, _config_from_ns(ns)
+
+
+def _set_global_seeds(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def _reset_cuda_peak(device: torch.device) -> None:
+    if device.type == "cuda" and torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats(device)
+
+
+def _peak_vram_mb(device: torch.device) -> float:
+    if device.type == "cuda" and torch.cuda.is_available():
+        return float(torch.cuda.max_memory_allocated(device)) / (
+            1024.0 * 1024.0
+        )
+    return 0.0
+
+
+def _release_cuda_cache() -> None:
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def _record_stage(
+    stage_metrics: list[StageMetrics],
+    label: str,
+    start_t: float,
+    device: torch.device,
+) -> None:
+    elapsed = time.perf_counter() - start_t
+    vram_mb = _peak_vram_mb(device)
+    stage_metrics.append(
+        StageMetrics(stage=label, elapsed_s=elapsed, peak_vram_mb=vram_mb)
+    )
+    print(
+        f"[gs-refine] {label}: {elapsed:.2f}s | peak VRAM {vram_mb:.1f} MB",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
+def _extract_inner_crop(
+    geom: GeometryData,
+) -> tuple[NDArray[np.uint8], int, int]:
+    ext_h, ext_w = geom.rgb.shape[:2]
+    pad = geom.pad
+    inner_h = ext_h - 2 * pad
+    inner_w = ext_w - 2 * pad
+    return geom.rgb[pad : pad + inner_h, pad : pad + inner_w], inner_h, inner_w
+
+
+def _evaluate_source_metrics(
+    params: GaussianParams, geom: GeometryData, sh_degree: int
+) -> tuple[float, float | None]:
+    if not params.means.is_cuda:
+        return 0.0, None
+    src_rgb, inner_h, inner_w = _extract_inner_crop(geom)
+    device = params.means.device
+    eye = torch.eye(4, dtype=torch.float32, device=device)
+    intrinsics = torch.tensor(
+        [
+            [geom.focal_px, 0.0, inner_w * 0.5],
+            [0.0, geom.focal_px, inner_h * 0.5],
+            [0.0, 0.0, 1.0],
+        ],
+        dtype=torch.float32,
+        device=device,
+    )
+    with torch.no_grad():
+        rgb_hw3, _, _ = gsplat_rasterize(
+            RasterizeRequest(
+                params=params,
+                world_to_cam=eye,
+                intrinsics=intrinsics,
+                width=inner_w,
+                height=inner_h,
+                sh_degree=sh_degree,
+            )
+        )
+        pred_bchw = rgb_hw3.clamp(0.0, 1.0).permute(2, 0, 1).unsqueeze(0)
+        target_bchw = (
+            torch.from_numpy(src_rgb.astype(np.float32) / 255.0)
+            .to(device)
+            .permute(2, 0, 1)
+            .unsqueeze(0)
+        )
+        mse = float(torch.mean((pred_bchw - target_bchw) ** 2).item())
+        ssim = 1.0 - float(ssim_loss(pred_bchw, target_bchw).item())
+    psnr = 10.0 * math.log10(1.0 / max(mse, 1e-10))
+    return psnr, ssim
+
+
+def _refine_with_difix(
+    renders: list[NovelRender],
+    source_rgb: NDArray[np.uint8],
+    config: RefineConfig,
+    round_idx: int,
+    device: torch.device,
+) -> list[NovelRender]:
+    difix = DifixRefiner()
+    difix.load(device)
+    try:
+        return [
+            replace(
+                render,
+                fixed_rgb=difix.refine(
+                    render.rgb,
+                    source_rgb,
+                    seed=config.seed + round_idx * 100 + view_idx,
+                ),
+            )
+            for view_idx, render in enumerate(renders)
+        ]
+    finally:
+        difix.unload()
+        _release_cuda_cache()
+
+
+def _render_and_refine_views(
+    params: GaussianParams,
+    geom: GeometryData,
+    pivot_depth: float,
+    config: RefineConfig,
+    round_idx: int,
+) -> list[NovelRender]:
+    source_rgb, inner_h, inner_w = _extract_inner_crop(geom)
+    angle_deg = config.max_tilt_deg * (round_idx / float(config.rounds))
+    poses = generate_orbit_poses(
+        pivot_depth=pivot_depth,
+        angle_deg=angle_deg,
+        num_views=config.views_per_round,
+        round_idx=round_idx,
+    )
+    renders = render_novel_views(
+        RenderViewsRequest(
+            params=params,
+            poses=poses,
+            focal_px=geom.focal_px,
+            image_hw=(inner_h, inner_w),
+            sh_degree=config.sh_degree,
+        )
+    )
+    _release_cuda_cache()
+    return _refine_with_difix(
+        renders, source_rgb, config, round_idx, params.means.device
+    )
+
+
+def _run_stage4_round(
+    params: GaussianParams,
+    geom: GeometryData,
+    pivot_depth: float,
+    config: RefineConfig,
+    round_idx: int,
+) -> tuple[GaussianParams, float, int, list[NovelRender]]:
+    device = params.means.device
+    fixed_renders = _render_and_refine_views(
+        params, geom, pivot_depth, config, round_idx
+    )
+    seeded_params, seeded_count = seed_hole_gaussians(
+        SeedHoleRequest(
+            renders=fixed_renders,
+            params=params,
+            focal_px=geom.focal_px,
+            moge=MogeGeometryModel(),
+            config=config,
+            device=device,
+        )
+    )
+    _release_cuda_cache()
+    distilled_params, round_psnr = run_distillation_round(
+        DistillRoundRequest(
+            params=seeded_params,
+            geom=geom,
+            novel_views=fixed_renders,
+            config=config,
+            round_idx=round_idx,
+        )
+    )
+    _release_cuda_cache()
+    return distilled_params, round_psnr, seeded_count, fixed_renders
+
+
+def _build_metrics_dict(bundle: _MetricsInput) -> dict[str, object]:
+    _, inner_h, inner_w = _extract_inner_crop(bundle.geom)
+    peak_mb = max((s.peak_vram_mb for s in bundle.stage_metrics), default=0.0)
+    return {
+        "input_image": str(bundle.input_path),
+        "output_ply": str(bundle.output_ply),
+        "splat_count": bundle.splat_count,
+        "sh_degree": bundle.config.sh_degree,
+        "use_difix": bundle.config.use_difix,
+        "border_outpaint": bundle.config.border_outpaint,
+        "layered": bundle.config.layered,
+        "image_hw": [inner_h, inner_w],
+        "pad_px": bundle.geom.pad,
+        "focal_px": round(float(bundle.geom.focal_px), 3),
+        "pivot_depth_m": round(float(bundle.pivot_depth), 4),
+        "warm_psnr_db": round(float(bundle.warm_psnr), 3),
+        "source_psnr_db": round(float(bundle.source_psnr), 3),
+        "source_ssim": (
+            round(float(bundle.source_ssim), 5)
+            if bundle.source_ssim is not None
+            else None
+        ),
+        "seeded_hole_splats": bundle.seeded_total,
+        "peak_vram_mb": round(peak_mb, 2),
+        "total_elapsed_s": round(bundle.total_elapsed_s, 3),
+        "stages": [
+            {
+                "stage": item.stage,
+                "elapsed_s": round(item.elapsed_s, 3),
+                "peak_vram_mb": round(item.peak_vram_mb, 2),
+            }
+            for item in bundle.stage_metrics
+        ],
+    }
+
+
+def _run_stage4_loop(
+    params: GaussianParams,
+    geom: GeometryData,
+    pivot_depth: float,
+    config: RefineConfig,
+    stage_metrics: list[StageMetrics],
+) -> tuple[GaussianParams, float, int, list[NovelRender] | None]:
+    device = params.means.device
+    last_psnr = 0.0
+    seeded_total = 0
+    last_difix_renders: list[NovelRender] | None = None
+    if not (config.use_difix and config.rounds > 0):
+        return params, last_psnr, seeded_total, last_difix_renders
+    for round_idx in range(1, config.rounds + 1):
+        _reset_cuda_peak(device)
+        t0 = time.perf_counter()
+        params, last_psnr, added, last_difix_renders = _run_stage4_round(
+            params, geom, pivot_depth, config, round_idx
+        )
+        seeded_total += added
+        _record_stage(stage_metrics, f"stage4_round{round_idx}", t0, device)
+    return params, last_psnr, seeded_total, last_difix_renders
+
+
+def _export_preview_if_requested(
+    params: GaussianParams,
+    geom: GeometryData,
+    pivot_depth: float,
+    config: RefineConfig,
+    preview_bundle: tuple[dict[str, object], list[NovelRender] | None],
+) -> None:
+    if config.preview_dir is None:
+        return
+    metrics, last_difix_renders = preview_bundle
+    _, inner_h, inner_w = _extract_inner_crop(geom)
+    poses = generate_orbit_poses(
+        pivot_depth=pivot_depth,
+        angle_deg=config.max_tilt_deg,
+        num_views=config.views_per_round,
+        round_idx=0,
+    )
+    final_renders = render_novel_views(
+        RenderViewsRequest(
+            params=params,
+            poses=poses,
+            focal_px=geom.focal_px,
+            image_hw=(inner_h, inner_w),
+            sh_degree=config.sh_degree,
+        )
+    )
+    export_preview_artifacts(
+        config.preview_dir,
+        final_renders,
+        metrics,
+        compare_renders=last_difix_renders,
+    )
+
+
+def _run_stage1_geometry(
+    input_path: Path,
+    config: RefineConfig,
+    device: torch.device,
+    stage_metrics: list[StageMetrics],
+) -> GeometryData:
+    _reset_cuda_peak(device)
+    t0 = time.perf_counter()
+    prepared = load_and_prepare_image(
+        input_path, max_edge=config.max_edge, focal_mm=config.focal_mm
+    )
+    geom = prepare_scene_geometry(prepared, config, device)
+    _release_cuda_cache()
+    _record_stage(stage_metrics, "stage1_geometry", t0, device)
+    return geom
+
+
+def _run_stage2_init(
+    geom: GeometryData,
+    config: RefineConfig,
+    device: torch.device,
+    stage_metrics: list[StageMetrics],
+) -> GaussianParams:
+    _reset_cuda_peak(device)
+    t0 = time.perf_counter()
+    params = initialize_gaussians(geom, config, device)
+    _release_cuda_cache()
+    _record_stage(stage_metrics, "stage2_init", t0, device)
+    return params
+
+
+def _run_stage3_warm(
+    params: GaussianParams,
+    geom: GeometryData,
+    config: RefineConfig,
+    stage_metrics: list[StageMetrics],
+) -> tuple[GaussianParams, float]:
+    device = params.means.device
+    _reset_cuda_peak(device)
+    t0 = time.perf_counter()
+    updated, warm_psnr = run_warm_fit(params, geom, config)
+    _release_cuda_cache()
+    _record_stage(stage_metrics, "stage3_warm_fit", t0, device)
+    return updated, warm_psnr
+
+
+def _run_stage5_export(
+    params: GaussianParams,
+    geom: GeometryData,
+    output_ply: Path,
+    config: RefineConfig,
+    stage_metrics: list[StageMetrics],
+) -> tuple[int, float, float | None]:
+    device = params.means.device
+    _reset_cuda_peak(device)
+    t0 = time.perf_counter()
+    eval_psnr, source_ssim = _evaluate_source_metrics(
+        params, geom, config.sh_degree
+    )
+    splat_count = save_full_sh_ply(params, output_ply, config.sh_degree)
+    _release_cuda_cache()
+    _record_stage(stage_metrics, "stage5_export", t0, device)
+    return splat_count, eval_psnr, source_ssim
+
+
+def _resolve_source_psnr(
+    eval_psnr: float,
+    source_ssim: float | None,
+    round_psnr: float,
+    warm_psnr: float,
+    config: RefineConfig,
+) -> float:
+    if source_ssim is not None or eval_psnr > 0.0:
+        return eval_psnr
+    return round_psnr if config.use_difix and config.rounds > 0 else warm_psnr
+
+
+def _run_stages_and_collect(
+    input_path: Path,
+    output_ply: Path,
+    config: RefineConfig,
+    device: torch.device,
+) -> tuple[
+    GaussianParams, GeometryData, float, _MetricsInput, list[NovelRender] | None
+]:
+    stage_metrics: list[StageMetrics] = []
+    start_t = time.perf_counter()
+    geom = _run_stage1_geometry(input_path, config, device, stage_metrics)
+    params = _run_stage2_init(geom, config, device, stage_metrics)
+    params, warm_psnr = _run_stage3_warm(params, geom, config, stage_metrics)
+    pivot_depth = compute_pivot_depth(geom.points_3d, geom.valid_mask)
+    params, round_psnr, seeded, last_difix = _run_stage4_loop(
+        params, geom, pivot_depth, config, stage_metrics
+    )
+    splats, eval_psnr, ssim = _run_stage5_export(
+        params, geom, output_ply, config, stage_metrics
+    )
+    psnr = _resolve_source_psnr(eval_psnr, ssim, round_psnr, warm_psnr, config)
+    summary = _MetricsInput(
+        input_path,
+        output_ply,
+        config,
+        geom,
+        splats,
+        pivot_depth,
+        warm_psnr,
+        psnr,
+        ssim,
+        seeded,
+        stage_metrics,
+        time.perf_counter() - start_t,
+    )
+    return params, geom, pivot_depth, summary, last_difix
+
+
+def run_pipeline(
+    input_path: Path, output_ply: Path, config: RefineConfig
+) -> dict[str, object]:
+    """Execute Stages 1-5 sequentially and return run metrics.
+
+    Args:
+        input_path: Path to the input JPEG, PNG, or WebP photograph.
+        output_ply: Destination path for the binary full-SH ``.ply`` file.
+        config: Pipeline configuration and hyperparameters.
+
+    Returns:
+        Dictionary of summary metrics, splat counts, and per-stage timings.
+    """
+    _set_global_seeds(config.seed)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    params, geom, pivot_depth, summary, last_difix = _run_stages_and_collect(
+        input_path, output_ply, config, device
+    )
+    metrics = _build_metrics_dict(summary)
+    _export_preview_if_requested(
+        params, geom, pivot_depth, config, (metrics, last_difix)
+    )
+    return metrics
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint for ``gs-refine`` and ``python -m gs_refine``.
+
+    Args:
+        argv: Optional CLI argument list (defaults to ``sys.argv[1:]``).
+
+    Returns:
+        Exit status code (``0`` on success, non-zero on validation/CUDA error).
+    """
+    input_path, output_ply, config = parse_args(argv)
+    if not input_path.is_file():
+        print(
+            f"Error: Input image not found: {input_path}",
+            file=sys.stderr,
+        )
+        return 1
+    if not torch.cuda.is_available():
+        print(
+            "Error: CUDA GPU is required for gs-refine optimization, "
+            "but torch.cuda.is_available() returned False.",
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        metrics = run_pipeline(input_path, output_ply, config)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    print(
+        f"[gs-refine] Exported {metrics['splat_count']} splats to "
+        f"{output_ply} (PSNR {metrics['source_psnr_db']} dB, "
+        f"peak VRAM {metrics['peak_vram_mb']} MB, "
+        f"total {metrics['total_elapsed_s']}s)",
+        file=sys.stderr,
+        flush=True,
+    )
+    return 0
