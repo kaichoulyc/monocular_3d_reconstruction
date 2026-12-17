@@ -6,6 +6,7 @@ import json
 import logging
 import shutil
 import subprocess
+from collections.abc import Iterable
 from pathlib import Path
 
 import numpy as np
@@ -24,8 +25,28 @@ _MIN_OPACITY = 1.0 / 255.0
 _OPACITY_LOGIT_CLAMP = 12.0
 _MIN_QUAT_NORM = 1e-8
 _MAX_SH_DEGREE = 3
-_FFMPEG_TIMEOUT_S = 60
-_TURNTABLE_FPS = 8
+_FFMPEG_TIMEOUT_S = 120
+_TURNTABLE_FPS = 30
+_TURNTABLE_CRF = "16"
+_TURNTABLE_PRESET = "medium"
+_TURNTABLE_PROFILE = "high"
+_H264_OUTPUT_ARGS = (
+    "-vf",
+    "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+    "-c:v",
+    "libx264",
+    "-preset",
+    _TURNTABLE_PRESET,
+    "-crf",
+    _TURNTABLE_CRF,
+    "-profile:v",
+    _TURNTABLE_PROFILE,
+    "-pix_fmt",
+    "yuv420p",
+    "-movflags",
+    "+faststart",
+    "-an",
+)
 
 
 def _validate_export_inputs(params: GaussianParams, sh_degree: int) -> int:
@@ -235,17 +256,121 @@ def _ffmpeg_turntable_cmd(
         str(preview_dir / "novel_%03d.png"),
         "-frames:v",
         str(num_frames),
-        "-vf",
-        "pad=ceil(iw/2)*2:ceil(ih/2)*2",
-        "-c:v",
-        "libx264",
-        "-pix_fmt",
-        "yuv420p",
-        "-movflags",
-        "+faststart",
-        "-an",
+        *_H264_OUTPUT_ARGS,
         str(out_path),
     ]
+
+
+def _ffmpeg_stream_cmd(
+    ffmpeg_bin: str,
+    size_wh: tuple[int, int],
+    fps: int,
+    out_path: Path,
+) -> list[str]:
+    width, height = size_wh
+    return [
+        ffmpeg_bin,
+        "-y",
+        "-f",
+        "rawvideo",
+        "-vcodec",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-s",
+        f"{width}x{height}",
+        "-r",
+        str(fps),
+        "-i",
+        "-",
+        *_H264_OUTPUT_ARGS,
+        str(out_path),
+    ]
+
+
+def _cleanup_tmp_mp4(tmp_mp4: Path) -> None:
+    if tmp_mp4.exists():
+        tmp_mp4.unlink()
+
+
+def _write_raw_frames(
+    proc: subprocess.Popen[bytes],
+    frames: Iterable[NDArray[np.uint8]],
+) -> int:
+    written = 0
+    stdin = proc.stdin
+    if stdin is None:
+        return 0
+    try:
+        for frame in frames:
+            stdin.write(np.ascontiguousarray(frame, dtype=np.uint8).tobytes())
+            written += 1
+    finally:
+        stdin.close()
+    return written
+
+
+def _run_ffmpeg_stream(
+    cmd: list[str],
+    frames: Iterable[NDArray[np.uint8]],
+    tmp_mp4: Path,
+    out_mp4: Path,
+) -> bool:
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    written = _write_raw_frames(proc, frames)
+    _, _ = proc.communicate(timeout=_FFMPEG_TIMEOUT_S)
+    ok = (
+        written > 0
+        and proc.returncode == 0
+        and tmp_mp4.is_file()
+        and tmp_mp4.stat().st_size > 0
+    )
+    if ok:
+        tmp_mp4.replace(out_mp4)
+        return True
+    return False
+
+
+def encode_turntable_stream(
+    preview_dir: Path,
+    frames: Iterable[NDArray[np.uint8]],
+    size_wh: tuple[int, int],
+    fps: int = _TURNTABLE_FPS,
+) -> bool:
+    """Encode an RGB24 frame stream directly to H.264 ``turntable.mp4``.
+
+    Args:
+        preview_dir: Directory where ``turntable.mp4`` is written.
+        frames: Iterable yielding contiguous ``(H, W, 3)`` uint8 RGB frames.
+        size_wh: Frame ``(width, height)`` in pixels.
+        fps: Target output frame rate.
+
+    Returns:
+        ``True`` if ``turntable.mp4`` was written successfully, else ``False``.
+    """
+    width, height = size_wh
+    if width <= 0 or height <= 0 or fps < 1:
+        return False
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        return False
+    preview_dir.mkdir(parents=True, exist_ok=True)
+    out_mp4 = preview_dir / "turntable.mp4"
+    tmp_mp4 = preview_dir / ".turntable.tmp.mp4"
+    cmd = _ffmpeg_stream_cmd(ffmpeg_bin, size_wh, fps, tmp_mp4)
+    try:
+        if _run_ffmpeg_stream(cmd, frames, tmp_mp4, out_mp4):
+            return True
+        logger.warning("ffmpeg stream failed to encode turntable.mp4.")
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning("ffmpeg stream failed (%s); skipping MP4.", exc)
+    _cleanup_tmp_mp4(tmp_mp4)
+    return False
 
 
 def _encode_turntable_mp4(preview_dir: Path, num_frames: int) -> None:
@@ -267,8 +392,7 @@ def _encode_turntable_mp4(preview_dir: Path, num_frames: int) -> None:
         logger.warning("ffmpeg failed to encode turntable.mp4; skipping.")
     except (OSError, subprocess.SubprocessError) as exc:
         logger.warning("ffmpeg unavailable or failed (%s); skipping MP4.", exc)
-    if tmp_mp4.exists():
-        tmp_mp4.unlink()
+    _cleanup_tmp_mp4(tmp_mp4)
 
 
 def export_preview_artifacts(
@@ -276,16 +400,19 @@ def export_preview_artifacts(
     renders: list[NovelRender],
     metrics: dict[str, object],
     compare_renders: list[NovelRender] | None = None,
+    encode_mp4: bool = True,
 ) -> None:
     """Write novel view PNGs, raw-vs-Difix strips, metrics JSON, and MP4.
 
     Args:
         preview_dir: Destination directory for diagnostic preview artifacts.
         renders: Final rendered novel views saved as ``novel_XXX.png`` and
-            encoded to ``turntable.mp4`` when ``ffmpeg`` is available.
+            optionally encoded to ``turntable.mp4``.
         metrics: Run metrics dictionary written to ``metrics.json``.
         compare_renders: Optional renders containing ``fixed_rgb`` used for
             ``compare_XXX.png`` strips (defaults to ``renders``).
+        encode_mp4: When ``True``, encode ``novel_XXX.png`` into
+            ``turntable.mp4`` via ``ffmpeg``.
     """
     preview_dir.mkdir(parents=True, exist_ok=True)
     _clear_stale_preview_pngs(preview_dir)
@@ -298,4 +425,5 @@ def export_preview_artifacts(
         strip = np.concatenate([render.rgb, render.fixed_rgb], axis=1)
         _save_rgb_png(strip, preview_dir / f"compare_{idx:03d}.png")
     _write_metrics_json(metrics, preview_dir / "metrics.json")
-    _encode_turntable_mp4(preview_dir, len(renders))
+    if encode_mp4:
+        _encode_turntable_mp4(preview_dir, len(renders))

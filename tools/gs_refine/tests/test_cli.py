@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import io
 import json
 import subprocess
 import sys
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -28,7 +30,10 @@ from gs_refine.config import (
     PreparedImage,
     RefineConfig,
 )
-from gs_refine.export import export_preview_artifacts
+from gs_refine.export import (
+    encode_turntable_stream,
+    export_preview_artifacts,
+)
 from gs_refine.optimize import DistillRoundRequest, RenderViewsRequest
 from gs_refine.seeding import SeedHoleRequest
 
@@ -163,6 +168,18 @@ class _FakePipelineHooks:
             for pose in request.poses
         ]
 
+    def iter_novel(self, request: RenderViewsRequest) -> Iterator[NovelRender]:
+        self.trace.events.append("iter_novel")
+        self.trace.render_sizes.append(request.image_hw)
+        h, w = request.image_hw
+        for pose in request.poses:
+            yield NovelRender(
+                pose=pose,
+                rgb=np.full((h, w, 3), 100, dtype=np.uint8),
+                depth=np.full((h, w), 2.5, dtype=np.float32),
+                alpha=np.full((h, w), 0.9, dtype=np.float32),
+            )
+
     def make_difix(self) -> _FakeDifix:
         return _FakeDifix(self.trace)
 
@@ -197,6 +214,7 @@ def _install_pipeline_fakes(
     monkeypatch.setattr(cli_mod, "initialize_gaussians", hooks.init_gaussians)
     monkeypatch.setattr(cli_mod, "run_warm_fit", hooks.warm_fit)
     monkeypatch.setattr(cli_mod, "render_novel_views", hooks.render_novel)
+    monkeypatch.setattr(cli_mod, "iter_novel_renders", hooks.iter_novel)
     monkeypatch.setattr(cli_mod, "DifixRefiner", hooks.make_difix)
     monkeypatch.setattr(cli_mod, "seed_hole_gaussians", hooks.seed_holes)
     monkeypatch.setattr(cli_mod, "run_distillation_round", hooks.distill)
@@ -221,6 +239,9 @@ def test_parse_args_defaults_and_no_difix_override(tmp_path: Path) -> None:
     assert cfg.warm_steps == 500 and cfg.round_steps == 800
     assert cfg.init_splats == 300_000 and cfg.max_splats == 600_000
     assert cfg.lama_checkpoint == DEFAULT_LAMA_CHECKPOINT
+    assert cfg.turntable_fps == 30
+    assert cfg.turntable_frames == 120
+    assert cfg.preview_edge == 1280
     assert cfg.seed == 42
 
     src2, out2, cfg2 = parse_args([str(img), "--no-difix", "--max-tilt", "15"])
@@ -247,6 +268,12 @@ def test_parse_args_explicit_flags(tmp_path: Path) -> None:
             "50.0",
             "--preview-dir",
             str(tmp_path / "prev"),
+            "--turntable-fps",
+            "60",
+            "--turntable-frames",
+            "90",
+            "--preview-edge",
+            "1600",
             "--seed",
             "7",
         ]
@@ -256,6 +283,9 @@ def test_parse_args_explicit_flags(tmp_path: Path) -> None:
     assert cfg.border_outpaint is False and cfg.layered is True
     assert cfg.focal_mm == 50.0
     assert cfg.preview_dir == tmp_path / "prev"
+    assert cfg.turntable_fps == 60
+    assert cfg.turntable_frames == 90
+    assert cfg.preview_edge == 1600
     assert cfg.seed == 7
 
 
@@ -272,6 +302,9 @@ def test_parse_args_explicit_flags(tmp_path: Path) -> None:
         ["--max-splats", "0"],
         ["--init-splats", "200000", "--max-splats", "100000"],
         ["--init-splats", "700000"],
+        ["--turntable-fps", "0"],
+        ["--turntable-frames", "0"],
+        ["--preview-edge", "32"],
     ],
 )
 def test_parse_args_rejects_invalid_values(
@@ -464,6 +497,87 @@ def test_export_preview_artifacts_clears_stale_pngs_and_passes_frames_v(
     assert cmd[cmd.index("-frames:v") + 1] == "2"
 
 
+class _RecordingBytesIO(io.BytesIO):
+    def __init__(self) -> None:
+        super().__init__()
+        self.saved = b""
+
+    def close(self) -> None:
+        if not self.closed:
+            self.saved = self.getvalue()
+        super().close()
+
+
+class _FakeStreamPopen:
+    def __init__(
+        self, cmd: list[str], returncode: int = 0, write_file: bool = True
+    ) -> None:
+        self.cmd = list(cmd)
+        self.returncode = returncode
+        self.write_file = write_file
+        self.stdin = _RecordingBytesIO()
+        self.captured = b""
+
+    def communicate(self, timeout: int | None = None) -> tuple[bytes, bytes]:
+        del timeout
+        self.captured = self.stdin.saved
+        if self.returncode == 0 and self.write_file:
+            Path(self.cmd[-1]).write_bytes(b"ftypmp42")
+        return b"", b""
+
+
+class _StreamSpawner:
+    def __init__(self, returncode: int = 0, write_file: bool = True) -> None:
+        self.procs: list[_FakeStreamPopen] = []
+        self._returncode = returncode
+        self._write_file = write_file
+
+    def __call__(
+        self,
+        cmd: list[str],
+        **_kwargs: object,
+    ) -> _FakeStreamPopen:
+        proc = _FakeStreamPopen(
+            cmd, returncode=self._returncode, write_file=self._write_file
+        )
+        self.procs.append(proc)
+        return proc
+
+
+def test_encode_turntable_stream_passes_hq_flags_and_streams_rgb(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spawner = _StreamSpawner()
+    monkeypatch.setattr("gs_refine.export.shutil.which", lambda _: "ffmpeg")
+    monkeypatch.setattr("gs_refine.export.subprocess.Popen", spawner)
+    frames = [np.full((8, 12, 3), idx * 40, dtype=np.uint8) for idx in range(3)]
+    out_dir = tmp_path / "stream_ok"
+    assert encode_turntable_stream(out_dir, frames, (12, 8), fps=30)
+    assert (out_dir / "turntable.mp4").read_bytes() == b"ftypmp42"
+    cmd = spawner.procs[0].cmd
+    assert cmd[cmd.index("-crf") + 1] == "16"
+    assert cmd[cmd.index("-preset") + 1] == "medium"
+    assert cmd[cmd.index("-profile:v") + 1] == "high"
+    assert cmd[cmd.index("-r") + 1] == "30"
+    assert len(spawner.procs[0].captured) == 3 * 8 * 12 * 3
+
+
+def test_encode_turntable_stream_handles_missing_and_failed_ffmpeg(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    frames = [np.zeros((8, 12, 3), dtype=np.uint8)]
+    monkeypatch.setattr("gs_refine.export.shutil.which", lambda _: None)
+    assert not encode_turntable_stream(tmp_path / "no_ff", frames, (12, 8))
+    monkeypatch.setattr("gs_refine.export.shutil.which", lambda _: "ffmpeg")
+    monkeypatch.setattr(
+        "gs_refine.export.subprocess.Popen",
+        _StreamSpawner(returncode=1, write_file=False),
+    )
+    fail_dir = tmp_path / "fail_ff"
+    assert not encode_turntable_stream(fail_dir, frames, (12, 8))
+    assert not (fail_dir / ".turntable.tmp.mp4").exists()
+
+
 def test_run_pipeline_no_difix_skips_stage4_and_writes_ply(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -501,7 +615,7 @@ def test_run_pipeline_full_difix_orchestrates_rounds_and_unloads(
     metrics = run_pipeline(img_path, out_ply, cfg)
 
     assert trace.distill_rounds == [1, 2]
-    assert trace.render_sizes == [(16, 24), (16, 24), (16, 24)]
+    assert trace.render_sizes == [(16, 24), (16, 24), (852, 1280)]
     assert all(shape == (16, 24, 3) for shape in trace.difix_ref_shapes)
     assert np.array_equal(trace.difix_ref_pixels[0], geom.rgb[4:20, 4:28])
     unloads = [i for i, ev in enumerate(trace.events) if ev == "difix_unload"]
@@ -511,7 +625,7 @@ def test_run_pipeline_full_difix_orchestrates_rounds_and_unloads(
     prop_names = [p.name for p in PlyData.read(out_ply)["vertex"].properties]
     assert "f_rest_0" in prop_names and "f_rest_44" in prop_names
     assert (prev_dir / "metrics.json").is_file()
-    assert (prev_dir / "novel_000.png").is_file()
+    assert len(list(prev_dir.glob("novel_*.png"))) == 2
     assert (prev_dir / "compare_000.png").is_file()
     assert metrics["seeded_hole_splats"] == 8
 

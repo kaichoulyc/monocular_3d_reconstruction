@@ -8,6 +8,7 @@ import math
 import random
 import sys
 import time
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -25,7 +26,11 @@ from gs_refine.config import (
     StageMetrics,
 )
 from gs_refine.difix import DifixRefiner
-from gs_refine.export import export_preview_artifacts, save_full_sh_ply
+from gs_refine.export import (
+    encode_turntable_stream,
+    export_preview_artifacts,
+    save_full_sh_ply,
+)
 from gs_refine.geom import MogeGeometryModel, prepare_scene_geometry
 from gs_refine.image_io import load_and_prepare_image
 from gs_refine.init import initialize_gaussians
@@ -35,6 +40,7 @@ from gs_refine.optimize import (
     RasterizeRequest,
     RenderViewsRequest,
     gsplat_rasterize,
+    iter_novel_renders,
     render_novel_views,
     run_distillation_round,
     run_warm_fit,
@@ -155,6 +161,27 @@ def _add_opt_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_preview_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--turntable-fps",
+        type=int,
+        default=30,
+        help="Frame rate for preview turntable.mp4 (default: 30).",
+    )
+    parser.add_argument(
+        "--turntable-frames",
+        type=int,
+        default=120,
+        help="Number of orbit frames in turntable.mp4 (default: 120).",
+    )
+    parser.add_argument(
+        "--preview-edge",
+        type=int,
+        default=1280,
+        help="Long-edge resolution in px for preview renders (default: 1280).",
+    )
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="gs-refine",
@@ -166,13 +193,12 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_io_args(parser)
     _add_pipeline_args(parser)
     _add_opt_args(parser)
+    _add_preview_args(parser)
     return parser
 
 
-def _validate_parsed_args(
-    parser: argparse.ArgumentParser, ns: argparse.Namespace
-) -> None:
-    checks = [
+def _validation_checks(ns: argparse.Namespace) -> list[tuple[bool, str]]:
+    return [
         (ns.max_edge < 8, "--max-edge must be at least 8."),
         (
             not math.isfinite(ns.max_tilt) or ns.max_tilt < 0.0,
@@ -196,8 +222,16 @@ def _validate_parsed_args(
             and (not math.isfinite(ns.focal_mm) or ns.focal_mm <= 0.0),
             "--focal-mm must be finite and > 0.",
         ),
+        (ns.turntable_fps < 1, "--turntable-fps must be >= 1."),
+        (ns.turntable_frames < 1, "--turntable-frames must be >= 1."),
+        (ns.preview_edge < 64, "--preview-edge must be >= 64."),
     ]
-    for invalid, msg in checks:
+
+
+def _validate_parsed_args(
+    parser: argparse.ArgumentParser, ns: argparse.Namespace
+) -> None:
+    for invalid, msg in _validation_checks(ns):
         if invalid:
             parser.error(msg)
 
@@ -229,6 +263,9 @@ def _config_from_ns(ns: argparse.Namespace) -> RefineConfig:
         focal_mm=None if ns.focal_mm is None else float(ns.focal_mm),
         lama_checkpoint=ns.lama_checkpoint,
         preview_dir=ns.preview_dir,
+        turntable_fps=int(ns.turntable_fps),
+        turntable_frames=int(ns.turntable_frames),
+        preview_edge=int(ns.preview_edge),
         seed=int(ns.seed),
     )
 
@@ -503,6 +540,59 @@ def _run_stage4_loop(
     return params, last_psnr, seeded_total, last_difix_renders
 
 
+def _preview_render_spec(
+    inner_hw: tuple[int, int],
+    preview_edge: int,
+    focal_px: float,
+) -> tuple[int, int, float]:
+    inner_h, inner_w = inner_hw
+    scale = preview_edge / float(max(inner_h, inner_w))
+    prev_w = max(2, (round(inner_w * scale) // 2) * 2)
+    prev_h = max(2, (round(inner_h * scale) // 2) * 2)
+    prev_focal = focal_px * (prev_w / float(inner_w))
+    return prev_h, prev_w, prev_focal
+
+
+def _keyframe_indices(total_frames: int, target_count: int) -> set[int]:
+    count = min(total_frames, max(1, target_count))
+    return {
+        int(idx)
+        for idx in np.linspace(0, total_frames - 1, num=count, dtype=np.int64)
+    }
+
+
+def _stream_preview_frames(
+    renders: Iterable[NovelRender],
+    key_ids: set[int],
+    captured: list[NovelRender],
+) -> Iterator[NDArray[np.uint8]]:
+    for idx, render in enumerate(renders):
+        if idx in key_ids:
+            captured.append(render)
+        yield render.rgb
+
+
+def _stream_and_encode_preview(
+    renders_iter: Iterable[NovelRender],
+    key_ids: set[int],
+    size_wh: tuple[int, int],
+    config: RefineConfig,
+) -> list[NovelRender]:
+    assert config.preview_dir is not None
+    keyframe_renders: list[NovelRender] = []
+    streamed = _stream_preview_frames(renders_iter, key_ids, keyframe_renders)
+    encoded = encode_turntable_stream(
+        config.preview_dir,
+        streamed,
+        size_wh=size_wh,
+        fps=config.turntable_fps,
+    )
+    if not encoded:
+        for _ in streamed:
+            pass
+    return keyframe_renders
+
+
 def _export_preview_if_requested(
     params: GaussianParams,
     geom: GeometryData,
@@ -514,26 +604,36 @@ def _export_preview_if_requested(
         return
     metrics, last_difix_renders = preview_bundle
     _, inner_h, inner_w = _extract_inner_crop(geom)
+    prev_h, prev_w, prev_focal = _preview_render_spec(
+        (inner_h, inner_w), config.preview_edge, geom.focal_px
+    )
     poses = generate_orbit_poses(
         pivot_depth=pivot_depth,
         angle_deg=config.max_tilt_deg,
-        num_views=config.views_per_round,
+        num_views=config.turntable_frames,
         round_idx=0,
     )
-    final_renders = render_novel_views(
+    renders_iter = iter_novel_renders(
         RenderViewsRequest(
             params=params,
             poses=poses,
-            focal_px=geom.focal_px,
-            image_hw=(inner_h, inner_w),
+            focal_px=prev_focal,
+            image_hw=(prev_h, prev_w),
             sh_degree=config.sh_degree,
         )
     )
+    keyframe_renders = _stream_and_encode_preview(
+        renders_iter,
+        _keyframe_indices(len(poses), config.views_per_round),
+        (prev_w, prev_h),
+        config,
+    )
     export_preview_artifacts(
         config.preview_dir,
-        final_renders,
+        keyframe_renders,
         metrics,
         compare_renders=last_difix_renders,
+        encode_mp4=False,
     )
 
 
