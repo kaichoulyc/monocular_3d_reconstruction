@@ -49,7 +49,7 @@ impl ModelStore {
         &self.install_dir
     }
 
-    /// Returns the user data directory (`%LOCALAPPDATA%\SplatStudio`).
+    /// Returns the user data directory (`%LOCALAPPDATA%\SplatStudio` on Windows, `~/Library/Application Support/SplatStudio` on macOS).
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
     }

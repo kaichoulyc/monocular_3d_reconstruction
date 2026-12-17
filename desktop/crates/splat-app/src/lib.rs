@@ -1,4 +1,4 @@
-//! Native Windows desktop application crate (`splat-app`) for Splat Studio.
+//! Native desktop application crate (`splat-app`) for Splat Studio (Windows & macOS).
 
 pub mod mask_canvas;
 pub mod state;

@@ -80,14 +80,14 @@ pub struct ModelOverride {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ComputeDevice {
-    /// Attempt DirectML GPU acceleration first and fall back to CPU EP automatically on error.
+    /// Attempt GPU acceleration (DirectML on Windows, CoreML on macOS) first and fall back to CPU EP automatically on error.
     #[default]
     Auto,
-    /// Always run ONNX inference on CPU EP without attempting DirectML GPU sessions.
+    /// Always run ONNX inference on CPU EP without attempting GPU sessions (DirectML / CoreML).
     Cpu,
 }
 
-/// Local user configuration (`%LOCALAPPDATA%\SplatStudio\config.json`).
+/// Local user configuration (`%LOCALAPPDATA%\SplatStudio\config.json` on Windows, `~/Library/Application Support/SplatStudio/config.json` on macOS).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserConfig {
     #[serde(default)]
