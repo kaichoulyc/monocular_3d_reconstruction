@@ -1,6 +1,6 @@
 # Tools & Architecture
 
-Verified against: `3bb1354`
+Verified against: `7760a94`
 
 ## Windows Launcher (`run.ps1`, `run.bat`)
 
@@ -64,6 +64,20 @@ Verified against: `3bb1354`
 - **Package & environment**: `pyproject.toml` configures `splat-studio` with `uv` (`>=3.11,<3.13`), `cu128` and `cpu` extras, and `dev` group (`ruff`, `mypy`, `pytest`, `httpx`).
 - **Quality gates**: `Makefile` defines `fmt`, `fmt-check`, `lint`, `mypy`, `typecheck`, `test`, `test-e2e`, `quality`, and `ci` targeting `tests` and `splat_studio`.
 - **Tests**:
-  - `tests/test_windows_compat.py`, `tests/test_layered_*.py`, `tests/test_video_mp4.py`, `tests/test_docs_sync_hook.py` (`pytest -v`; `SPLAT_RUN_E2E=1` for `test_layered_e2e.py`).
+  - `tests/test_windows_compat.py`, `tests/test_layered_*.py`, `tests/test_video_mp4.py`, `tests/test_docs_sync_hook.py`, `tests/test_export_desktop_onnx.py` (`pytest -v`; `SPLAT_RUN_E2E=1` for `test_layered_e2e.py`).
   - `tests/viewer_zoom.test.mjs`, `tests/mask_editor.test.mjs`, `tests/video_export.test.mjs` (`node --test`).
 - **Doc-sync hook**: `.agents/hooks.json` + `.agents/scripts/check_docs_sync.py` enforce `docs/kb/` or `README.md` updates alongside changes in `splat_studio/`, `web/`, `frontend/`, `tests/`, or root launcher/config files.
+
+## Standalone Rust Desktop App (`desktop/`, `tools/export_desktop_onnx.py`)
+
+- **ONNX Exporter (`tools/export_desktop_onnx.py`)**: Developer-only script exporting `birefnet.onnx` (`ZhengPeng7/BiRefNet`), `lama.onnx` (`big-lama.pt` with DFT `MatMul` decomposition), and `moge2.onnx` (`microsoft/moge-2-vitl-normal`, `onnx_compatible_mode=True`) to `models/onnx/`, running DirectML/CPU parity verification against PyTorch, writing golden fixtures under `desktop/crates/splat-core/tests/fixtures/`, and generating `desktop/installer/manifest.example.json`.
+- **Workspace (`desktop/Cargo.toml`)**:
+  - `splat-core`: Pure-Rust EXIF-aware image loading (`<10 mm` focal `8.4x` fallback), mask post-processing & tilt padding, MoGe-2 pre/post-processing, damped Poisson `1/Z` background depth alignment, SVD Gaussian lifting, `.splat` budget packer, and binary metric `.ply` writer.
+  - `splat-models`: `manifest.json` + `%LOCALAPPDATA%\SplatStudio\config.json` loader, Google Drive interstitial/resumable `.part` downloader with HTML rejection and SHA-256 verification, and local ONNX folder import.
+  - `splat-infer`: Sequential `ort` (`2.0.0-rc.15`, statically linked ONNX Runtime + `DirectML.dll`) inference engine with DirectML-to-CPU fallback, `LaMa` full-res EP routing, stage progress/timings, and cancellation.
+  - `splat-render`: `wgpu` 3D Gaussian splat renderer (`+0.1` EWA low-pass, 2.8σ quads, premultiplied alpha, DX12/Vulkan/WARP), clamped tilt/zoom/pan camera math, and offscreen RGBA readback.
+  - `splat-video`: Elliptical orbit angle generator (`loop_orbit_angles`), even `<= 1280px` clamping (`export_video_size`), and Windows Media Foundation (`IMFSinkWriter`) H.264 `.mp4` encoder (`VideoError::MediaFeaturePackMissing` on codec absence).
+  - `splat-app` (`splat-studio.exe`): Native `eframe`/`egui` + `egui-wgpu` desktop studio with background worker thread, 2D Mask Editor (2048px proxy preview + native-res mask export, 20-step undo), 3D viewport, embedded `example.webp`, drag-and-drop, and atomic `.splat`/`.ply`/`.mp4` export.
+- **NSIS Per-User Installer (`desktop/installer/splat-studio.nsi`, `desktop/installer/build_installer.ps1`)**:
+  - `build_installer.ps1` builds `cargo build --release -p splat-app`, copies `splat-studio.exe`, `DirectML.dll` (and `onnxruntime.dll` if present), and `manifest.local.json` (or `manifest.example.json` only with `-UseExampleManifest`) as `manifest.json`, compiles `SplatStudio-Setup-<version>-x64.exe` with `SetCompressor /SOLID lzma`, and enforces `< 35 MB`.
+  - Installs per-user (`RequestExecutionLevel user`) to `%LOCALAPPDATA%\Programs\SplatStudio\`, adds Start Menu + Desktop shortcuts and HKCU uninstall keys, and provides an uninstaller checkbox to optionally remove `%LOCALAPPDATA%\SplatStudio\models\`.
