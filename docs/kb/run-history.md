@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `da14f2c`
+Verified against: `07eaffe`
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -130,3 +130,11 @@ Verified against: `da14f2c`
 - **CLI Cap & Preview Cleanup (`cli.py`, `export.py`)**: Auto-clamped omitted `--init-splats` to `min(300_000, --max-splats)`, rejected explicit `--init-splats > --max-splats`, cleared stale `novel_*.png` / `compare_*.png` before writing preview artifacts, and bounded `ffmpeg` with `-frames:v`.
 - **Typing & E2E Cleanup (`difix.py`, `geom.py`, `optimize.py`, `test_e2e_gpu.py`)**: Added `Any` justification comments, replaced `np.ndarray[Any, ...]` with `NDArray[...]`, and widened `rest_names` energy check across all higher-order SH bands.
 - **Verification**: `tools/gs_refine/` passed `ruff format --check`, `ruff check`, strict `mypy` (`23 source files`), and `pytest -v` (`99 passed, 2 skipped`); root non-regression checks passed (`ruff`, strict `mypy` `22 source files`, `pytest` `48 passed, 1 skipped`, `node --test` `14/14` passed).
+
+## `07eaffe` — High-Res 30 FPS Streaming Preview Turntable (`tools/gs_refine/`)
+- **Streaming & Quality Upgrade (`config.py`, `optimize.py`, `export.py`, `cli.py`)**: Added `--turntable-fps` (default `30`), `--turntable-frames` (default `120`), and `--preview-edge` (default `1280`), `iter_novel_renders` streaming generator in `optimize.py`, and `encode_turntable_stream` in `export.py` piping contiguous RGB24 frames to `ffmpeg` (`libx264`, `-preset medium`, `-crf 16`, `-profile:v high`, `yuv420p`, `+faststart`) while capturing `views_per_round` evenly spaced `novel_XXX.png` diagnostic stills without saving 120 PNGs to disk.
+- **Verification**:
+  - `tools/gs_refine/`: `ruff format --check`, `ruff check`, strict `mypy` (`23 source files`), `pytest -q` (**104 passed, 2 skipped**).
+  - Live GPU E2E (`GS_REFINE_RUN_E2E=1`): **2 passed in 132.52s** (`--no-difix` 42.546 dB / 2,930.4 MB / 19.8s; full `nvidia/difix_ref` SH-3 43.485 dB / 3,168.57 MB / 102.099s, `stage5_export: 0.91s`).
+  - `ffprobe` probe on CLI `--no-difix --preview-dir` `turntable.mp4`: `h264` High profile, `1280x1280`, `30/1` fps, `120` frames, `10,834,726` bps (`5,419,662` bytes).
+  - Root non-regression: `ruff`, strict `mypy` (`22 source files`), `pytest -q` (**48 passed, 1 skipped**), `node --test` (**14/14 passed**).
