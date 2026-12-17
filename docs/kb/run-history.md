@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `7760a94`
+Verified against: `b841f6d`
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -157,3 +157,15 @@ Verified against: `7760a94`
   - `cargo fmt --manifest-path desktop/Cargo.toml --check`, `cargo clippy --workspace --all-targets --manifest-path desktop/Cargo.toml -- -D warnings`, `cargo test --workspace --manifest-path desktop/Cargo.toml`: `63` workspace tests passed (`23` + `7` `splat-core`, `2` + `8` `splat-models`, `4` + `1` ignored `splat-infer`, `5` `splat-render`, `1` + `5` `splat-video`, `8` `splat-app`), `0` failed.
   - `ruff format --check splat_studio tests tools` (25 files), `ruff check`, strict `mypy` (25 source files), `pytest -v` (`51` passed, `1` skipped `test_layered_e2e.py`), `node --test` (`14/14` passed).
 - **Pending Maintainer Handoff Gate**: Upload `models/onnx/{birefnet,lama,moge2}.onnx` to Google Drive, populate gitignored `desktop/installer/manifest.local.json`, rebuild without `-UseExampleManifest`, and verify first-run Google Drive download on a clean `%LOCALAPPDATA%\SplatStudio\models\` directory.
+
+## `b841f6d` — Final Whole-Branch Fix Wave
+- **Installer (`desktop/installer/build_installer.ps1`)**: Reordered manifest selection so `-UseExampleManifest` takes precedence over `manifest.local.json`.
+- **Desktop UI & Worker (`splat-app`)**: Added `WorkerEvent::PreviewFailed(String)` so preview decode failures do not evict `ModelSetup` or clear `busy_task`; enabled `"Check / Retry Download"` whenever idle and `!models_ready` (including placeholder-URL setups after editing `config.json` or placing `.onnx` files); updated cancelled download `status_message` to `"Download paused."`; disabled `"Close Setup"` when `!models_ready || busy_task.is_some()`; guarded `Ctrl+Z` undo behind `busy_task.is_none()`.
+- **Model Store (`splat-models`)**: Enforced single-component `Component::Normal` filename validation blocking `C:foo.onnx` and NTFS stream names; configured 30s per-operation `reqwest::blocking` read timeout (`build_http_client`) preventing hung sockets from blocking `WorkerHandle::drop` while supporting long multi-chunk downloads.
+- **Inference & Math (`splat-core`, `splat-infer`)**: Guarded `recover_shift_known_fov` against `NaN` mask pixels; added zero-dimension and length validation at `reconstruct_layered_inner` entry; added `check_cancel` immediately after `run_lama_inpaint` in `reconstruct_full_inner`; added raw ONNX finiteness checks triggering DirectML->CPU fallback across BiRefNet, LaMa, and MoGe-2; recorded `"prepare"` `StageTiming` (`0.041s` live) in `reconstruct_full_inner`.
+- **Tooling & Lockfile**: Committed `desktop/Cargo.lock`, added `tools` to `Makefile` `PY_TARGETS`, and added `desktop/` and `tools/` to `.agents/scripts/check_docs_sync.py` `CODE_PREFIXES` (`tests/test_docs_sync_hook.py` updated).
+- **Verification**:
+  - Rust gates: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`74` passed: `1` + `11` `splat-app`, `24` + `7` `splat-core`, `8` + `1` ignored `splat-infer`, `3` + `9` `splat-models`, `5` `splat-render`, `1` + `5` `splat-video`).
+  - Live DirectML E2E (`cargo test -p splat-infer -- --ignored --nocapture`): `1/1` passed in `22.87s` (`birefnet_iou=0.999950`, `med_rel_err=0.000981`, `mean_normal_cos=0.999997`, `LIVE_FULL` `prepare=0.041s`, `predict=2.986s`, `inpaint=2.293s`, `pack=0.843s`).
+  - NSIS installer (`build_installer.ps1 -UseExampleManifest`): `SplatStudio-Setup-0.1.0-x64.exe`, **`19.19 MB` (`20,121,074` bytes)** (`< 35 MB`).
+  - Python + JS gates: `ruff format --check` (`26` files), `ruff check`, strict `mypy` (`26` files), `pytest -v` (`51` passed, `1` skipped `test_layered_e2e.py`), `node --test` (`14/14` passed).
