@@ -5,3 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+bytemuck = { version = "1.25", features = ["derive"] }
+glam = "0.34"
+pollster = "1.0"
+splat-core = { path = "../splat-core" }
+thiserror = "2"
+wgpu = { workspace = true }
