@@ -76,6 +76,12 @@ export function loopOrbitAngles(progress, maxAngle, verticalRatio = 0.5) {
   return [rx * Math.sin(theta), -ry * Math.cos(theta)];
 }
 
+export function turntableOrbitAngles(progress, pitchAmplitude = 0.06) {
+  const theta = progress * Math.PI * 2;
+  const pitch = -pitchAmplitude * Math.sin(theta);
+  return [theta, pitch === 0 ? 0 : pitch];
+}
+
 export async function transcodeToMp4(blob, fetchImpl = globalThis.fetch) {
   if (typeof fetchImpl !== "function") {
     throw new Error("MP4 conversion is unavailable in this environment.");
@@ -101,6 +107,7 @@ async function recordWithWebCodecs({
   width,
   height,
   maxAngle,
+  angleForProgress = progress => loopOrbitAngles(progress, maxAngle),
   durationMs,
   fps,
   codecConfig,
@@ -141,7 +148,7 @@ async function recordWithWebCodecs({
     encoder.configure(codecConfig);
     for (let frameIndex = 0; frameIndex < totalFrames; frameIndex += 1) {
       if (encoderError) throw encoderError;
-      viewer.setExportAngles(loopOrbitAngles(frameIndex / totalFrames, maxAngle));
+      viewer.setExportAngles(angleForProgress(frameIndex / totalFrames));
       const frame = new VideoFrameCtor(viewer.canvas, {
         timestamp: frameIndex * frameDurationUs,
         duration: frameDurationUs,
@@ -186,6 +193,7 @@ async function recordWithMediaRecorder({
   width,
   height,
   maxAngle,
+  angleForProgress = progress => loopOrbitAngles(progress, maxAngle),
   durationMs,
   fps,
   bitrate,
@@ -206,7 +214,7 @@ async function recordWithMediaRecorder({
   const { mimeType, ext } = pickVideoMimeType(supportCheck);
 
   viewer.beginExport(width, height);
-  viewer.setExportAngles(loopOrbitAngles(0, maxAngle));
+  viewer.setExportAngles(angleForProgress(0));
 
   const stream = viewer.canvas.captureStream(fps);
   const options = mimeType
@@ -241,7 +249,7 @@ async function recordWithMediaRecorder({
         try {
           const elapsed = Math.max(0, now - startTime);
           const progress = Math.min(1, elapsed / durationMs);
-          viewer.setExportAngles(loopOrbitAngles(progress, maxAngle));
+          viewer.setExportAngles(angleForProgress(progress));
           onProgress?.(progress);
           if (elapsed >= durationMs) {
             resolve();
@@ -276,7 +284,7 @@ async function recordWithMediaRecorder({
 export async function recordLoopVideo(
   viewer,
   {
-    durationMs = 4000,
+    durationMs,
     fps = 30,
     maxEdge = 1280,
     bitrate = 8_000_000,
@@ -297,7 +305,12 @@ export async function recordLoopVideo(
     viewer.scene.height,
     maxEdge,
   );
-  const maxAngle = viewer.maxTiltForSize(width, height);
+  const is360 = viewer.scene.orbit_mode === "360";
+  const effectiveDurationMs = durationMs ?? (is360 ? 6000 : 4000);
+  const maxAngle = is360 ? 0 : viewer.maxTiltForSize(width, height);
+  const angleForProgress = is360
+    ? progress => turntableOrbitAngles(progress)
+    : progress => loopOrbitAngles(progress, maxAngle);
 
   if (
     VideoEncoderCtor &&
@@ -318,7 +331,8 @@ export async function recordLoopVideo(
           width,
           height,
           maxAngle,
-          durationMs,
+          angleForProgress,
+          durationMs: effectiveDurationMs,
           fps,
           codecConfig,
           onProgress,
@@ -337,7 +351,8 @@ export async function recordLoopVideo(
     width,
     height,
     maxAngle,
-    durationMs,
+    angleForProgress,
+    durationMs: effectiveDurationMs,
     fps,
     bitrate,
     onProgress,
