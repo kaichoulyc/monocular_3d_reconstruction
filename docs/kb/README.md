@@ -1,6 +1,6 @@
 # System Knowledge Base
 
-Verified against: `bfb80f0` (`2026-12-18-moge3-cpu-refiner`)
+Verified against: `adea143` (`2026-12-18-sam3d-subject-360`)
 
 This knowledge base documents the architecture, tooling, standing decisions, and verified run history for **Splat Studio**, tracked in [`kaichoulyc/monocular_gausian_splatting`](https://github.com/kaichoulyc/monocular_gausian_splatting).
 
@@ -60,7 +60,7 @@ uv run --no-sync ruff format --check splat_studio tests tools/export_desktop_onn
 uv run --no-sync ruff check splat_studio tests tools/export_desktop_onnx.py
 uv run --no-sync mypy splat_studio tests tools/export_desktop_onnx.py
 uv run --no-sync pytest -v
-node --test tests/viewer_zoom.test.mjs tests/mask_editor.test.mjs tests/video_export.test.mjs
+node --test tests/viewer_zoom.test.mjs tests/viewer_360.test.mjs tests/mask_editor.test.mjs tests/video_export.test.mjs tests/workflow.test.mjs
 
 cargo fmt --manifest-path desktop/Cargo.toml --all --check
 cargo clippy --workspace --all-targets --manifest-path desktop/Cargo.toml -- -D warnings

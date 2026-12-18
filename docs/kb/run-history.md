@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `bfb80f0` (`2026-12-18-moge3-cpu-refiner`)
+Verified against: `adea143` (`2026-12-18-sam3d-subject-360`)
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -284,3 +284,21 @@ Verified against: `bfb80f0` (`2026-12-18-moge3-cpu-refiner`)
   - **CPU (`refine_steps=3`)**: `cold=25.559s`, `warm=17.943s`, `z=[0.440, 3.360]`, unit normals (`1.0000`); `refine_steps=0`: `cold=7.918s`, `warm=5.301s`.
   - **CUDA vs. CPU (`v3`, `refine_steps=3`)**: median relative depth diff `0.00101`, mean normal cosine `1.000000`.
   - **Live E2E (`SPLAT_RUN_E2E=1 uv run --no-sync pytest tests/test_layered_e2e.py -v -s`)**: **1/1 passed in 29.02s**.
+
+## 2026-12-18 (`adea143`..HEAD) — Subject 360° (SAM 3D Objects + MoGe-3) & Live GPU E2E
+- **Spec & Plan**: `docs/superpowers/specs/2026-12-18-sam3d-subject-360-design.md`, `docs/superpowers/plans/2026-12-18-sam3d-subject-360.md`.
+- **Implementation**:
+  - `splat_studio/layered/sam3d_sparse.py`, `sam3d_models.py`, `sam3d.py`: Pure-PyTorch port of the 4-checkpoint 3DGS inference path of `facebook/sam-3d-objects` (`ss_generator`, `ss_decoder`, `slat_generator`, `slat_decoder_gs`), reusing `NeighborCache` packed-`int64` hashing, sequential `bf16`/`fp16` stage unloading, and `sam3d_status()` / `Sam3DAuthError` gated-access handling (`HF_TOKEN`, `hf auth login`, `SPLAT_SAM3D_DIR`).
+  - `splat_studio/layered/subject360_fuse.py`, `subject360.py`, `merge.py`, `pipeline.py`, `model.py`, `server.py`: Hole-only LaMa (`pad=0`), MoGe-3 front + SAM 3D back metric alignment polish (`polish_sam3d_alignment`), front-shell culling + rim color matching (`cull_front_sam3d`), contiguous `[subject_slice, bg_slice]` `.splat` packing (`pack_subject360_scene`), `GET /api/status` `sam3d_available`/`sam3d_detail`, `?mode=subject360`, and sequential `?layer=all|subject` `.ply` export preserving `.pt`.
+  - `web/viewer.js`, `web/sort_worker.js`, `web/video_export.js`, `web/workflow.js`, `web/app.js`, `frontend/src/main.jsx`: 360° orbit (`±75°` pitch), off-thread 16-bit counting depth sort (`sortEpoch`/`inFlightEpoch` + `pendingSort` coalescing), `75°..105°` background auto-fade (`bgFadeAlpha`), `Subject 360°` mode toggle, `Scene` / `Subject only` layer toggle + `-subject.ply` export, `subject360Stages` (10 stages), and 6-second 360° turntable H.264 MP4 export (`turntableOrbitAngles`).
+  - Added unit tests (`tests/test_sam3d_sparse.py`, `tests/test_sam3d.py`, `tests/test_subject360_fuse.py`, `tests/test_subject360_api.py`, `tests/viewer_360.test.mjs`, `tests/workflow.test.mjs`) and opt-in live GPU E2E (`tests/test_subject360_e2e.py`).
+- **Live GPU E2E (`$env:SPLAT_RUN_SAM3D_E2E="1"; uv run --no-sync pytest tests/test_subject360_e2e.py -v -s`, `NVIDIA GeForce RTX 4090 Laptop GPU`, `web/assets/example.webp` 512×512)**:
+  - **Result**: **1/1 passed in `101.75s`**, peak CUDA VRAM **`3.80 GiB`** (`< 14 GiB` limit).
+  - **Splat & PLY counts**: `splats=548,781`, `subject_splats=348,972` (`moge=141,760`, `sam3d=207,212`), `ply_all=548,781` vertices, `ply_subject=348,972` vertices (all finite).
+  - **Stage timings**: `inpaint=2.552s`, `predict_bg=6.568s`, `predict_fg=1.316s`, `complete_360=45.226s`, `fuse=4.860s`, `pack=0.268s`.
+- **Full Quality Gates**:
+  - `uv run --no-sync ruff format --check splat_studio tests tools/export_desktop_onnx.py` — passed (`36` files).
+  - `uv run --no-sync ruff check splat_studio tests tools/export_desktop_onnx.py` — passed.
+  - `uv run --no-sync mypy splat_studio tests tools/export_desktop_onnx.py` — passed (`Success: no issues found in 36 source files`).
+  - `uv run --no-sync pytest -v` — **`102` passed, `2` skipped** (`test_layered_e2e.py`, `test_subject360_e2e.py`).
+  - `node --test tests/viewer_zoom.test.mjs tests/viewer_360.test.mjs tests/mask_editor.test.mjs tests/video_export.test.mjs tests/workflow.test.mjs` — **`24/24` passed**.
