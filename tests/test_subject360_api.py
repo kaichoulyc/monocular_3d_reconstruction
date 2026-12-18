@@ -534,3 +534,83 @@ def test_subject360_no_inpaint_skips_lama_and_runs_single_moge_pass(
     foreground.predict.assert_called_once()
     assert meta["timings"]["inpaint"] == 0.0
     assert meta["orbit_mode"] == "360"
+
+
+def test_subject360_no_inpaint_full_frame_mask_produces_zero_bg_scene(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify inpaint_bg=False + full-frame 255 mask yields valid zero-BG 360."""
+    from splat_studio.layered import subject360
+
+    def fail_if_called(*args: Any, **kwargs: Any) -> Gaussians3D:
+        del args, kwargs
+        raise AssertionError("_lift_moge_background should not be called")
+
+    monkeypatch.setattr(subject360, "_lift_moge_background", fail_if_called)
+
+    width, height = 32, 32
+    src = tmp_path / "src.png"
+    mask = tmp_path / "mask.png"
+    Image.new("RGB", (width, height), color=(100, 120, 140)).save(src)
+    Image.fromarray(
+        np.full((height, width), 255, dtype=np.uint8), mode="L"
+    ).save(mask)
+
+    inpainter = MagicMock()
+    xs = np.linspace(-0.3, 0.3, width, dtype=np.float32)
+    ys = np.linspace(-0.3, 0.3, height, dtype=np.float32)
+    gx, gy = np.meshgrid(xs, ys)
+    fg_pts = np.stack([gx * 2.0, gy * 2.0, np.full_like(gx, 2.0)], axis=-1)
+    nrm = np.zeros((height, width, 3), dtype=np.float32)
+    nrm[..., 2] = -1.0
+    foreground = MagicMock()
+    foreground.predict.return_value = (fg_pts, nrm)
+
+    local_pos = torch.zeros((1, 32, 3), dtype=torch.float32)
+    local_pos[0, :, 0] = torch.linspace(-0.2, 0.2, 32)
+    local_pos[0, :, 2] = torch.linspace(-0.2, 0.2, 32)
+    sam_local = Gaussians3D(
+        mean_vectors=local_pos,
+        singular_values=torch.full((1, 32, 3), 0.02, dtype=torch.float32),
+        quaternions=torch.tensor(
+            [[[1.0, 0.0, 0.0, 0.0]] * 32], dtype=torch.float32
+        ),
+        colors=torch.full((1, 32, 3), 0.5, dtype=torch.float32),
+        opacities=torch.full((1, 32), 0.9, dtype=torch.float32),
+    )
+    sam3d = MagicMock()
+    sam3d.predict.return_value = Sam3DPrediction(
+        gaussians_local=sam_local,
+        rotation=np.eye(3, dtype=np.float32),
+        translation=np.array([0.0, 0.0, 2.1], dtype=np.float32),
+        scale=np.ones((3,), dtype=np.float32),
+    )
+
+    runner = LayeredRunner(
+        inpainter=inpainter, foreground=foreground, sam3d=sam3d
+    )
+    splat_out = tmp_path / "full_mask_360.splat"
+    meta = subject360.reconstruct_subject360(
+        runner,
+        ReconstructRequest(
+            source=src,
+            mask_path=mask,
+            splat_out=splat_out,
+            settings=MaskSettings(
+                edge_grow=0, edge_feather=0, inpaint_bg=False
+            ),
+            device=torch.device("cpu"),
+            limit=2000,
+            publish=lambda *_: None,
+            step=lambda *_: None,
+        ),
+    )
+
+    inpainter.inpaint.assert_not_called()
+    foreground.predict.assert_called_once()
+    assert meta["orbit_mode"] == "360"
+    assert meta["splats"] > 0
+    assert meta["subject_splats"] == meta["splats"]
+    assert splat_out.is_file()
+    assert splat_out.with_suffix(".pt").is_file()

@@ -481,3 +481,145 @@ test("SplatViewer ignores stale worker replies across setShowBackground, reset, 
     globalThis.Worker = prevWorker;
   }
 });
+
+test("SplatViewer falls back to synchronous sort permanently after worker.onerror", () => {
+  const prevResize = globalThis.ResizeObserver;
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCancelRaf = globalThis.cancelAnimationFrame;
+  const prevWindow = globalThis.window;
+  const prevWorker = globalThis.Worker;
+
+  const workerMessages = [];
+  let workerInstantiations = 0;
+  let activeWorker = null;
+  let rafCallbacks = 0;
+  let nextRafCb = null;
+
+  class FakeWorker {
+    constructor() {
+      workerInstantiations += 1;
+      this.onmessage = null;
+      this.onerror = null;
+      this.terminated = false;
+      activeWorker = this;
+    }
+    postMessage(msg) {
+      workerMessages.push(msg);
+    }
+    terminate() {
+      this.terminated = true;
+    }
+  }
+
+  globalThis.ResizeObserver = class {
+    observe() {}
+  };
+  globalThis.requestAnimationFrame = cb => {
+    rafCallbacks += 1;
+    nextRafCb = cb;
+    return rafCallbacks;
+  };
+  globalThis.cancelAnimationFrame = () => {
+    nextRafCb = null;
+  };
+  globalThis.window = { devicePixelRatio: 1 };
+  globalThis.Worker = FakeWorker;
+
+  try {
+    const { gl, subDataUploads } = createMockGl();
+    const canvas = {
+      clientWidth: 400,
+      clientHeight: 400,
+      width: 400,
+      height: 400,
+      hidden: false,
+      parentElement: { style: { setProperty: () => {} } },
+      getContext: () => gl,
+      addEventListener: () => {},
+    };
+
+    const viewer = new SplatViewer(canvas, err => {
+      throw new Error(err);
+    });
+    const scene = {
+      splats: 4,
+      subject_splats: 2,
+      orbit_mode: "360",
+      focus_center: [0, 0, 2.5],
+      width: 400,
+      height: 400,
+      focal: 400,
+      depth: 2.5,
+    };
+    const data = makeTestSplatBuffer([
+      [0, 0, 1],
+      [0, 0, 2],
+      [0, 0, 3],
+      [0, 0, 4],
+    ]);
+
+    viewer.setScene(scene, data);
+    assert.equal(workerInstantiations, 1);
+    if (nextRafCb) {
+      const cb = nextRafCb;
+      nextRafCb = null;
+      cb();
+    }
+
+    // Dispatch an async sort and coalesce a pending sort while in flight.
+    viewer.angles = [Math.PI / 4, 0];
+    viewer.draw();
+    assert.equal(viewer.sortInFlight, true);
+
+    viewer.angles = [Math.PI / 2, 0];
+    viewer.draw();
+    assert.ok(viewer.pendingSort);
+
+    const uploadsBeforeError = subDataUploads.length;
+    const rafBeforeError = rafCallbacks;
+
+    // Simulate worker failure -> terminates worker, clears flight state, sorts synchronously.
+    activeWorker.onerror(new Error("worker crashed"));
+
+    assert.equal(activeWorker.terminated, true);
+    assert.equal(viewer.sortWorkerFailed, true);
+    assert.equal(viewer.sortWorker, null);
+    assert.equal(viewer.sortInFlight, false);
+    assert.equal(viewer.inFlightEpoch, 0);
+    assert.equal(viewer.pendingSort, null);
+    assert.equal(subDataUploads.length, uploadsBeforeError + 1);
+    assert.ok(rafCallbacks > rafBeforeError);
+
+    // Subsequent drags must sort synchronously without recreating a broken Worker.
+    const msgCountAfterError = workerMessages.length;
+    viewer.angles = [Math.PI, 0];
+    viewer.draw();
+    assert.equal(workerInstantiations, 1);
+    assert.equal(workerMessages.length, msgCountAfterError);
+    assert.equal(viewer.sortInFlight, false);
+    assert.equal(viewer.sortedActiveCount, 2);
+    assert.deepEqual(subDataUploads.at(-1), [0, 1]);
+
+    viewer.angles = [-Math.PI / 2, 0];
+    viewer.draw();
+    assert.equal(workerInstantiations, 1);
+    assert.equal(viewer.sortInFlight, false);
+    assert.equal(viewer.sortedActiveCount, 4);
+
+    // Reloading a scene after worker failure must not respawn the failed worker.
+    viewer.setScene(scene, data);
+    assert.equal(workerInstantiations, 1);
+    if (nextRafCb) {
+      const cb = nextRafCb;
+      nextRafCb = null;
+      cb();
+    }
+    assert.equal(viewer.sortWorker, null);
+  } finally {
+    globalThis.ResizeObserver = prevResize;
+    globalThis.requestAnimationFrame = prevRaf;
+    globalThis.cancelAnimationFrame = prevCancelRaf;
+    globalThis.window = prevWindow;
+    globalThis.Worker = prevWorker;
+  }
+});

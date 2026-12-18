@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import numpy.typing as npt
+import torch
 
 from splat_studio.gaussians import Gaussians3D
 from splat_studio.layered.bg_align import (
@@ -211,6 +212,41 @@ def _run_sam3d_completion(
     return prediction, round(time.perf_counter() - start, 3)
 
 
+def _empty_gaussians(device: torch.device) -> Gaussians3D:
+    """Return an empty ``Gaussians3D`` container on ``device``."""
+    return Gaussians3D(
+        mean_vectors=torch.empty((1, 0, 3), dtype=torch.float32, device=device),
+        singular_values=torch.empty(
+            (1, 0, 3), dtype=torch.float32, device=device
+        ),
+        quaternions=torch.empty((1, 0, 4), dtype=torch.float32, device=device),
+        colors=torch.empty((1, 0, 3), dtype=torch.float32, device=device),
+        opacities=torch.empty((1, 0), dtype=torch.float32, device=device),
+    )
+
+
+def _lift_optional_bg(
+    runner: LayeredRunner,
+    scene: _SceneInputs,
+    geom: _MogeGeometry,
+    bg_budget: int,
+) -> Gaussians3D | None:
+    """Lift MoGe background when visible BG pixels exist."""
+    if not np.any(geom.bg_alpha >= 0.5):
+        return None
+    height, width = scene.rgb.shape[:2]
+    bg_lift = ForegroundLiftInput(
+        geom.bg_rgb,
+        geom.bg_alpha,
+        geom.bg_pts,
+        geom.bg_nrm,
+        scene.focal,
+        runner.fg_config,
+        ndc_size=(float(width), float(height)),
+    )
+    return _lift_moge_background(bg_lift, bg_budget)
+
+
 def _fuse_and_push_bg(
     runner: LayeredRunner,
     scene: _SceneInputs,
@@ -224,17 +260,8 @@ def _fuse_and_push_bg(
     start = time.perf_counter()
     height, width = scene.rgb.shape[:2]
     bg_budget = min(200_000, max(0, round(request.limit * 0.25)))
-    bg_lift = ForegroundLiftInput(
-        geom.bg_rgb,
-        geom.bg_alpha,
-        geom.bg_pts,
-        geom.bg_nrm,
-        scene.focal,
-        runner.fg_config,
-        ndc_size=(float(width), float(height)),
-    )
-    raw_bg_g = _lift_moge_background(bg_lift, bg_budget)
-    bg_count = int(raw_bg_g.mean_vectors.shape[1])
+    raw_bg_g = _lift_optional_bg(runner, scene, geom, bg_budget)
+    bg_count = 0 if raw_bg_g is None else int(raw_bg_g.mean_vectors.shape[1])
     subject_budget = max(1, request.limit - min(bg_budget, bg_count))
     fuse_in = Subject360FuseInput(
         geom.fg_rgb,
@@ -247,6 +274,8 @@ def _fuse_and_push_bg(
         subject_budget,
     )
     fused = fuse_moge_and_sam3d(fuse_in)
+    if raw_bg_g is None:
+        raw_bg_g = _empty_gaussians(fused.subject_ndc.mean_vectors.device)
     camera_xy = (width / (2.0 * scene.focal), height / (2.0 * scene.focal))
     bg_g = (
         push_in_hole_bg_behind_fg(

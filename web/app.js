@@ -89,7 +89,7 @@ function dispatchMode() {
   const awaitingMask = selected.phase === "awaiting_mask" && !selected.pending && !activeGeneration;
   const locked = Boolean(activeGeneration) || Boolean(selected.pending) ||
     selected.phase === "awaiting_mask" || Boolean(selected.result);
-  const activeMode = selected.phase === "awaiting_mask"
+  const activeMode = (selected.result || selected.pending || selected.phase === "awaiting_mask")
     ? (selected.mode ?? selectedMode)
     : selectedMode;
   document.dispatchEvent(new CustomEvent("splat:mode", {

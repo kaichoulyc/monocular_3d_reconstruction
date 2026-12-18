@@ -1,6 +1,6 @@
 # Standing Decisions
 
-Verified against: `adea143` (`2026-12-18-sam3d-subject-360`)
+Verified against: `21bffce` (`2026-12-18-sam3d-subject-360`)
 
 1. **Pure MoGe-2 + Self-Contained Gaussian Math (`Splat Studio`)**:
    - All Apple ML-SHARP checkpoints/sources (`third_party/ml-sharp/`), RK3588/RKNN NPU tooling (`tools/`, `rknn*.py`, `Dockerfile.compiler`, `run.sh`), and `push_bg_behind` ("move background to back") options were removed.
@@ -54,4 +54,4 @@ Verified against: `adea143` (`2026-12-18-sam3d-subject-360`)
     - Ports only the 4-checkpoint 3DGS inference path of `facebook/sam-3d-objects` (`pipeline.yaml`, `ss_generator`, `ss_decoder`, `slat_generator`, `slat_decoder_gs`/`slat_decoder_gs_4`) into pure PyTorch (`sam3d.py`, `sam3d_models.py`, `sam3d_sparse.py`) using `NeighborCache` packed-`int64` sparse 3D convs and sequential `bf16`/`fp16` stage unloading (`unload()` + `gc.collect()` + `torch.cuda.empty_cache()`), avoiding `spconv`, `pytorch3d`, `kaolin`, `nvdiffrast`, and `flash-attn` compilation on Windows.
     - Gated Hugging Face credentials (`HF_TOKEN`, `hf auth login`, or `SPLAT_SAM3D_DIR`) are checked lazily (`sam3d_status()` in `GET /api/status` and `Sam3DAuthError` on `subject360` jobs); missing credentials never break server startup, `Subject Focus`, or `Full Scene`.
     - Skips outer border outpainting (`pad=0`) while preserving behind-subject hole inpainting (`inpaint_bg=True`), fuses MoGe-3's native-resolution front shell with bounded similarity-aligned SAM 3D back/side Gaussians (`subject360_fuse.py`, scale `∈ [0.85, 1.18]`, rotation `<= 8°`, identity fallback when `< 8` valid overlap bins), packs `.splat` contiguously as `[subject_slice, bg_slice]`, and preserves `.pt` across sequential `?layer=all` / `?layer=subject` `.ply` exports.
-    - The 360° WebGL viewer (`web/viewer.js`, `web/sort_worker.js`) performs off-thread 16-bit counting depth sorting guarded by monotonic `sortEpoch` / `inFlightEpoch` stale-reply checks, smoothsteps background opacity from `1 -> 0` across `|yaw| ∈ [75°, 105°]`, exposes `Scene` / `Subject only` visibility + `.ply` layer export, and exports 6-second 360° turntable H.264 MP4 loops (`turntableOrbitAngles`).
+    - The 360° WebGL viewer (`web/viewer.js`, `web/sort_worker.js`) performs off-thread 16-bit counting depth sorting guarded by monotonic `sortEpoch` / `inFlightEpoch` stale-reply checks and permanent synchronous `sortSync()` recovery on `worker.onerror`, smoothsteps background opacity from `1 -> 0` across `|yaw| ∈ [75°, 105°]`, exposes `Scene` / `Subject only` visibility + `.ply` layer export, and exports 6-second 360° turntable H.264 MP4 loops (`turntableOrbitAngles`).
