@@ -476,6 +476,31 @@ class ForegroundGeometryModel:
         self._model.to(device)
         return self._model
 
+    def _infer_raw(
+        self,
+        model: Any,
+        tensor: torch.Tensor,
+        fov_x: float,
+        use_fp16: bool,
+    ) -> dict[str, torch.Tensor]:
+        if self._version == 3:
+            opts = MoGe3InferOptions(
+                apply_mask=False,
+                fov_x=fov_x,
+                refine_steps=self._refine_steps,
+                use_fp16=use_fp16,
+            )
+            return cast(dict[str, torch.Tensor], model.infer(tensor, opts))
+        return cast(
+            dict[str, torch.Tensor],
+            model.infer(
+                tensor,
+                fov_x=fov_x,
+                apply_mask=False,
+                use_fp16=use_fp16,
+            ),
+        )
+
     def predict(
         self,
         rgb: npt.NDArray[np.uint8],
@@ -483,9 +508,8 @@ class ForegroundGeometryModel:
         device: torch.device,
     ) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32]]:
         """Predict metric 3D points and surface normals from an RGB image."""
-        width = rgb.shape[1]
         fov_x = 2.0 * math.degrees(
-            math.atan(width / (2.0 * max(focal_px, 1e-3)))
+            math.atan(rgb.shape[1] / (2.0 * max(focal_px, 1e-3)))
         )
         tensor = (
             torch.from_numpy(np.transpose(rgb, (2, 0, 1)).astype(np.float32))
@@ -494,24 +518,7 @@ class ForegroundGeometryModel:
         )
         model = self._ensure_loaded(device)
         with torch.no_grad():
-            if self._version == 3:
-                opts = MoGe3InferOptions(
-                    apply_mask=False,
-                    fov_x=fov_x,
-                    refine_steps=self._refine_steps,
-                    use_fp16=(device.type == "cuda"),
-                )
-                out = cast(dict[str, torch.Tensor], model.infer(tensor, opts))
-            else:
-                out = cast(
-                    dict[str, torch.Tensor],
-                    model.infer(
-                        tensor,
-                        fov_x=fov_x,
-                        apply_mask=False,
-                        use_fp16=(device.type == "cuda"),
-                    ),
-                )
+            out = self._infer_raw(model, tensor, fov_x, device.type == "cuda")
         points = out["points"].detach().float().cpu().numpy()
         normals = out["normal"].detach().float().cpu().numpy()
         return (

@@ -459,3 +459,29 @@ def test_foreground_geometry_model_defaults_to_moge3_and_forwards_refine_steps(
     )
     assert calls[0] == ("v2", MOGE_MODEL_ID, {})
     assert foreground.MOGE_MODEL_ID == "microsoft/moge-2-vitl-normal"
+
+
+def test_run_conv_stack_fp32_out_matches_conv_stack_and_restores_fp32() -> None:
+    """Verify _run_conv_stack_fp32_out matches ConvStack and outputs FP32."""
+    from moge.model.modules import ConvStack
+
+    torch.manual_seed(7)
+    stack = ConvStack(
+        dim_in=[32, 2],
+        dim_res_blocks=[32, 32],
+        dim_out=[None, 3],
+        resamplers=["bilinear"],
+        num_res_blocks=1,
+    ).eval()
+    feats = [torch.randn(1, 32, 4, 4), torch.randn(1, 2, 8, 8)]
+    with torch.no_grad():
+        ref_out = stack(feats)
+        fp32_out = moge3._run_conv_stack_fp32_out(stack, feats)
+    assert torch.allclose(fp32_out[-1], ref_out[-1], atol=1e-5)
+
+    with (
+        torch.no_grad(),
+        torch.autocast(device_type="cpu", dtype=torch.bfloat16),
+    ):
+        amp_out = moge3._run_conv_stack_fp32_out(stack, feats)
+    assert amp_out[-1].dtype == torch.float32

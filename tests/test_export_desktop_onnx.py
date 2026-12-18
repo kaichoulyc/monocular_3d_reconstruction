@@ -4,12 +4,22 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
+import numpy as np
 import pytest
+import torch
 
+from splat_studio.layered.foreground import (
+    MOGE_MODEL_ID,
+    ForegroundGeometryModel,
+)
+from tools import export_desktop_onnx
 from tools.export_desktop_onnx import (
     ModelArtifact,
     ParityReport,
+    _check_moge_parity,
+    _SampleScene,
     assert_parity_thresholds,
     compute_sha256,
     write_manifest,
@@ -95,3 +105,55 @@ def test_compute_sha256_matches_known_digest(tmp_path: Path) -> None:
         digest
         == "9aab83611a94876b02a2b7f48a6d4413177e97748f72e608640f316c9109e8ec"
     )
+
+
+def test_check_moge_parity_uses_moge2_oracle_not_default_moge3(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify ONNX MoGe-2 parity check pins MoGe-2 even when MoGe-3 defaults."""
+    monkeypatch.delenv("SPLAT_MOGE_VERSION", raising=False)
+    seen: list[tuple[int, str]] = []
+
+    def _fake_predict(
+        self: ForegroundGeometryModel,
+        rgb: Any,
+        _focal: float,
+        _device: torch.device,
+    ) -> tuple[Any, Any]:
+        seen.append((self._version, self._model_id))
+        pts = np.ones((*rgb.shape[:2], 3), dtype=np.float32)
+        nrm = np.zeros((*rgb.shape[:2], 3), dtype=np.float32)
+        nrm[..., 2] = 1.0
+        return pts, nrm
+
+    monkeypatch.setattr(ForegroundGeometryModel, "predict", _fake_predict)
+    monkeypatch.setattr(
+        export_desktop_onnx, "_create_ort_session", lambda _p, _ep: object()
+    )
+    monkeypatch.setattr(
+        export_desktop_onnx,
+        "_predict_moge_onnx",
+        lambda _s, rgb, _fov: (
+            np.ones((*rgb.shape[:2], 3), dtype=np.float32),
+            np.dstack(
+                [
+                    np.zeros(rgb.shape[:2], dtype=np.float32),
+                    np.zeros(rgb.shape[:2], dtype=np.float32),
+                    np.ones(rgb.shape[:2], dtype=np.float32),
+                ]
+            ),
+        ),
+    )
+
+    sample = _SampleScene(
+        rgb=np.zeros((8, 8, 3), dtype=np.uint8),
+        focal_px=16.0,
+        fov_x_deg=40.0,
+        path=tmp_path / "sample.png",
+    )
+    rel_err, normal_cos, _, _ = _check_moge_parity(
+        tmp_path / "moge2.onnx", sample, torch.device("cpu")
+    )
+    assert rel_err == 0.0
+    assert normal_cos == pytest.approx(1.0)
+    assert seen == [(2, MOGE_MODEL_ID)]
