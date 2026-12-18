@@ -2,30 +2,26 @@
 
 from __future__ import annotations
 
-import math
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
 import numpy as np
 import numpy.typing as npt
 import torch
 from scipy.ndimage import distance_transform_edt
-from scipy.spatial import cKDTree
-from scipy.spatial.transform import Rotation
 
 from splat_studio.gaussians import Gaussians3D, apply_transform
-from splat_studio.layered.foreground import (
-    ForegroundConfig,
-    ForegroundLiftInput,
-    lift_foreground_gaussians,
-)
+from splat_studio.layered.foreground import ForegroundConfig
 from splat_studio.layered.merge import merge_gaussians
 from splat_studio.layered.sam3d import Sam3DPrediction
 from splat_studio.layered.sam3d_sparse import transform_gaussians_se3
+from splat_studio.layered.subject360_adapt import (
+    align_gaussians_to_silhouette,
+    densify_and_retexture_front_gaussians,
+    warp_gaussians_to_moge,
+)
 
 _MIN_DEPTH = 1e-4
 _MIN_OPACITY = 1.0 / 255.0
-_SCALE_BOUNDS = (0.85, 1.18)
-_MAX_ROT_RAD = math.radians(8.0)
 
 
 @dataclass(frozen=True)
@@ -68,40 +64,6 @@ class Subject360FuseResult:
     focus_center: tuple[float, float, float]
     moge_count: int
     sam3d_count: int
-
-
-@dataclass(frozen=True)
-class _SimilarityPose:
-    """Bounded similarity transform around a fixed 3D pivot."""
-
-    scale: float
-    rotation: npt.NDArray[np.float64]
-    translation: npt.NDArray[np.float64]
-    pivot: npt.NDArray[np.float64]
-
-
-@dataclass(frozen=True)
-class _BinGridSpec:
-    """2D subject-bbox binning geometry on the camera plane."""
-
-    u0: float
-    v0: float
-    u_span: float
-    v_span: float
-    bw: int
-    bh: int
-    focal: float
-    hw: tuple[int, int]
-
-
-@dataclass(frozen=True)
-class _FrontBins:
-    """Matched visible-front point sets from image-plane bin aggregation."""
-
-    src: npt.NDArray[np.float64]
-    dst: npt.NDArray[np.float64]
-    front_sam: npt.NDArray[np.float64]
-    moge_pts: npt.NDArray[np.float64]
 
 
 @dataclass(frozen=True)
@@ -179,278 +141,14 @@ def transform_sam3d_to_opencv(sam3d: Sam3DPrediction) -> Gaussians3D:
     return _mask_gaussians(transformed, keep)
 
 
-def _bin_coords(
-    u: npt.NDArray[np.float64],
-    v: npt.NDArray[np.float64],
-    spec: _BinGridSpec,
-) -> npt.NDArray[np.intp]:
-    """Map continuous pixel coordinates into flattened subject-bbox bin IDs."""
-    bu = np.clip(
-        np.floor((u - spec.u0) / spec.u_span * (spec.bw - 1e-4)).astype(
-            np.intp
-        ),
-        0,
-        spec.bw - 1,
-    )
-    bv = np.clip(
-        np.floor((v - spec.v0) / spec.v_span * (spec.bh - 1e-4)).astype(
-            np.intp
-        ),
-        0,
-        spec.bh - 1,
-    )
-    return bv * spec.bw + bu
-
-
-def _group_moge_bins(
-    moge_pts: npt.NDArray[np.float64],
-    m_bid: npt.NDArray[np.intp],
-) -> tuple[npt.NDArray[np.intp], npt.NDArray[np.float64]]:
-    """Compute median MoGe-3 XYZ point per occupied bin ID."""
-    order = np.argsort(m_bid)
-    sorted_id = m_bid[order]
-    unique_id, splits = np.unique(sorted_id, return_index=True)
-    groups = np.split(moge_pts[order], splits[1:])
-    medians = np.stack([np.median(g, axis=0) for g in groups], axis=0)
-    return unique_id, medians
-
-
-def _group_sam_front_bins(
-    sam_pts: npt.NDArray[np.float64],
-    s_bid: npt.NDArray[np.intp],
-) -> tuple[npt.NDArray[np.intp], npt.NDArray[np.float64]]:
-    """Select the 10th-percentile frontmost SAM 3D point per occupied bin."""
-    order = np.argsort(s_bid)
-    sorted_id = s_bid[order]
-    unique_id, splits = np.unique(sorted_id, return_index=True)
-    groups = np.split(sam_pts[order], splits[1:])
-    picked = []
-    for grp in groups:
-        q10 = float(np.percentile(grp[:, 2], 10))
-        picked.append(grp[int(np.argmin(np.abs(grp[:, 2] - q10)))])
-    return unique_id, np.stack(picked, axis=0)
-
-
-def _filter_front_pairs(
-    m_ids: npt.NDArray[np.intp],
-    m_med: npt.NDArray[np.float64],
-    s_ids: npt.NDArray[np.intp],
-    s_front: npt.NDArray[np.float64],
-    moge_pts: npt.NDArray[np.float64],
-) -> _FrontBins | None:
-    """Intersect MoGe and SAM 3D bins and reject back-surface hits."""
-    _, m_idx, s_idx = np.intersect1d(m_ids, s_ids, return_indices=True)
-    if len(m_idx) < 8:
-        return None
-    src0, dst0 = s_front[s_idx], m_med[m_idx]
-    dz = dst0[:, 2] - src0[:, 2]
-    med_dz = float(np.median(dz))
-    mad_dz = float(np.median(np.abs(dz - med_dz))) * 1.4826
-    keep = np.abs(dz - med_dz) <= max(0.15, 3.0 * mad_dz)
-    if int(np.count_nonzero(keep)) < 8:
-        return None
-
-    z_span = float(np.percentile(moge_pts[:, 2], 95) - moge_pts[:, 2].min())
-    z_ceil = float(np.percentile(moge_pts[:, 2], 95)) + 0.15 * max(z_span, 0.2)
-    front_env = (s_front[:, 2] + med_dz) <= z_ceil
-    front_sam = s_front[front_env] if np.any(front_env) else src0[keep]
-    return _FrontBins(
-        src=src0[keep], dst=dst0[keep], front_sam=front_sam, moge_pts=moge_pts
-    )
-
-
-def _pair_front_bins(
-    pos_sam: npt.NDArray[np.float64],
-    fg_pts: npt.NDArray[np.float32],
-    fg_valid: npt.NDArray[np.bool_],
-    focal_px: float,
-) -> _FrontBins | None:
-    """Build matched front-surface bin pairs and front-envelope points."""
-    ys, xs = np.nonzero(fg_valid)
-    height, width = fg_valid.shape[:2]
-    grid = min(128, max(8, round(math.sqrt(len(pos_sam) / 3.0))))
-    u0, u1 = float(xs.min()), float(xs.max())
-    v0, v1 = float(ys.min()), float(ys.max())
-    spec = _BinGridSpec(
-        u0=u0,
-        v0=v0,
-        u_span=max(u1 - u0 + 1.0, 1.0),
-        v_span=max(v1 - v0 + 1.0, 1.0),
-        bw=min(grid, max(1, int(u1 - u0) + 1)),
-        bh=min(grid, max(1, int(v1 - v0) + 1)),
-        focal=max(focal_px, 1e-3),
-        hw=(height, width),
-    )
-    moge_pts = fg_pts[ys, xs].astype(np.float64)
-    m_bid = _bin_coords(xs.astype(np.float64), ys.astype(np.float64), spec)
-    m_ids, m_med = _group_moge_bins(moge_pts, m_bid)
-
-    z_s = pos_sam[:, 2]
-    us = spec.focal * pos_sam[:, 0] / z_s + width * 0.5
-    vs = spec.focal * pos_sam[:, 1] / z_s + height * 0.5
-    in_b = (us >= u0 - 2.0) & (us <= u1 + 2.0) & (vs >= v0 - 2.0)
-    in_b &= vs <= v1 + 2.0
-    if int(np.count_nonzero(in_b)) < 8:
-        return None
-    s_bid = _bin_coords(us[in_b], vs[in_b], spec)
-    s_ids, s_front = _group_sam_front_bins(pos_sam[in_b], s_bid)
-    return _filter_front_pairs(m_ids, m_med, s_ids, s_front, moge_pts)
-
-
-def _clamp_rotation_and_scale(
-    rot: npt.NDArray[np.float64], scale: float
-) -> tuple[npt.NDArray[np.float64], float]:
-    """Clamp rotation angle to ``<= 8 deg`` and scale to ``[0.85, 1.18]``."""
-    rotvec = Rotation.from_matrix(rot).as_rotvec()
-    ang = float(np.linalg.norm(rotvec))
-    if ang > _MAX_ROT_RAD and ang > 1e-8:
-        rot = Rotation.from_rotvec(rotvec * (_MAX_ROT_RAD / ang)).as_matrix()
-    clamped_s = max(_SCALE_BOUNDS[0], min(_SCALE_BOUNDS[1], float(scale)))
-    return rot, clamped_s
-
-
-def _solve_weighted_similarity(
-    src: npt.NDArray[np.float64],
-    dst: npt.NDArray[np.float64],
-    weights: npt.NDArray[np.float64],
-    pivot: npt.NDArray[np.float64],
-) -> _SimilarityPose | None:
-    """Solve one bounded Huber-weighted Umeyama step around ``pivot``."""
-    w_sum = float(np.sum(weights))
-    if not math.isfinite(w_sum) or w_sum <= 1e-9:
-        return None
-    wn = weights / w_sum
-    mu_s = np.sum(wn[:, None] * src, axis=0)
-    mu_d = np.sum(wn[:, None] * dst, axis=0)
-    ds = src - mu_s
-    dd = dst - mu_d
-    var_s = float(np.sum(wn * np.sum(ds * ds, axis=1)))
-    if not math.isfinite(var_s) or var_s <= 1e-9:
-        return None
-
-    cov = (ds * wn[:, None]).T @ dd + (1e-6 * var_s) * np.eye(3)
-    if not np.isfinite(cov).all():
-        return None
-    u_mat, _, vt_mat = np.linalg.svd(cov)
-    sign = 1.0 if float(np.linalg.det(vt_mat.T @ u_mat.T)) >= 0.0 else -1.0
-    rot = vt_mat.T @ np.diag([1.0, 1.0, sign]) @ u_mat.T
-    rot, _ = _clamp_rotation_and_scale(rot, 1.0)
-    scale = float(np.sum(wn * np.sum(dd * (ds @ rot.T), axis=1)) / var_s)
-    rot, scale = _clamp_rotation_and_scale(rot, scale)
-    trans = mu_d - pivot - scale * (rot @ (mu_s - pivot))
-    if not (np.isfinite(rot).all() and np.isfinite(trans).all()):
-        return None
-    return _SimilarityPose(
-        scale=scale, rotation=rot, translation=trans, pivot=pivot
-    )
-
-
-def _fit_huber_irls(
-    src: npt.NDArray[np.float64],
-    dst: npt.NDArray[np.float64],
-    init: _SimilarityPose,
-    iters: int,
-) -> _SimilarityPose | None:
-    """Run Huber IRLS iterations over fixed 3D correspondences."""
-    pose: _SimilarityPose | None = init
-    for _ in range(iters):
-        assert pose is not None
-        pred = (
-            pose.scale * ((src - pose.pivot) @ pose.rotation.T)
-            + pose.pivot
-            + pose.translation
-        )
-        res = np.linalg.norm(pred - dst, axis=1)
-        med = float(np.median(res))
-        mad = float(np.median(np.abs(res - med))) * 1.4826
-        delta = max(0.015, min(0.15, 1.5 * max(mad, 0.01)))
-        w = np.where(res <= delta, 1.0, delta / np.maximum(res, 1e-8))
-        w = np.where(res > 3.5 * delta, w * 0.05, w)
-        next_pose = _solve_weighted_similarity(src, dst, w, pose.pivot)
-        if next_pose is None:
-            return pose
-        pose = next_pose
-    return pose
-
-
-def _refine_similarity_icp(
-    bins: _FrontBins, init: _SimilarityPose
-) -> _SimilarityPose:
-    """Refine initial bin pose via 3D nearest-neighbor Huber ICP."""
-    pose = init
-    tree = cKDTree(bins.moge_pts)
-    for _ in range(4):
-        cur = (
-            pose.scale * ((bins.front_sam - pose.pivot) @ pose.rotation.T)
-            + pose.pivot
-            + pose.translation
-        )
-        dist, nn_idx = tree.query(cur)
-        med_d = float(np.median(dist))
-        inlier = dist <= max(0.05, 2.5 * med_d)
-        if int(np.count_nonzero(inlier)) < 8:
-            break
-        updated = _fit_huber_irls(
-            bins.front_sam[inlier], bins.moge_pts[nn_idx[inlier]], pose, iters=4
-        )
-        if updated is None:
-            break
-        pose = updated
-    return pose
-
-
-def _apply_similarity_pose(
-    sam3d_cam: Gaussians3D, pose: _SimilarityPose
-) -> Gaussians3D:
-    """Apply bounded similarity pose around ``pose.pivot`` to Gaussians."""
-    t_eff = (
-        pose.pivot
-        + pose.translation
-        - pose.scale * (pose.rotation @ pose.pivot)
-    )
-    dev = sam3d_cam.mean_vectors.device
-    dtype = sam3d_cam.mean_vectors.dtype
-    rot_t = torch.from_numpy(pose.rotation.astype(np.float32)).to(dev, dtype)
-    trans_t = torch.from_numpy(t_eff.astype(np.float32)).to(dev, dtype)
-    scale_t = torch.full((3,), pose.scale, device=dev, dtype=dtype)
-    return transform_gaussians_se3(sam3d_cam, rot_t, trans_t, scale_t)
-
-
 def polish_sam3d_alignment(
     sam3d_cam: Gaussians3D,
     fg_pts: npt.NDArray[np.float32],
     alpha: npt.NDArray[np.float32],
     focal_px: float,
 ) -> Gaussians3D:
-    """Refine SAM 3D alignment against MoGe-3 reliable interior points."""
-    valid_sam = _valid_gaussian_mask(sam3d_cam)
-    fg_valid = (
-        (alpha >= 0.85)
-        & np.isfinite(fg_pts).all(axis=-1)
-        & (fg_pts[..., 2] > _MIN_DEPTH)
-    )
-    if int(valid_sam.sum().item()) < 8 or int(np.count_nonzero(fg_valid)) < 8:
-        return sam3d_cam
-
-    pos_all = (
-        sam3d_cam.mean_vectors[0].detach().cpu().numpy().astype(np.float64)
-    )
-    bins = _pair_front_bins(
-        pos_all[valid_sam.cpu().numpy()], fg_pts, fg_valid, focal_px
-    )
-    if bins is None:
-        return sam3d_cam
-
-    init = _SimilarityPose(
-        scale=1.0,
-        rotation=np.eye(3, dtype=np.float64),
-        translation=np.median(bins.dst - bins.src, axis=0),
-        pivot=np.median(bins.src, axis=0),
-    )
-    pose = _fit_huber_irls(bins.src, bins.dst, init, iters=6)
-    if pose is None:
-        return sam3d_cam
-    return _apply_similarity_pose(sam3d_cam, _refine_similarity_icp(bins, pose))
+    """Refine SAM 3D alignment against silhouette and MoGe-3 metric depth."""
+    return align_gaussians_to_silhouette(sam3d_cam, fg_pts, alpha, focal_px)
 
 
 def _build_cull_context(
@@ -602,25 +300,6 @@ def cull_front_sam3d(
     return _apply_rim_color_match(surviving, fg_rgb, ctx, focal_px)
 
 
-def _budget_subject_fg_config(
-    cfg: ForegroundConfig,
-    alpha: npt.NDArray[np.float32],
-    fg_budget: int,
-) -> ForegroundConfig:
-    """Size MoGe-3 front lifting resolution to fit remaining subject budget."""
-    height, width = alpha.shape[:2]
-    native_long = max(height, width)
-    fg_px = int(np.count_nonzero(alpha >= cfg.alpha_threshold))
-    if fg_px <= fg_budget or fg_budget <= 0:
-        return replace(
-            cfg, max_long_edge=max(1, min(native_long, cfg.max_long_edge))
-        )
-    target_px = max(1, int(fg_budget * 0.97))
-    scale = math.sqrt(target_px / fg_px)
-    scaled_edge = min(native_long, max(16, math.floor(native_long * scale)))
-    return replace(cfg, max_long_edge=min(cfg.max_long_edge, scaled_edge))
-
-
 def _to_ndc_gaussians(
     gaussians_cam: Gaussians3D,
     width: int,
@@ -652,9 +331,9 @@ def _trimmed_metric_median(
 
 
 def _compute_focus_center(
-    sam3d_aligned: Gaussians3D,
-    moge_ndc: Gaussians3D,
-    sam3d_ndc: Gaussians3D,
+    sam3d_warped: Gaussians3D,
+    front_ndc: Gaussians3D,
+    back_ndc: Gaussians3D,
     dims: tuple[int, int, float],
 ) -> tuple[float, float, float]:
     """Compute outlier-trimmed metric 3D centroid ``(cx, cy, cz)``."""
@@ -663,69 +342,51 @@ def _compute_focus_center(
         [width / (2.0 * focal_px), height / (2.0 * focal_px), 1.0],
         dtype=np.float32,
     )
-    moge_m = moge_ndc.mean_vectors[0].detach().cpu().numpy() * unproj
-    sam_cull_m = sam3d_ndc.mean_vectors[0].detach().cpu().numpy() * unproj
-    if len(sam_cull_m) == 0:
+    moge_m = front_ndc.mean_vectors[0].detach().cpu().numpy() * unproj
+    sam_back_m = back_ndc.mean_vectors[0].detach().cpu().numpy() * unproj
+    if len(sam_back_m) == 0:
         return _trimmed_metric_median(moge_m)
-    sam_full_m = sam3d_aligned.mean_vectors[0].detach().cpu().numpy()
+    sam_full_m = sam3d_warped.mean_vectors[0].detach().cpu().numpy()
     if len(moge_m) == 0 or (
         float(np.percentile(sam_full_m[:, 2], 15))
         <= float(np.median(moge_m[:, 2])) + 0.1
     ):
         return _trimmed_metric_median(sam_full_m)
-    n_eq = min(len(moge_m), len(sam_cull_m))
+    n_eq = min(len(moge_m), len(sam_back_m))
     m_sub = moge_m[np.linspace(0, len(moge_m) - 1, num=n_eq, dtype=np.intp)]
-    s_sub = sam_cull_m[
-        np.linspace(0, len(sam_cull_m) - 1, num=n_eq, dtype=np.intp)
+    s_sub = sam_back_m[
+        np.linspace(0, len(sam_back_m) - 1, num=n_eq, dtype=np.intp)
     ]
     return _trimmed_metric_median(np.concatenate([m_sub, s_sub], axis=0))
 
 
-def _lift_moge_front(
-    inputs: Subject360FuseInput, sam3d_count: int
-) -> Gaussians3D:
-    """Lift MoGe-3 front shell within remaining subject splat budget."""
-    moge_budget = max(1, inputs.subject_budget - sam3d_count)
-    moge_cfg = _budget_subject_fg_config(
-        inputs.fg_config, inputs.alpha, moge_budget
-    )
-    return lift_foreground_gaussians(
-        ForegroundLiftInput(
-            rgb=inputs.rgb,
-            alpha=inputs.alpha,
-            points_3d=inputs.fg_pts,
-            normals=inputs.fg_nrm,
-            focal_px=inputs.focal_px,
-            config=moge_cfg,
-        )
-    )
-
-
 def fuse_moge_and_sam3d(inputs: Subject360FuseInput) -> Subject360FuseResult:
-    """Align SAM 3D to MoGe-3, cull front interior, and fuse in NDC space."""
+    """Align/warp SAM 3D to MoGe-3, densify photo front, and convert to NDC."""
     sam3d_cam = transform_sam3d_to_opencv(inputs.sam3d)
     sam3d_aligned = polish_sam3d_alignment(
         sam3d_cam, inputs.fg_pts, inputs.alpha, inputs.focal_px
     )
-    sam3d_cull = cull_front_sam3d(
-        sam3d_aligned,
-        inputs.fg_pts,
-        inputs.fg_nrm,
+    sam3d_warped = warp_gaussians_to_moge(
+        sam3d_aligned, inputs.fg_pts, inputs.alpha, inputs.focal_px
+    )
+    front_cam, back_cam = densify_and_retexture_front_gaussians(
+        sam3d_warped,
+        inputs.rgb,
         inputs.alpha,
         inputs.focal_px,
-        inputs.rgb,
+        inputs.subject_budget,
     )
     height, width = inputs.rgb.shape[:2]
-    sam3d_ndc = _to_ndc_gaussians(sam3d_cull, width, height, inputs.focal_px)
-    sam3d_count = int(sam3d_ndc.mean_vectors.shape[1])
-    moge_fg_ndc = _lift_moge_front(inputs, sam3d_count)
-    moge_count = int(moge_fg_ndc.mean_vectors.shape[1])
+    front_ndc = _to_ndc_gaussians(front_cam, width, height, inputs.focal_px)
+    back_ndc = _to_ndc_gaussians(back_cam, width, height, inputs.focal_px)
+    moge_count = int(front_ndc.mean_vectors.shape[1])
+    sam3d_count = int(back_ndc.mean_vectors.shape[1])
     if moge_count + sam3d_count == 0:
         raise ValueError("Fused 360° subject contains zero valid Gaussians.")
 
-    subject_ndc = merge_gaussians(moge_fg_ndc, sam3d_ndc)
+    subject_ndc = merge_gaussians(front_ndc, back_ndc)
     focus_center = _compute_focus_center(
-        sam3d_aligned, moge_fg_ndc, sam3d_ndc, (width, height, inputs.focal_px)
+        sam3d_warped, front_ndc, back_ndc, (width, height, inputs.focal_px)
     )
     return Subject360FuseResult(
         subject_ndc=subject_ndc,
