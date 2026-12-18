@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `d4789ab` (`main`)
+Verified against: `bfb80f0` (`2026-12-18-moge3-cpu-refiner`)
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -267,3 +267,20 @@ Verified against: `d4789ab` (`main`)
   - `cargo test --workspace --manifest-path desktop/Cargo.toml` — **`91` passed, `0` failed, `2` ignored** (`splat-app`: `4` + `14`, `splat-core`: `26` + `7`, `splat-infer`: `16` + `2` ignored, `splat-models`: `2` + `10`, `splat-render`: `5`, `splat-video`: `3` + `4`).
   - `cargo check -p splat-core -p splat-render -p splat-video --all-targets --target x86_64-pc-windows-msvc --manifest-path desktop/Cargo.toml` — passed (`0` errors, `0` warnings).
   - `./desktop/installer/build_dmg.sh` — built `desktop/installer/SplatStudio-0.1.0-arm64.dmg` (**`17.49 MB` / `18,343,316` bytes**, `< 50 MB`, `arm64`, valid `Info.plist`, ad-hoc `codesign --verify --deep --strict`).
+
+## 2026-12-18 (`bfb80f0`) — MoGe-3 Pure-PyTorch CPU/CUDA Sparse Refiner (`splat_studio/`)
+- **Spec & Plan**: `docs/superpowers/specs/2026-12-18-moge3-cpu-refiner-design.md`, `docs/superpowers/plans/2026-12-18-moge3-cpu-refiner.md`.
+- **Implementation**:
+  - Added `splat_studio/layered/moge3.py` (`NeighborCache`, `PoolCache`, `build_neighbor_cache`, `SubmanifoldConv3d`, `SparseResBlock3d`, `PoolDown`, `NearestUp`, `Sparse3DUNet`, `MoGe3Model`, `MoGe3InferOptions`) running MoGe-3 (`microsoft/moge-3-vitl`) in pure PyTorch on both CUDA and CPU with zero `FlexGEMM`/`Triton` dependencies.
+  - Updated `splat_studio/layered/foreground.py` (`MOGE3_MODEL_ID`, `resolve_moge_version`, `resolve_moge_refine_steps`, `ForegroundGeometryModel`) to default to MoGe-3 (`refine_steps=3`) while preserving `SPLAT_MOGE_VERSION=2` / `SPLAT_MOGE_REFINE_STEPS=0..3` overrides and `MOGE_MODEL_ID = "microsoft/moge-2-vitl-normal"`.
+  - Added `tests/test_moge3_refiner.py` (dense `F.conv3d` & `AvgPool3d` equivalence, boundary safety, FP32 negative-`logz` voxelization, `refine_steps=0..2`, strict checkpoint loading, env validation, and MoGe-2 fallback) and updated `tests/test_layered_foreground.py::test_foreground_geometry_model_predict_and_unload`.
+- **Quality Gates**:
+  - `uv run --no-sync ruff format --check splat_studio tests tools/export_desktop_onnx.py` — passed (`26` files).
+  - `uv run --no-sync ruff check splat_studio tests tools/export_desktop_onnx.py` — passed.
+  - `uv run --no-sync mypy splat_studio tests tools/export_desktop_onnx.py` — passed (`Success: no issues found in 26 source files`).
+  - `uv run --no-sync pytest -v` — **`59` passed, `1` skipped** (`test_layered_e2e.py`).
+- **Live `microsoft/moge-3-vitl` Verification (`web/assets/example.webp`, `512×512`, `focal=502.06`)**:
+  - **CUDA (`refine_steps=3`)**: `cold=13.151s` (incl. initial HF weight load), `warm=1.300s`, `z=[0.440, 3.353]`, unit normals (`1.0000`); vs. `refine_steps=0` (`warm=0.141s`, `z=[0.441, 3.587]`, median rel depth diff `0.00487`); vs. MoGe-2 (`warm=0.153s`).
+  - **CPU (`refine_steps=3`)**: `cold=25.559s`, `warm=17.943s`, `z=[0.440, 3.360]`, unit normals (`1.0000`); `refine_steps=0`: `cold=7.918s`, `warm=5.301s`.
+  - **CUDA vs. CPU (`v3`, `refine_steps=3`)**: median relative depth diff `0.00101`, mean normal cosine `1.000000`.
+  - **Live E2E (`SPLAT_RUN_E2E=1 uv run --no-sync pytest tests/test_layered_e2e.py -v -s`)**: **1/1 passed in 29.02s**.

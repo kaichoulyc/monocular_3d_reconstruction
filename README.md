@@ -6,8 +6,8 @@ Local monocular 3D Gaussian Splatting workbench for turning single photos into i
 
 Splat Studio provides two reconstruction workflows from a single photograph (JPEG, PNG, or WebP in the Python Web UI; the native Desktop app also supports BMP, GIF, TIFF, ICO, TGA, QOI, PNM, plus HEIC, HEIF, AVIF, and JP2 on macOS):
 
-- **Subject Focus (Layered Mode):** Segments the foreground subject with **BiRefNet**, allows interactive mask refinement (`Overlay`/`Cutout`, brush add/erase, edge grow/softness, optional LaMa background inpainting), reconstructs unified metric geometry for foreground and background with **MoGe-2**, aligns inpainted holes and outpainted borders seamlessly via inverse-depth Poisson stitching, and lifts both layers into a merged 3D Gaussian scene.
-- **Full Scene:** Runs single-pass **MoGe-2** depth and surface normal estimation with tilt-aware **LaMa** border outpainting and packs a budget-sized 3D Gaussian scene.
+- **Subject Focus (Layered Mode):** Segments the foreground subject with **BiRefNet**, allows interactive mask refinement (`Overlay`/`Cutout`, brush add/erase, edge grow/softness, optional LaMa background inpainting), reconstructs unified metric geometry for foreground and background with **MoGe-3** in the Python Web UI (or **MoGe-2** ONNX in the Desktop app), aligns inpainted holes and outpainted borders seamlessly via inverse-depth Poisson stitching, and lifts both layers into a merged 3D Gaussian scene.
+- **Full Scene:** Runs single-pass **MoGe-3** (Python Web UI) / **MoGe-2** (Desktop ONNX) depth and surface normal estimation with tilt-aware **LaMa** border outpainting and packs a budget-sized 3D Gaussian scene.
 
 In both modes, the interactive **WebGL 2** preview lets you explore parallax depth (up to `9°` tilt with pre-outpainted borders), zoom (`0.5×`–`4.0×`) and pan (`Shift`+drag / right-drag), download compact `.splat` previews, export metric `.ply` point/Gaussian clouds, or export seamless 4-second looping **H.264 MP4** orbit videos.
 
@@ -75,7 +75,7 @@ On first run, `run.ps1`:
 3. Builds the React + Vite frontend bundle (`web/index.html` and `web/ui/`).
 4. Starts FastAPI + Uvicorn at `http://127.0.0.1:8765/`.
 
-BiRefNet (`ZhengPeng7/BiRefNet`) and MoGe-2 (`microsoft/moge-2-vitl-normal`) weights are downloaded on demand and cached by Hugging Face.
+BiRefNet (`ZhengPeng7/BiRefNet`) and MoGe-3 (`microsoft/moge-3-vitl`, with pure-PyTorch CPU/CUDA sparse 3D refinement and zero `FlexGEMM`/`Triton` dependencies; or `microsoft/moge-2-vitl-normal` when `SPLAT_MOGE_VERSION=2`) weights are downloaded on demand and cached by Hugging Face.
 
 ##### Launcher Options & Environment Variables
 
@@ -86,6 +86,8 @@ BiRefNet (`ZhengPeng7/BiRefNet`) and MoGe-2 (`microsoft/moge-2-vitl-normal`) wei
   - `SPLAT_HOST` — bind address (default `127.0.0.1`)
   - `SPLAT_PORT` — bind port (default `8765`)
   - `SPLAT_TORCH_DEVICE` — device override (`auto`, `cuda`, `mps`, `cpu`)
+  - `SPLAT_MOGE_VERSION` — geometry model version in the Python Web UI (`3` default, or `2` for MoGe-2 fallback)
+  - `SPLAT_MOGE_REFINE_STEPS` — MoGe-3 sparse 3D refinement iterations (`0`–`3`, default `3`)
   - `SPLAT_VIEW_SPLATS` — maximum splats in `.splat` preview (default `1000000`)
   - `SPLAT_CPU_THREADS` — PyTorch CPU worker thread count
 
@@ -96,7 +98,7 @@ BiRefNet (`ZhengPeng7/BiRefNet`) and MoGe-2 (`microsoft/moge-2-vitl-normal`) wei
 | `splat_studio/server.py` | FastAPI endpoints, job queue, scene streaming, MP4 transcode route |
 | `splat_studio/gaussians.py` | `Gaussians3D`, quaternion/covariance math, unprojection, binary `.ply` export |
 | `splat_studio/model.py` | EXIF-aware image loading, device selection, `.splat` packing, PLY export |
-| `splat_studio/layered/` | BiRefNet matting, LaMa inpainting/outpainting, MoGe-2 lifting, depth alignment, packing, video |
+| `splat_studio/layered/` | BiRefNet matting, LaMa inpainting/outpainting, pure-PyTorch MoGe-3/MoGe-2 lifting, depth alignment, packing, video |
 | `frontend/` | React 19 + Tailwind CSS v4 + Vite UI source |
 | `web/` | WebGL 2 `.splat` viewer, mask editor, workflow timeline, MP4 exporter |
 | `desktop/` | Standalone Rust desktop workspace (`splat-core`, `splat-models`, `splat-infer`, `splat-render`, `splat-video`, `splat-app`), Windows NSIS installer, and macOS `.dmg` packager (`desktop/installer/`) |
@@ -156,7 +158,8 @@ Splat Studio's source code is licensed under the [MIT License](LICENSE). Third-p
 | --- | --- | --- | --- | --- |
 | **BiRefNet** | Python Web UI, Desktop ONNX, `gs-refine` | [`ZhengPeng7/BiRefNet`](https://huggingface.co/ZhengPeng7/BiRefNet) | MIT | [`docs/licenses/MIT-BiRefNet.txt`](docs/licenses/MIT-BiRefNet.txt) |
 | **LaMa** | Python Web UI, Desktop ONNX, `gs-refine` | [`advimman/lama`](https://github.com/advimman/lama) / [`enesmsahin/simple-lama-inpainting`](https://github.com/enesmsahin/simple-lama-inpainting) | Apache-2.0 | [`docs/licenses/Apache-2.0-LaMa.txt`](docs/licenses/Apache-2.0-LaMa.txt) |
-| **MoGe-2** (+ `facebook/dinov2-large`) | Python Web UI, Desktop ONNX, `gs-refine` | [`microsoft/moge-2-vitl-normal`](https://huggingface.co/microsoft/moge-2-vitl-normal) / [`microsoft/MoGe`](https://github.com/microsoft/MoGe) | **CC BY-NC-SA 4.0 (weights, non-commercial)**; MIT (code); Apache-2.0 (DINOv2) | [`docs/licenses/CC-BY-NC-SA-4.0-MoGe2.txt`](docs/licenses/CC-BY-NC-SA-4.0-MoGe2.txt) |
+| **MoGe-3** (+ `facebook/dinov2-large`) | Python Web UI (default) | [`microsoft/moge-3-vitl`](https://huggingface.co/microsoft/moge-3-vitl) / [`microsoft/MoGe`](https://github.com/microsoft/MoGe) | **CC BY-NC-SA 4.0 (weights, non-commercial)**; MIT (code); Apache-2.0 (DINOv2) | [`docs/licenses/CC-BY-NC-SA-4.0-MoGe2.txt`](docs/licenses/CC-BY-NC-SA-4.0-MoGe2.txt) |
+| **MoGe-2** (+ `facebook/dinov2-large`) | Desktop ONNX, `gs-refine`, Python fallback | [`microsoft/moge-2-vitl-normal`](https://huggingface.co/microsoft/moge-2-vitl-normal) / [`microsoft/MoGe`](https://github.com/microsoft/MoGe) | **CC BY-NC-SA 4.0 (weights, non-commercial)**; MIT (code); Apache-2.0 (DINOv2) | [`docs/licenses/CC-BY-NC-SA-4.0-MoGe2.txt`](docs/licenses/CC-BY-NC-SA-4.0-MoGe2.txt) |
 | **Difix3D+** | `gs-refine` (optional Stage 4) | [`nvidia/difix_ref`](https://huggingface.co/nvidia/difix_ref) / [`nv-tlabs/Difix3D`](https://github.com/nv-tlabs/Difix3D) | **NVIDIA License (research / non-commercial)** + [`stabilityai/sd-turbo` terms](https://huggingface.co/stabilityai/sd-turbo/blob/main/LICENSE.md) | [`docs/licenses/NVIDIA-Difix3D.txt`](docs/licenses/NVIDIA-Difix3D.txt) |
 | **gsplat** | `gs-refine` | [`nerfstudio-project/gsplat`](https://github.com/nerfstudio-project/gsplat) | Apache-2.0 | — |
 | **shadcn/ui** | Web frontend (`frontend/`) | [`shadcn/ui`](https://ui.shadcn.com/) | MIT | [`docs/LICENSE-shadcn.md`](docs/LICENSE-shadcn.md) |

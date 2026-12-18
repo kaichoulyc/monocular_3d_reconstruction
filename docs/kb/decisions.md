@@ -1,6 +1,6 @@
 # Standing Decisions
 
-Verified against: `d4789ab` (`main`)
+Verified against: `bfb80f0` (`2026-12-18-moge3-cpu-refiner`)
 
 1. **Pure MoGe-2 + Self-Contained Gaussian Math (`Splat Studio`)**:
    - All Apple ML-SHARP checkpoints/sources (`third_party/ml-sharp/`), RK3588/RKNN NPU tooling (`tools/`, `rknn*.py`, `Dockerfile.compiler`, `run.sh`), and `push_bg_behind` ("move background to back") options were removed.
@@ -45,3 +45,7 @@ Verified against: `d4789ab` (`main`)
    - Kept 100% isolated from root `pyproject.toml` / `uv.lock` / `splat_studio/` so `gsplat==1.5.3` (`pt24cu124` prebuilt `cp310-win_amd64` wheel on PyTorch `2.4.1+cu124`), `diffusers==0.25.1` + `peft`, and `setuptools>=68` (imported by `gsplat.cuda._backend`) run on Windows with zero local CUDA/MSVC compilation.
    - Uses pure-PyTorch 11x11 Gaussian SSIM (`gs_refine/losses.py`) instead of native `fused-ssim`, and self-hosts `nvidia/difix_ref` (`gs_refine/difix.py`) directly from HF components (`AutoencoderKL` with sliced VAE skip acts + `UNet2DConditionModel`) since `pipeline_difix.py` is not shipped on Hugging Face.
    - Runs end-to-end in metric OpenCV camera space (`+X` right, `+Y` down, `+Z` forward), unloads heavy models with `gc.collect()` + `torch.cuda.empty_cache()` between stages to fit comfortably inside 16 GB VRAM, anchors the unperturbed source photo in RGB and metric depth, and auto-defaults `--sh-degree 0` when `--no-difix` is passed without an explicit `--sh-degree`.
+
+10. **Pure-PyTorch MoGe-3 Sparse 3D Refiner in Python Web App (`splat_studio/layered/moge3.py`)**:
+    - Upstream `microsoft/MoGe` v3 pulls `FlexGEMM` (Triton GPU kernels with no CPU fallback and no macOS wheels), which would break `uv sync --extra cpu` and CPU execution. `splat_studio/` keeps the pinned `moge` commit (`07444410f1e33f402353b99d6ccd26bd31e469e8`) for the shared 2D ViT-L backbone (`moge.model.v2.MoGeModel` with `remap_output="exp"`) and implements MoGe-3's 5-level `Sparse3DUNet` refiner (`[32, 64, 128, 256, 512]` channels, `refiner_depth_resolution=256.0`) in pure PyTorch (`NeighborCache` via packed `int64` sort + `torch.searchsorted`, active-edge `SubmanifoldConv3d` avoiding `[M, 27, C]` allocations, `PoolDown` via `torch.unique` + `index_add_`, cached-index `NearestUp`, and FP32 `voxelize` + head projections).
+    - `ForegroundGeometryModel` defaults to `microsoft/moge-3-vitl` with `SPLAT_MOGE_VERSION=3|2` and `SPLAT_MOGE_REFINE_STEPS=0..3` (default `3` on CUDA and CPU for parity), while preserving `MOGE_MODEL_ID = "microsoft/moge-2-vitl-normal"` and leaving `desktop/` ONNX and `tools/gs_refine/` on MoGe-2.
