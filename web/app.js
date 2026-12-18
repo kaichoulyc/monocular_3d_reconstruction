@@ -62,7 +62,7 @@ function predictSeconds(scene) {
   if (Number.isFinite(direct)) return direct;
   const t = scene?.timings;
   if (!t) return null;
-  const parts = [t.inpaint, t.predict_bg, t.predict_fg];
+  const parts = [t.inpaint, t.predict_bg, t.predict_fg, t.complete_360, t.fuse];
   if (parts.some(Number.isFinite)) {
     return parts.reduce((sum, v) => sum + (Number.isFinite(v) ? v : 0), 0);
   }
@@ -86,10 +86,14 @@ async function jsonResponse(response) {
 }
 
 function dispatchMode() {
+  const awaitingMask = selected.phase === "awaiting_mask" && !selected.pending && !activeGeneration;
   const locked = Boolean(activeGeneration) || Boolean(selected.pending) ||
     selected.phase === "awaiting_mask" || Boolean(selected.result);
+  const activeMode = selected.phase === "awaiting_mask"
+    ? (selected.mode ?? selectedMode)
+    : selectedMode;
   document.dispatchEvent(new CustomEvent("splat:mode", {
-    detail: { mode: selectedMode, locked },
+    detail: { mode: activeMode, locked, awaitingMask },
   }));
 }
 
@@ -154,7 +158,23 @@ function presentStatus() {
     : selected.phase === "awaiting_mask" ? "Review the subject mask, then click Reconstruct 3D."
     : selected.file ? "Generate a scene to measure each stage." : "Upload an image to measure each stage.";
   workflow.update(selected.workflow ?? emptyWorkflow, summary);
-  announce(selected.exporting ? "Preparing the full PLY scene…" : selected.error || selected.message || (!server.ready ? server.detail : ""), Boolean(selected.error || (!server.ready && server.detail)));
+  const activeMode = selected.phase === "awaiting_mask"
+    ? (selected.mode ?? selectedMode)
+    : selectedMode;
+  const sam3dHint = server.ready &&
+    server.sam3d_available === false &&
+    activeMode === "subject360" &&
+    !selected.result &&
+    !selected.pending
+    ? (server.sam3d_detail || "Subject 360° requires SAM 3D weights or Hugging Face authentication.")
+    : "";
+  const subjectOnlyPly = selected.result?.scene?.orbit_mode === "360" &&
+    selected.showBackground === false;
+  const exportMsg = subjectOnlyPly ? "Preparing the subject-only PLY…" : "Preparing the full PLY scene…";
+  const noticeText = selected.exporting ? exportMsg
+    : selected.error || (!server.ready ? server.detail : "") || sam3dHint || selected.message || "";
+  const isError = Boolean(selected.error || (!server.ready && server.detail));
+  announce(noticeText, isError);
   if (!currentScene) {
     sceneHelp.textContent = selected.result ? "Loading the saved 3D scene…"
       : selected.pending ? "Generating a spatial scene…"
@@ -165,6 +185,13 @@ function presentStatus() {
 }
 
 function sceneInstructions() {
+  if (currentScene?.orbit_mode === "360") {
+    if (!touchDevice) return "Drag to orbit 360° · scroll to zoom · Shift+drag to pan";
+    if (!isSecureContext) return "Drag to orbit 360° · pinch to zoom · phone motion needs HTTPS";
+    return motionAvailable
+      ? "Drag to orbit 360° or enable phone motion · pinch to zoom"
+      : "Drag to orbit 360° · pinch to zoom";
+  }
   if (!touchDevice) return "Drag for depth · scroll to zoom · Shift+drag to pan";
   if (!isSecureContext) return "Drag for depth · pinch to zoom · phone motion needs HTTPS";
   return motionAvailable ? "Drag or enable phone motion · pinch to zoom" : "Drag for depth · pinch to zoom";
@@ -222,6 +249,23 @@ async function toggleMotion() {
   }
 }
 
+function dispatchView(showing) {
+  const hasBackground = Boolean(
+    currentScene?.orbit_mode === "360" &&
+    Number.isFinite(currentScene?.subject_splats) &&
+    currentScene.subject_splats < currentScene.splats
+  );
+  document.dispatchEvent(new CustomEvent("splat:view", {
+    detail: {
+      mode: showing ? "scene" : "photo",
+      sceneReady: Boolean(currentScene),
+      orbitMode: currentScene?.orbit_mode ?? "tilt",
+      hasBackground,
+      showBackground: selected.showBackground ?? true,
+    },
+  }));
+}
+
 function mode(scene) {
   const showing = Boolean(scene && currentScene);
   const masking = selected.phase === "awaiting_mask" && !selected.pending && !showing;
@@ -235,9 +279,7 @@ function mode(scene) {
   motionButton.hidden = !showing || !motionAvailable;
   if (!showing) stopMotion();
   if (currentScene) sceneHelp.textContent = showing ? sceneInstructions() : "Switch to 3D to explore depth";
-  document.dispatchEvent(new CustomEvent("splat:view", {
-    detail: { mode: showing ? "scene" : "photo", sceneReady: Boolean(currentScene) },
-  }));
+  dispatchView(showing);
   element("view-tag").textContent = showing ? "Live 3D scene"
     : masking ? "Mask preview"
     : selected.file ? "Source photo" : "Example photo";
@@ -319,6 +361,9 @@ function selectSource(entry, loadExample = true) {
   currentScene = undefined;
   setMetrics(entry.result?.scene);
   const activeMode = entry.mode ?? (entry === example ? "full" : selectedMode);
+  if (entry.phase === "awaiting_mask" && (entry.mode === "layered" || entry.mode === "subject360")) {
+    selectedMode = entry.mode;
+  }
   workflow.configure(activeMode);
   mode(false);
   updateControls();
@@ -377,6 +422,9 @@ async function showResult(entry) {
       }, updateZoomControls);
     }
     viewer.setScene(scene, data);
+    const showBg = entry.showBackground ?? true;
+    entry.showBackground = showBg;
+    viewer.setShowBackground(showBg);
     currentScene = scene;
     mode(true);
   } catch (error) {
@@ -395,6 +443,8 @@ const stages = {
   predicting: "Estimating depth and 3D geometry…",
   predicting_bg: "Reconstructing background 3D…",
   predicting_fg: "Reconstructing foreground 3D…",
+  completing_360: "Completing 360° subject…",
+  fusing: "Fusing 360° geometry…",
   merging: "Merging foreground and background…",
   packing: "Preparing the interactive preview…",
 };
@@ -524,7 +574,7 @@ async function reconstructEntry(entry, targetMode) {
     } else if (maskEditor && maskEditor.isDirty()) {
       const maskBlob = await maskEditor.exportMaskBlob();
       const form = new FormData();
-      form.append("mode", "layered");
+      form.append("mode", targetMode);
       form.append("edge_grow", String(entry.edgeGrow ?? 0));
       form.append("edge_feather", String(entry.edgeFeather ?? 1));
       form.append("inpaint_bg", String(entry.inpaintBg ?? true));
@@ -538,7 +588,7 @@ async function reconstructEntry(entry, targetMode) {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          mode: "layered",
+          mode: targetMode,
           edge_grow: entry.edgeGrow ?? 0,
           edge_feather: entry.edgeFeather ?? 1,
           inpaint_bg: entry.inpaintBg ?? true,
@@ -583,19 +633,26 @@ downloadPly.addEventListener("click", async () => {
   const entry = selected;
   const scene = entry.result?.scene;
   if (!scene?.ply_url || entry.exporting) return;
-  let url = scene.ply_url;
+  const subjectOnly = scene.orbit_mode === "360" && entry.showBackground === false;
+  const sep = scene.ply_url.includes("?") ? "&" : "?";
+  let url = subjectOnly ? `${scene.ply_url}${sep}layer=subject` : scene.ply_url;
   entry.exporting = true;
   updateControls();
-  announce("Preparing the full PLY scene…");
+  announce(subjectOnly ? "Preparing the subject-only PLY…" : "Preparing the full PLY scene…");
   let error;
   try {
     if (scene.prepare_ply_url) {
-      const response = await fetch(scene.prepare_ply_url, { method: "POST" }).then(jsonResponse);
+      const prepSep = scene.prepare_ply_url.includes("?") ? "&" : "?";
+      const prepareUrl = subjectOnly
+        ? `${scene.prepare_ply_url}${prepSep}layer=subject`
+        : scene.prepare_ply_url;
+      const response = await fetch(prepareUrl, { method: "POST" }).then(jsonResponse);
       url = response.url;
     }
     const link = document.createElement("a");
     link.href = url;
-    link.download = `${entry.name.replace(/\.[^.]+$/, "") || "scene"}.ply`;
+    const baseName = entry.name.replace(/\.[^.]+$/, "") || "scene";
+    link.download = `${baseName}${subjectOnly ? "-subject" : ""}.ply`;
     document.body.append(link);
     link.click();
     link.remove();
@@ -654,11 +711,31 @@ document.addEventListener("splat:source-action", ({ detail }) => {
   if (detail.action === "remove") removeSource(entry);
 });
 document.addEventListener("splat:mode-select", ({ detail }) => {
-  selectedMode = detail.mode === "full" ? "full" : "layered";
-  if (!selected.result && !selected.pending && selected.phase !== "awaiting_mask") {
-    workflow.configure(selectedMode);
+  const next = detail.mode === "full" ? "full"
+    : detail.mode === "subject360" ? "subject360"
+    : "layered";
+  if (selected.phase === "awaiting_mask" && !selected.pending && !activeGeneration) {
+    if (next === "layered" || next === "subject360") {
+      selected.mode = next;
+      selectedMode = next;
+      workflow.configure(next);
+      dispatchMode();
+      presentStatus();
+    }
+    return;
   }
+  if (selected.result || selected.pending || activeGeneration) return;
+  selectedMode = next;
+  workflow.configure(selectedMode);
   dispatchMode();
+  presentStatus();
+});
+document.addEventListener("splat:layer-change", ({ detail }) => {
+  if (!currentScene || currentScene.orbit_mode !== "360") return;
+  const show = Boolean(detail.showBackground);
+  selected.showBackground = show;
+  viewer?.setShowBackground(show);
+  dispatchView(!canvas.hidden);
 });
 document.addEventListener("splat:mask-action", ({ detail }) => {
   if (selected.phase !== "awaiting_mask") return;
@@ -695,7 +772,8 @@ document.addEventListener("splat:mask-action", ({ detail }) => {
   } else if (action === "switchFull") {
     void reconstructEntry(selected, "full");
   } else if (action === "reconstruct") {
-    void reconstructEntry(selected, "layered");
+    const targetMode = selected.mode === "subject360" ? "subject360" : "layered";
+    void reconstructEntry(selected, targetMode);
   }
 });
 

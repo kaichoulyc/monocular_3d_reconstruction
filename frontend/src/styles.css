@@ -142,6 +142,7 @@ button:not(:disabled) { cursor: pointer; }
 #stage #mask-canvas:active { cursor: crosshair; }
 #stage canvas:focus-visible { outline-offset: -4px; }
 .mode-section { display: flex; flex-direction: column; gap: .38rem; }
+.mode-toggle { gap: .25rem; }
 .mode-label { font-size: .76rem; font-weight: 500; color: var(--muted-foreground); }
 .mode-hint { font-size: .72rem; color: var(--muted-foreground); }
 .mask-editor-panel { display: flex; flex-direction: column; gap: .65rem; padding: .75rem 1rem .15rem; border-top: 1px solid var(--border); }
