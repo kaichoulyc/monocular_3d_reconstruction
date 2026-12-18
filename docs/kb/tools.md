@@ -1,6 +1,6 @@
 # Tools & Architecture
 
-Verified against: `d4789ab` (`main`)
+Verified against: `bfb80f0` (`2026-12-18-moge3-cpu-refiner`)
 
 ## Windows Launcher (`run.ps1`, `run.bat`)
 
@@ -13,7 +13,7 @@ Verified against: `d4789ab` (`main`)
   - `-Port <int>`: Override bind port (default `8765`, or `SPLAT_PORT`).
 - **Device selection**: Selects `cu128` when `nvidia-smi` succeeds and `-Cpu` / `SPLAT_TORCH_DEVICE=cpu` are not set; otherwise selects `cpu`.
 - **Environment sync**: Runs `uv sync --python 3.12 --extra <cu128|cpu>`.
-- **Checkpoint download**: Downloads `https://github.com/enesmsahin/simple-lama-inpainting/releases/download/v0.1.0/big-lama.pt` to `models/big-lama.pt` via `curl.exe -fL --retry 2 -C -` (with `Invoke-WebRequest` fallback) if missing or empty. BiRefNet and MoGe-2 weights cache on demand via Hugging Face.
+- **Checkpoint download**: Downloads `https://github.com/enesmsahin/simple-lama-inpainting/releases/download/v0.1.0/big-lama.pt` to `models/big-lama.pt` via `curl.exe -fL --retry 2 -C -` (with `Invoke-WebRequest` fallback) if missing or empty. BiRefNet and MoGe-3 (`microsoft/moge-3-vitl`, or MoGe-2 `microsoft/moge-2-vitl-normal` when `SPLAT_MOGE_VERSION=2`) weights cache on demand via Hugging Face.
 - **Frontend build cache**: Computes a SHA-256 digest over `frontend/package.json`, `frontend/package-lock.json`, `frontend/index.html`, `frontend/vite.config.js`, `frontend/src/**/*`, and `web/*.js`, stored in `.cache/splat-studio/frontend.sha256`. Rebuilds with `npm --prefix frontend ci --no-audit --no-fund` and `npm --prefix frontend run build`, copying `frontend/dist/ui/*` to `web/ui/` and `frontend/dist/index.html` to `web/index.html`.
 - **Server launch**: Runs `uv run --no-sync python -m uvicorn splat_studio.server:app`.
 
@@ -33,7 +33,7 @@ Verified against: `d4789ab` (`main`)
   - `GET /api/jobs/{identifier}/scene.ply`: Downloads the generated `.ply` file.
   - `POST /api/video/mp4`: Server-side `ffmpeg` fallback transcoding uploaded WebM recordings (`<= 64 MB`) into faststart H.264 `video/mp4` (`splat_studio/layered/video.py`).
 - **Limits**: `MAX_UPLOAD = 20 * 1024 * 1024`, `MAX_ACTIVE = 3`, `MAX_PAUSED = 8`, `MAX_FINISHED = 8`, `TTL = 3600` seconds, `PAUSED_TTL = 1800` seconds.
-- **Environment variables**: `SPLAT_TORCH_DEVICE` (`auto` | `cuda` | `cpu` | `mps`), `SPLAT_VIEW_SPLATS` (default `1000000`), `SPLAT_CPU_THREADS`, `SPLAT_HOST`, `SPLAT_PORT`.
+- **Environment variables**: `SPLAT_TORCH_DEVICE` (`auto` | `cuda` | `cpu` | `mps`), `SPLAT_MOGE_VERSION` (`3` default | `2`), `SPLAT_MOGE_REFINE_STEPS` (`0`–`3`, default `3`), `SPLAT_VIEW_SPLATS` (default `1000000`), `SPLAT_CPU_THREADS`, `SPLAT_HOST`, `SPLAT_PORT`.
 
 ## Core Gaussian Math & Scene Export (`splat_studio/gaussians.py`, `splat_studio/model.py`)
 
@@ -47,7 +47,7 @@ Verified against: `d4789ab` (`main`)
 
 - **Matting (`matting.py`)**: `SubjectMattingModel` runs BiRefNet (`ZhengPeng7/BiRefNet`, requiring `kornia`) on GPU/CPU to produce an 8-bit grayscale subject alpha mask (`compute_coverage`, `is_no_subject`), plus `MaskSettings` (`edge_grow`, `edge_feather`, `inpaint_bg`), `postprocess_mask`, and `dilate_inpaint_mask`.
 - **Inpainting (`inpaint.py`)**: `BackgroundInpainter` runs LaMa TorchScript (`models/big-lama.pt`) to fill occluded subject holes and outpaint symmetric borders (`compute_tilt_border_pad`, `pad_for_outpaint`) matched to the viewer's maximum `9°` tilt angle.
-- **Foreground & Lifting (`foreground.py`)**: `ForegroundGeometryModel` runs MoGe-2 (`microsoft/moge-2-vitl-normal`) for metric depth + surface normals, `clean_foreground_edge_depth` snaps flying silhouette rim pixels to reliable solid interior depth, `decontaminate_edge_colors` reduces edge bleed with alpha-weighted blending, and `lift_foreground_gaussians` creates pixel-aligned, SVD-oriented `Gaussians3D` in NDC space (supporting `ndc_size` for extended outpainted grids, `max_grazing_stretch` tangential stretching, `opacity_overlap` compensation, and uniform pinhole `_pinhole_points_from_depth` + `INTER_AREA` normal downsampling).
+- **Foreground & Lifting (`foreground.py`, `moge3.py`)**: `ForegroundGeometryModel` defaults to MoGe-3 (`MOGE3_MODEL_ID = "microsoft/moge-3-vitl"`, configurable via `SPLAT_MOGE_VERSION=3|2` and `SPLAT_MOGE_REFINE_STEPS=0..3`, while preserving `MOGE_MODEL_ID = "microsoft/moge-2-vitl-normal"` for `tools/export_desktop_onnx.py`). `moge3.py` pairs `moge.model.v2.MoGeModel` (`remap_output="exp"`) with a pure-PyTorch CPU/CUDA `Sparse3DUNet` refiner (`NeighborCache`, active-edge `SubmanifoldConv3d`, `PoolDown`/`NearestUp`, FP32 `voxelize` at `refiner_depth_resolution=256.0`) requiring zero `FlexGEMM`/`Triton` dependencies. `clean_foreground_edge_depth` snaps flying silhouette rim pixels to reliable solid interior depth, `decontaminate_edge_colors` reduces edge bleed with alpha-weighted blending, and `lift_foreground_gaussians` creates pixel-aligned, SVD-oriented `Gaussians3D` in NDC space (supporting `ndc_size` for extended outpainted grids, `max_grazing_stretch` tangential stretching, `opacity_overlap` compensation, and uniform pinhole `_pinhole_points_from_depth` + `INTER_AREA` normal downsampling).
 - **Alignment, Merge & Orchestration (`bg_align.py`, `merge.py`, `pipeline.py`)**: `LayeredRunner.reconstruct` runs BiRefNet/LaMa/two-pass MoGe-2 with `align_moge_background` (damped Poisson `1/Z` hole stitching + damped edge-slope border extrapolation + recomputed normals), `push_in_hole_bg_behind_fg` keeping reconstructed hole splats behind the subject while preserving real outside background depth, `_DEFAULT_FG_CONFIG` (`max_long_edge=4096`, `radius_factor=1.25`, `alpha_threshold=0.08`, `max_grazing_stretch=3.0`, `opacity_overlap=2.5`) + `_budget_fg_config` native-resolution scaling, `max_grazing_stretch=12.0` on MoGe-2 BG, `_resolve_fg_budget` reassigning unused BG splat slots to FG, and `pack_budgeted_scene` drawing BG before FG on distance ties. `LayeredRunner.reconstruct_full` runs single-pass MoGe-2 with tilt-aware LaMa border outpainting + alignment and packs to `limit`.
 
 ## Web UI (`frontend/`, `web/`)
@@ -64,7 +64,7 @@ Verified against: `d4789ab` (`main`)
 - **Package & environment**: `pyproject.toml` configures `splat-studio` with `uv` (`>=3.11,<3.13`), `cu128` and `cpu` extras, and `dev` group (`ruff`, `mypy`, `pytest`, `httpx`).
 - **Quality gates**: `Makefile` defines `fmt`, `fmt-check`, `lint`, `mypy`, `typecheck`, `test`, `test-e2e`, `quality`, and `ci` targeting `tests`, `splat_studio`, and `tools/export_desktop_onnx.py` (`tools/gs_refine` is excluded from root checks and verified in its own subproject).
 - **Tests**:
-  - `tests/test_windows_compat.py`, `tests/test_layered_*.py`, `tests/test_video_mp4.py`, `tests/test_docs_sync_hook.py`, `tests/test_export_desktop_onnx.py` (`pytest -v`; `SPLAT_RUN_E2E=1` for `test_layered_e2e.py`).
+  - `tests/test_windows_compat.py`, `tests/test_layered_*.py`, `tests/test_moge3_refiner.py`, `tests/test_video_mp4.py`, `tests/test_docs_sync_hook.py`, `tests/test_export_desktop_onnx.py` (`pytest -v`; `SPLAT_RUN_E2E=1` for `test_layered_e2e.py`).
   - `tests/viewer_zoom.test.mjs`, `tests/mask_editor.test.mjs`, `tests/video_export.test.mjs` (`node --test`).
 - **Doc-sync hook**: `.agents/hooks.json` + `.agents/scripts/check_docs_sync.py` enforce `docs/kb/` or `README.md` updates alongside changes in `splat_studio/`, `web/`, `frontend/`, `tests/`, `desktop/`, `tools/`, or root launcher/config files.
 

@@ -1,6 +1,6 @@
 # System Knowledge Base
 
-Verified against: `d4789ab` (`main`)
+Verified against: `bfb80f0` (`2026-12-18-moge3-cpu-refiner`)
 
 This knowledge base documents the architecture, tooling, standing decisions, and verified run history for **Splat Studio**, tracked in [`kaichoulyc/monocular_gausian_splatting`](https://github.com/kaichoulyc/monocular_gausian_splatting).
 
