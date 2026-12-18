@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `7013b26` (`main`)
+Verified against: `f2df74f` (`main`)
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -317,6 +317,26 @@ Verified against: `7013b26` (`main`)
   - `uv run --no-sync pytest -v` — **`103` passed, `2` skipped** (`test_layered_e2e.py`, `test_subject360_e2e.py`).
   - `node --test tests/viewer_zoom.test.mjs tests/viewer_360.test.mjs tests/mask_editor.test.mjs tests/video_export.test.mjs tests/workflow.test.mjs` — **`25/25` passed**.
 
+## 2026-12-18 (`f2df74f`..HEAD) — Pure-PyTorch SAM 3D Body (`MHR`) + MoGe-3 Person 360° Reconstruction
+- **Implementation**:
+  - Added pure-PyTorch `facebook/sam-3d-body-dinov3` engine in `splat_studio/layered/sam3d_body_math.py`, `splat_studio/layered/sam3d_body_models.py`, and `splat_studio/layered/sam3d_body.py` (`timm` `vit_huge_plus_patch16_dinov3_qkvb` + SAM promptable decoder/camera heads + TorchScript `assets/mhr_model.pt`, loading all `1,127` checkpoint keys with `0` unexpected and `0` non-MHR missing keys, and matching `scipy.spatial.transform.Rotation` within `< 1e-5`).
+  - Added MoGe-3 front-preserving + Laplacian-sculpted fusion & Option A anatomical back texturing in `splat_studio/layered/person360_fuse.py` (`align_mhr_to_moge`, `_expand_silhouette_xy`, `_sculpt_depth_laplacian`, `sculpt_mhr_to_moge`, `color_back_mesh_anatomical`, `_gate_moge_outliers`, `fuse_moge_and_mhr`).
+  - Wired `engine="body"|"objects"` end-to-end across `splat_studio/layered/pipeline.py`, `splat_studio/layered/subject360.py`, `splat_studio/server.py` (`sam3d_body_available` / `sam3d_body_detail`, `resolve_subject360_engine`), `frontend/src/main.jsx` (`id="mask-360-engine"` `Body (MHR) | General (Objects)` `ToggleGroup` inside `.mask-actions`), `web/app.js`, and rebuilt Vite assets (`npm --prefix frontend run build`, `2.93s`).
+  - Added unit, API, and opt-in E2E tests in `tests/test_sam3d_body.py`, `tests/test_person360_fuse.py`, `tests/test_sam3d_body_e2e.py`, and `tests/test_subject360_api.py`.
+- **Gate 0 Verification (`DSC_1256-2.jpg` via `diag_cache.npz` on `NVIDIA GeForce RTX 4090 Laptop GPU`)**:
+  - `MHR inference: 14.12 s` (cold load + inference), peak VRAM **`6.62 GB`** (`< 16 GB`), `Fuse` timing `9.11 s` (covering both debug `sculpt_mhr_to_moge` + `fuse_moge_and_mhr`, ~`4.5 s` per call).
+  - `Raw vertex IoU (approx): 0.798` -> `Sculpted IoU (approx): 0.846`, front depth residual vs MoGe-3: **`median=1.00 mm`, `p90=5.87 mm`**.
+  - `Splats`: `front(MoGe-3)=410,004`, `back(MHR)=222,702`, `total=632,706`, `Gated outlier pixels=1046`.
+  - Visual inspection of `0°`, `0° face closeup`, `45°`, `90°`, and `180°` renders confirmed crisp native MoGe-3 front quality, eliminated waist horizontal streaking, natural crown hair on the back of the head (zero face mirroring), and clean outer-flank back jacket tones without chest medal/badge bleed.
+- **Live GPU E2E (`$env:SPLAT_RUN_SAM3D_BODY_E2E='1'; uv run --no-sync pytest tests/test_sam3d_body_e2e.py -v -s`)**:
+  - **Result**: **1/1 passed in `22.56s`** (`tests/test_sam3d_body_e2e.py::test_sam3d_body_live_gpu_e2e`).
+- **Full Quality Gates**:
+  - `uv run --no-sync ruff format --check splat_studio tests tools/export_desktop_onnx.py` — passed (`44` files).
+  - `uv run --no-sync ruff check splat_studio tests tools/export_desktop_onnx.py` — passed.
+  - `uv run --no-sync mypy splat_studio tests tools/export_desktop_onnx.py` — passed (`Success: no issues found in 44 source files`).
+  - `uv run --no-sync pytest -v` — **`114` passed, `3` skipped** (`test_layered_e2e.py`, `test_sam3d_body_e2e.py`, `test_subject360_e2e.py`).
+  - `node --test tests/viewer_zoom.test.mjs tests/viewer_360.test.mjs tests/mask_editor.test.mjs tests/video_export.test.mjs tests/workflow.test.mjs` — **`25/25` passed**.
+
 ## 2026-12-18 (`7013b26`..HEAD) — Unified Subject 360° Silhouette Alignment, Warp & Tangent-Plane Front Subdivision (`subject360_adapt.py`)
 - **Root-Cause Diagnosis (`DSC_1256-2.jpg`, 120 mm telephoto `1955×2932`, `focal=9773.85 px`, `Z≈11.5 m`)**:
   - Same-bin `(bu, bv)` front pairing in the original `polish_sam3d_alignment` yielded zero lateral `(dx, dy)` gradient, leaving a `~40 px` horizontal offset (`IoU=0.749`), while hard-concatenating a nearly flat telephoto MoGe-3 front sheet (`0.11 m` span) onto volumetric SAM 3D (`0.39 m` span) caused double silhouettes and cheek/bun/calf seams at 45°/90°.
@@ -330,4 +350,24 @@ Verified against: `7013b26` (`main`)
   - `uv run --no-sync ruff check splat_studio tests tools/export_desktop_onnx.py` — passed.
   - `uv run --no-sync mypy splat_studio tests tools/export_desktop_onnx.py` — passed (`Success: no issues found in 37 source files`).
   - `uv run --no-sync pytest -v` — **`107` passed, `2` skipped** (`test_layered_e2e.py`, `test_subject360_e2e.py`).
+  - `node --test tests/viewer_zoom.test.mjs tests/viewer_360.test.mjs tests/mask_editor.test.mjs tests/video_export.test.mjs tests/workflow.test.mjs` — **`25/25` passed**.
+
+## 2026-12-18 (`f2df74f`..HEAD) — Pure-PyTorch SAM 3D Body (`MHR`) + MoGe-3 Person 360° Reconstruction
+- **Implementation**:
+  - Added pure-PyTorch `facebook/sam-3d-body-dinov3` engine in `splat_studio/layered/sam3d_body_math.py`, `splat_studio/layered/sam3d_body_models.py`, and `splat_studio/layered/sam3d_body.py` (`timm` `vit_huge_plus_patch16_dinov3_qkvb` + SAM promptable decoder/camera heads + TorchScript `assets/mhr_model.pt`, loading all `1,127` checkpoint keys with `0` unexpected and `0` non-MHR missing keys, and matching `scipy.spatial.transform.Rotation` within `< 1e-5`).
+  - Added MoGe-3 front-preserving + Laplacian-sculpted fusion & Option A anatomical back texturing in `splat_studio/layered/person360_fuse.py` (`align_mhr_to_moge`, `_expand_silhouette_xy`, `_sculpt_depth_laplacian`, `sculpt_mhr_to_moge`, `color_back_mesh_anatomical`, `_gate_moge_outliers`, `fuse_moge_and_mhr`).
+  - Wired `engine="body"|"objects"` end-to-end across `splat_studio/layered/pipeline.py`, `splat_studio/layered/subject360.py`, `splat_studio/server.py` (`sam3d_body_available` / `sam3d_body_detail`, `resolve_subject360_engine`), `frontend/src/main.jsx` (`id="mask-360-engine"` `Body (MHR) | General (Objects)` `ToggleGroup` inside `.mask-actions`), `web/app.js`, and rebuilt Vite assets (`npm --prefix frontend run build`, `2.93s`).
+  - Added unit, API, and opt-in E2E tests in `tests/test_sam3d_body.py`, `tests/test_person360_fuse.py`, `tests/test_sam3d_body_e2e.py`, and `tests/test_subject360_api.py`.
+- **Gate 0 Verification (`DSC_1256-2.jpg` via `diag_cache.npz` on `NVIDIA GeForce RTX 4090 Laptop GPU`)**:
+  - `MHR inference: 14.12 s` (cold load + inference), peak VRAM **`6.62 GB`** (`< 16 GB`), `Fuse` timing `9.11 s` (covering both debug `sculpt_mhr_to_moge` + `fuse_moge_and_mhr`, ~`4.5 s` per call).
+  - `Raw vertex IoU (approx): 0.798` -> `Sculpted IoU (approx): 0.846`, front depth residual vs MoGe-3: **`median=1.00 mm`, `p90=5.87 mm`**.
+  - `Splats`: `front(MoGe-3)=410,004`, `back(MHR)=222,702`, `total=632,706`, `Gated outlier pixels=1046`.
+  - Visual inspection of `0°`, `0° face closeup`, `45°`, `90°`, and `180°` renders confirmed crisp native MoGe-3 front quality, eliminated waist horizontal streaking, natural crown hair on the back of the head (zero face mirroring), and clean outer-flank back jacket tones without chest medal/badge bleed.
+- **Live GPU E2E (`$env:SPLAT_RUN_SAM3D_BODY_E2E='1'; uv run --no-sync pytest tests/test_sam3d_body_e2e.py -v -s`)**:
+  - **Result**: **1/1 passed in `22.56s`** (`tests/test_sam3d_body_e2e.py::test_sam3d_body_live_gpu_e2e`).
+- **Full Quality Gates**:
+  - `uv run --no-sync ruff format --check splat_studio tests tools/export_desktop_onnx.py` — passed (`44` files).
+  - `uv run --no-sync ruff check splat_studio tests tools/export_desktop_onnx.py` — passed.
+  - `uv run --no-sync mypy splat_studio tests tools/export_desktop_onnx.py` — passed (`Success: no issues found in 44 source files`).
+  - `uv run --no-sync pytest -v` — **`114` passed, `3` skipped** (`test_layered_e2e.py`, `test_sam3d_body_e2e.py`, `test_subject360_e2e.py`).
   - `node --test tests/viewer_zoom.test.mjs tests/viewer_360.test.mjs tests/mask_editor.test.mjs tests/video_export.test.mjs tests/workflow.test.mjs` — **`25/25` passed**.

@@ -26,6 +26,10 @@ from splat_studio.layered.merge import (
     pack_subject360_scene,
     push_in_hole_bg_behind_fg,
 )
+from splat_studio.layered.person360_fuse import (
+    Person360FuseInput,
+    fuse_moge_and_mhr,
+)
 from splat_studio.layered.pipeline import (
     _blackout_subject,
     _lift_moge_background,
@@ -33,6 +37,7 @@ from splat_studio.layered.pipeline import (
     _SceneInputs,
 )
 from splat_studio.layered.sam3d import Sam3DPrediction
+from splat_studio.layered.sam3d_body import Sam3DBodyPrediction
 from splat_studio.layered.subject360_fuse import (
     Subject360FuseInput,
     Subject360FuseResult,
@@ -212,6 +217,25 @@ def _run_sam3d_completion(
     return prediction, round(time.perf_counter() - start, 3)
 
 
+def _run_sam3d_body_completion(
+    runner: LayeredRunner,
+    scene: _SceneInputs,
+    request: ReconstructRequest,
+) -> tuple[Sam3DBodyPrediction, float]:
+    """Run sequential SAM 3D Body (MHR) prediction and unload weights."""
+    request.step("complete_360")
+    request.publish("completing_360", 60)
+    binary_mask = ((scene.alpha >= 0.5).astype(np.uint8) * 255).astype(np.uint8)
+    start = time.perf_counter()
+    try:
+        prediction = runner.sam3d_body.predict(
+            scene.rgb, binary_mask, scene.focal, request.device
+        )
+    finally:
+        runner.sam3d_body.unload()
+    return prediction, round(time.perf_counter() - start, 3)
+
+
 def _empty_gaussians(device: torch.device) -> Gaussians3D:
     """Return an empty ``Gaussians3D`` container on ``device``."""
     return Gaussians3D(
@@ -251,10 +275,10 @@ def _fuse_and_push_bg(
     runner: LayeredRunner,
     scene: _SceneInputs,
     geom: _MogeGeometry,
-    sam3d_pred: Sam3DPrediction,
+    completion: Sam3DPrediction | Sam3DBodyPrediction,
     request: ReconstructRequest,
 ) -> tuple[Subject360FuseResult, Gaussians3D, float]:
-    """Align/fuse MoGe-3 front + SAM 3D back and push in-hole BG behind 360°."""
+    """Align/fuse MoGe-3 front + 360° back and push in-hole BG behind 360°."""
     request.step("fuse")
     request.publish("fusing", 80)
     start = time.perf_counter()
@@ -263,17 +287,32 @@ def _fuse_and_push_bg(
     raw_bg_g = _lift_optional_bg(runner, scene, geom, bg_budget)
     bg_count = 0 if raw_bg_g is None else int(raw_bg_g.mean_vectors.shape[1])
     subject_budget = max(1, request.limit - min(bg_budget, bg_count))
-    fuse_in = Subject360FuseInput(
-        geom.fg_rgb,
-        scene.alpha,
-        geom.clean_pts,
-        geom.clean_nrm,
-        scene.focal,
-        sam3d_pred,
-        runner.fg_config,
-        subject_budget,
-    )
-    fused = fuse_moge_and_sam3d(fuse_in)
+    if isinstance(completion, Sam3DBodyPrediction):
+        fused = fuse_moge_and_mhr(
+            Person360FuseInput(
+                fg_rgb=geom.fg_rgb,
+                alpha=scene.alpha,
+                clean_pts=geom.clean_pts,
+                clean_nrm=geom.clean_nrm,
+                focal_px=scene.focal,
+                body_pred=completion,
+                fg_config=runner.fg_config,
+                subject_budget=subject_budget,
+            )
+        )
+    else:
+        fused = fuse_moge_and_sam3d(
+            Subject360FuseInput(
+                geom.fg_rgb,
+                scene.alpha,
+                geom.clean_pts,
+                geom.clean_nrm,
+                scene.focal,
+                completion,
+                runner.fg_config,
+                subject_budget,
+            )
+        )
     if raw_bg_g is None:
         raw_bg_g = _empty_gaussians(fused.subject_ndc.mean_vectors.device)
     camera_xy = (width / (2.0 * scene.focal), height / (2.0 * scene.focal))
@@ -337,17 +376,29 @@ def reconstruct_subject360(
 
     bg_rgb, t_inpaint = _run_hole_inpaint(runner, scene, hole_mask, request)
     geom = _predict_moge_geometry(runner, scene, bg_rgb, hole_mask, request)
-    sam3d_pred, t_complete = _run_sam3d_completion(
-        runner, scene, geom.clean_pts, request
-    )
+    engine = request.subject360_engine
+    if engine == "body":
+        completion: Sam3DPrediction | Sam3DBodyPrediction
+        completion, t_complete = _run_sam3d_body_completion(
+            runner, scene, request
+        )
+    elif engine == "objects":
+        completion, t_complete = _run_sam3d_completion(
+            runner, scene, geom.clean_pts, request
+        )
+    else:
+        raise ValueError(
+            f"Unknown subject360_engine: {engine!r} (expected 'body' or 'objects')."
+        )
     fused, bg_g, t_fuse = _fuse_and_push_bg(
-        runner, scene, geom, sam3d_pred, request
+        runner, scene, geom, completion, request
     )
     pack_meta, retained_subject, t_pack = _pack_and_retain(
         fused, bg_g, (width, height, focal), request
     )
     return {
         **pack_meta,
+        "engine": engine,
         "retained_subject_splats": retained_subject,
         "width": width,
         "height": height,

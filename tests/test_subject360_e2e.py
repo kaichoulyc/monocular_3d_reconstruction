@@ -140,7 +140,12 @@ def _run_subject360_job(image_bytes: bytes) -> tuple[dict[str, Any], int, int]:
 
         recon = client.post(
             f"/api/jobs/{job_id}/reconstruct",
-            json={"mode": "subject360", "edge_grow": 0, "edge_feather": 1},
+            json={
+                "mode": "subject360",
+                "engine": "objects",
+                "edge_grow": 0,
+                "edge_feather": 1,
+            },
         )
         assert recon.status_code == 202
         ready = _poll_until(client, job_id, {"ready"})

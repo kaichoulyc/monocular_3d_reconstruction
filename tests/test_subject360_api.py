@@ -86,11 +86,15 @@ def _make_ndc_gaussians(count: int, z_val: float = 2.0) -> Gaussians3D:
 
 
 def test_status_exposes_sam3d_availability_without_blocking() -> None:
-    """Verify /api/status surfaces sam3d_available without blocking."""
+    """Verify /api/status surfaces sam3d and sam3d_body availability."""
     with (
         patch(
             "splat_studio.layered.sam3d.sam3d_status",
             return_value=(False, "Run hf auth login"),
+        ),
+        patch(
+            "splat_studio.layered.sam3d_body.sam3d_body_status",
+            return_value=(False, "Missing Body MHR token"),
         ),
         TestClient(server.app) as client,
     ):
@@ -98,6 +102,8 @@ def test_status_exposes_sam3d_availability_without_blocking() -> None:
     assert data["ready"] is True
     assert data["sam3d_available"] is False
     assert "hf auth login" in data["sam3d_detail"]
+    assert data["sam3d_body_available"] is False
+    assert "Missing Body MHR token" in data["sam3d_body_detail"]
 
 
 def test_subject360_job_lifecycle_and_dual_ply_exports(
@@ -614,3 +620,140 @@ def test_subject360_no_inpaint_full_frame_mask_produces_zero_bg_scene(
     assert meta["subject_splats"] == meta["splats"]
     assert splat_out.is_file()
     assert splat_out.with_suffix(".pt").is_file()
+
+
+def test_subject360_engine_routing_and_validation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Verify API engine=body|objects routing, 400 validation, and MHR run."""
+    monkeypatch.setattr(LayeredRunner, "segment", _mock_segment)
+    seen_engines: list[str] = []
+
+    def fake_reconstruct(
+        self: LayeredRunner, request: ReconstructRequest
+    ) -> dict[str, Any]:
+        del self
+        seen_engines.append(request.subject360_engine)
+        request.splat_out.write_bytes(b"\x00" * 32)
+        return {
+            "splats": 1,
+            "subject_splats": 1,
+            "retained_subject_splats": 1,
+            "predicted": 1,
+            "depth": 2.0,
+            "width": 16,
+            "height": 16,
+            "focal": 20.0,
+            "backend": "cpu",
+            "mode": "subject360",
+            "engine": request.subject360_engine,
+            "orbit_mode": "360",
+            "focus_center": [0.0, 0.0, 2.0],
+            "timings": {},
+        }
+
+    monkeypatch.setattr(
+        LayeredRunner, "reconstruct_subject360", fake_reconstruct
+    )
+
+    with TestClient(server.app) as client:
+        up = client.post(
+            "/api/jobs?mode=subject360",
+            content=_png_bytes(),
+            headers={"content-type": "image/png"},
+        )
+        job_id = str(up.json()["id"])
+        _poll_until(client, job_id, {"awaiting_mask"})
+
+        bad = client.post(
+            f"/api/jobs/{job_id}/reconstruct",
+            json={"mode": "subject360", "engine": "bogus"},
+        )
+        assert bad.status_code == 400
+
+        ok_rec = client.post(
+            f"/api/jobs/{job_id}/reconstruct",
+            json={"mode": "subject360", "engine": "body"},
+        )
+        assert ok_rec.status_code == 202
+        ready = _poll_until(client, job_id, {"ready", "error"})
+        assert ready["scene"]["engine"] == "body"
+
+    assert seen_engines == ["body"]
+
+    # Direct orchestrator routing to sam3d_body + fuse_moge_and_mhr.
+    from splat_studio.layered import subject360 as s360_mod
+    from splat_studio.layered.sam3d_body import Sam3DBodyPrediction
+    from splat_studio.layered.subject360_fuse import Subject360FuseResult
+
+    src = tmp_path / "b.png"
+    mask = tmp_path / "m.png"
+    Image.new("RGB", (32, 32), color=(90, 120, 150)).save(src)
+    m_arr = np.zeros((32, 32), dtype=np.uint8)
+    m_arr[8:24, 8:24] = 255
+    Image.fromarray(m_arr, mode="L").save(mask)
+
+    xs = np.linspace(-0.2, 0.2, 32, dtype=np.float32)
+    ys = np.linspace(-0.2, 0.2, 32, dtype=np.float32)
+    gx, gy = np.meshgrid(xs, ys)
+    pts = np.stack([gx * 2.0, gy * 2.0, np.full_like(gx, 2.0)], axis=-1)
+    nrm = np.zeros((32, 32, 3), dtype=np.float32)
+    nrm[..., 2] = -1.0
+    fg = MagicMock()
+    fg.predict.return_value = (pts, nrm)
+
+    body_pred = Sam3DBodyPrediction(
+        vertices=np.array(
+            [
+                [-0.2, -0.2, 1.9],
+                [0.2, -0.2, 1.9],
+                [0.0, 0.2, 1.9],
+                [0.0, 0.0, 2.2],
+            ],
+            dtype=np.float32,
+        ),
+        faces=np.array(
+            [[0, 1, 2], [0, 2, 3], [1, 3, 2], [0, 3, 1]], dtype=np.int32
+        ),
+        keypoints_3d=np.zeros((70, 3), dtype=np.float32),
+        joint_coords=np.zeros((127, 3), dtype=np.float32),
+        cam_t=np.array([0.0, 0.0, 2.0], dtype=np.float32),
+        focal_px=40.0,
+    )
+    body_pred.keypoints_3d[:, 2] = 2.0
+    sam3d_body = MagicMock()
+    sam3d_body.predict.return_value = body_pred
+    fake_fused = Subject360FuseResult(
+        subject_ndc=_make_ndc_gaussians(12),
+        focus_center=(0.0, 0.0, 2.0),
+        moge_count=8,
+        sam3d_count=4,
+    )
+    runner = LayeredRunner(
+        inpainter=MagicMock(),
+        foreground=fg,
+        sam3d=MagicMock(),
+        sam3d_body=sam3d_body,
+    )
+    with patch.object(
+        s360_mod, "fuse_moge_and_mhr", return_value=fake_fused
+    ) as p_fuse:
+        meta = s360_mod.reconstruct_subject360(
+            runner,
+            ReconstructRequest(
+                source=src,
+                mask_path=mask,
+                splat_out=tmp_path / "body360.splat",
+                settings=MaskSettings(inpaint_bg=False),
+                device=torch.device("cpu"),
+                limit=500,
+                publish=lambda *_: None,
+                step=lambda *_: None,
+                subject360_engine="body",
+            ),
+        )
+    sam3d_body.predict.assert_called_once()
+    sam3d_body.unload.assert_called_once()
+    p_fuse.assert_called_once()
+    assert meta["engine"] == "body"
+    assert meta["orbit_mode"] == "360"
