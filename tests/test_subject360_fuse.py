@@ -392,6 +392,45 @@ def test_cull_front_clamps_rim_color_match_ratio() -> None:
     )
 
 
+def test_cull_front_preserves_splats_over_nan_depth_holes() -> None:
+    """Verify front and back SAM 3D splats survive over invalid MoGe depths."""
+    fg_pts, fg_nrm, alpha, fg_rgb = _make_moge_sphere_shell(
+        (0.0, 0.0, 2.0), 0.4, (128, 128), focal=120.0
+    )
+    fg_pts[56:64, 56:72] = np.nan
+    fg_pts[64:72, 56:72, 2] = -1.0
+    alpha[56:72, 56:72] = 1.0
+
+    # First 4 splats project into NaN/negative-depth hole (2 front, 2 back);
+    # 5th splat projects onto valid finite MoGe front and should be culled.
+    pts = torch.tensor(
+        [
+            [0.0, -0.04, 1.6],
+            [0.0, 0.04, 1.6],
+            [0.0, -0.04, 2.4],
+            [0.0, 0.04, 2.4],
+            [-0.20, 0.0, 1.65],
+        ],
+        dtype=torch.float32,
+    ).unsqueeze(0)
+    sam = Gaussians3D(
+        mean_vectors=pts,
+        singular_values=torch.full((1, 5, 3), 0.02, dtype=torch.float32),
+        quaternions=torch.tensor([[[1.0, 0.0, 0.0, 0.0]]]).repeat(1, 5, 1),
+        colors=torch.full((1, 5, 3), 0.5, dtype=torch.float32),
+        opacities=torch.full((1, 5), 0.9, dtype=torch.float32),
+    )
+
+    culled = cull_front_sam3d(
+        sam, fg_pts, fg_nrm, alpha, focal_px=120.0, fg_rgb=fg_rgb
+    )
+    assert culled.mean_vectors.shape[1] == 4
+    torch.testing.assert_close(culled.mean_vectors, pts[:, :4])
+    torch.testing.assert_close(
+        culled.opacities, torch.full((1, 4), 0.9, dtype=torch.float32)
+    )
+
+
 def test_pack_subject360_scene_handles_empty_bg(tmp_path: Path) -> None:
     """Verify zero-BG Subject 360° packing assigns full count to subject."""
     subject = _make_sphere_gaussians((0.0, 0.0, 2.0), 0.4, n=40)
