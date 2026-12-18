@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import weakref
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -20,6 +21,7 @@ from splat_studio.layered.sam3d import (
     _apply_mot_cfg,
     _EulerConfig,
     _parse_cfg_modalities,
+    _preprocess_inputs,
     resolve_sam3d_checkpoints,
     sam3d_status,
 )
@@ -494,3 +496,49 @@ def test_apply_mot_cfg_respects_cfg_modalities() -> None:
     out = _apply_mot_cfg(v_cond, v_unc, cfg)
     torch.testing.assert_close(out["shape"], torch.full((1, 4, 2), 8.0))
     torch.testing.assert_close(out["translation"], v_cond["translation"])
+
+
+def test_crop_around_mask_pads_out_of_frame_pointmap_with_nan() -> None:
+    """Verify border-touching mask crop pads pointmap with NaN once."""
+    rgb = np.full((16, 16, 3), 128, dtype=np.uint8)
+    mask = np.zeros((16, 16), dtype=np.uint8)
+    mask[1:16, 14:16] = 255
+    pointmap = np.zeros((16, 16, 3), dtype=np.float32)
+    pointmap[..., 2] = 2.0
+
+    with patch(
+        "splat_studio.layered.sam3d.normalize_pointmap_object_centric",
+        wraps=normalize_pointmap_object_centric,
+    ) as ssi_spy:
+        inputs = _preprocess_inputs(rgb, mask, pointmap, torch.device("cpu"))
+
+    assert ssi_spy.call_count == 1
+    out_of_frame = inputs.pointmap[0, :, :, -40:]
+    assert torch.isnan(out_of_frame).all()
+    assert inputs.pointmap[0, :, :, :100].isfinite().all()
+
+
+def test_sam3d_unload_stage_releases_local_module_refs(
+    tmp_path: Path,
+) -> None:
+    """Verify stage modules have zero caller refs when _unload_stage runs."""
+    ckpts = _write_tiny_sam3d_bundle(tmp_path, ss_bias=5.0)
+    model = Sam3DObjectsModel(checkpoints=ckpts, ss_steps=2, slat_steps=2)
+    rgb = np.full((32, 32, 3), 128, dtype=np.uint8)
+    mask = np.zeros((32, 32), dtype=np.uint8)
+    mask[8:24, 8:24] = 255
+    pointmap = np.zeros((32, 32, 3), dtype=np.float32)
+    pointmap[..., 2] = 2.0
+
+    live_after_unload: dict[str, int] = {}
+    orig_unload = model._unload_stage
+
+    def check_unload(stage_name: str) -> None:
+        refs = [weakref.ref(mod) for mod in model._active_modules]
+        orig_unload(stage_name)
+        live_after_unload[stage_name] = sum(r() is not None for r in refs)
+
+    with patch.object(model, "_unload_stage", side_effect=check_unload):
+        model.predict(rgb, mask, pointmap, 30.0, torch.device("cpu"))
+
+    assert live_after_unload == {"stage1": 0, "stage2": 0, "stage3": 0}

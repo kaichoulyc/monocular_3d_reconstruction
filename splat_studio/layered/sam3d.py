@@ -5,6 +5,8 @@ from __future__ import annotations
 import gc
 import itertools
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -321,8 +323,13 @@ def _pad_to_square_centered(
     return F.pad(tensor, padding, mode="constant", value=fill_value)
 
 
-def _crop_pad_zero(
-    tensor: torch.Tensor, top: int, left: int, size: int
+def _crop_pad(
+    tensor: torch.Tensor,
+    top: int,
+    left: int,
+    size: int,
+    *,
+    fill_value: float = 0.0,
 ) -> torch.Tensor:
     _, height, width = tensor.shape
     y1, x1 = max(0, top), max(0, left)
@@ -334,7 +341,7 @@ def _crop_pad_zero(
         max(0, -top),
         max(0, top + size - height),
     )
-    return F.pad(sub, pad, mode="constant", value=0.0)
+    return F.pad(sub, pad, mode="constant", value=fill_value)
 
 
 def _crop_around_mask(
@@ -352,9 +359,9 @@ def _crop_around_mask(
     left = int((x0 + x1) / 2.0 - size // 2)
     top = int((y0 + y1) / 2.0 - size // 2)
     return (
-        _crop_pad_zero(rgb, top, left, size),
-        _crop_pad_zero(mask, top, left, size),
-        _crop_pad_zero(pointmap, top, left, size),
+        _crop_pad(rgb, top, left, size, fill_value=0.0),
+        _crop_pad(mask, top, left, size, fill_value=0.0),
+        _crop_pad(pointmap, top, left, size, fill_value=float("nan")),
     )
 
 
@@ -415,13 +422,10 @@ def _preprocess_inputs(
     pm_p3d = _prepare_pointmap_p3d(
         pointmap, (rgb_chw.shape[1], rgb_chw.shape[2])
     )
-    pm_norm_crop, pm_scale, pm_shift = normalize_pointmap_object_centric(
+    pm_norm, pm_scale, pm_shift = normalize_pointmap_object_centric(
         pm_p3d, mask_chw
     )
-    c_rgb, c_mask, c_pm = _crop_around_mask(rgb_chw, mask_chw, pm_norm_crop)
-    full_pm, _, _ = normalize_pointmap_object_centric(
-        pm_p3d, mask_chw, pm_scale, pm_shift
-    )
+    c_rgb, c_mask, c_pm = _crop_around_mask(rgb_chw, mask_chw, pm_norm)
     return _PreprocessedInputs(
         image=_to_batch_dev(c_rgb, device, bilinear=True, fill=0.0),
         rgb_image=_to_batch_dev(rgb_chw, device, bilinear=True, fill=0.0),
@@ -431,7 +435,7 @@ def _preprocess_inputs(
         ),
         pointmap=_to_batch_dev(c_pm, device, bilinear=False, fill=float("nan")),
         rgb_pointmap=_to_batch_dev(
-            full_pm, device, bilinear=False, fill=float("nan")
+            pm_norm, device, bilinear=False, fill=float("nan")
         ),
         pointmap_scale=pm_scale.to(device),
         pointmap_shift=pm_shift.to(device),
@@ -751,6 +755,13 @@ class Sam3DObjectsModel:
         )
         return fuser1, ss_gen, ss_dec
 
+    @contextmanager
+    def _stage_scope(self, stage_name: str) -> Iterator[None]:
+        try:
+            yield
+        finally:
+            self._unload_stage(stage_name)
+
     def _run_stage1(
         self, ctx: _StageContext
     ) -> tuple[
@@ -762,30 +773,25 @@ class Sam3DObjectsModel:
         ],
         int,
     ]:
-        try:
-            fuser1, ss_gen, ss_dec = self._load_stage1_modules(ctx)
-            inp = ctx.inputs
-            cond1 = fuser1(
-                image=inp.image.to(ctx.dtype),
-                rgb_image=inp.rgb_image.to(ctx.dtype),
-                mask=inp.mask.to(ctx.dtype),
-                rgb_image_mask=inp.rgb_image_mask.to(ctx.dtype),
-                pointmap=inp.pointmap.to(ctx.dtype),
-                rgb_pointmap=inp.rgb_pointmap.to(ctx.dtype),
-            )
-            out1 = _sample_mot_euler(ss_gen, cond1, _build_ss_euler_cfg(ctx))
-            occ = _decode_stage1_occ(ss_dec, out1["shape"], ctx.dtype)
-            coords = _extract_occupied_coords(
-                occ, ctx.settings.downsample_ss_dist
-            )
-            coords, ds_fac = _downsample_sparse_structure(coords)
-            return (
-                coords,
-                _decode_pose_arrays(out1, inp, ds_fac),
-                int(occ.shape[-1]),
-            )
-        finally:
-            self._unload_stage("stage1")
+        fuser1, ss_gen, ss_dec = self._load_stage1_modules(ctx)
+        inp = ctx.inputs
+        cond1 = fuser1(
+            image=inp.image.to(ctx.dtype),
+            rgb_image=inp.rgb_image.to(ctx.dtype),
+            mask=inp.mask.to(ctx.dtype),
+            rgb_image_mask=inp.rgb_image_mask.to(ctx.dtype),
+            pointmap=inp.pointmap.to(ctx.dtype),
+            rgb_pointmap=inp.rgb_pointmap.to(ctx.dtype),
+        )
+        out1 = _sample_mot_euler(ss_gen, cond1, _build_ss_euler_cfg(ctx))
+        occ = _decode_stage1_occ(ss_dec, out1["shape"], ctx.dtype)
+        coords = _extract_occupied_coords(occ, ctx.settings.downsample_ss_dist)
+        coords, ds_fac = _downsample_sparse_structure(coords)
+        return (
+            coords,
+            _decode_pose_arrays(out1, inp, ds_fac),
+            int(occ.shape[-1]),
+        )
 
     def _load_stage2_modules(
         self, ctx: _StageContext
@@ -815,34 +821,44 @@ class Sam3DObjectsModel:
     def _run_stage2(
         self, ctx: _StageContext, coords: torch.Tensor
     ) -> torch.Tensor:
-        try:
-            fuser2, slat_gen = self._load_stage2_modules(ctx)
-            inp = ctx.inputs
-            cond2 = fuser2(
-                image=inp.image.to(ctx.dtype),
-                rgb_image=inp.rgb_image.to(ctx.dtype),
-                mask=inp.mask.to(ctx.dtype),
-                rgb_image_mask=inp.rgb_image_mask.to(ctx.dtype),
-            )
-            slat_norm = _sample_slat_euler(
-                slat_gen,
-                cond2,
-                coords,
-                _EulerConfig(
-                    ctx.settings.slat_steps,
-                    ctx.settings.slat_cfg_strength,
-                    ctx.settings.slat_rescale_t,
-                ),
-            )
-            mean_t = torch.tensor(
-                ctx.settings.slat_mean, device=ctx.device, dtype=torch.float32
-            )
-            std_t = torch.tensor(
-                ctx.settings.slat_std, device=ctx.device, dtype=torch.float32
-            )
-            return slat_norm * std_t + mean_t
-        finally:
-            self._unload_stage("stage2")
+        fuser2, slat_gen = self._load_stage2_modules(ctx)
+        inp = ctx.inputs
+        cond2 = fuser2(
+            image=inp.image.to(ctx.dtype),
+            rgb_image=inp.rgb_image.to(ctx.dtype),
+            mask=inp.mask.to(ctx.dtype),
+            rgb_image_mask=inp.rgb_image_mask.to(ctx.dtype),
+        )
+        slat_norm = _sample_slat_euler(
+            slat_gen,
+            cond2,
+            coords,
+            _EulerConfig(
+                ctx.settings.slat_steps,
+                ctx.settings.slat_cfg_strength,
+                ctx.settings.slat_rescale_t,
+            ),
+        )
+        mean_t = torch.tensor(
+            ctx.settings.slat_mean, device=ctx.device, dtype=torch.float32
+        )
+        std_t = torch.tensor(
+            ctx.settings.slat_std, device=ctx.device, dtype=torch.float32
+        )
+        return slat_norm * std_t + mean_t
+
+    def _load_stage3_module(self, ctx: _StageContext) -> SLatGaussianDecoder:
+        dec_gs: SLatGaussianDecoder = build_slat_decoder_from_config(
+            _read_yaml(ctx.ckpts.slat_decoder_gs_yaml)
+        )
+        self._active_modules = [dec_gs]
+        _load_strict(
+            dec_gs,
+            _extract_state_dict(ctx.ckpts.slat_decoder_gs_ckpt),
+            ctx.device,
+            ctx.dtype,
+        )
+        return dec_gs
 
     def _run_stage3(
         self,
@@ -851,26 +867,14 @@ class Sam3DObjectsModel:
         slat_feats: torch.Tensor,
         spatial_res: int,
     ) -> Gaussians3D:
-        dec_gs: SLatGaussianDecoder = build_slat_decoder_from_config(
-            _read_yaml(ctx.ckpts.slat_decoder_gs_yaml)
+        dec_gs = self._load_stage3_module(ctx)
+        sp_lat = SparseTensor(
+            feats=slat_feats.to(device=ctx.device, dtype=ctx.dtype),
+            coords=coords.to(device=ctx.device),
+            spatial_shape=(spatial_res, spatial_res, spatial_res),
         )
-        self._active_modules = [dec_gs]
-        try:
-            _load_strict(
-                dec_gs,
-                _extract_state_dict(ctx.ckpts.slat_decoder_gs_ckpt),
-                ctx.device,
-                ctx.dtype,
-            )
-            sp_lat = SparseTensor(
-                feats=slat_feats.to(device=ctx.device, dtype=ctx.dtype),
-                coords=coords.to(device=ctx.device),
-                spatial_shape=(spatial_res, spatial_res, spatial_res),
-            )
-            gs = cast(Gaussians3D, dec_gs(sp_lat))
-            return gs.to(torch.device("cpu"))
-        finally:
-            self._unload_stage("stage3")
+        gs = cast(Gaussians3D, dec_gs(sp_lat))
+        return gs.to(torch.device("cpu"))
 
     @torch.inference_mode()
     def predict(
@@ -895,9 +899,14 @@ class Sam3DObjectsModel:
             device=device,
             dtype=_stage_dtype(device),
         )
-        coords, (rot, trans, scale), spatial_res = self._run_stage1(ctx)
-        slat_feats = self._run_stage2(ctx, coords)
-        gaussians_local = self._run_stage3(ctx, coords, slat_feats, spatial_res)
+        with self._stage_scope("stage1"):
+            coords, (rot, trans, scale), spatial_res = self._run_stage1(ctx)
+        with self._stage_scope("stage2"):
+            slat_feats = self._run_stage2(ctx, coords)
+        with self._stage_scope("stage3"):
+            gaussians_local = self._run_stage3(
+                ctx, coords, slat_feats, spatial_res
+            )
         return Sam3DPrediction(
             gaussians_local=gaussians_local,
             rotation=rot,
