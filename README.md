@@ -4,22 +4,24 @@ Local monocular 3D Gaussian Splatting workbench for turning single photos into i
 
 ## Overview
 
-Splat Studio provides two reconstruction workflows from a single photograph (JPEG, PNG, or WebP in the Python Web UI; the native Desktop app also supports BMP, GIF, TIFF, ICO, TGA, QOI, PNM, plus HEIC, HEIF, AVIF, and JP2 on macOS):
+Splat Studio provides three reconstruction workflows in the Python Web UI (**Subject Focus**, **Subject 360°**, and **Full Scene**) and two workflows (**Subject Focus** and **Full Scene**) in the standalone native Desktop app from a single photograph (JPEG, PNG, or WebP in the Python Web UI; the native Desktop app also supports BMP, GIF, TIFF, ICO, TGA, QOI, PNM, plus HEIC, HEIF, AVIF, and JP2 on macOS):
 
 - **Subject Focus (Layered Mode):** Segments the foreground subject with **BiRefNet**, allows interactive mask refinement (`Overlay`/`Cutout`, brush add/erase, edge grow/softness, optional LaMa background inpainting), reconstructs unified metric geometry for foreground and background with **MoGe-3** in the Python Web UI (or **MoGe-2** ONNX in the Desktop app), aligns inpainted holes and outpainted borders seamlessly via inverse-depth Poisson stitching, and lifts both layers into a merged 3D Gaussian scene.
+- **Subject 360° (Python Web UI):** Segments the subject with **BiRefNet**, optionally inpaints only the occluded hole behind the subject with **LaMa** (skipping outer border outpainting), predicts metric geometry with **MoGe-3**, generates full 360° object completion in pure PyTorch with Meta's `facebook/sam-3d-objects`, aligns and fuses SAM 3D back/side geometry with MoGe-3's native-resolution front shell, and unlocks a full 360° orbit viewer with off-thread depth sorting, background auto-fade behind ~90°, `Scene` / `Subject only` layer toggling (and `.ply` export), and 6-second 360° turntable MP4 export.
 - **Full Scene:** Runs single-pass **MoGe-3** (Python Web UI) / **MoGe-2** (Desktop ONNX) depth and surface normal estimation with tilt-aware **LaMa** border outpainting and packs a budget-sized 3D Gaussian scene.
 
-In both modes, the interactive **WebGL 2** preview lets you explore parallax depth (up to `9°` tilt with pre-outpainted borders), zoom (`0.5×`–`4.0×`) and pan (`Shift`+drag / right-drag), download compact `.splat` previews, export metric `.ply` point/Gaussian clouds, or export seamless 4-second looping **H.264 MP4** orbit videos.
+In all modes, the interactive **WebGL 2** preview lets you explore 3D parallax (`9°` tilt in tilt scenes, or full 360° yaw / `±75°` pitch in `Subject 360°`), zoom (`0.5×`–`4.0×`) and pan (`Shift`+drag / right-drag), download compact `.splat` previews, export metric `.ply` point/Gaussian clouds (`layer=all` or `layer=subject` in `Subject 360°`), or export seamless looping **H.264 MP4** orbit videos.
 
 ## Features
 
 - **Subject Mask Editor:** Inspect and paint-refine the BiRefNet alpha mask, adjust morphological `Edge grow` and Gaussian `Edge softness`, and toggle background inpainting before 3D lifting.
 - **Inpainted Depth Alignment:** Inverse-depth Poisson solver matches inpainted regions and extrapolated borders smoothly to real background geometry while keeping reconstructed hole regions behind the subject.
 - **Native-Resolution Foreground Lifting:** Dynamically sizes foreground splat resolution to use up to the `1,000,000` preview splat budget, uses uniform pinhole grid reconstruction with anisotropic grazing-angle tangent stretching, and blends edges smoothly.
+- **Subject 360° Completion (`facebook/sam-3d-objects`):** Pure-PyTorch 4-checkpoint 3DGS inference (`ss_generator`, `ss_decoder`, `slat_generator`, `slat_decoder_gs`) with sequential stage unloading and metric front-shell fusion with MoGe-3, enabling full 360° orbit inspection (`web/sort_worker.js` dynamic 16-bit counting sort, smooth background auto-fade across `75°..105°`, and `Scene` / `Subject only` layer toggle).
 - **Interactive WebGL 2 Viewer & Exports:**
   - `.splat` real-time preview (32 bytes per splat, default `1,000,000` splat limit)
-  - Binary `.ply` export unprojected to metric 3D coordinates (`ply_url`)
-  - Looping 4-second H.264 `.mp4` orbit export via WebCodecs + `mp4-muxer`, native `MediaRecorder` MP4, or server-side `ffmpeg` fallback (`/api/video/mp4`)
+  - Binary `.ply` export unprojected to metric 3D coordinates (`ply_url`, supporting `?layer=subject` in `Subject 360°`)
+  - Looping H.264 `.mp4` export (4-second parallax orbit for tilt scenes; 6-second 360° turntable for `Subject 360°`) via WebCodecs + `mp4-muxer`, native `MediaRecorder` MP4, or server-side `ffmpeg` fallback (`/api/video/mp4`)
 
 ## Quick Start
 
@@ -75,7 +77,7 @@ On first run, `run.ps1`:
 3. Builds the React + Vite frontend bundle (`web/index.html` and `web/ui/`).
 4. Starts FastAPI + Uvicorn at `http://127.0.0.1:8765/`.
 
-BiRefNet (`ZhengPeng7/BiRefNet`) and MoGe-3 (`microsoft/moge-3-vitl`, with pure-PyTorch CPU/CUDA sparse 3D refinement and zero `FlexGEMM`/`Triton` dependencies; or `microsoft/moge-2-vitl-normal` when `SPLAT_MOGE_VERSION=2`) weights are downloaded on demand and cached by Hugging Face.
+BiRefNet (`ZhengPeng7/BiRefNet`) and MoGe-3 (`microsoft/moge-3-vitl`, with pure-PyTorch CPU/CUDA sparse 3D refinement and zero `FlexGEMM`/`Triton` dependencies; or `microsoft/moge-2-vitl-normal` when `SPLAT_MOGE_VERSION=2`) weights are downloaded on demand and cached by Hugging Face. For **Subject 360°**, accept the gated model terms for [`facebook/sam-3d-objects`](https://huggingface.co/facebook/sam-3d-objects) on Hugging Face and authenticate via `hf auth login`, `HF_TOKEN`, or a local `SPLAT_SAM3D_DIR` checkpoint directory (missing SAM 3D credentials never affect server startup, `Subject Focus`, or `Full Scene`).
 
 ##### Launcher Options & Environment Variables
 
@@ -88,6 +90,8 @@ BiRefNet (`ZhengPeng7/BiRefNet`) and MoGe-3 (`microsoft/moge-3-vitl`, with pure-
   - `SPLAT_TORCH_DEVICE` — device override (`auto`, `cuda`, `mps`, `cpu`)
   - `SPLAT_MOGE_VERSION` — geometry model version in the Python Web UI (`3` default, or `2` for MoGe-2 fallback)
   - `SPLAT_MOGE_REFINE_STEPS` — MoGe-3 sparse 3D refinement iterations (`0`–`3`, default `3`)
+  - `SPLAT_SAM3D_DIR` — optional local directory containing `facebook/sam-3d-objects` `pipeline.yaml` and checkpoints
+  - `HF_TOKEN` / `HUGGING_FACE_HUB_TOKEN` — Hugging Face token for gated `facebook/sam-3d-objects` downloads (alternative to `hf auth login` or `SPLAT_SAM3D_DIR`)
   - `SPLAT_VIEW_SPLATS` — maximum splats in `.splat` preview (default `1000000`)
   - `SPLAT_CPU_THREADS` — PyTorch CPU worker thread count
 
@@ -132,7 +136,7 @@ uv run --no-sync ruff format --check splat_studio tests tools/export_desktop_onn
 uv run --no-sync ruff check splat_studio tests tools/export_desktop_onnx.py
 uv run --no-sync mypy splat_studio tests tools/export_desktop_onnx.py
 uv run --no-sync pytest -v
-node --test tests/viewer_zoom.test.mjs tests/mask_editor.test.mjs tests/video_export.test.mjs
+node --test tests/viewer_zoom.test.mjs tests/viewer_360.test.mjs tests/mask_editor.test.mjs tests/video_export.test.mjs tests/workflow.test.mjs
 
 cargo fmt --manifest-path desktop/Cargo.toml --all --check
 cargo clippy --workspace --all-targets --manifest-path desktop/Cargo.toml -- -D warnings

@@ -1,6 +1,6 @@
 # Standing Decisions
 
-Verified against: `bfb80f0` (`2026-12-18-moge3-cpu-refiner`)
+Verified against: `adea143` (`2026-12-18-sam3d-subject-360`)
 
 1. **Pure MoGe-2 + Self-Contained Gaussian Math (`Splat Studio`)**:
    - All Apple ML-SHARP checkpoints/sources (`third_party/ml-sharp/`), RK3588/RKNN NPU tooling (`tools/`, `rknn*.py`, `Dockerfile.compiler`, `run.sh`), and `push_bg_behind` ("move background to back") options were removed.
@@ -49,3 +49,9 @@ Verified against: `bfb80f0` (`2026-12-18-moge3-cpu-refiner`)
 10. **Pure-PyTorch MoGe-3 Sparse 3D Refiner in Python Web App (`splat_studio/layered/moge3.py`)**:
     - Upstream `microsoft/MoGe` v3 pulls `FlexGEMM` (Triton GPU kernels with no CPU fallback and no macOS wheels), which would break `uv sync --extra cpu` and CPU execution. `splat_studio/` keeps the pinned `moge` commit (`07444410f1e33f402353b99d6ccd26bd31e469e8`) for the shared 2D ViT-L backbone (`moge.model.v2.MoGeModel` with `remap_output="exp"`) and implements MoGe-3's 5-level `Sparse3DUNet` refiner (`[32, 64, 128, 256, 512]` channels, `refiner_depth_resolution=256.0`) in pure PyTorch (`NeighborCache` via packed `int64` sort + `torch.searchsorted`, active-edge `SubmanifoldConv3d` avoiding `[M, 27, C]` allocations, `PoolDown` via `torch.unique` + `index_add_`, cached-index `NearestUp`, and FP32 `voxelize` + head projections).
     - `ForegroundGeometryModel` defaults to `microsoft/moge-3-vitl` with `SPLAT_MOGE_VERSION=3|2` and `SPLAT_MOGE_REFINE_STEPS=0..3` (default `3` on CUDA and CPU for parity), while preserving `MOGE_MODEL_ID = "microsoft/moge-2-vitl-normal"`, pinning `tools/export_desktop_onnx.py` parity/fixture oracles to `moge_version=2`, and leaving `desktop/` ONNX and `tools/gs_refine/` on MoGe-2.
+
+11. **Subject 360° (Pure-PyTorch SAM 3D Objects + MoGe-3 Fusion, `splat_studio/` + `web/`)**:
+    - Ports only the 4-checkpoint 3DGS inference path of `facebook/sam-3d-objects` (`pipeline.yaml`, `ss_generator`, `ss_decoder`, `slat_generator`, `slat_decoder_gs`/`slat_decoder_gs_4`) into pure PyTorch (`sam3d.py`, `sam3d_models.py`, `sam3d_sparse.py`) using `NeighborCache` packed-`int64` sparse 3D convs and sequential `bf16`/`fp16` stage unloading (`unload()` + `gc.collect()` + `torch.cuda.empty_cache()`), avoiding `spconv`, `pytorch3d`, `kaolin`, `nvdiffrast`, and `flash-attn` compilation on Windows.
+    - Gated Hugging Face credentials (`HF_TOKEN`, `hf auth login`, or `SPLAT_SAM3D_DIR`) are checked lazily (`sam3d_status()` in `GET /api/status` and `Sam3DAuthError` on `subject360` jobs); missing credentials never break server startup, `Subject Focus`, or `Full Scene`.
+    - Skips outer border outpainting (`pad=0`) while preserving behind-subject hole inpainting (`inpaint_bg=True`), fuses MoGe-3's native-resolution front shell with bounded similarity-aligned SAM 3D back/side Gaussians (`subject360_fuse.py`, scale `∈ [0.85, 1.18]`, rotation `<= 8°`, identity fallback when `< 8` valid overlap bins), packs `.splat` contiguously as `[subject_slice, bg_slice]`, and preserves `.pt` across sequential `?layer=all` / `?layer=subject` `.ply` exports.
+    - The 360° WebGL viewer (`web/viewer.js`, `web/sort_worker.js`) performs off-thread 16-bit counting depth sorting guarded by monotonic `sortEpoch` / `inFlightEpoch` stale-reply checks, smoothsteps background opacity from `1 -> 0` across `|yaw| ∈ [75°, 105°]`, exposes `Scene` / `Subject only` visibility + `.ply` layer export, and exports 6-second 360° turntable H.264 MP4 loops (`turntableOrbitAngles`).
