@@ -185,3 +185,77 @@ def test_transform_gaussians_se3_anisotropic_covariance() -> None:
         out.quaternions, out.singular_values
     )
     torch.testing.assert_close(actual_cov, expected_cov, atol=1e-5, rtol=1e-5)
+
+
+def test_sparse_convs_under_cpu_bf16_autocast() -> None:
+    """Verify sparse convs handle float32 inputs under bf16 autocast."""
+    torch.manual_seed(4)
+    coords = torch.tensor(
+        [[0, 0, 0, 0], [0, 1, 1, 1], [0, 2, 2, 2]], dtype=torch.int32
+    )
+    feats = torch.randn(3, 4, dtype=torch.float32)
+    st = SparseTensor(feats, coords, (4, 4, 4))
+    sub = SparseSubmanifoldConv3d(4, 6, kernel_size=3)
+    strided = SparseConv3d(4, 6, kernel_size=3, stride=2)
+    block = SparseResBlock(4, 6)
+
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        out_sub = sub(st)
+        out_strided = strided(st)
+        out_block = block(st)
+
+    assert torch.isfinite(out_sub.feats).all()
+    assert torch.isfinite(out_strided.feats).all()
+    assert torch.isfinite(out_block.feats).all()
+    assert out_strided.spatial_shape == (2, 2, 2)
+
+
+def test_transform_gaussians_se3_batched_b2_n5() -> None:
+    """Verify batched (B=2, N=5) SE(3) transforms broadcast over N axis."""
+    torch.manual_seed(5)
+    b_size, n_pts = 2, 5
+    d6 = torch.tensor(
+        [
+            [0.0, 1.0, 0.0, -1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        ]
+    )
+    rots = rotation_6d_to_matrix(d6)
+    trans = torch.tensor([[1.0, -1.0, 0.5], [-0.5, 2.0, -1.0]])
+    scales_iso = torch.tensor([[2.0, 2.0, 2.0], [3.0, 3.0, 3.0]])
+    g = Gaussians3D(
+        mean_vectors=torch.randn(b_size, n_pts, 3),
+        singular_values=torch.rand(b_size, n_pts, 3) + 0.1,
+        quaternions=torch.tensor([1.0, 0.0, 0.0, 0.0]).expand(b_size, n_pts, 4),
+        colors=torch.rand(b_size, n_pts, 3),
+        opacities=torch.rand(b_size, n_pts),
+    )
+
+    out_iso = transform_gaussians_se3(g, rots, trans, scales_iso)
+    for b in range(b_size):
+        expected_pos = (g.mean_vectors[b] * scales_iso[b]) @ rots[b].T + trans[
+            b
+        ]
+        torch.testing.assert_close(out_iso.mean_vectors[b], expected_pos)
+        torch.testing.assert_close(
+            out_iso.singular_values[b],
+            g.singular_values[b] * scales_iso[b, :1],
+            atol=1e-4,
+            rtol=1e-4,
+        )
+
+    scales_aniso = torch.tensor([[1.5, 0.5, 2.0], [0.8, 1.2, 1.6]])
+    out_aniso = transform_gaussians_se3(g, rots, trans, scales_aniso)
+    cov_in = compose_covariance_matrices(g.quaternions, g.singular_values)
+    cov_out = compose_covariance_matrices(
+        out_aniso.quaternions, out_aniso.singular_values
+    )
+    for b in range(b_size):
+        linear_b = rots[b] * scales_aniso[b].unsqueeze(0)
+        expected_cov = linear_b @ cov_in[b] @ linear_b.transpose(-1, -2)
+        torch.testing.assert_close(
+            cov_out[b], expected_cov, atol=1e-5, rtol=1e-5
+        )
+
+    with pytest.raises(ValueError, match="Batch size mismatch"):
+        transform_gaussians_se3(g, rots[:1], trans, scales_iso)
