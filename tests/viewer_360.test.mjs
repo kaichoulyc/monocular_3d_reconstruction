@@ -309,3 +309,175 @@ test("SplatViewer handles 360 setShowBackground and setExportAngles synchronousl
     globalThis.Worker = prevWorker;
   }
 });
+
+test("SplatViewer ignores stale worker replies across setShowBackground, reset, and setScene", () => {
+  const prevResize = globalThis.ResizeObserver;
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCancelRaf = globalThis.cancelAnimationFrame;
+  const prevWindow = globalThis.window;
+  const prevWorker = globalThis.Worker;
+
+  const workerMessages = [];
+  let activeWorker = null;
+
+  class FakeWorker {
+    constructor() {
+      this.onmessage = null;
+      this.onerror = null;
+      activeWorker = this;
+    }
+    postMessage(msg) {
+      workerMessages.push(msg);
+    }
+  }
+
+  globalThis.ResizeObserver = class {
+    observe() {}
+  };
+  globalThis.requestAnimationFrame = () => 1;
+  globalThis.cancelAnimationFrame = () => {};
+  globalThis.window = { devicePixelRatio: 1 };
+  globalThis.Worker = FakeWorker;
+
+  try {
+    const { gl, subDataUploads } = createMockGl();
+    const canvas = {
+      clientWidth: 400,
+      clientHeight: 400,
+      width: 400,
+      height: 400,
+      hidden: false,
+      parentElement: { style: { setProperty: () => {} } },
+      getContext: () => gl,
+      addEventListener: () => {},
+    };
+
+    const viewer = new SplatViewer(canvas, err => {
+      throw new Error(err);
+    });
+    const scene1 = {
+      splats: 4,
+      subject_splats: 2,
+      orbit_mode: "360",
+      focus_center: [0, 0, 2.5],
+      width: 400,
+      height: 400,
+      focal: 400,
+      depth: 2.5,
+    };
+    const data1 = makeTestSplatBuffer([
+      [0, 0, 1],
+      [0, 0, 2],
+      [0, 0, 3],
+      [0, 0, 4],
+    ]);
+
+    viewer.setScene(scene1, data1);
+
+    // (a) Trigger an in-flight worker sort for yaw = 45 deg, then toggle background + reset synchronously.
+    viewer.angles = [Math.PI / 4, 0];
+    viewer.draw();
+    const sortMsgs = workerMessages.filter(m => m.type === "sort");
+    assert.equal(sortMsgs.length, 1);
+    const staleMsg = sortMsgs[0];
+    assert.equal(viewer.sortInFlight, true);
+
+    viewer.setShowBackground(false);
+    assert.equal(viewer.sortedActiveCount, 2);
+    assert.deepEqual(subDataUploads.at(-1), [1, 0]);
+    const uploadsBeforeStale = subDataUploads.length;
+
+    // Stale worker reply arrives after setShowBackground/reset: must NOT overwrite sorted state.
+    activeWorker.onmessage({
+      data: {
+        type: "sorted",
+        generation: staleMsg.generation,
+        epoch: staleMsg.epoch,
+        activeCount: 4,
+        viewDir: staleMsg.viewDir,
+        order: new Uint32Array([3, 2, 1, 0]),
+      },
+    });
+    assert.equal(viewer.sortedActiveCount, 2);
+    assert.equal(subDataUploads.length, uploadsBeforeStale);
+    assert.equal(viewer.sortInFlight, false);
+
+    // Also test stale reply after reset().
+    viewer.setShowBackground(true);
+    viewer.angles = [Math.PI / 3, 0];
+    viewer.draw();
+    const preResetMsg = workerMessages.filter(m => m.type === "sort").at(-1);
+    viewer.reset();
+    assert.equal(viewer.sortedActiveCount, 4);
+    assert.deepEqual(viewer.sortedViewDir, [0, 0, 1]);
+    const uploadsAfterReset = subDataUploads.length;
+
+    activeWorker.onmessage({
+      data: {
+        type: "sorted",
+        generation: preResetMsg.generation,
+        epoch: preResetMsg.epoch,
+        activeCount: 4,
+        viewDir: preResetMsg.viewDir,
+        order: new Uint32Array([0, 1, 2, 3]),
+      },
+    });
+    assert.equal(subDataUploads.length, uploadsAfterReset);
+    assert.deepEqual(viewer.sortedViewDir, [0, 0, 1]);
+
+    // (b) Stale reply from Scene 1 must NOT clear sortInFlight for a newer Scene 2 dispatch.
+    viewer.angles = [Math.PI / 4, 0];
+    viewer.draw();
+    const scene1InFlight = workerMessages.filter(m => m.type === "sort").at(-1);
+    assert.equal(viewer.sortInFlight, true);
+
+    const scene2 = { ...scene1, splats: 4, subject_splats: 3 };
+    viewer.setScene(scene2, data1);
+    assert.equal(viewer.sortInFlight, false);
+
+    viewer.angles = [Math.PI / 2, 0];
+    viewer.draw();
+    const scene2InFlight = workerMessages.filter(m => m.type === "sort").at(-1);
+    assert.equal(viewer.sortInFlight, true);
+
+    // Deliver Scene 1's stale reply while Scene 2's sort is still in flight.
+    activeWorker.onmessage({
+      data: {
+        type: "sorted",
+        generation: scene1InFlight.generation,
+        epoch: scene1InFlight.epoch,
+        activeCount: 4,
+        viewDir: scene1InFlight.viewDir,
+        order: new Uint32Array([3, 2, 1, 0]),
+      },
+    });
+    assert.equal(viewer.sortInFlight, true);
+
+    // Subsequent drag on Scene 2 must coalesce into pendingSort instead of dispatching concurrently.
+    const sortCountBeforeDrag = workerMessages.filter(m => m.type === "sort").length;
+    viewer.angles = [Math.PI, 0];
+    viewer.draw();
+    assert.equal(workerMessages.filter(m => m.type === "sort").length, sortCountBeforeDrag);
+    assert.ok(viewer.pendingSort);
+
+    // Deliver Scene 2's in-flight reply -> clears sortInFlight, uploads Scene 2 order, and dispatches coalesced sort.
+    activeWorker.onmessage({
+      data: {
+        type: "sorted",
+        generation: scene2InFlight.generation,
+        epoch: scene2InFlight.epoch,
+        activeCount: 4,
+        viewDir: scene2InFlight.viewDir,
+        order: new Uint32Array([1, 2, 3, 0]),
+      },
+    });
+    assert.equal(workerMessages.filter(m => m.type === "sort").length, sortCountBeforeDrag + 1);
+    assert.equal(viewer.sortInFlight, true);
+  } finally {
+    globalThis.ResizeObserver = prevResize;
+    globalThis.requestAnimationFrame = prevRaf;
+    globalThis.cancelAnimationFrame = prevCancelRaf;
+    globalThis.window = prevWindow;
+    globalThis.Worker = prevWorker;
+  }
+});

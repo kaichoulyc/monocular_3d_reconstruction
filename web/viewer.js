@@ -338,6 +338,8 @@ export class SplatViewer {
     this.focusCenter = [0, 0, 1];
     this.showBackground = true;
     this.sceneGeneration = 0;
+    this.sortEpoch = 0;
+    this.inFlightEpoch = 0;
     this.sortWorker = null;
     this.sortInFlight = false;
     this.pendingSort = null;
@@ -356,6 +358,8 @@ export class SplatViewer {
     }).observe(canvas);
     canvas.addEventListener("webglcontextlost", event => {
       event.preventDefault();
+      this.sortEpoch += 1;
+      this.inFlightEpoch = 0;
       this.sortInFlight = false;
       this.pendingSort = null;
       onIssue("The 3D graphics context was lost. Reload the page to restore it.");
@@ -496,10 +500,11 @@ export class SplatViewer {
     try {
       const worker = new Worker(new URL("./sort_worker.js", import.meta.url), { type: "module" });
       worker.onmessage = event => {
-        this.sortInFlight = false;
         const msg = event.data;
+        if (msg?.epoch !== this.inFlightEpoch) return;
+        this.sortInFlight = false;
         if (msg?.type === "sorted" && msg.generation === this.sceneGeneration &&
-            this.orbitMode === "360" && !this.exporting) {
+            msg.epoch === this.sortEpoch && this.orbitMode === "360" && !this.exporting) {
           this.uploadSortOrder(msg.order, msg.activeCount, msg.viewDir);
           this.invalidate();
         }
@@ -513,6 +518,7 @@ export class SplatViewer {
       };
       worker.onerror = () => {
         this.sortInFlight = false;
+        this.inFlightEpoch = 0;
         this.sortWorker = null;
       };
       this.sortWorker = worker;
@@ -536,10 +542,13 @@ export class SplatViewer {
       this.sortSync(viewDir, activeCount);
       return;
     }
+    this.sortEpoch += 1;
+    this.inFlightEpoch = this.sortEpoch;
     this.sortInFlight = true;
     worker.postMessage({
       type: "sort",
       generation: this.sceneGeneration,
+      epoch: this.inFlightEpoch,
       activeCount,
       viewDir,
     });
@@ -563,6 +572,7 @@ export class SplatViewer {
 
   sortSync(viewDirOverride, activeCountOverride) {
     if (!this.scene || this.orbitMode !== "360" || !this.positions || !this.sortOrder) return;
+    this.sortEpoch += 1;
     const viewDir = viewDirOverride ?? viewDirection(this.angles[0], this.angles[1]);
     const activeCount = activeCountOverride ?? activeSplatCount(
       this.scene,
@@ -581,6 +591,8 @@ export class SplatViewer {
     }
     const gl = this.gl;
     this.sceneGeneration += 1;
+    this.sortEpoch += 1;
+    this.inFlightEpoch = 0;
     this.sortInFlight = false;
     this.pendingSort = null;
     this.scene = scene;
@@ -740,6 +752,7 @@ export class SplatViewer {
       this.pending = 0;
     }
     this.pendingSort = null;
+    this.sortEpoch += 1;
     this.exporting = { width, height, clearColor, savedAngles: [...this.angles] };
   }
 

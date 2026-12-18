@@ -75,6 +75,7 @@ self.onmessage = event => {
       {
         type: "sorted",
         generation: msg.generation,
+        epoch: msg.epoch,
         activeCount: out.length,
         viewDir: msg.viewDir,
         order: out,
