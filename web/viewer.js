@@ -341,6 +341,7 @@ export class SplatViewer {
     this.sortEpoch = 0;
     this.inFlightEpoch = 0;
     this.sortWorker = null;
+    this.sortWorkerFailed = false;
     this.sortInFlight = false;
     this.pendingSort = null;
     this.positions = null;
@@ -496,7 +497,9 @@ export class SplatViewer {
   }
 
   ensureSortWorker() {
-    if (this.sortWorker || typeof Worker === "undefined") return this.sortWorker;
+    if (this.sortWorkerFailed || this.sortWorker || typeof Worker === "undefined") {
+      return this.sortWorkerFailed ? null : this.sortWorker;
+    }
     try {
       const worker = new Worker(new URL("./sort_worker.js", import.meta.url), { type: "module" });
       worker.onmessage = event => {
@@ -517,9 +520,16 @@ export class SplatViewer {
         }
       };
       worker.onerror = () => {
+        this.sortWorkerFailed = true;
+        this.sortWorker = null;
         this.sortInFlight = false;
         this.inFlightEpoch = 0;
-        this.sortWorker = null;
+        this.pendingSort = null;
+        worker.terminate?.();
+        if (this.orbitMode === "360" && !this.exporting) {
+          this.sortSync();
+          this.invalidate();
+        }
       };
       this.sortWorker = worker;
     } catch {

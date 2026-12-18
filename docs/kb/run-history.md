@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `adea143` (`2026-12-18-sam3d-subject-360`)
+Verified against: `21bffce` (`2026-12-18-sam3d-subject-360`)
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -302,3 +302,17 @@ Verified against: `adea143` (`2026-12-18-sam3d-subject-360`)
   - `uv run --no-sync mypy splat_studio tests tools/export_desktop_onnx.py` — passed (`Success: no issues found in 36 source files`).
   - `uv run --no-sync pytest -v` — **`102` passed, `2` skipped** (`test_layered_e2e.py`, `test_subject360_e2e.py`).
   - `node --test tests/viewer_zoom.test.mjs tests/viewer_360.test.mjs tests/mask_editor.test.mjs tests/video_export.test.mjs tests/workflow.test.mjs` — **`24/24` passed**.
+
+## 2026-12-18 (`21bffce`..HEAD) — Final Review Fix Wave (`Subject 360°` Branch)
+- **Fixes Applied**:
+  - `web/viewer.js` (`SplatViewer`): Added `sortWorkerFailed` guard in constructor and `ensureSortWorker()`; updated `worker.onerror` to set `sortWorkerFailed = true`, clear `sortWorker`/`sortInFlight`/`inFlightEpoch`/`pendingSort`, call `worker.terminate?.()`, and fall back synchronously via `sortSync()` + `invalidate()` in `360` mode without deadlocking. Added `FakeWorker` `onerror` fallback test in `tests/viewer_360.test.mjs`.
+  - `splat_studio/layered/subject360.py`: Guarded `_fuse_and_push_bg` via `_lift_optional_bg` so `not np.any(geom.bg_alpha >= 0.5)` (e.g., `inpaint_bg=False` + full-frame `255` mask) constructs an empty `Gaussians3D` directly on `fused.subject_ndc.mean_vectors.device` instead of invoking `_lift_moge_background`. Added `test_subject360_no_inpaint_full_frame_mask_produces_zero_bg_scene` in `tests/test_subject360_api.py`.
+  - `web/app.js`: Updated `dispatchMode()` to show `selected.mode ?? selectedMode` when `selected.result || selected.pending || selected.phase === "awaiting_mask"`.
+  - `pyproject.toml` + `uv.lock`: Declared `"pyyaml>=6,<7"` in `[project.dependencies]` and refreshed `uv.lock` via `uv lock --offline`.
+  - Rebuilt Vite bundle (`npm --prefix frontend run build`) and synced `web/index.html` + `web/ui/`.
+- **Quality Gates**:
+  - `uv run --no-sync ruff format --check splat_studio tests tools/export_desktop_onnx.py` — passed (`36` files).
+  - `uv run --no-sync ruff check splat_studio tests tools/export_desktop_onnx.py` — passed.
+  - `uv run --no-sync mypy splat_studio tests tools/export_desktop_onnx.py` — passed (`Success: no issues found in 36 source files`).
+  - `uv run --no-sync pytest -v` — **`103` passed, `2` skipped** (`test_layered_e2e.py`, `test_subject360_e2e.py`).
+  - `node --test tests/viewer_zoom.test.mjs tests/viewer_360.test.mjs tests/mask_editor.test.mjs tests/video_export.test.mjs tests/workflow.test.mjs` — **`25/25` passed**.
