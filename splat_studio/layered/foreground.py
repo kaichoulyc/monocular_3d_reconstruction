@@ -1,9 +1,10 @@
-"""MoGe-2 geometry estimation, rim cleaning, and 3D Gaussian lifting."""
+"""MoGe-2 / MoGe-3 geometry estimation, rim cleaning, and 3D Gaussian lifting."""
 
 from __future__ import annotations
 
 import gc
 import math
+import os
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -18,8 +19,10 @@ from splat_studio.gaussians import (
     quaternions_from_rotation_matrices,
     rotation_matrices_from_quaternions,
 )
+from splat_studio.layered.moge3 import MoGe3InferOptions, MoGe3Model
 
 MOGE_MODEL_ID = "microsoft/moge-2-vitl-normal"
+MOGE3_MODEL_ID = "microsoft/moge-3-vitl"
 _MIN_DEPTH = 1e-4
 _MAX_OPACITY = 1.0 - 1e-4
 
@@ -401,19 +404,73 @@ def lift_foreground_gaussians(inputs: ForegroundLiftInput) -> Gaussians3D:
     )
 
 
-class ForegroundGeometryModel:
-    """Lazy-loading MoGe-2 wrapper for metric 3D points and surface normals."""
+def resolve_moge_version(override: int | None = None) -> int:
+    """Resolve active MoGe version (``2`` or ``3``) from env or override."""
+    if override is not None:
+        if override not in (2, 3):
+            raise ValueError(
+                f"SPLAT_MOGE_VERSION must be 2 or 3, got {override}"
+            )
+        return override
+    raw = os.environ.get("SPLAT_MOGE_VERSION")
+    if raw is None:
+        return 3
+    stripped = raw.strip()
+    if stripped not in {"2", "3"}:
+        raise ValueError(f"SPLAT_MOGE_VERSION must be 2 or 3, got {raw!r}")
+    return int(stripped)
 
-    def __init__(self, model_id: str = MOGE_MODEL_ID) -> None:
+
+def resolve_moge_refine_steps(override: int | None = None) -> int:
+    """Resolve MoGe-3 sparse refinement steps (``0..3``) from env/override."""
+    if override is not None:
+        if not 0 <= override <= 3:
+            raise ValueError(
+                f"SPLAT_MOGE_REFINE_STEPS must be 0..3, got {override}"
+            )
+        return override
+    raw = os.environ.get("SPLAT_MOGE_REFINE_STEPS")
+    if raw is None:
+        return 3
+    try:
+        steps = int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(
+            f"SPLAT_MOGE_REFINE_STEPS must be an integer 0..3, got {raw!r}"
+        ) from exc
+    if not 0 <= steps <= 3:
+        raise ValueError(f"SPLAT_MOGE_REFINE_STEPS must be 0..3, got {steps}")
+    return steps
+
+
+class ForegroundGeometryModel:
+    """Lazy-loading MoGe-3 / MoGe-2 wrapper for metric points and normals."""
+
+    def __init__(
+        self,
+        model_id: str | None = None,
+        *,
+        moge_version: int | None = None,
+        refine_steps: int | None = None,
+    ) -> None:
         """Initialize the model wrapper without loading weights."""
-        self._model_id = model_id
+        if moge_version is None and model_id == MOGE_MODEL_ID:
+            self._version = 2
+        else:
+            self._version = resolve_moge_version(moge_version)
+        default_id = MOGE3_MODEL_ID if self._version == 3 else MOGE_MODEL_ID
+        self._model_id = model_id or default_id
+        self._refine_steps = resolve_moge_refine_steps(refine_steps)
         self._model: Any = None  # MoGeModel lacks stubs in strict mypy.
 
     def _ensure_loaded(self, device: torch.device) -> Any:
         if self._model is None:
-            from moge.model.v2 import MoGeModel
+            if self._version == 3:
+                model: Any = MoGe3Model.from_pretrained(self._model_id)
+            else:
+                from moge.model.v2 import MoGeModel
 
-            model = MoGeModel.from_pretrained(self._model_id)
+                model = MoGeModel.from_pretrained(self._model_id)
             model.eval()
             self._model = model
         self._model.to(device)
@@ -437,15 +494,24 @@ class ForegroundGeometryModel:
         )
         model = self._ensure_loaded(device)
         with torch.no_grad():
-            out = cast(
-                dict[str, torch.Tensor],
-                model.infer(
-                    tensor,
-                    fov_x=fov_x,
+            if self._version == 3:
+                opts = MoGe3InferOptions(
                     apply_mask=False,
+                    fov_x=fov_x,
+                    refine_steps=self._refine_steps,
                     use_fp16=(device.type == "cuda"),
-                ),
-            )
+                )
+                out = cast(dict[str, torch.Tensor], model.infer(tensor, opts))
+            else:
+                out = cast(
+                    dict[str, torch.Tensor],
+                    model.infer(
+                        tensor,
+                        fov_x=fov_x,
+                        apply_mask=False,
+                        use_fp16=(device.type == "cuda"),
+                    ),
+                )
         points = out["points"].detach().float().cpu().numpy()
         normals = out["normal"].detach().float().cpu().numpy()
         return (
@@ -454,7 +520,7 @@ class ForegroundGeometryModel:
         )
 
     def unload(self) -> None:
-        """Release the MoGe-2 model from memory and clear CUDA cache."""
+        """Release the MoGe model from memory and clear CUDA cache."""
         self._model = None
         gc.collect()
         if torch.cuda.is_available():

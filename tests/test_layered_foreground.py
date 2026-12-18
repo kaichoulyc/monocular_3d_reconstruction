@@ -174,7 +174,7 @@ def test_decontaminate_edge_colors_preserves_solid_interior() -> None:
 
 
 def test_foreground_geometry_model_predict_and_unload() -> None:
-    """Verify ForegroundGeometryModel wraps MoGeModel.infer and unloads."""
+    """Verify ForegroundGeometryModel wraps MoGe3Model.infer and unloads."""
     mock_moge = MagicMock()
     mock_moge.to.return_value = mock_moge
     mock_moge.eval.return_value = mock_moge
@@ -186,13 +186,14 @@ def test_foreground_geometry_model_predict_and_unload() -> None:
     rgb = np.zeros((8, 12, 3), dtype=np.uint8)
     model = ForegroundGeometryModel()
     with patch(
-        "moge.model.v2.MoGeModel.from_pretrained", return_value=mock_moge
+        "splat_studio.layered.moge3.MoGe3Model.from_pretrained",
+        return_value=mock_moge,
     ) as mock_load:
         points, normals = model.predict(
             rgb, focal_px=24.0, device=torch.device("cpu")
         )
 
-    mock_load.assert_called_once_with("microsoft/moge-2-vitl-normal")
+    mock_load.assert_called_once_with("microsoft/moge-3-vitl")
     assert points.shape == (8, 12, 3)
     assert normals.shape == (8, 12, 3)
     model.unload()

@@ -5,12 +5,20 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 import torch
 import torch.nn.functional as F
 from torch import nn
 
-from splat_studio.layered import moge3
+from splat_studio.layered import foreground, moge3
+from splat_studio.layered.foreground import (
+    MOGE3_MODEL_ID,
+    MOGE_MODEL_ID,
+    ForegroundGeometryModel,
+    resolve_moge_refine_steps,
+    resolve_moge_version,
+)
 from splat_studio.layered.moge3 import (
     MoGe3InferOptions,
     MoGe3Model,
@@ -332,3 +340,122 @@ def test_moge3_from_pretrained_loads_local_checkpoint_strictly(
     assert loaded.refiner is not None
     assert torch.isclose(loaded.refiner.out_proj.bias[0], torch.tensor(0.42))
     assert loaded.refiner_depth_resolution == 128.0
+
+
+def test_resolve_moge_env_vars_and_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify SPLAT_MOGE_VERSION and SPLAT_MOGE_REFINE_STEPS parsing."""
+    monkeypatch.delenv("SPLAT_MOGE_VERSION", raising=False)
+    monkeypatch.delenv("SPLAT_MOGE_REFINE_STEPS", raising=False)
+    assert resolve_moge_version() == 3
+    assert resolve_moge_refine_steps() == 3
+
+    monkeypatch.setenv("SPLAT_MOGE_VERSION", "2")
+    monkeypatch.setenv("SPLAT_MOGE_REFINE_STEPS", "0")
+    assert resolve_moge_version() == 2
+    assert resolve_moge_refine_steps() == 0
+
+    monkeypatch.setenv("SPLAT_MOGE_REFINE_STEPS", "3")
+    assert resolve_moge_refine_steps() == 3
+
+    for bad_ver in ("4", "abc", ""):
+        monkeypatch.setenv("SPLAT_MOGE_VERSION", bad_ver)
+        with pytest.raises(ValueError):
+            resolve_moge_version()
+
+    monkeypatch.setenv("SPLAT_MOGE_VERSION", "3")
+    for bad_steps in ("-1", "4", "foo", ""):
+        monkeypatch.setenv("SPLAT_MOGE_REFINE_STEPS", bad_steps)
+        with pytest.raises(ValueError):
+            resolve_moge_refine_steps()
+
+
+def test_foreground_geometry_model_defaults_to_moge3_and_forwards_refine_steps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify ForegroundGeometryModel defaults to MoGe-3 and supports MoGe-2."""
+    import moge.model.v2 as moge_v2
+
+    calls: list[tuple[str, str, dict[str, Any]]] = []
+
+    class _FakeModel:
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+
+        def eval(self) -> _FakeModel:
+            return self
+
+        def to(self, _device: torch.device) -> _FakeModel:
+            return self
+
+        def infer(
+            self,
+            _tensor: torch.Tensor,
+            options: MoGe3InferOptions | None = None,
+            **kwargs: Any,
+        ) -> dict[str, torch.Tensor]:
+            recorded = (
+                {
+                    "fov_x": options.fov_x,
+                    "apply_mask": options.apply_mask,
+                    "refine_steps": options.refine_steps,
+                    "use_fp16": options.use_fp16,
+                }
+                if options is not None
+                else dict(kwargs)
+            )
+            calls.append((self.tag, "infer", recorded))
+            return {
+                "points": torch.ones((4, 4, 3), dtype=torch.float32),
+                "normal": torch.ones((4, 4, 3), dtype=torch.float32),
+            }
+
+    def _load_fake(tag: str, model_id: str) -> _FakeModel:
+        calls.append((tag, model_id, {}))
+        return _FakeModel(tag)
+
+    monkeypatch.setattr(
+        MoGe3Model,
+        "from_pretrained",
+        classmethod(lambda _cls, model_id: _load_fake("v3", model_id)),
+    )
+    monkeypatch.setattr(
+        moge_v2.MoGeModel,
+        "from_pretrained",
+        classmethod(lambda _cls, model_id: _load_fake("v2", model_id)),
+    )
+
+    assert MOGE_MODEL_ID == "microsoft/moge-2-vitl-normal"
+    assert MOGE3_MODEL_ID == "microsoft/moge-3-vitl"
+
+    monkeypatch.delenv("SPLAT_MOGE_VERSION", raising=False)
+    monkeypatch.delenv("SPLAT_MOGE_REFINE_STEPS", raising=False)
+    rgb = np.zeros((4, 4, 3), dtype=np.uint8)
+    pts, nrm = ForegroundGeometryModel().predict(
+        rgb, 100.0, torch.device("cpu")
+    )
+    assert pts.shape == (4, 4, 3) and nrm.shape == (4, 4, 3)
+    assert calls[0] == ("v3", MOGE3_MODEL_ID, {})
+    assert calls[1][0] == "v3"
+    assert calls[1][2]["refine_steps"] == 3
+    assert calls[1][2]["use_fp16"] is False
+
+    calls.clear()
+    monkeypatch.setenv("SPLAT_MOGE_REFINE_STEPS", "1")
+    ForegroundGeometryModel().predict(rgb, 100.0, torch.device("cpu"))
+    assert calls[1][2]["refine_steps"] == 1
+
+    calls.clear()
+    monkeypatch.setenv("SPLAT_MOGE_VERSION", "2")
+    ForegroundGeometryModel().predict(rgb, 100.0, torch.device("cpu"))
+    assert calls[0] == ("v2", MOGE_MODEL_ID, {})
+    assert "refine_steps" not in calls[1][2]
+
+    calls.clear()
+    monkeypatch.delenv("SPLAT_MOGE_VERSION", raising=False)
+    ForegroundGeometryModel(MOGE_MODEL_ID).predict(
+        rgb, 100.0, torch.device("cpu")
+    )
+    assert calls[0] == ("v2", MOGE_MODEL_ID, {})
+    assert foreground.MOGE_MODEL_ID == "microsoft/moge-2-vitl-normal"
