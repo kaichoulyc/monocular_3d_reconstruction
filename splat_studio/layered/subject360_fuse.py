@@ -558,7 +558,10 @@ def _attenuate_front_opacities(
     """Attenuate front-interior opacities and drop below ``1/255``."""
     ui, vi, in_b, z = _project_to_pixels(sam3d_cam, shape_hw, focal_px)
     inside_front = (
-        in_b & ctx.sil_mask[vi, ui] & (z <= ctx.z_moge[vi, ui] + ctx.eps_z)
+        in_b
+        & ctx.sil_mask[vi, ui]
+        & np.isfinite(ctx.z_moge[vi, ui])
+        & (z <= ctx.z_moge[vi, ui] + ctx.eps_z)
     )
     r_rim = np.clip(ctx.d_rim[vi, ui] / ctx.rim_hi, 0.0, 1.0)
     r_nrm = np.clip((ctx.abs_nz[vi, ui] - 0.20) / 0.22, 0.0, 1.0)
