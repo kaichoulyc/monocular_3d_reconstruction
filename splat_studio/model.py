@@ -91,8 +91,21 @@ def export_retained_ply(
     focal: float,
     height: int,
     width: int,
+    *,
+    slice_end: int | None = None,
+    keep_source: bool = False,
 ) -> None:
-    """Export a retained ``.pt`` Gaussian bundle to ``.ply`` and remove ``.pt``."""
+    """Export a retained ``.pt`` Gaussian bundle to ``.ply``.
+
+    Args:
+        source: Path to the retained ``.pt`` Gaussian tensor tuple.
+        destination: Output ``.ply`` file path.
+        focal: Camera focal length in pixels.
+        height: Reference image height in pixels.
+        width: Reference image width in pixels.
+        slice_end: Optional upper bound on retained splats to export.
+        keep_source: When ``True``, preserve ``source`` after export.
+    """
     raw = cast(
         tuple[
             torch.Tensor,
@@ -103,13 +116,25 @@ def export_retained_ply(
         ],
         torch.load(source, map_location="cpu", weights_only=True),
     )
+    if slice_end is not None:
+        raw = cast(
+            tuple[
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+            ],
+            tuple(tensor[:, :slice_end] for tensor in raw),
+        )
     partial = destination.with_suffix(".ply.tmp")
     try:
         export_ply(Gaussians3D(*raw), partial, focal, height, width)
         partial.replace(destination)
     finally:
         partial.unlink(missing_ok=True)
-    source.unlink(missing_ok=True)
+    if not keep_source:
+        source.unlink(missing_ok=True)
 
 
 def pack_scene(

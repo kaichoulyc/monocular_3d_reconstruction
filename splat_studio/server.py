@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import logging
 import mimetypes
@@ -113,7 +114,7 @@ def prune(state):
     for index, (key, timestamp) in enumerate(
         sorted(finished, key=lambda item: item[1], reverse=True)
     ):
-        if state.jobs[key].get("_export_task") is not None:
+        if state.jobs[key].get("_export_tasks"):
             continue
         if index >= MAX_FINISHED or now - timestamp > TTL:
             delete_scene_files(state.storage / f"{key}.splat")
@@ -135,6 +136,7 @@ def prune(state):
 def delete_scene_files(target: Path):
     target.unlink(missing_ok=True)
     target.with_suffix(".ply").unlink(missing_ok=True)
+    target.with_suffix(".subject.ply").unlink(missing_ok=True)
     target.with_suffix(".pt").unlink(missing_ok=True)
     target.with_suffix(".upload").unlink(missing_ok=True)
     target.with_suffix(".mask.png").unlink(missing_ok=True)
@@ -154,12 +156,21 @@ def _paused_count(jobs: dict) -> int:
 
 
 def resolve_mode(raw_mode: str | None) -> str:
-    """Resolve reconstruction mode ('layered' or 'full')."""
+    """Resolve reconstruction mode ('layered', 'subject360', or 'full')."""
     if raw_mode is None:
         return "layered"
-    if raw_mode not in {"layered", "full"}:
-        raise HTTPException(400, "Mode must be layered or full.")
+    if raw_mode not in {"layered", "subject360", "full"}:
+        raise HTTPException(400, "Mode must be layered, subject360, or full.")
     return raw_mode
+
+
+def resolve_ply_layer(raw_layer: str | None) -> str:
+    """Resolve PLY export layer ('all' or 'subject')."""
+    if raw_layer is None:
+        return "all"
+    if raw_layer not in {"all", "subject"}:
+        raise HTTPException(400, "Layer must be all or subject.")
+    return raw_layer
 
 
 def _make_job_callbacks(job: dict):
@@ -270,17 +281,18 @@ async def segment_job(state, job, source: Path) -> None:
 
 @dataclass(frozen=True)
 class _ReconstructTask:
-    """Bundled arguments for Phase 2 layered reconstruction."""
+    """Bundled arguments for Phase 2 layered or Subject 360° job."""
 
     state: object
     job: dict
     source: Path
     mask_path: Path
     settings: object
+    mode: str = "layered"
 
 
 def _run_reconstruct(task: _ReconstructTask, publish, step):
-    """Execute Phase 2 layered reconstruction in the worker thread."""
+    """Execute Phase 2 layered or Subject 360° in the worker thread."""
     from splat_studio.layered.pipeline import ReconstructRequest
     from splat_studio.model import device_for
 
@@ -295,17 +307,22 @@ def _run_reconstruct(task: _ReconstructTask, publish, step):
         publish=publish,
         step=step,
     )
+    if task.mode == "subject360":
+        return task.state.layered_runner.reconstruct_subject360(req)
     return task.state.layered_runner.reconstruct(req)
 
 
 async def reconstruct_job(task: _ReconstructTask) -> None:
-    """Run Phase 2 layered reconstruction to produce .splat and .pt."""
+    """Run Phase 2 reconstruction to produce .splat and .pt."""
     loop, publish, step = _make_job_callbacks(task.job)
     target = task.state.storage / f"{task.job['id']}.splat"
     try:
         scene = await loop.run_in_executor(
             task.state.pool, _run_reconstruct, task, publish, step
         )
+        retained_subject = scene.pop("retained_subject_splats", None)
+        if retained_subject is not None:
+            task.job["_retained_subject_splats"] = int(retained_subject)
         scene["url"] = f"/api/jobs/{task.job['id']}/scene"
         scene["ply_url"] = f"/api/jobs/{task.job['id']}/scene.ply"
         scene["prepare_ply_url"] = scene["ply_url"]
@@ -336,6 +353,9 @@ def runtime_device() -> str:
 
 @app.get("/api/status")
 async def status():
+    from splat_studio.layered.sam3d import sam3d_status
+
+    sam3d_available, sam3d_detail = sam3d_status()
     return {
         "ready": True,
         "backend": "torch",
@@ -343,6 +363,8 @@ async def status():
         "detail": None,
         "example": (WEB / "assets/example.json").is_file(),
         "max_bytes": MAX_UPLOAD,
+        "sam3d_available": sam3d_available,
+        "sam3d_detail": sam3d_detail,
     }
 
 
@@ -369,7 +391,10 @@ async def create_job(request: Request, mode: str | None = None):
         raise HTTPException(
             429, "The processor is busy. Try again when a job completes."
         )
-    if resolved_mode == "layered" and _paused_count(state.jobs) >= MAX_PAUSED:
+    if (
+        resolved_mode in {"layered", "subject360"}
+        and _paused_count(state.jobs) >= MAX_PAUSED
+    ):
         raise HTTPException(
             429,
             "Too many paused jobs awaiting mask review. Finish or cancel one first.",
@@ -398,7 +423,7 @@ async def create_job(request: Request, mode: str | None = None):
     job.update(phase="queued", progress=12)
     coro = (
         segment_job(state, job, source)
-        if resolved_mode == "layered"
+        if resolved_mode in {"layered", "subject360"}
         else process_full_job(state, job, source)
     )
     task = asyncio.create_task(coro)
@@ -537,14 +562,16 @@ async def reconstruct_endpoint(identifier: str, request: Request):
         )
 
     parsed = await _parse_reconstruct_body(request)
-    resolved_mode = resolve_mode(parsed.mode)
+    raw_mode = job.get("mode") if parsed.mode is None else parsed.mode
+    resolved_mode = resolve_mode(raw_mode)
     source = state.storage / f"{identifier}.upload"
     if not source.is_file():
         raise HTTPException(404, "Uploaded source image is missing.")
     mask_path = state.storage / f"{identifier}.mask.png"
-    if resolved_mode == "layered" and parsed.mask_bytes is not None:
+    needs_mask = resolved_mode in {"layered", "subject360"}
+    if needs_mask and parsed.mask_bytes is not None:
         mask_path.write_bytes(parsed.mask_bytes)
-    if resolved_mode == "layered" and not mask_path.is_file():
+    if needs_mask and not mask_path.is_file():
         raise HTTPException(404, "Mask file is missing.")
 
     job.pop("_paused_at", None)
@@ -560,7 +587,9 @@ async def reconstruct_endpoint(identifier: str, request: Request):
             inpaint_bg=parsed.inpaint_bg,
         )
         coro = reconstruct_job(
-            _ReconstructTask(state, job, source, mask_path, settings)
+            _ReconstructTask(
+                state, job, source, mask_path, settings, mode=resolved_mode
+            )
         )
 
     task = asyncio.create_task(coro)
@@ -610,7 +639,7 @@ async def scene_file(identifier: str, request: Request):
     )
 
 
-def ply_job(request: Request, identifier: str):
+def ply_job(request: Request, identifier: str, layer: str = "all"):
     state = request.app.state
     prune(state)
     job = state.jobs.get(identifier)
@@ -619,52 +648,80 @@ def ply_job(request: Request, identifier: str):
             404,
             "This PLY export has expired. Upload the photo again to export it.",
         )
-    return state, job, state.storage / f"{identifier}.ply"
+    if layer == "subject" and job["scene"].get("mode") != "subject360":
+        raise HTTPException(
+            400, "Subject layer export requires a Subject 360° scene."
+        )
+    suffix = ".subject.ply" if layer == "subject" else ".ply"
+    return state, job, state.storage / f"{identifier}{suffix}"
 
 
-async def prepare_ply(state, job, destination: Path):
+async def prepare_ply(state, job, destination: Path, layer: str = "all"):
     from splat_studio.model import export_retained_ply
 
     scene = job["scene"]
+    source = state.storage / f"{job['id']}.pt"
+    is_subject360 = scene.get("mode") == "subject360"
+    slice_end = (
+        job.get("_retained_subject_splats", scene.get("subject_splats"))
+        if layer == "subject"
+        else None
+    )
     try:
         await asyncio.get_running_loop().run_in_executor(
             state.pool,
-            export_retained_ply,
-            destination.with_suffix(".pt"),
-            destination,
-            scene["focal"],
-            scene["height"],
-            scene["width"],
+            functools.partial(
+                export_retained_ply,
+                source,
+                destination,
+                scene["focal"],
+                scene["height"],
+                scene["width"],
+                slice_end=slice_end,
+                keep_source=is_subject360,
+            ),
         )
         return True
     except Exception:
         LOG.exception("PLY export failed")
         return False
     finally:
-        job.pop("_export_task", None)
+        tasks = job.get("_export_tasks")
+        if isinstance(tasks, dict):
+            tasks.pop(layer, None)
         job["finished"] = time.monotonic()
 
 
 @app.post("/api/jobs/{identifier}/scene.ply")
-async def request_ply(identifier: str, request: Request):
-    state, job, destination = ply_job(request, identifier)
+async def request_ply(
+    identifier: str, request: Request, layer: str | None = None
+):
+    resolved_layer = resolve_ply_layer(layer)
+    state, job, destination = ply_job(request, identifier, resolved_layer)
     if not destination.is_file():
-        task = job.get("_export_task")
+        export_tasks = job.setdefault("_export_tasks", {})
+        task = export_tasks.get(resolved_layer)
         if task is None:
-            task = asyncio.create_task(prepare_ply(state, job, destination))
-            job["_export_task"] = task
+            task = asyncio.create_task(
+                prepare_ply(state, job, destination, resolved_layer)
+            )
+            export_tasks[resolved_layer] = task
             state.tasks.add(task)
             task.add_done_callback(state.tasks.discard)
         if not await asyncio.shield(task):
             raise HTTPException(
                 500, "Could not export the PLY. Try downloading it again."
             )
-    return {"url": job["scene"]["ply_url"]}
+    url = job["scene"]["ply_url"]
+    if resolved_layer == "subject":
+        url = f"{url}?layer=subject"
+    return {"url": url}
 
 
 @app.get("/api/jobs/{identifier}/scene.ply")
-async def ply_file(identifier: str, request: Request):
-    _, _, destination = ply_job(request, identifier)
+async def ply_file(identifier: str, request: Request, layer: str | None = None):
+    resolved_layer = resolve_ply_layer(layer)
+    _, _, destination = ply_job(request, identifier, resolved_layer)
     if not destination.is_file():
         raise HTTPException(409, "Prepare the PLY before downloading.")
     return FileResponse(
