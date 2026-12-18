@@ -48,6 +48,7 @@ from splat_studio.layered.merge import (
     push_in_hole_bg_behind_fg,
 )
 from splat_studio.layered.sam3d import Sam3DObjectsModel
+from splat_studio.layered.sam3d_body import Sam3DBodyModel
 from splat_studio.model import pack_scene, read_image, retain_gaussians
 
 _DEFAULT_FG_CONFIG = ForegroundConfig(
@@ -73,6 +74,7 @@ class ReconstructRequest:
         limit: Maximum splat count in the packed ``.splat`` preview.
         publish: Callback receiving ``(phase, percent)`` status updates.
         step: Callback receiving the current stage name.
+        subject360_engine: Subject 360° engine (``"body"`` or ``"objects"``).
     """
 
     source: Path
@@ -83,6 +85,7 @@ class ReconstructRequest:
     limit: int
     publish: Callable[[str, int], None]
     step: Callable[[str], None]
+    subject360_engine: str = "objects"
 
 
 @dataclass(frozen=True)
@@ -230,6 +233,7 @@ class LayeredRunner:
         foreground: ForegroundGeometryModel | None = None,
         fg_config: ForegroundConfig | None = None,
         sam3d: Sam3DObjectsModel | None = None,
+        sam3d_body: Sam3DBodyModel | None = None,
     ) -> None:
         """Initialize the runner with lazy-loading stage models."""
         self._matting = matting or SubjectMattingModel()
@@ -237,6 +241,7 @@ class LayeredRunner:
         self._foreground = foreground or ForegroundGeometryModel()
         self._fg_config = fg_config or _DEFAULT_FG_CONFIG
         self._sam3d = sam3d or Sam3DObjectsModel()
+        self._sam3d_body = sam3d_body or Sam3DBodyModel()
 
     @property
     def inpainter(self) -> BackgroundInpainter:
@@ -257,6 +262,11 @@ class LayeredRunner:
     def sam3d(self) -> Sam3DObjectsModel:
         """Return the configured SAM 3D Objects runner."""
         return self._sam3d
+
+    @property
+    def sam3d_body(self) -> Sam3DBodyModel:
+        """Return the configured SAM 3D Body (MHR) runner."""
+        return self._sam3d_body
 
     def segment(
         self,

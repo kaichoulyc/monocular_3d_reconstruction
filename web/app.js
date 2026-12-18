@@ -97,6 +97,10 @@ function dispatchMode() {
   }));
 }
 
+function default360Engine() {
+  return server.sam3d_body_available === false && server.sam3d_available ? "objects" : "body";
+}
+
 function dispatchMaskState() {
   const active = selected.phase === "awaiting_mask" && !selected.pending;
   document.dispatchEvent(new CustomEvent("splat:mask", {
@@ -108,6 +112,7 @@ function dispatchMaskState() {
       edgeGrow: selected.edgeGrow ?? 0,
       edgeFeather: selected.edgeFeather ?? 1,
       inpaintBg: selected.inpaintBg ?? true,
+      subject360Engine: selected.subject360Engine ?? default360Engine(),
       canUndo: maskEditor?.canUndo() ?? false,
       dirty: maskEditor?.isDirty() ?? false,
       noSubjectDetected: Boolean(selected.maskMeta?.no_subject_detected),
@@ -161,13 +166,15 @@ function presentStatus() {
   const activeMode = selected.phase === "awaiting_mask"
     ? (selected.mode ?? selectedMode)
     : selectedMode;
-  const sam3dHint = server.ready &&
-    server.sam3d_available === false &&
-    activeMode === "subject360" &&
-    !selected.result &&
-    !selected.pending
-    ? (server.sam3d_detail || "Subject 360° requires SAM 3D weights or Hugging Face authentication.")
-    : "";
+  const activeEngine = selected.subject360Engine ?? default360Engine();
+  let sam3dHint = "";
+  if (server.ready && activeMode === "subject360" && !selected.result && !selected.pending) {
+    if (activeEngine === "body" && server.sam3d_body_available === false) {
+      sam3dHint = server.sam3d_body_detail || "Body (MHR) requires SAM 3D Body weights or Hugging Face authentication.";
+    } else if (activeEngine === "objects" && server.sam3d_available === false) {
+      sam3dHint = server.sam3d_detail || "General (Objects) requires SAM 3D Objects weights or Hugging Face authentication.";
+    }
+  }
   const subjectOnlyPly = selected.result?.scene?.orbit_mode === "360" &&
     selected.showBackground === false;
   const exportMsg = subjectOnlyPly ? "Preparing the subject-only PLY…" : "Preparing the full PLY scene…";
@@ -523,6 +530,7 @@ async function run(entry) {
         entry.edgeGrow = 0;
         entry.edgeFeather = 1;
         entry.inpaintBg = true;
+        entry.subject360Engine ??= default360Engine();
         entry.maskState = undefined;
         entry.progress = undefined;
         entry.message = "Review the subject mask, then click Reconstruct 3D.";
@@ -563,6 +571,7 @@ async function reconstructEntry(entry, targetMode) {
     presentStatus();
   }
 
+  const targetEngine = entry.subject360Engine ?? default360Engine();
   try {
     let response;
     if (targetMode === "full") {
@@ -575,6 +584,7 @@ async function reconstructEntry(entry, targetMode) {
       const maskBlob = await maskEditor.exportMaskBlob();
       const form = new FormData();
       form.append("mode", targetMode);
+      if (targetMode === "subject360") form.append("engine", targetEngine);
       form.append("edge_grow", String(entry.edgeGrow ?? 0));
       form.append("edge_feather", String(entry.edgeFeather ?? 1));
       form.append("inpaint_bg", String(entry.inpaintBg ?? true));
@@ -584,15 +594,17 @@ async function reconstructEntry(entry, targetMode) {
         body: form,
       });
     } else {
+      const payload = {
+        mode: targetMode,
+        edge_grow: entry.edgeGrow ?? 0,
+        edge_feather: entry.edgeFeather ?? 1,
+        inpaint_bg: entry.inpaintBg ?? true,
+      };
+      if (targetMode === "subject360") payload.engine = targetEngine;
       response = await fetch(`/api/jobs/${entry.jobId}/reconstruct`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          mode: targetMode,
-          edge_grow: entry.edgeGrow ?? 0,
-          edge_feather: entry.edgeFeather ?? 1,
-          inpaint_bg: entry.inpaintBg ?? true,
-        }),
+        body: JSON.stringify(payload),
       });
     }
     const initialJob = await jsonResponse(response);
@@ -720,6 +732,7 @@ document.addEventListener("splat:mode-select", ({ detail }) => {
       selectedMode = next;
       workflow.configure(next);
       dispatchMode();
+      dispatchMaskState();
       presentStatus();
     }
     return;
@@ -762,6 +775,10 @@ document.addEventListener("splat:mask-action", ({ detail }) => {
   } else if (action === "inpaintBg") {
     selected.inpaintBg = Boolean(value);
     dispatchMaskState();
+  } else if (action === "subject360Engine") {
+    selected.subject360Engine = value === "objects" ? "objects" : "body";
+    dispatchMaskState();
+    presentStatus();
   } else if (action === "undo") {
     maskEditor?.undo();
   } else if (action === "reset") {

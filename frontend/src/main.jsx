@@ -42,6 +42,7 @@ function Dashboard() {
     edgeGrow: 0,
     edgeFeather: 1,
     inpaintBg: true,
+    subject360Engine: "body",
     canUndo: false,
     dirty: false,
     noSubjectDetected: false,
@@ -285,6 +286,20 @@ function Dashboard() {
                         <ToggleGroupItem id="mask-mode-layered" value="layered">Subject Focus</ToggleGroupItem>
                         <ToggleGroupItem id="mask-mode-subject360" value="subject360">Subject 360°</ToggleGroupItem>
                       </ToggleGroup>
+                      {reconMode.mode === "subject360" && (
+                        <ToggleGroup
+                          id="mask-360-engine"
+                          type="single"
+                          value={maskState.subject360Engine || "body"}
+                          aria-label="Subject 360 engine"
+                          variant="outline"
+                          size="sm"
+                          onValueChange={(value) => value && maskAction("subject360Engine", value)}
+                        >
+                          <ToggleGroupItem id="mask-engine-body" value="body">Body (MHR)</ToggleGroupItem>
+                          <ToggleGroupItem id="mask-engine-objects" value="objects">General (Objects)</ToggleGroupItem>
+                        </ToggleGroup>
+                      )}
                       <Button id="mask-switch-full" variant="outline" size="sm" type="button"
                         onClick={() => maskAction("switchFull")}>
                         Switch to Full Scene

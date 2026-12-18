@@ -164,6 +164,18 @@ def resolve_mode(raw_mode: str | None) -> str:
     return raw_mode
 
 
+def resolve_subject360_engine(raw_engine: str | None) -> str:
+    """Resolve Subject 360° engine ('body' or 'objects')."""
+    if raw_engine is None:
+        from splat_studio.layered.sam3d_body import sam3d_body_status
+
+        body_ok, _ = sam3d_body_status()
+        return "body" if body_ok else "objects"
+    if raw_engine not in {"body", "objects"}:
+        raise HTTPException(400, "Engine must be body or objects.")
+    return raw_engine
+
+
 def resolve_ply_layer(raw_layer: str | None) -> str:
     """Resolve PLY export layer ('all' or 'subject')."""
     if raw_layer is None:
@@ -289,6 +301,7 @@ class _ReconstructTask:
     mask_path: Path
     settings: object
     mode: str = "layered"
+    engine: str = "objects"
 
 
 def _run_reconstruct(task: _ReconstructTask, publish, step):
@@ -306,6 +319,7 @@ def _run_reconstruct(task: _ReconstructTask, publish, step):
         limit=LIMIT,
         publish=publish,
         step=step,
+        subject360_engine=task.engine,
     )
     if task.mode == "subject360":
         return task.state.layered_runner.reconstruct_subject360(req)
@@ -354,8 +368,10 @@ def runtime_device() -> str:
 @app.get("/api/status")
 async def status():
     from splat_studio.layered.sam3d import sam3d_status
+    from splat_studio.layered.sam3d_body import sam3d_body_status
 
     sam3d_available, sam3d_detail = sam3d_status()
+    sam3d_body_available, sam3d_body_detail = sam3d_body_status()
     return {
         "ready": True,
         "backend": "torch",
@@ -365,6 +381,8 @@ async def status():
         "max_bytes": MAX_UPLOAD,
         "sam3d_available": sam3d_available,
         "sam3d_detail": sam3d_detail,
+        "sam3d_body_available": sam3d_body_available,
+        "sam3d_body_detail": sam3d_body_detail,
     }
 
 
@@ -451,6 +469,7 @@ async def mask_file(identifier: str, request: Request):
 @dataclass(frozen=True)
 class _ReconstructPayload:
     mode: str | None = None
+    engine: str | None = None
     edge_grow: int = 0
     edge_feather: int = 1
     inpaint_bg: bool = True
@@ -493,6 +512,8 @@ async def _parse_reconstruct_multipart(
     form = await request.form()
     raw_mode = form.get("mode")
     req_mode = str(raw_mode) if raw_mode is not None else None
+    raw_engine = form.get("engine")
+    req_engine = str(raw_engine) if raw_engine is not None else None
     edge_grow = _parse_int_field(form.get("edge_grow"), "edge_grow", 0)
     edge_feather = _parse_int_field(form.get("edge_feather"), "edge_feather", 1)
     inpaint_bg = _parse_bool_field(form.get("inpaint_bg"), "inpaint_bg", True)
@@ -506,6 +527,7 @@ async def _parse_reconstruct_multipart(
             mask_bytes = data
     return _ReconstructPayload(
         mode=req_mode,
+        engine=req_engine,
         edge_grow=edge_grow,
         edge_feather=edge_feather,
         inpaint_bg=inpaint_bg,
@@ -530,8 +552,11 @@ async def _parse_reconstruct_body(request: Request) -> _ReconstructPayload:
         raise HTTPException(400, "JSON payload must be an object.")
     raw_mode = payload.get("mode")
     req_mode = str(raw_mode) if raw_mode is not None else None
+    raw_engine = payload.get("engine")
+    req_engine = str(raw_engine) if raw_engine is not None else None
     return _ReconstructPayload(
         mode=req_mode,
+        engine=req_engine,
         edge_grow=_parse_int_field(payload.get("edge_grow"), "edge_grow", 0),
         edge_feather=_parse_int_field(
             payload.get("edge_feather"), "edge_feather", 1
@@ -564,6 +589,11 @@ async def reconstruct_endpoint(identifier: str, request: Request):
     parsed = await _parse_reconstruct_body(request)
     raw_mode = job.get("mode") if parsed.mode is None else parsed.mode
     resolved_mode = resolve_mode(raw_mode)
+    resolved_engine = (
+        resolve_subject360_engine(parsed.engine)
+        if resolved_mode == "subject360"
+        else "objects"
+    )
     source = state.storage / f"{identifier}.upload"
     if not source.is_file():
         raise HTTPException(404, "Uploaded source image is missing.")
@@ -588,7 +618,13 @@ async def reconstruct_endpoint(identifier: str, request: Request):
         )
         coro = reconstruct_job(
             _ReconstructTask(
-                state, job, source, mask_path, settings, mode=resolved_mode
+                state,
+                job,
+                source,
+                mask_path,
+                settings,
+                mode=resolved_mode,
+                engine=resolved_engine,
             )
         )
 
