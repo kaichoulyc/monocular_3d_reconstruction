@@ -555,6 +555,28 @@ class Sparse3DUNet(nn.Module):
                 down_caches.append(p_cache)
         return feats, coords, shape, conv_caches, down_caches, skips
 
+    def _decode_levels(
+        self,
+        feats: torch.Tensor,
+        down_caches: list[PoolCache],
+        skips: list[tuple[torch.Tensor, torch.Tensor, torch.Size]],
+        conv_caches: list[NeighborCache | None],
+    ) -> torch.Tensor:
+        num_levels = len(self.down_stages)
+        for idx, (up_block, stage) in enumerate(
+            zip(self.upsample_blocks, self.up_stages)
+        ):
+            tgt = num_levels - 2 - idx
+            skip_feats, skip_coords, skip_shape = skips[tgt]
+            feats, coords, shape = up_block(
+                feats, skip_coords, skip_shape, down_caches[tgt]
+            )
+            feats = feats + skip_feats
+            feats, conv_caches[tgt] = self._run_stage(
+                stage, feats, coords, shape, conv_caches[tgt]
+            )
+        return cast(torch.Tensor, self.out_proj(feats))
+
     def forward(
         self,
         feats: torch.Tensor,
@@ -582,21 +604,7 @@ class Sparse3DUNet(nn.Module):
         feats, conv_caches[-1] = self._run_stage(
             self.bottleneck_stage, feats, coords, shape, conv_caches[-1]
         )
-
-        num_levels = len(self.down_stages)
-        for idx, (up_block, stage) in enumerate(
-            zip(self.upsample_blocks, self.up_stages)
-        ):
-            tgt = num_levels - 2 - idx
-            skip_feats, skip_coords, skip_shape = skips[tgt]
-            feats, coords, shape = up_block(
-                feats, skip_coords, skip_shape, down_caches[tgt]
-            )
-            feats = feats + skip_feats
-            feats, conv_caches[tgt] = self._run_stage(
-                stage, feats, coords, shape, conv_caches[tgt]
-            )
-        return cast(torch.Tensor, self.out_proj(feats))
+        return self._decode_levels(feats, down_caches, skips, conv_caches)
 
 
 @dataclass(frozen=True)
@@ -649,12 +657,8 @@ def _run_conv_stack_fp32_out(
             x = x + feat
         assert x is not None
         x = stack_mod.res_blocks[idx](x)
-        with torch.autocast(
-            device_type=x.device.type,
-            dtype=torch.float32,
-            enabled=x.device.type == "cuda",
-        ):
-            out_features.append(stack_mod.output_blocks[idx](x))
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            out_features.append(stack_mod.output_blocks[idx](x.float()))
         if idx < num_blocks - 1:
             x = stack_mod.resamplers[idx](x)
     return out_features
@@ -932,6 +936,21 @@ class MoGe3Model(nn.Module):
         _, shift = recover_focal_shift(affine_pts, mask_binary, focal=focal)
         return cast(torch.Tensor, focal), cast(torch.Tensor, shift)
 
+    @staticmethod
+    def _apply_output_mask(
+        points: torch.Tensor,
+        depth: torch.Tensor,
+        normal: torch.Tensor,
+        mask_binary: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return (
+            torch.where(mask_binary[..., None], points, torch.inf),
+            torch.where(mask_binary, depth, torch.inf),
+            torch.where(
+                mask_binary[..., None], normal, torch.zeros_like(normal)
+            ),
+        )
+
     def _recover_camera_outputs(
         self,
         raw: dict[str, torch.Tensor],
@@ -942,14 +961,13 @@ class MoGe3Model(nn.Module):
         normal = raw["normal"].float()
         mask_binary = raw["mask"].float() > 0.5
         metric_scale = raw["metric_scale"].float()
-        device = affine_pts.device
 
         focal, shift = self._resolve_focal_shift(
             affine_pts, mask_binary, aspect_ratio, options.fov_x
         )
         diag = (1.0 + aspect_ratio**2) ** 0.5
         fx, fy = focal / 2.0 * diag / aspect_ratio, focal / 2.0 * diag
-        half = torch.tensor(0.5, device=device, dtype=torch.float32)
+        half = torch.tensor(0.5, device=affine_pts.device, dtype=torch.float32)
         intrinsics = utils3d.pt.intrinsics_from_focal_center(fx, fy, half, half)
 
         points = affine_pts.clone()
@@ -962,12 +980,9 @@ class MoGe3Model(nn.Module):
         points = points * metric_scale[:, None, None, None]
         depth = depth * metric_scale[:, None, None]
         mask_binary = mask_binary & (depth > 0)
-
         if options.apply_mask:
-            points = torch.where(mask_binary[..., None], points, torch.inf)
-            depth = torch.where(mask_binary, depth, torch.inf)
-            normal = torch.where(
-                mask_binary[..., None], normal, torch.zeros_like(normal)
+            points, depth, normal = self._apply_output_mask(
+                points, depth, normal, mask_binary
             )
         return {
             "points": points,
@@ -976,6 +991,15 @@ class MoGe3Model(nn.Module):
             "mask": mask_binary,
             "normal": normal,
         }
+
+    def _resolve_num_tokens(self, options: MoGe3InferOptions) -> int:
+        if options.num_tokens is not None:
+            return options.num_tokens
+        tok_range = cast(list[int], self._base_any.num_tokens_range)
+        min_tok, max_tok = int(tok_range[0]), int(tok_range[1])
+        return int(
+            min_tok + (options.resolution_level / 9.0) * (max_tok - min_tok)
+        )
 
     @torch.inference_mode()
     def infer(
@@ -998,16 +1022,8 @@ class MoGe3Model(nn.Module):
         omit_batch = image.dim() == 3
         work = image.unsqueeze(0) if omit_batch else image
         work = work.to(dtype=self.dtype, device=self.device)
-
-        img_h, img_w = int(work.shape[-2]), int(work.shape[-1])
-        aspect_ratio = img_w / img_h
-        num_tokens = opts.num_tokens
-        if num_tokens is None:
-            tok_range = cast(list[int], self._base_any.num_tokens_range)
-            min_tok, max_tok = int(tok_range[0]), int(tok_range[1])
-            num_tokens = int(
-                min_tok + (opts.resolution_level / 9.0) * (max_tok - min_tok)
-            )
+        aspect_ratio = int(work.shape[-1]) / int(work.shape[-2])
+        num_tokens = self._resolve_num_tokens(opts)
 
         use_amp = opts.use_fp16 and self.dtype != torch.float16
         amp_ctx = (
@@ -1021,14 +1037,6 @@ class MoGe3Model(nn.Module):
         )
         with amp_ctx:
             raw = self.forward(work, num_tokens, refine_steps=opts.refine_steps)
-
-        with torch.autocast(
-            device_type=self.device.type,
-            dtype=torch.float32,
-            enabled=self.device.type == "cuda",
-        ):
+        with torch.autocast(device_type=self.device.type, enabled=False):
             out = self._recover_camera_outputs(raw, aspect_ratio, opts)
-
-        if omit_batch:
-            return {k: v.squeeze(0) for k, v in out.items()}
-        return out
+        return {k: v.squeeze(0) for k, v in out.items()} if omit_batch else out

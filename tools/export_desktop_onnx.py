@@ -931,7 +931,7 @@ def _check_moge_parity(
     oracle_device: torch.device,
 ) -> tuple[float, float, npt.NDArray[np.float32], npt.NDArray[np.float32]]:
     """Compare DirectML MoGe-2 ONNX against PyTorch oracle."""
-    fg_oracle = ForegroundGeometryModel()
+    fg_oracle = ForegroundGeometryModel(MOGE_MODEL_ID, moge_version=2)
     ref_pts, ref_nrm = fg_oracle.predict(
         sample.rgb, sample.focal_px, oracle_device
     )
@@ -1000,7 +1000,9 @@ def _compute_layered_meta(
     oracle_device: torch.device,
 ) -> dict[str, Any]:
     """Run ``LayeredRunner.reconstruct`` in temp dir for golden meta."""
-    runner = LayeredRunner()
+    runner = LayeredRunner(
+        foreground=ForegroundGeometryModel(MOGE_MODEL_ID, moge_version=2)
+    )
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:
         tmp = Path(tmp_dir)
         mask_path = tmp / "mask.png"
@@ -1051,7 +1053,7 @@ def _generate_and_write_fixtures(
     height, width = sample.rgb.shape[:2]
     pad = inter.pad
     bg_in = inter.inpainted_rgb[pad : pad + height, pad : pad + width]
-    fg_oracle = ForegroundGeometryModel()
+    fg_oracle = ForegroundGeometryModel(MOGE_MODEL_ID, moge_version=2)
     bg_pts, _ = fg_oracle.predict(bg_in, sample.focal_px, oracle_dev)
     fg_oracle.unload()
     aligned_pts, aligned_nrm = align_moge_background(

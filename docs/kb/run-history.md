@@ -273,12 +273,12 @@ Verified against: `bfb80f0` (`2026-12-18-moge3-cpu-refiner`)
 - **Implementation**:
   - Added `splat_studio/layered/moge3.py` (`NeighborCache`, `PoolCache`, `build_neighbor_cache`, `SubmanifoldConv3d`, `SparseResBlock3d`, `PoolDown`, `NearestUp`, `Sparse3DUNet`, `MoGe3Model`, `MoGe3InferOptions`) running MoGe-3 (`microsoft/moge-3-vitl`) in pure PyTorch on both CUDA and CPU with zero `FlexGEMM`/`Triton` dependencies.
   - Updated `splat_studio/layered/foreground.py` (`MOGE3_MODEL_ID`, `resolve_moge_version`, `resolve_moge_refine_steps`, `ForegroundGeometryModel`) to default to MoGe-3 (`refine_steps=3`) while preserving `SPLAT_MOGE_VERSION=2` / `SPLAT_MOGE_REFINE_STEPS=0..3` overrides and `MOGE_MODEL_ID = "microsoft/moge-2-vitl-normal"`.
-  - Added `tests/test_moge3_refiner.py` (dense `F.conv3d` & `AvgPool3d` equivalence, boundary safety, FP32 negative-`logz` voxelization, `refine_steps=0..2`, strict checkpoint loading, env validation, and MoGe-2 fallback) and updated `tests/test_layered_foreground.py::test_foreground_geometry_model_predict_and_unload`.
+  - Added `tests/test_moge3_refiner.py` (dense `F.conv3d` & `AvgPool3d` equivalence, boundary safety, FP32 negative-`logz` voxelization, `ConvStack` FP32 autocast restoration, `refine_steps=0..2`, strict checkpoint loading, env validation, and MoGe-2 fallback), updated `tests/test_layered_foreground.py::test_foreground_geometry_model_predict_and_unload`, and pinned `tools/export_desktop_onnx.py` MoGe-2 ONNX parity/fixture oracles (`ForegroundGeometryModel(MOGE_MODEL_ID, moge_version=2)`, verified by `tests/test_export_desktop_onnx.py`).
 - **Quality Gates**:
   - `uv run --no-sync ruff format --check splat_studio tests tools/export_desktop_onnx.py` — passed (`26` files).
   - `uv run --no-sync ruff check splat_studio tests tools/export_desktop_onnx.py` — passed.
   - `uv run --no-sync mypy splat_studio tests tools/export_desktop_onnx.py` — passed (`Success: no issues found in 26 source files`).
-  - `uv run --no-sync pytest -v` — **`59` passed, `1` skipped** (`test_layered_e2e.py`).
+  - `uv run --no-sync pytest -v` — **`61` passed, `1` skipped** (`test_layered_e2e.py`).
 - **Live `microsoft/moge-3-vitl` Verification (`web/assets/example.webp`, `512×512`, `focal=502.06`)**:
   - **CUDA (`refine_steps=3`)**: `cold=13.151s` (incl. initial HF weight load), `warm=1.300s`, `z=[0.440, 3.353]`, unit normals (`1.0000`); vs. `refine_steps=0` (`warm=0.141s`, `z=[0.441, 3.587]`, median rel depth diff `0.00487`); vs. MoGe-2 (`warm=0.153s`).
   - **CPU (`refine_steps=3`)**: `cold=25.559s`, `warm=17.943s`, `z=[0.440, 3.360]`, unit normals (`1.0000`); `refine_steps=0`: `cold=7.918s`, `warm=5.301s`.
