@@ -2,12 +2,21 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, cast
 
 import torch
 import torch.nn.functional as F
+import utils3d  # type: ignore[import-untyped]
+from huggingface_hub import hf_hub_download
+from moge.model.v2 import MoGeModel as MoGeModelV2
+from moge.utils.geometry_torch import (
+    normalized_view_plane_uv,
+    recover_focal_shift,
+)
 from torch import nn
 
 _KERNEL_TAPS = 27
@@ -588,3 +597,438 @@ class Sparse3DUNet(nn.Module):
                 stage, feats, coords, shape, conv_caches[tgt]
             )
         return cast(torch.Tensor, self.out_proj(feats))
+
+
+@dataclass(frozen=True)
+class MoGe3InferOptions:
+    """Inference options for ``MoGe3Model.infer``.
+
+    Attributes:
+        num_tokens: Optional ViT base token count override.
+        resolution_level: Resolution tier in ``[0, 9]`` when ``num_tokens`` is
+            unset.
+        force_projection: Recompute 3D points from projected depth and
+            intrinsics.
+        apply_mask: Mask invalid pixels with ``inf`` / zeros when ``True``.
+        fov_x: Optional known horizontal camera FoV in degrees.
+        refine_steps: Number of sparse 3D U-Net refinement iterations.
+        use_fp16: Enable CUDA FP16 autocast for the 2D backbone and heads.
+    """
+
+    num_tokens: int | None = None
+    resolution_level: int = 9
+    force_projection: bool = True
+    apply_mask: bool = True
+    fov_x: float | None = None
+    refine_steps: int = 3
+    use_fp16: bool = False
+
+
+def _run_conv_stack_fp32_out(
+    stack: nn.Module,
+    in_features: list[torch.Tensor],
+) -> list[torch.Tensor]:
+    """Run ``ConvStack`` while forcing its final output projection to FP32."""
+    if not (
+        hasattr(stack, "input_blocks")
+        and hasattr(stack, "res_blocks")
+        and hasattr(stack, "output_blocks")
+        and hasattr(stack, "resamplers")
+    ):
+        return cast(list[torch.Tensor], stack(in_features))
+
+    stack_mod: Any = stack  # ConvStack from untyped moge dependency.
+    out_features: list[torch.Tensor] = []
+    num_blocks = len(stack_mod.res_blocks)
+    x: torch.Tensor | None = None
+    for idx in range(num_blocks):
+        feat = stack_mod.input_blocks[idx](in_features[idx])
+        if idx == 0:
+            x = feat
+        elif feat is not None and x is not None:
+            x = x + feat
+        assert x is not None
+        x = stack_mod.res_blocks[idx](x)
+        with torch.autocast(
+            device_type=x.device.type,
+            dtype=torch.float32,
+            enabled=x.device.type == "cuda",
+        ):
+            out_features.append(stack_mod.output_blocks[idx](x))
+        if idx < num_blocks - 1:
+            x = stack_mod.resamplers[idx](x)
+    return out_features
+
+
+def _resize_map(
+    tensor: torch.Tensor,
+    target_hw: tuple[int, int],
+    *,
+    channel_last: bool = False,
+) -> torch.Tensor:
+    """Bilinearly resize a spatial tensor to ``target_hw``."""
+    work = tensor.movedim(-1, -3) if channel_last else tensor
+    resized = F.interpolate(
+        work,
+        target_hw,
+        mode="bilinear",
+        align_corners=False,
+        antialias=False,
+    )
+    return cast(torch.Tensor, resized.movedim(-3, -1 if channel_last else -3))
+
+
+def _extract_base_config(config: dict[str, Any]) -> dict[str, Any]:
+    """Extract ``MoGeModelV2`` kwargs from a MoGe-3 ``model_config`` dict."""
+    keys = (
+        "encoder",
+        "neck",
+        "points_head",
+        "mask_head",
+        "normal_head",
+        "scale_head",
+        "num_tokens_range",
+    )
+    base_cfg: dict[str, Any] = {
+        key: config[key] for key in keys if key in config
+    }
+    base_cfg["remap_output"] = "exp"
+    return base_cfg
+
+
+class MoGe3Model(nn.Module):
+    """MoGe-3 model pairing a MoGe-2 2D backbone with ``Sparse3DUNet``."""
+
+    def __init__(
+        self,
+        base: nn.Module,
+        refiner: Sparse3DUNet | None,
+        refiner_depth_resolution: float = 256.0,
+    ) -> None:
+        """Wrap an initialized base model and optional sparse 3D refiner."""
+        super().__init__()
+        self.base = base
+        self._base_any: Any = base  # MoGeModelV2 lacks stubs in strict mypy.
+        self.refiner = refiner
+        self.refiner_depth_resolution = float(refiner_depth_resolution)
+
+    @property
+    def device(self) -> torch.device:
+        """Return the device of the first model parameter."""
+        return next(self.parameters()).device
+
+    @property
+    def dtype(self) -> torch.dtype:
+        """Return the dtype of the first model parameter."""
+        return next(self.parameters()).dtype
+
+    @classmethod
+    def _build_refiner(
+        cls,
+        config: dict[str, Any],
+        state: dict[str, torch.Tensor],
+    ) -> Sparse3DUNet | None:
+        raw_cfg = config.get("refiner")
+        if raw_cfg is None:
+            return None
+        refiner = Sparse3DUNet(
+            SparseUNetConfig.from_dict(cast(dict[str, Any], raw_cfg))
+        )
+        refiner_state = {
+            k.removeprefix("refiner."): v
+            for k, v in state.items()
+            if k.startswith("refiner.")
+        }
+        refiner.load_state_dict(refiner_state, strict=True)
+        return refiner
+
+    @classmethod
+    def from_pretrained(
+        cls,
+        pretrained_model_name_or_path: str | Path,
+        **hf_kwargs: Any,
+    ) -> MoGe3Model:
+        """Load ``microsoft/moge-3-vitl`` checkpoint strictly on CPU."""
+        local_path = Path(pretrained_model_name_or_path)
+        ckpt_path = (
+            str(local_path)
+            if local_path.exists()
+            else hf_hub_download(
+                repo_id=str(pretrained_model_name_or_path),
+                repo_type="model",
+                filename="model.pt",
+                **hf_kwargs,
+            )
+        )
+        checkpoint = torch.load(
+            ckpt_path, map_location="cpu", weights_only=True
+        )
+        config = cast(dict[str, Any], checkpoint["model_config"])
+        state = cast(dict[str, torch.Tensor], checkpoint["model"])
+        base = MoGeModelV2(**_extract_base_config(config))
+        base_state = {
+            k: v for k, v in state.items() if not k.startswith("refiner.")
+        }
+        base.load_state_dict(base_state, strict=True)
+        refiner = cls._build_refiner(config, state)
+        depth_res = float(config.get("refiner_depth_resolution", 256.0))
+        model = cls(base, refiner, refiner_depth_resolution=depth_res)
+        model.eval()
+        return model
+
+    def voxelize(
+        self, point_coord: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Size, torch.Tensor]:
+        """Quantize ``[B, H, W, 3]`` ``(x/z, y/z, logz)`` into sparse voxels.
+
+        Always executes in FP32 so ``1 / refiner_depth_resolution`` binning
+        never collapses or jitters under FP16 autocast.
+        """
+        if point_coord.ndim != 4 or point_coord.shape[-1] != 3:
+            raise ValueError(
+                f"point_coord must be [B, H, W, 3], got {point_coord.shape}"
+            )
+        coord_f32 = point_coord.float()
+        bsz, height, width, _ = coord_f32.shape
+        dev = coord_f32.device
+
+        logz = coord_f32[..., 2]
+        zq = torch.round(logz * self.refiner_depth_resolution).long()
+        z_idx = zq - zq.amin(dim=(1, 2), keepdim=True)
+        z_extent = int(z_idx.amax().item()) + 1
+
+        b_g, i_g, j_g = torch.meshgrid(
+            torch.arange(bsz, device=dev, dtype=torch.long),
+            torch.arange(height, device=dev, dtype=torch.long),
+            torch.arange(width, device=dev, dtype=torch.long),
+            indexing="ij",
+        )
+        coords = (
+            torch.stack([b_g, i_g, j_g, z_idx], dim=-1)
+            .reshape(-1, 4)
+            .to(torch.int32)
+        )
+        feats = coord_f32.reshape(-1, 3)
+        shape = torch.Size([bsz, height, width, z_extent, int(feats.shape[-1])])
+        return feats, coords, shape, logz
+
+    def _refine_logz(
+        self,
+        point_coord: torch.Tensor,
+        encoder_feature: torch.Tensor,
+    ) -> torch.Tensor:
+        assert self.refiner is not None
+        bsz, height, width, _ = point_coord.shape
+        feats, coords, shape, logz = self.voxelize(point_coord)
+        delta = self.refiner(feats, coords, shape, encoder_feature)
+        return cast(
+            torch.Tensor,
+            logz + delta.float().squeeze(-1).reshape(bsz, height, width),
+        )
+
+    def _encode_uv_pyramid(
+        self,
+        image: torch.Tensor,
+        num_tokens: int,
+    ) -> tuple[list[torch.Tensor], torch.Tensor]:
+        bsz, _, img_h, img_w = image.shape
+        aspect = img_w / img_h
+        base_h = max(1, round((num_tokens / aspect) ** 0.5))
+        base_w = max(1, round((num_tokens * aspect) ** 0.5))
+        feat0, cls_token = self._base_any.encoder(
+            image, base_h, base_w, return_class_token=True
+        )
+        pyramid: list[torch.Tensor] = []
+        for level in range(5):
+            uv = normalized_view_plane_uv(
+                width=base_w * (2**level),
+                height=base_h * (2**level),
+                aspect_ratio=aspect,
+                dtype=image.dtype,
+                device=image.device,
+            )
+            uv_b = uv.permute(2, 0, 1).unsqueeze(0).expand(bsz, -1, -1, -1)
+            pyramid.append(
+                torch.cat([feat0, uv_b], dim=1) if level == 0 else uv_b
+            )
+        return pyramid, cast(torch.Tensor, cls_token)
+
+    def _refine_coords(
+        self,
+        raw_coord: torch.Tensor,
+        refiner_feat: torch.Tensor,
+        refine_steps: int,
+    ) -> torch.Tensor:
+        current_coord = raw_coord.permute(0, 2, 3, 1).float()
+        detached_feat = refiner_feat.detach()
+        for _ in range(refine_steps):
+            refined_logz = self._refine_logz(
+                current_coord.detach(), detached_feat
+            )
+            current_coord = torch.cat(
+                [current_coord[..., :2], refined_logz.unsqueeze(-1)], dim=-1
+            )
+        return current_coord
+
+    def forward(
+        self,
+        image: torch.Tensor,
+        num_tokens: int,
+        refine_steps: int = 3,
+    ) -> dict[str, torch.Tensor]:
+        """Run MoGe-3 base backbone, heads, and sparse 3D refinement."""
+        if refine_steps < 0:
+            raise ValueError(f"refine_steps must be >= 0, got {refine_steps}")
+        if refine_steps > 0 and self.refiner is None:
+            raise ValueError("Refiner is not enabled but refine_steps > 0.")
+
+        img_h, img_w = int(image.shape[2]), int(image.shape[3])
+        pyramid, cls_token = self._encode_uv_pyramid(image, num_tokens)
+        neck_features = cast(list[torch.Tensor], self._base_any.neck(pyramid))
+        raw_coord = _run_conv_stack_fp32_out(
+            self._base_any.points_head, neck_features
+        )[-1]
+        normal = _run_conv_stack_fp32_out(
+            self._base_any.normal_head, neck_features
+        )[-1]
+        mask = cast(
+            list[torch.Tensor], self._base_any.mask_head(neck_features)
+        )[-1]
+        metric_scale = cast(torch.Tensor, self._base_any.scale_head(cls_token))
+
+        current_coord = self._refine_coords(raw_coord, pyramid[0], refine_steps)
+        coord_hw = _resize_map(current_coord, (img_h, img_w), channel_last=True)
+        points = cast(torch.Tensor, self._base_any._remap_points(coord_hw))
+        normal_hw = F.normalize(
+            _resize_map(normal, (img_h, img_w)).permute(0, 2, 3, 1), dim=-1
+        )
+        mask_hw = _resize_map(mask, (img_h, img_w)).squeeze(1).sigmoid()
+        return {
+            "points": points,
+            "normal": normal_hw,
+            "mask": mask_hw,
+            "metric_scale": metric_scale.squeeze(1).exp(),
+        }
+
+    @staticmethod
+    def _resolve_focal_shift(
+        affine_pts: torch.Tensor,
+        mask_binary: torch.Tensor,
+        aspect_ratio: float,
+        fov_x: float | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if fov_x is None:
+            focal, shift = recover_focal_shift(affine_pts, mask_binary)
+            return cast(torch.Tensor, focal), cast(torch.Tensor, shift)
+        fov_rad = torch.deg2rad(
+            torch.as_tensor(
+                fov_x, device=affine_pts.device, dtype=torch.float32
+            )
+            / 2.0
+        )
+        diag = (1.0 + aspect_ratio**2) ** 0.5
+        focal_t = aspect_ratio / diag / torch.tan(fov_rad)
+        focal = focal_t.reshape(1).expand(affine_pts.shape[0])
+        _, shift = recover_focal_shift(affine_pts, mask_binary, focal=focal)
+        return cast(torch.Tensor, focal), cast(torch.Tensor, shift)
+
+    def _recover_camera_outputs(
+        self,
+        raw: dict[str, torch.Tensor],
+        aspect_ratio: float,
+        options: MoGe3InferOptions,
+    ) -> dict[str, torch.Tensor]:
+        affine_pts = raw["points"].float()
+        normal = raw["normal"].float()
+        mask_binary = raw["mask"].float() > 0.5
+        metric_scale = raw["metric_scale"].float()
+        device = affine_pts.device
+
+        focal, shift = self._resolve_focal_shift(
+            affine_pts, mask_binary, aspect_ratio, options.fov_x
+        )
+        diag = (1.0 + aspect_ratio**2) ** 0.5
+        fx, fy = focal / 2.0 * diag / aspect_ratio, focal / 2.0 * diag
+        half = torch.tensor(0.5, device=device, dtype=torch.float32)
+        intrinsics = utils3d.pt.intrinsics_from_focal_center(fx, fy, half, half)
+
+        points = affine_pts.clone()
+        points[..., 2] += shift[..., None, None]
+        depth = points[..., 2].clone()
+        if options.force_projection:
+            points = utils3d.pt.depth_map_to_point_map(
+                depth, intrinsics=intrinsics
+            )
+        points = points * metric_scale[:, None, None, None]
+        depth = depth * metric_scale[:, None, None]
+        mask_binary = mask_binary & (depth > 0)
+
+        if options.apply_mask:
+            points = torch.where(mask_binary[..., None], points, torch.inf)
+            depth = torch.where(mask_binary, depth, torch.inf)
+            normal = torch.where(
+                mask_binary[..., None], normal, torch.zeros_like(normal)
+            )
+        return {
+            "points": points,
+            "intrinsics": intrinsics,
+            "depth": depth,
+            "mask": mask_binary,
+            "normal": normal,
+        }
+
+    @torch.inference_mode()
+    def infer(
+        self,
+        image: torch.Tensor,
+        options: MoGe3InferOptions | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Run user-friendly MoGe-3 inference returning metric points/normals.
+
+        Args:
+            image: Input image tensor of shape ``(3, H, W)`` or ``(B, 3, H, W)``
+                normalized to ``[0.0, 1.0]``.
+            options: Inference and refinement options.
+
+        Returns:
+            Dictionary containing ``points``, ``intrinsics``, ``depth``,
+            ``mask``, and ``normal`` tensors.
+        """
+        opts = options or MoGe3InferOptions()
+        omit_batch = image.dim() == 3
+        work = image.unsqueeze(0) if omit_batch else image
+        work = work.to(dtype=self.dtype, device=self.device)
+
+        img_h, img_w = int(work.shape[-2]), int(work.shape[-1])
+        aspect_ratio = img_w / img_h
+        num_tokens = opts.num_tokens
+        if num_tokens is None:
+            tok_range = cast(list[int], self._base_any.num_tokens_range)
+            min_tok, max_tok = int(tok_range[0]), int(tok_range[1])
+            num_tokens = int(
+                min_tok + (opts.resolution_level / 9.0) * (max_tok - min_tok)
+            )
+
+        use_amp = opts.use_fp16 and self.dtype != torch.float16
+        amp_ctx = (
+            torch.autocast(
+                device_type=self.device.type,
+                dtype=torch.float16,
+                enabled=True,
+            )
+            if use_amp
+            else contextlib.nullcontext()
+        )
+        with amp_ctx:
+            raw = self.forward(work, num_tokens, refine_steps=opts.refine_steps)
+
+        with torch.autocast(
+            device_type=self.device.type,
+            dtype=torch.float32,
+            enabled=self.device.type == "cuda",
+        ):
+            out = self._recover_camera_outputs(raw, aspect_ratio, opts)
+
+        if omit_batch:
+            return {k: v.squeeze(0) for k, v in out.items()}
+        return out

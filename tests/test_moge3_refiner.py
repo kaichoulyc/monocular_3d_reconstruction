@@ -2,10 +2,18 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+from typing import Any
+
+import pytest
 import torch
 import torch.nn.functional as F
+from torch import nn
 
+from splat_studio.layered import moge3
 from splat_studio.layered.moge3 import (
+    MoGe3InferOptions,
+    MoGe3Model,
     NearestUp,
     PoolDown,
     Sparse3DUNet,
@@ -144,3 +152,183 @@ def test_sparse_unet_strict_state_dict_and_zero_init() -> None:
     out = reloaded(feats, coords, torch.Size([1, 4, 4, 1, 3]), encoder_feat)
     assert out.shape == (16, 1)
     assert torch.allclose(out, torch.zeros_like(out), atol=1e-6)
+
+
+class _StubConvStack(nn.Module):
+    """Minimal ConvStack-like stub returning a list of feature tensors."""
+
+    def __init__(self, out_ch: int, scale_h: int = 2) -> None:
+        super().__init__()
+        self.out_ch = out_ch
+        self.scale_h = scale_h
+        self.proj = nn.Conv2d(8, out_ch, kernel_size=1)
+
+    def forward(self, features: list[torch.Tensor]) -> list[torch.Tensor]:
+        base = features[0][:, :8]
+        up = F.interpolate(
+            base,
+            scale_factor=self.scale_h,
+            mode="bilinear",
+            align_corners=False,
+        )
+        return [self.proj(up)]
+
+
+class _StubBaseMoGe(nn.Module):
+    """Minimal base model matching attributes accessed by ``MoGe3Model``."""
+
+    def __init__(self, **_kwargs: Any) -> None:
+        super().__init__()
+        self.num_tokens_range = [16, 32]
+        self.remap_output = "exp"
+        self.dummy = nn.Parameter(torch.zeros(1))
+        self.neck = nn.Identity()
+        self.points_head = _StubConvStack(3)
+        self.normal_head = _StubConvStack(3)
+        self.mask_head = _StubConvStack(1)
+        self.scale_head = nn.Linear(8, 1)
+
+    def encoder(
+        self,
+        image: torch.Tensor,
+        base_h: int,
+        base_w: int,
+        return_class_token: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        bsz = int(image.shape[0])
+        feat = torch.ones(
+            (bsz, 6, base_h, base_w), device=image.device, dtype=image.dtype
+        )
+        cls_tok = torch.ones((bsz, 8), device=image.device, dtype=image.dtype)
+        return feat, cls_tok
+
+    def _remap_points(self, points: torch.Tensor) -> torch.Tensor:
+        xy, z = torch.split(points, [2, 1], dim=-1)
+        z_exp = torch.exp(z)
+        return torch.cat([xy * z_exp, z_exp], dim=-1)
+
+
+def _tiny_refiner() -> Sparse3DUNet:
+    cfg = SparseUNetConfig(
+        in_channels=3,
+        out_channels=1,
+        encoder_channels=8,
+        model_channels=[4, 8],
+        encoder_blocks_per_level=1,
+        decoder_blocks_per_level=1,
+        bottleneck_blocks=1,
+        downsample_factors=[2],
+        encoder_downsample=2,
+    )
+    net = Sparse3DUNet(cfg)
+    net.init_weights()
+    return net
+
+
+def test_voxelize_forces_fp32_and_handles_negative_logz() -> None:
+    """Verify voxelize bins negative logz in FP32 with non-negative coords."""
+    model = MoGe3Model(_StubBaseMoGe(), _tiny_refiner())
+    coord = torch.zeros((1, 4, 4, 3), dtype=torch.float16)
+    coord[0, 0, 0, 2] = -3.2
+    coord[0, 0, 1, 2] = -3.2 + (1.0 / 256.0)
+    coord[0, 1, 0, 2] = 4.5
+
+    feats, coords, shape, logz = model.voxelize(coord)
+    assert feats.dtype == torch.float32
+    assert logz.dtype == torch.float32
+    assert coords.dtype == torch.int32
+    assert int(coords[:, 3].min().item()) == 0
+    assert int(coords[0, 3].item()) != int(coords[1, 3].item())
+    assert shape[:4] == torch.Size(
+        [1, 4, 4, int(coords[:, 3].max().item()) + 1]
+    )
+
+
+def test_moge3_forward_zero_steps_skips_refiner_and_multistep_updates_logz(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify refine_steps=0 bypasses refiner and >0 accumulates updates."""
+    base = _StubBaseMoGe()
+    with torch.no_grad():
+        assert base.points_head.proj.bias is not None
+        assert base.normal_head.proj.bias is not None
+        assert base.mask_head.proj.bias is not None
+        base.points_head.proj.bias.copy_(torch.tensor([0.0, 0.0, 0.2]))
+        base.normal_head.proj.bias.copy_(torch.tensor([0.0, 0.0, 1.0]))
+        base.mask_head.proj.bias.fill_(3.0)
+    refiner = _tiny_refiner()
+    with torch.no_grad():
+        assert refiner.out_proj.bias is not None
+        refiner.out_proj.bias.fill_(0.1)
+
+    calls = 0
+    orig_forward = refiner.forward
+
+    def _spy_forward(*args: Any, **kwargs: Any) -> torch.Tensor:
+        nonlocal calls
+        calls += 1
+        return orig_forward(*args, **kwargs)
+
+    monkeypatch.setattr(refiner, "forward", _spy_forward)
+    model = MoGe3Model(base, refiner).eval()
+    img = torch.zeros((1, 3, 64, 64), dtype=torch.float32)
+
+    out0 = model.forward(img, num_tokens=16, refine_steps=0)
+    assert calls == 0
+    out2 = model.forward(img, num_tokens=16, refine_steps=2)
+    assert calls == 2
+    assert torch.all(out2["points"][..., 2] > out0["points"][..., 2])
+
+    inferred = model.infer(
+        img.squeeze(0),
+        MoGe3InferOptions(
+            num_tokens=16, fov_x=60.0, apply_mask=False, refine_steps=0
+        ),
+    )
+    assert inferred["points"].shape == (64, 64, 3)
+    assert inferred["normal"].shape == (64, 64, 3)
+    assert torch.isfinite(inferred["points"]).all()
+    assert torch.isfinite(inferred["normal"]).all()
+
+
+def test_moge3_from_pretrained_loads_local_checkpoint_strictly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify from_pretrained splits base and refiner weights strictly."""
+    base = _StubBaseMoGe()
+    refiner = _tiny_refiner()
+    with torch.no_grad():
+        refiner.out_proj.bias.fill_(0.42)
+    state: dict[str, torch.Tensor] = dict(base.state_dict())
+    for key, val in refiner.state_dict().items():
+        state[f"refiner.{key}"] = val
+
+    ckpt_path = tmp_path / "model.pt"
+    torch.save(
+        {
+            "model_config": {
+                "encoder": {},
+                "neck": {},
+                "refiner": {
+                    "in_channels": 3,
+                    "out_channels": 1,
+                    "encoder_channels": 8,
+                    "model_channels": [4, 8],
+                    "encoder_blocks_per_level": 1,
+                    "decoder_blocks_per_level": 1,
+                    "bottleneck_blocks": 1,
+                    "downsample_factors": [2],
+                    "encoder_downsample": 2,
+                },
+                "refiner_depth_resolution": 128.0,
+            },
+            "model": state,
+        },
+        ckpt_path,
+    )
+    monkeypatch.setattr(moge3, "MoGeModelV2", _StubBaseMoGe)
+    loaded = MoGe3Model.from_pretrained(ckpt_path)
+    assert not loaded.training
+    assert loaded.refiner is not None
+    assert torch.isclose(loaded.refiner.out_proj.bias[0], torch.tensor(0.42))
+    assert loaded.refiner_depth_resolution == 128.0
