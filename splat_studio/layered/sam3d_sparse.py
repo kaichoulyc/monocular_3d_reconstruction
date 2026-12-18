@@ -204,7 +204,8 @@ def _apply_submanifold_taps(
             continue
         dst = torch.nonzero(valid, as_tuple=False).squeeze(1)
         src = nb[dst]
-        out.index_add_(0, dst, F.linear(feats[src], w_flat[:, :, tap]))
+        contrib = F.linear(feats[src], w_flat[:, :, tap]).to(dtype=out.dtype)
+        out.index_add_(0, dst, contrib)
     return out
 
 
@@ -438,7 +439,9 @@ class SparseConv3d(nn.Module):
             self.out_channels, self.in_channels, self.kernel_size**3
         )
         for tap_idx, src_idx, dst_idx in tap_pairs:
-            contrib = F.linear(x.feats[src_idx], w_flat[:, :, tap_idx])
+            contrib = F.linear(x.feats[src_idx], w_flat[:, :, tap_idx]).to(
+                dtype=out_feats.dtype
+            )
             out_feats.index_add_(0, dst_idx, contrib)
         return SparseTensor(
             feats=out_feats, coords=out_coords, spatial_shape=out_shape
@@ -580,6 +583,90 @@ def _quat_multiply(q1: torch.Tensor, q2: torch.Tensor) -> torch.Tensor:
     )
 
 
+@dataclass(frozen=True)
+class _Se3Prepared:
+    """Normalized SE(3) tensors aligned for broadcasting with ``Gaussians3D``."""
+
+    rot: torch.Tensor
+    trans: torch.Tensor
+    scale_vec: torch.Tensor
+    linear: torch.Tensor
+
+
+def _validate_se3_shapes(
+    rot: torch.Tensor, trans: torch.Tensor, ref: torch.Tensor
+) -> None:
+    """Validate SE(3) rotation and translation shapes against ``Gaussians3D``."""
+    if rot.ndim not in (2, 3) or rot.shape[-2:] != (3, 3):
+        raise ValueError(
+            f"Expected (3, 3) or (B, 3, 3) rotation, got {rot.shape}"
+        )
+    if trans.ndim not in (1, 2) or trans.shape[-1] != 3:
+        raise ValueError(
+            f"Expected (3,) or (B, 3) translation, got {trans.shape}"
+        )
+    if rot.ndim == 3 and ref.ndim == 3 and rot.shape[0] != ref.shape[0]:
+        raise ValueError(
+            f"Batch size mismatch: rotation {rot.shape[0]} vs {ref.shape[0]}"
+        )
+    if trans.ndim == 2 and ref.ndim == 3 and trans.shape[0] != ref.shape[0]:
+        raise ValueError(
+            f"Batch size mismatch: translation {trans.shape[0]} vs {ref.shape[0]}"
+        )
+
+
+def _prepare_se3(
+    gaussians: Gaussians3D,
+    rotation: torch.Tensor,
+    translation: torch.Tensor,
+    scale: torch.Tensor,
+) -> _Se3Prepared:
+    """Cast, validate, and batch-align SE(3) inputs to ``gaussians``."""
+    ref = gaussians.mean_vectors
+    rot = rotation.to(device=ref.device, dtype=ref.dtype)
+    trans = translation.to(device=ref.device, dtype=ref.dtype)
+    _validate_se3_shapes(rot, trans, ref)
+    if rot.ndim == 2 and trans.ndim == 2:
+        rot = rot.unsqueeze(0).expand(trans.shape[0], 3, 3)
+    elif rot.ndim == 3 and trans.ndim == 1:
+        trans = trans.unsqueeze(0).expand(rot.shape[0], 3)
+    scale_vec = _expand_scale(scale, trans)
+    linear = rot * scale_vec.unsqueeze(-2)
+    return _Se3Prepared(
+        rot=rot, trans=trans, scale_vec=scale_vec, linear=linear
+    )
+
+
+def _transform_orientations_and_scales(
+    gaussians: Gaussians3D, se3: _Se3Prepared
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Transform Gaussian quaternions and singular values under SE(3)."""
+    s_max = se3.scale_vec.max(dim=-1).values
+    s_min = se3.scale_vec.min(dim=-1).values
+    per_item_iso = (s_max - s_min) <= 1e-6 * s_max.abs().clamp(min=1.0)
+    is_isotropic = bool((s_min > 0.0).all() and per_item_iso.all())
+    if is_isotropic:
+        q_rot = quaternions_from_rotation_matrices(se3.rot)
+        if q_rot.ndim == 2 and gaussians.quaternions.ndim == 3:
+            q_rot = q_rot.unsqueeze(1)
+        scale_iso = se3.scale_vec[..., :1]
+        if scale_iso.ndim == 2 and gaussians.singular_values.ndim == 3:
+            scale_iso = scale_iso.unsqueeze(1)
+        return _quat_multiply(q_rot, gaussians.quaternions), (
+            gaussians.singular_values * scale_iso
+        )
+    cov = compose_covariance_matrices(
+        gaussians.quaternions, gaussians.singular_values
+    )
+    linear = (
+        se3.linear.unsqueeze(1)
+        if se3.linear.ndim == 3 and cov.ndim == 4
+        else se3.linear
+    )
+    cov_tx = linear @ cov @ linear.transpose(-1, -2)
+    return decompose_covariance_matrices(cov_tx)
+
+
 def transform_gaussians_se3(
     gaussians: Gaussians3D,
     rotation: torch.Tensor,
@@ -590,38 +677,19 @@ def transform_gaussians_se3(
 
     Uses exact quaternion composition for positive isotropic scaling (preserving
     principal-axis ordering) and covariance SVD decomposition for anisotropic
-    scaling.
+    scaling. Supports both unbatched ``(3, 3)`` and batched ``(B, 3, 3)``
+    transforms over ``(B, N, ...)`` Gaussians.
     """
     if gaussians.mean_vectors.numel() == 0:
         return gaussians
-    rot = rotation.to(
-        device=gaussians.mean_vectors.device,
-        dtype=gaussians.mean_vectors.dtype,
+    se3 = _prepare_se3(gaussians, rotation, translation, scale)
+    trans = (
+        se3.trans.unsqueeze(1)
+        if se3.trans.ndim == 2 and gaussians.mean_vectors.ndim == 3
+        else se3.trans
     )
-    trans = translation.to(
-        device=gaussians.mean_vectors.device,
-        dtype=gaussians.mean_vectors.dtype,
-    )
-    scale_vec = _expand_scale(scale, trans)
-    linear = rot * scale_vec.unsqueeze(-2)
-    means = gaussians.mean_vectors @ linear.transpose(-1, -2) + trans
-
-    s_min = float(scale_vec.min().item())
-    s_max = float(scale_vec.max().item())
-    is_isotropic = s_min > 0.0 and (s_max - s_min) <= 1e-6 * max(
-        abs(s_max), 1.0
-    )
-    if is_isotropic:
-        q_rot = quaternions_from_rotation_matrices(rot)
-        quats = _quat_multiply(q_rot, gaussians.quaternions)
-        scales = gaussians.singular_values * scale_vec[..., :1]
-    else:
-        cov = compose_covariance_matrices(
-            gaussians.quaternions, gaussians.singular_values
-        )
-        cov_tx = linear @ cov @ linear.transpose(-1, -2)
-        quats, scales = decompose_covariance_matrices(cov_tx)
-
+    means = gaussians.mean_vectors @ se3.linear.transpose(-1, -2) + trans
+    quats, scales = _transform_orientations_and_scales(gaussians, se3)
     return Gaussians3D(
         mean_vectors=means,
         singular_values=scales,
