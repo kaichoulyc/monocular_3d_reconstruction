@@ -1,21 +1,51 @@
-const vertex = `#version 300 es
-precision highp float;
-layout(location=0) in vec3 center;
+function buildVertexShader(is360) {
+  const inputHeader = is360
+    ? `layout(location=0) in uint sortIndex;
+uniform highp usampler2D splatTex;
+uniform uint texWidth;
+uniform uint subjectSplats;
+
+vec4 unpackU8(uint packedVal) {
+  return vec4(
+    float(packedVal & 0xFFu),
+    float((packedVal >> 8u) & 0xFFu),
+    float((packedVal >> 16u) & 0xFFu),
+    float((packedVal >> 24u) & 0xFFu)
+  ) / 255.0;
+}`
+    : `layout(location=0) in vec3 center;
 layout(location=1) in vec3 scale;
 layout(location=2) in vec4 rgba;
-layout(location=3) in vec4 encodedQ;
+layout(location=3) in vec4 encodedQ;`;
+
+  const fetchBody = is360
+    ? `uint texelIdx = 2u * sortIndex;
+  ivec2 uv0 = ivec2(int(texelIdx % texWidth), int(texelIdx / texWidth));
+  uvec4 t0 = texelFetch(splatTex, uv0, 0);
+  uvec4 t1 = texelFetch(splatTex, ivec2(uv0.x + 1, uv0.y), 0);
+  vec3 center = uintBitsToFloat(t0.xyz);
+  vec3 scale = vec3(uintBitsToFloat(t0.w), uintBitsToFloat(t1.x), uintBitsToFloat(t1.y));
+  vec4 rgba = unpackU8(t1.z);
+  vec4 encodedQ = unpackU8(t1.w);
+  float isBackground = sortIndex >= subjectSplats ? 1.0 : 0.0;`
+    : `float isBackground = 0.0;`;
+
+  return `#version 300 es
+precision highp float;
+${inputHeader}
 uniform vec2 frame;
 uniform vec2 pan;
 uniform vec3 ndcToCamera;
 uniform mat3 worldToCamera;
-uniform float focusDepth;
+uniform vec3 focusCenter;
 uniform float focal;
+uniform float bgAlpha;
 out vec2 local;
 out vec4 color;
 
 void main() {
-  vec3 focus = vec3(0., 0., focusDepth);
-  vec3 point = worldToCamera * (center * ndcToCamera - focus) + focus;
+  ${fetchBody}
+  vec3 point = worldToCamera * (center * ndcToCamera - focusCenter) + focusCenter;
   if (point.z < .0001) {
     gl_Position = vec4(2., 2., 2., 1.);
     return;
@@ -53,8 +83,9 @@ void main() {
                  vec2(-axis.y, axis.x) * local.y * min(sqrt(minor), 768.);
   vec2 pixel = point.xy * projection + pan + ellipse;
   gl_Position = vec4(pixel / frame * vec2(2., -2.), 0., 1.);
-  color = rgba;
+  color = vec4(rgba.rgb, rgba.a * (isBackground > 0.5 ? bgAlpha : 1.0));
 }`;
+}
 
 const fragment = `#version 300 es
 precision mediump float;
@@ -74,6 +105,22 @@ function shader(gl, type, source) {
   gl.compileShader(value);
   if (!gl.getShaderParameter(value, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(value));
   return value;
+}
+
+function linkProgram(gl, vertexSource, uniformNames) {
+  const program = gl.createProgram();
+  const vert = shader(gl, gl.VERTEX_SHADER, vertexSource);
+  const frag = shader(gl, gl.FRAGMENT_SHADER, fragment);
+  gl.attachShader(program, vert);
+  gl.attachShader(program, frag);
+  gl.linkProgram(program);
+  gl.deleteShader(vert);
+  gl.deleteShader(frag);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
+  const uniforms = Object.fromEntries(
+    uniformNames.map(name => [name, gl.getUniformLocation(program, name)]),
+  );
+  return { program, uniforms };
 }
 
 // Favor the opaque surface on the original center ray.
@@ -104,9 +151,19 @@ export function centerDepth(scene, data) {
 }
 
 export const MAX_TILT = Math.PI / 20;
+export const MAX_ORBIT_PITCH = (75 * Math.PI) / 180;
 export const TILT_COVERAGE = 0.2;
 export const MIN_ZOOM = 0.5;
 export const MAX_ZOOM = 4;
+
+const BG_FADE_START = (75 * Math.PI) / 180;
+const BG_FADE_END = (105 * Math.PI) / 180;
+const SORT_BUCKETS = 65536;
+const SPLAT_TEX_WIDTH = 2048;
+const SORT_DIR_DOT_THRESHOLD = Math.cos(0.025);
+
+const sortCounts = new Uint32Array(SORT_BUCKETS);
+let sortKeys = new Uint16Array(0);
 
 export function clampZoom(zoom) {
   return Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, zoom));
@@ -142,6 +199,99 @@ export function clampTilt(yaw, pitch, width, height, focal) {
   return [yaw * ratio, pitch * ratio];
 }
 
+export function clampOrbitAngles(yaw, pitch, orbitMode, width, height, focal) {
+  if (orbitMode === "360") {
+    const safeYaw = Number.isFinite(yaw) ? yaw : 0;
+    const safePitch = Number.isFinite(pitch) ? pitch : 0;
+    return [safeYaw, Math.min(MAX_ORBIT_PITCH, Math.max(-MAX_ORBIT_PITCH, safePitch))];
+  }
+  return clampTilt(yaw, pitch, width, height, focal);
+}
+
+export function bgFadeAlpha(yaw) {
+  if (!Number.isFinite(yaw)) return 1;
+  const twoPi = Math.PI * 2;
+  const wrapped = (((yaw + Math.PI) % twoPi) + twoPi) % twoPi - Math.PI;
+  const absYaw = Math.abs(wrapped);
+  if (absYaw <= BG_FADE_START) return 1;
+  if (absYaw >= BG_FADE_END) return 0;
+  const t = (absYaw - BG_FADE_START) / (BG_FADE_END - BG_FADE_START);
+  return 1 - t * t * (3 - 2 * t);
+}
+
+export function activeSplatCount(scene, showBackground, yaw) {
+  if (!scene || !Number.isFinite(scene.splats) || scene.splats <= 0) return 0;
+  const total = Math.floor(scene.splats);
+  if (scene.orbit_mode !== "360") return total;
+  if (showBackground && bgFadeAlpha(yaw) > 0) return total;
+  if (!Number.isFinite(scene.subject_splats)) return total;
+  return Math.min(total, Math.max(1, Math.floor(scene.subject_splats)));
+}
+
+export function countingSortSplats(positions, activeCount, viewDir, orderOut) {
+  const count = Math.max(0, Math.min(activeCount | 0, Math.floor(positions.length / 3)));
+  const out = orderOut ?? new Uint32Array(count);
+  if (count === 0) return out;
+
+  const vx = viewDir[0];
+  const vy = viewDir[1];
+  const vz = viewDir[2];
+  let minD = Infinity;
+  let maxD = -Infinity;
+  for (let i = 0; i < count; i += 1) {
+    const base = i * 3;
+    const d = vx * positions[base] + vy * positions[base + 1] + vz * positions[base + 2];
+    if (d < minD) minD = d;
+    if (d > maxD) maxD = d;
+  }
+
+  if (!(maxD > minD)) {
+    for (let i = 0; i < count; i += 1) out[i] = i;
+    return out;
+  }
+
+  if (sortKeys.length < count) sortKeys = new Uint16Array(count);
+  sortCounts.fill(0);
+  const scale = (SORT_BUCKETS - 1) / (maxD - minD);
+  for (let i = 0; i < count; i += 1) {
+    const base = i * 3;
+    const d = vx * positions[base] + vy * positions[base + 1] + vz * positions[base + 2];
+    let bucket = ((maxD - d) * scale) | 0;
+    if (bucket < 0) bucket = 0;
+    else if (bucket >= SORT_BUCKETS) bucket = SORT_BUCKETS - 1;
+    sortKeys[i] = bucket;
+    sortCounts[bucket] += 1;
+  }
+
+  let offset = 0;
+  for (let b = 0; b < SORT_BUCKETS; b += 1) {
+    const c = sortCounts[b];
+    sortCounts[b] = offset;
+    offset += c;
+  }
+
+  for (let i = 0; i < count; i += 1) {
+    const bucket = sortKeys[i];
+    out[sortCounts[bucket]] = i;
+    sortCounts[bucket] += 1;
+  }
+
+  return out;
+}
+
+function viewDirection(yaw, pitch) {
+  const cy = Math.cos(yaw);
+  const sy = Math.sin(yaw);
+  const cx = Math.cos(pitch);
+  const sx = Math.sin(pitch);
+  return [cx * sy, sx, cx * cy];
+}
+
+function viewDirChanged(a, b) {
+  const dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  return dot < SORT_DIR_DOT_THRESHOLD;
+}
+
 function fitScale(scene, width, height) {
   return Math.min(width / scene.width, height / scene.height);
 }
@@ -160,20 +310,15 @@ export class SplatViewer {
     });
     if (!this.gl) throw new Error("This browser needs WebGL 2 to show the 3D scene.");
     const gl = this.gl;
-    const program = gl.createProgram();
-    const vert = shader(gl, gl.VERTEX_SHADER, vertex);
-    const frag = shader(gl, gl.FRAGMENT_SHADER, fragment);
-    gl.attachShader(program, vert);
-    gl.attachShader(program, frag);
-    gl.linkProgram(program);
-    gl.deleteShader(vert);
-    gl.deleteShader(frag);
-    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
-    gl.useProgram(program);
-    this.uniforms = Object.fromEntries(["frame", "pan", "ndcToCamera", "worldToCamera", "focusDepth", "focal"].map(
-      name => [name, gl.getUniformLocation(program, name)],
-    ));
+    const baseUniforms = [
+      "frame", "pan", "ndcToCamera", "worldToCamera", "focusCenter", "focal", "bgAlpha",
+    ];
+    this.tiltPipeline = linkProgram(gl, buildVertexShader(false), baseUniforms);
+    this.orbitPipeline = null;
+    this.tiltVao = gl.createVertexArray();
+    this.orbitVao = null;
     this.buffer = gl.createBuffer();
+    gl.bindVertexArray(this.tiltVao);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.buffer);
     for (const [location, size, type, normalized, offset] of [
       [0, 3, gl.FLOAT, false, 0], [1, 3, gl.FLOAT, false, 12],
@@ -183,11 +328,26 @@ export class SplatViewer {
       gl.vertexAttribPointer(location, size, type, normalized, 32, offset);
       gl.vertexAttribDivisor(location, 1);
     }
+    gl.bindVertexArray(null);
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     this.angles = [0, 0];
     this.zoom = 1;
     this.pan = [0, 0];
+    this.orbitMode = "tilt";
+    this.focusCenter = [0, 0, 1];
+    this.showBackground = true;
+    this.sceneGeneration = 0;
+    this.sortWorker = null;
+    this.sortInFlight = false;
+    this.pendingSort = null;
+    this.positions = null;
+    this.sortOrder = null;
+    this.sortIndexBuffer = null;
+    this.splatTex = null;
+    this.texWidth = SPLAT_TEX_WIDTH;
+    this.sortedActiveCount = 0;
+    this.sortedViewDir = [0, 0, 1];
     this.pointers = new Map();
     this.pinch = undefined;
     this.exporting = null;
@@ -196,6 +356,8 @@ export class SplatViewer {
     }).observe(canvas);
     canvas.addEventListener("webglcontextlost", event => {
       event.preventDefault();
+      this.sortInFlight = false;
+      this.pendingSort = null;
       onIssue("The 3D graphics context was lost. Reload the page to restore it.");
     });
     canvas.addEventListener("contextmenu", event => event.preventDefault());
@@ -256,6 +418,15 @@ export class SplatViewer {
         this.applyView();
         return;
       }
+      if (this.orbitMode === "360") {
+        const yawScale = (Math.PI * 2) / Math.max(240, canvas.clientWidth * this.zoom);
+        const pitchScale = Math.PI / Math.max(240, canvas.clientHeight * this.zoom);
+        this.look(
+          drag.angles[0] - (event.clientX - drag.x) * yawScale,
+          drag.angles[1] - (event.clientY - drag.y) * pitchScale,
+        );
+        return;
+      }
       const fit = fitScale(this.scene, canvas.clientWidth, canvas.clientHeight);
       const focal = this.scene.focal * fit * this.zoom;
       this.look(drag.angles[0] - Math.atan2(event.clientX - drag.x, focal),
@@ -297,24 +468,195 @@ export class SplatViewer {
     });
   }
 
+  ensureOrbitPipeline() {
+    if (this.orbitPipeline) return;
+    const gl = this.gl;
+    this.orbitPipeline = linkProgram(gl, buildVertexShader(true), [
+      "splatTex", "texWidth", "subjectSplats",
+      "frame", "pan", "ndcToCamera", "worldToCamera", "focusCenter", "focal", "bgAlpha",
+    ]);
+    this.orbitVao = gl.createVertexArray();
+    this.sortIndexBuffer = gl.createBuffer();
+    this.splatTex = gl.createTexture();
+    gl.bindVertexArray(this.orbitVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.sortIndexBuffer);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribIPointer(0, 1, gl.UNSIGNED_INT, 0, 0);
+    gl.vertexAttribDivisor(0, 1);
+    gl.bindVertexArray(null);
+    gl.bindTexture(gl.TEXTURE_2D, this.splatTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  }
+
+  ensureSortWorker() {
+    if (this.sortWorker || typeof Worker === "undefined") return this.sortWorker;
+    try {
+      const worker = new Worker(new URL("./sort_worker.js", import.meta.url), { type: "module" });
+      worker.onmessage = event => {
+        this.sortInFlight = false;
+        const msg = event.data;
+        if (msg?.type === "sorted" && msg.generation === this.sceneGeneration &&
+            this.orbitMode === "360" && !this.exporting) {
+          this.uploadSortOrder(msg.order, msg.activeCount, msg.viewDir);
+          this.invalidate();
+        }
+        const next = this.pendingSort;
+        this.pendingSort = null;
+        if (next && next.generation === this.sceneGeneration && this.orbitMode === "360" &&
+            !this.exporting &&
+            (next.activeCount !== this.sortedActiveCount || viewDirChanged(next.viewDir, this.sortedViewDir))) {
+          this.dispatchWorkerSort(next.viewDir, next.activeCount);
+        }
+      };
+      worker.onerror = () => {
+        this.sortInFlight = false;
+        this.sortWorker = null;
+      };
+      this.sortWorker = worker;
+    } catch {
+      this.sortWorker = null;
+    }
+    return this.sortWorker;
+  }
+
+  uploadSortOrder(orderSlice, activeCount, viewDir) {
+    const gl = this.gl;
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.sortIndexBuffer);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, orderSlice);
+    this.sortedActiveCount = activeCount;
+    this.sortedViewDir = [...viewDir];
+  }
+
+  dispatchWorkerSort(viewDir, activeCount) {
+    const worker = this.ensureSortWorker();
+    if (!worker) {
+      this.sortSync(viewDir, activeCount);
+      return;
+    }
+    this.sortInFlight = true;
+    worker.postMessage({
+      type: "sort",
+      generation: this.sceneGeneration,
+      activeCount,
+      viewDir,
+    });
+  }
+
+  requestSort(viewDir, activeCount) {
+    if (!this.ensureSortWorker()) {
+      this.sortSync(viewDir, activeCount);
+      return;
+    }
+    if (this.sortInFlight) {
+      this.pendingSort = {
+        viewDir: [...viewDir],
+        activeCount,
+        generation: this.sceneGeneration,
+      };
+      return;
+    }
+    this.dispatchWorkerSort(viewDir, activeCount);
+  }
+
+  sortSync(viewDirOverride, activeCountOverride) {
+    if (!this.scene || this.orbitMode !== "360" || !this.positions || !this.sortOrder) return;
+    const viewDir = viewDirOverride ?? viewDirection(this.angles[0], this.angles[1]);
+    const activeCount = activeCountOverride ?? activeSplatCount(
+      this.scene,
+      this.showBackground,
+      this.angles[0],
+    );
+    countingSortSplats(this.positions, activeCount, viewDir, this.sortOrder);
+    this.uploadSortOrder(this.sortOrder.subarray(0, activeCount), activeCount, viewDir);
+  }
+
   setScene(scene, data) {
     if (!Number.isSafeInteger(scene.splats) || scene.splats <= 0 ||
         data.byteLength !== scene.splats * 32 ||
         ![scene.width, scene.height, scene.focal, scene.depth].every(x => Number.isFinite(x) && x > 0)) {
       throw new Error("The scene data is incomplete.");
     }
-    this.gl.bindBuffer(this.gl.ARRAY_BUFFER, this.buffer);
-    this.gl.bufferData(this.gl.ARRAY_BUFFER, data, this.gl.STATIC_DRAW);
+    const gl = this.gl;
+    this.sceneGeneration += 1;
+    this.sortInFlight = false;
+    this.pendingSort = null;
     this.scene = scene;
+    this.orbitMode = scene.orbit_mode === "360" ? "360" : "tilt";
+    this.showBackground = true;
     this.frame.style.setProperty("--scene-aspect", String(scene.width / scene.height));
     this.focusDepth = centerDepth(scene, data);
+
+    if (this.orbitMode === "360") {
+      this.ensureOrbitPipeline();
+      this.focusCenter = Array.isArray(scene.focus_center) &&
+        scene.focus_center.length === 3 &&
+        scene.focus_center.every(Number.isFinite)
+        ? [...scene.focus_center]
+        : [0, 0, this.focusDepth];
+
+      const maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE) || SPLAT_TEX_WIDTH;
+      const texWidth = maxTex >= 4096 ? 4096 : SPLAT_TEX_WIDTH;
+      const texHeight = Math.ceil((scene.splats * 2) / texWidth);
+      const padded = new Uint32Array(texWidth * texHeight * 4);
+      padded.set(new Uint32Array(data));
+      gl.bindTexture(gl.TEXTURE_2D, this.splatTex);
+      gl.texImage2D(
+        gl.TEXTURE_2D, 0, gl.RGBA32UI, texWidth, texHeight, 0,
+        gl.RGBA_INTEGER, gl.UNSIGNED_INT, padded,
+      );
+      this.texWidth = texWidth;
+
+      const rawFloats = new Float32Array(data);
+      const sx = scene.width / (2 * scene.focal);
+      const sy = scene.height / (2 * scene.focal);
+      const positions = new Float32Array(scene.splats * 3);
+      for (let i = 0; i < scene.splats; i += 1) {
+        const src = i * 8;
+        const dst = i * 3;
+        positions[dst] = rawFloats[src] * sx;
+        positions[dst + 1] = rawFloats[src + 1] * sy;
+        positions[dst + 2] = rawFloats[src + 2];
+      }
+      this.positions = positions;
+      this.sortOrder = new Uint32Array(scene.splats);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.sortIndexBuffer);
+      gl.bufferData(gl.ARRAY_BUFFER, scene.splats * 4, gl.DYNAMIC_DRAW);
+
+      this.angles = [0, 0];
+      const worker = this.ensureSortWorker();
+      if (worker) {
+        const copy = positions.slice();
+        worker.postMessage({ type: "init", positions: copy }, [copy.buffer]);
+      }
+    } else {
+      this.positions = null;
+      this.sortOrder = null;
+      this.sortedActiveCount = 0;
+      this.focusCenter = [0, 0, this.focusDepth];
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.buffer);
+      gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+    }
+
     this.reset();
+  }
+
+  setShowBackground(show) {
+    this.showBackground = Boolean(show);
+    if (!this.scene) return;
+    if (this.orbitMode === "360") {
+      this.pendingSort = null;
+      this.sortSync();
+    }
+    this.invalidate();
   }
 
   look(yaw, pitch) {
     const { clientWidth: width, clientHeight: height } = this.canvas;
     const focal = this.scene.focal * fitScale(this.scene, width, height);
-    this.angles = clampTilt(yaw, pitch, width, height, focal);
+    this.angles = clampOrbitAngles(yaw, pitch, this.orbitMode, width, height, focal);
     this.invalidate();
   }
 
@@ -379,6 +721,10 @@ export class SplatViewer {
     this.angles = [0, 0];
     this.zoom = 1;
     this.pan = [0, 0];
+    if (this.orbitMode === "360") {
+      this.pendingSort = null;
+      this.sortSync([0, 0, 1], activeSplatCount(this.scene, this.showBackground, 0));
+    }
     this.applyView();
   }
 
@@ -393,11 +739,15 @@ export class SplatViewer {
       cancelAnimationFrame(this.pending);
       this.pending = 0;
     }
+    this.pendingSort = null;
     this.exporting = { width, height, clearColor, savedAngles: [...this.angles] };
   }
 
   setExportAngles(angles) {
     this.angles = [...angles];
+    if (this.orbitMode === "360") {
+      this.sortSync();
+    }
     this.draw();
   }
 
@@ -405,6 +755,9 @@ export class SplatViewer {
     if (!this.exporting) return;
     this.angles = this.exporting.savedAngles;
     this.exporting = null;
+    if (this.orbitMode === "360") {
+      this.sortSync();
+    }
     this.draw();
   }
 
@@ -430,7 +783,11 @@ export class SplatViewer {
       canvas.height = height;
     }
     const fit = fitScale(scene, width, height);
-    const u = this.uniforms;
+    const is360 = this.orbitMode === "360";
+    const pipeline = is360 ? this.orbitPipeline : this.tiltPipeline;
+    const u = pipeline.uniforms;
+    gl.useProgram(pipeline.program);
+    gl.bindVertexArray(is360 ? this.orbitVao : this.tiltVao);
     gl.viewport(0, 0, width, height);
     const bg = exportState ? exportState.clearColor : [0, 0, 0, 0];
     gl.clearColor(bg[0], bg[1], bg[2], bg[3]);
@@ -446,8 +803,30 @@ export class SplatViewer {
       0, cx, sx,
       -sy, -sx * cy, cx * cy,
     ]);
-    gl.uniform1f(u.focusDepth, this.focusDepth);
+    gl.uniform3fv(u.focusCenter, this.focusCenter);
     gl.uniform1f(u.focal, scene.focal * fit * this.zoom);
-    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, scene.splats);
+
+    if (is360) {
+      const viewDir = [cx * sy, sx, cx * cy];
+      const desiredCount = activeSplatCount(scene, this.showBackground, yaw);
+      if (!exportState && (desiredCount !== this.sortedActiveCount || viewDirChanged(viewDir, this.sortedViewDir))) {
+        this.requestSort(viewDir, desiredCount);
+      }
+      const bgAlpha = this.showBackground ? bgFadeAlpha(yaw) : 0;
+      const subjectSplats = Number.isFinite(scene.subject_splats)
+        ? Math.min(scene.splats, Math.max(1, Math.floor(scene.subject_splats)))
+        : scene.splats;
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.splatTex);
+      gl.uniform1i(u.splatTex, 0);
+      gl.uniform1ui(u.texWidth, this.texWidth);
+      gl.uniform1ui(u.subjectSplats, subjectSplats);
+      gl.uniform1f(u.bgAlpha, bgAlpha);
+      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, this.sortedActiveCount);
+    } else {
+      gl.uniform1f(u.bgAlpha, 1.0);
+      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, scene.splats);
+    }
+    gl.bindVertexArray(null);
   }
 }
