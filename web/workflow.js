@@ -18,6 +18,28 @@ const layeredStages = [
   ["pack", "Pack preview"],
   ["preview", "Load 3D preview"],
 ];
+const subject360Stages = [
+  ["upload", "Upload photo"],
+  ["queue", "Wait for processor"],
+  ["segment", "Segment subject"],
+  ["inpaint", "Inpaint hole"],
+  ["predict_bg", "Background 3D"],
+  ["predict_fg", "Foreground 3D"],
+  ["complete_360", "Complete 360°"],
+  ["fuse", "Fuse 360°"],
+  ["pack", "Pack preview"],
+  ["preview", "Load 3D preview"],
+];
+
+function stagesForMode(mode) {
+  if (mode === "subject360") return subject360Stages;
+  if (mode === "layered") return layeredStages;
+  return fullStages;
+}
+
+export function stageNamesForMode(mode) {
+  return stagesForMode(mode).map(([name]) => name);
+}
 
 function duration(seconds) {
   if (seconds < .1) return "<0.1 s";
@@ -37,7 +59,7 @@ export class Workflow {
   configure(mode = "layered") {
     this.rows.clear();
     const rows = [];
-    const activeStages = mode === "layered" ? layeredStages : fullStages;
+    const activeStages = stagesForMode(mode);
     for (const [name, label] of activeStages) {
       const row = document.createElement("li");
       const title = document.createElement("span");

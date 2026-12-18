@@ -24,10 +24,16 @@ function maskAction(action, value) {
 
 function Dashboard() {
   const [dark, setDark] = useState(() => document.documentElement.classList.contains("dark"));
-  const [view, setView] = useState({ mode: "photo", sceneReady: false });
+  const [view, setView] = useState({
+    mode: "photo",
+    sceneReady: false,
+    orbitMode: "tilt",
+    hasBackground: false,
+    showBackground: true,
+  });
   const [progress, setProgress] = useState(undefined);
   const [sources, setSources] = useState({ selected: "example", photos: [], exampleAvailable: false });
-  const [reconMode, setReconMode] = useState({ mode: "layered", locked: false });
+  const [reconMode, setReconMode] = useState({ mode: "layered", locked: false, awaitingMask: false });
   const [maskState, setMaskState] = useState({
     active: false,
     view: "overlay",
@@ -150,17 +156,24 @@ function Dashboard() {
                   aria-labelledby="mode-label"
                   variant="outline"
                   size="sm"
-                  className="w-full"
+                  spacing={1}
+                  className="mode-toggle w-full flex-wrap"
                   onValueChange={(value) => {
                     if (value) {
                       document.dispatchEvent(new CustomEvent("splat:mode-select", { detail: { mode: value } }));
                     }
                   }}
                 >
-                  <ToggleGroupItem id="mode-layered" value="layered" className="flex-1" disabled={reconMode.locked}>
+                  <ToggleGroupItem id="mode-layered" value="layered" className="flex-1 px-2 text-xs"
+                    disabled={reconMode.locked && !reconMode.awaitingMask}>
                     Subject Focus
                   </ToggleGroupItem>
-                  <ToggleGroupItem id="mode-full" value="full" className="flex-1" disabled={reconMode.locked}>
+                  <ToggleGroupItem id="mode-subject360" value="subject360" className="flex-1 px-2 text-xs"
+                    disabled={reconMode.locked && !reconMode.awaitingMask}>
+                    Subject 360°
+                  </ToggleGroupItem>
+                  <ToggleGroupItem id="mode-full" value="full" className="flex-1 px-2 text-xs"
+                    disabled={reconMode.locked}>
                     Full Scene
                   </ToggleGroupItem>
                 </ToggleGroup>
@@ -256,6 +269,22 @@ function Dashboard() {
                       </label>
                     </div>
                     <div className="mask-actions">
+                      <ToggleGroup
+                        id="mask-recon-mode"
+                        type="single"
+                        value={reconMode.mode === "subject360" ? "subject360" : "layered"}
+                        aria-label="Reconstruction mode"
+                        variant="outline"
+                        size="sm"
+                        onValueChange={(value) => {
+                          if (value) {
+                            document.dispatchEvent(new CustomEvent("splat:mode-select", { detail: { mode: value } }));
+                          }
+                        }}
+                      >
+                        <ToggleGroupItem id="mask-mode-layered" value="layered">Subject Focus</ToggleGroupItem>
+                        <ToggleGroupItem id="mask-mode-subject360" value="subject360">Subject 360°</ToggleGroupItem>
+                      </ToggleGroup>
                       <Button id="mask-switch-full" variant="outline" size="sm" type="button"
                         onClick={() => maskAction("switchFull")}>
                         Switch to Full Scene
@@ -272,6 +301,26 @@ function Dashboard() {
             <CardFooter className="preview-footer">
               <p id="scene-help" role="status">Upload a photo or open the example.</p>
               <div className="preview-actions">
+                {view.mode === "scene" && view.orbitMode === "360" && view.hasBackground && (
+                  <ToggleGroup
+                    id="layer-toggle"
+                    type="single"
+                    value={view.showBackground ? "scene" : "subject"}
+                    aria-label="Visible 360 layers"
+                    variant="outline"
+                    size="sm"
+                    onValueChange={(value) => {
+                      if (value) {
+                        document.dispatchEvent(new CustomEvent("splat:layer-change", {
+                          detail: { showBackground: value === "scene" },
+                        }));
+                      }
+                    }}
+                  >
+                    <ToggleGroupItem id="layer-scene" value="scene">Scene</ToggleGroupItem>
+                    <ToggleGroupItem id="layer-subject" value="subject">Subject only</ToggleGroupItem>
+                  </ToggleGroup>
+                )}
                 <div id="zoom-controls" className="zoom-controls" role="group" aria-label="Zoom controls" hidden>
                   <Button id="zoom-out" variant="outline" size="sm" type="button" aria-label="Zoom out" title="Zoom out"><ZoomOut aria-hidden="true" /></Button>
                   <Button id="zoom-reset" variant="outline" size="sm" type="button" aria-label="Reset zoom to 100%" title="Reset zoom to 100%">100%</Button>
