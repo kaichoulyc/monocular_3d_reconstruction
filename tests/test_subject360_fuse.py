@@ -22,6 +22,11 @@ from splat_studio.layered.merge import (
     push_in_hole_bg_behind_fg,
 )
 from splat_studio.layered.sam3d import Sam3DPrediction
+from splat_studio.layered.subject360_adapt import (
+    densify_and_retexture_front_gaussians,
+    retexture_front_gaussians,
+    warp_gaussians_to_moge,
+)
 from splat_studio.layered.subject360_fuse import (
     Subject360FuseInput,
     cull_front_sam3d,
@@ -218,21 +223,21 @@ def test_polish_alignment_recovers_scale_and_shift() -> None:
 
 
 def test_polish_alignment_clamps_extreme_scale_and_rotation() -> None:
-    """Verify polish strictly clamps scale to [0.85, 1.18] and rot <= 8 deg."""
+    """Verify polish clamps scale [1/1.8, 1.8], aniso <= 1.25, rot <= 25."""
     target = (0.0, 0.0, 2.0)
     fg_pts, _, alpha, _ = _make_moge_sphere_shell(
         target, 0.4, (128, 128), focal=120.0
     )
     base = _make_sphere_gaussians(target, 0.4, n=800)
     rot_big = torch.from_numpy(
-        Rotation.from_euler("y", 35.0, degrees=True)
+        Rotation.from_euler("y", 45.0, degrees=True)
         .as_matrix()
         .astype(np.float32)
     )
     c_t = torch.tensor(target, dtype=torch.float32)
     perturbed = Gaussians3D(
-        mean_vectors=((base.mean_vectors - c_t) * 2.0) @ rot_big.T + c_t,
-        singular_values=base.singular_values * 2.0,
+        mean_vectors=((base.mean_vectors - c_t) * 3.0) @ rot_big.T + c_t,
+        singular_values=base.singular_values * 3.0,
         quaternions=base.quaternions,
         colors=base.colors,
         opacities=base.opacities,
@@ -240,16 +245,140 @@ def test_polish_alignment_clamps_extreme_scale_and_rotation() -> None:
 
     polished = polish_sam3d_alignment(perturbed, fg_pts, alpha, focal_px=120.0)
     assert torch.isfinite(polished.mean_vectors).all()
-    scale_ratio = float(
-        polished.singular_values[0, 0, 0] / perturbed.singular_values[0, 0, 0]
-    )
-    assert 0.85 - 1e-4 <= scale_ratio <= 1.18 + 1e-4
-    q = polished.quaternions[0, 0].numpy()
-    rot_mat = Rotation.from_quat([q[1], q[2], q[3], q[0]]).as_matrix()
+    src = perturbed.mean_vectors[0].numpy().astype(np.float64)
+    dst = polished.mean_vectors[0].numpy().astype(np.float64)
+    src_c = src - src.mean(axis=0)
+    dst_c = dst - dst.mean(axis=0)
+    lin_t, _, _, _ = np.linalg.lstsq(src_c, dst_c, rcond=None)
+    lin = lin_t.T
+    u_m, sv, vt_m = np.linalg.svd(lin)
+    rot_est = u_m @ np.diag([1.0, 1.0, np.linalg.det(u_m @ vt_m)]) @ vt_m
     ang_deg = math.degrees(
-        float(np.linalg.norm(Rotation.from_matrix(rot_mat).as_rotvec()))
+        float(np.linalg.norm(Rotation.from_matrix(rot_est).as_rotvec()))
     )
-    assert ang_deg <= 8.0 + 1e-3
+    assert (1.0 / 1.80) - 1e-3 <= float(sv.min())
+    assert float(sv.max()) <= 1.80 + 1e-3
+    assert float(sv.max() / sv.min()) <= 1.25 + 1e-3
+    assert ang_deg <= 25.0 + 1e-2
+
+
+def test_polish_alignment_recovers_telephoto_lateral_shift() -> None:
+    """Verify telephoto shifted sphere recovers >0.90 mask IoU and center."""
+    target = (0.0, 0.0, 11.5)
+    radius = 0.45
+    fg_pts, _, alpha, _ = _make_moge_sphere_shell(
+        target, radius, (256, 256), focal=4000.0
+    )
+    shifted = _make_sphere_gaussians((0.08, -0.05, 11.5), radius, n=1200)
+    polished = polish_sam3d_alignment(shifted, fg_pts, alpha, focal_px=4000.0)
+    pos = polished.mean_vectors[0].numpy()
+    assert abs(float(np.median(pos[:, 0])) - 0.0) < 0.015
+    assert abs(float(np.median(pos[:, 1])) - 0.0) < 0.015
+
+    ui = np.rint(4000.0 * pos[:, 0] / pos[:, 2] + 128.0).astype(np.intp)
+    vi = np.rint(4000.0 * pos[:, 1] / pos[:, 2] + 128.0).astype(np.intp)
+    ok = (ui >= 0) & (ui < 256) & (vi >= 0) & (vi < 256)
+    sil = alpha >= 0.5
+    assert float(np.mean(sil[vi[ok], ui[ok]])) > 0.90
+
+
+def test_warp_gaussians_to_moge_improves_silhouette_and_preserves_thickness() -> (
+    None
+):
+    """Verify TPS warp expands narrow silhouette while keeping 3D Z thickness."""
+    target = (0.0, 0.0, 2.0)
+    radius = 0.4
+    fg_pts, _, alpha, _ = _make_moge_sphere_shell(
+        target, radius, (128, 128), focal=120.0
+    )
+    base = _make_sphere_gaussians(target, radius, n=1600)
+    pts_narrow = base.mean_vectors.clone()
+    pts_narrow[..., 0] *= 0.84
+    narrow = Gaussians3D(
+        mean_vectors=pts_narrow,
+        singular_values=base.singular_values,
+        quaternions=base.quaternions,
+        colors=base.colors,
+        opacities=base.opacities,
+    )
+    warped = warp_gaussians_to_moge(narrow, fg_pts, alpha, focal_px=120.0)
+    pos_in = narrow.mean_vectors[0].numpy()
+    pos_out = warped.mean_vectors[0].numpy()
+    z_span_in = float(pos_in[:, 2].max() - pos_in[:, 2].min())
+    z_span_out = float(pos_out[:, 2].max() - pos_out[:, 2].min())
+    assert z_span_out >= 0.85 * z_span_in
+    x_span_in = float(pos_in[:, 0].max() - pos_in[:, 0].min())
+    x_span_out = float(pos_out[:, 0].max() - pos_out[:, 0].min())
+    assert x_span_out > x_span_in
+
+
+def test_retexture_front_gaussians_paints_front_only_without_back_bleed() -> (
+    None
+):
+    """Verify photo RGB paints only front hemisphere and leaves back untouched."""
+    target = (0.0, 0.0, 2.0)
+    radius = 0.4
+    _, _, alpha, _ = _make_moge_sphere_shell(
+        target, radius, (128, 128), focal=120.0
+    )
+    rgb = np.zeros((128, 128, 3), dtype=np.uint8)
+    rgb[..., 0] = 255
+    sphere = _make_sphere_gaussians(
+        target, radius, n=1200, color=(0.05, 0.1, 0.8)
+    )
+    retextured = retexture_front_gaussians(sphere, rgb, alpha, focal_px=120.0)
+    pos = retextured.mean_vectors[0].numpy()
+    cols = retextured.colors[0].numpy()
+    front = pos[:, 2] < 2.0 - 0.5 * radius
+    back = pos[:, 2] > 2.0 + 0.5 * radius
+    assert float(cols[front, 0].mean()) > 0.80
+    assert float(cols[back, 2].mean()) > 0.65
+    assert float(cols[back, 0].mean()) < 0.15
+
+
+def test_densify_and_retexture_front_subdivides_front_only_within_budget() -> (
+    None
+):
+    """Verify front hemisphere subdivides per budget while back stays intact."""
+    target = (0.0, 0.0, 2.0)
+    radius = 0.4
+    _, _, alpha, _ = _make_moge_sphere_shell(
+        target, radius, (128, 128), focal=120.0
+    )
+    rgb = np.zeros((128, 128, 3), dtype=np.uint8)
+    rgb[..., 0] = 255
+    sphere = _make_sphere_gaussians(
+        target, radius, n=600, color=(0.05, 0.1, 0.8)
+    )
+
+    f9, b9 = densify_and_retexture_front_gaussians(
+        sphere, rgb, alpha, focal_px=120.0, subject_budget=10_000
+    )
+    n_f = int(f9.mean_vectors.shape[1])
+    n_b = int(b9.mean_vectors.shape[1])
+    assert n_f % 9 == 0 and n_f > 0
+    assert n_f // 9 + n_b == 600
+    assert float(f9.colors[0, :, 0].mean()) > 0.85
+    assert torch.isfinite(f9.singular_values).all()
+    assert (f9.singular_values > 0.0).all()
+    assert float(f9.singular_values[0, :, :2].max()) < 0.02
+
+    b_pos = b9.mean_vectors[0].numpy()
+    b_col = b9.colors[0].numpy()
+    deep_back = b_pos[:, 2] > 2.0 + 0.5 * radius
+    assert float(b_col[deep_back, 2].mean()) > 0.65
+    assert float(b_col[deep_back, 0].mean()) < 0.15
+
+    f4, b4 = densify_and_retexture_front_gaussians(
+        sphere, rgb, alpha, focal_px=120.0, subject_budget=1600
+    )
+    assert int(f4.mean_vectors.shape[1]) == 4 * (n_f // 9)
+    assert int(b4.mean_vectors.shape[1]) == n_b
+    f1, b1 = densify_and_retexture_front_gaussians(
+        sphere, rgb, alpha, focal_px=120.0, subject_budget=600
+    )
+    assert int(f1.mean_vectors.shape[1]) == n_f // 9
+    assert int(b1.mean_vectors.shape[1]) == n_b
 
 
 def test_polish_alignment_handles_sparse_overlap_without_nan() -> None:

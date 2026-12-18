@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `21bffce` (`2026-12-18-sam3d-subject-360`)
+Verified against: `7013b26` (`main`)
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -315,4 +315,19 @@ Verified against: `21bffce` (`2026-12-18-sam3d-subject-360`)
   - `uv run --no-sync ruff check splat_studio tests tools/export_desktop_onnx.py` — passed.
   - `uv run --no-sync mypy splat_studio tests tools/export_desktop_onnx.py` — passed (`Success: no issues found in 36 source files`).
   - `uv run --no-sync pytest -v` — **`103` passed, `2` skipped** (`test_layered_e2e.py`, `test_subject360_e2e.py`).
+  - `node --test tests/viewer_zoom.test.mjs tests/viewer_360.test.mjs tests/mask_editor.test.mjs tests/video_export.test.mjs tests/workflow.test.mjs` — **`25/25` passed**.
+
+## 2026-12-18 (`7013b26`..HEAD) — Unified Subject 360° Silhouette Alignment, Warp & Tangent-Plane Front Subdivision (`subject360_adapt.py`)
+- **Root-Cause Diagnosis (`DSC_1256-2.jpg`, 120 mm telephoto `1955×2932`, `focal=9773.85 px`, `Z≈11.5 m`)**:
+  - Same-bin `(bu, bv)` front pairing in the original `polish_sam3d_alignment` yielded zero lateral `(dx, dy)` gradient, leaving a `~40 px` horizontal offset (`IoU=0.749`), while hard-concatenating a nearly flat telephoto MoGe-3 front sheet (`0.11 m` span) onto volumetric SAM 3D (`0.39 m` span) caused double silhouettes and cheek/bun/calf seams at 45°/90°.
+- **Implementation**:
+  - Added reusable `splat_studio/layered/subject360_adapt.py` (`align_gaussians_to_silhouette`, `warp_gaussians_to_moge`, `retexture_front_gaussians`, `densify_and_retexture_front_gaussians`): bounded 9-DoF silhouette Chamfer + MoGe depth optimization (`scale ∈ [1/1.8, 1.8]`, anisotropy `<= 1.25`, `rot <= 25°`), bidirectional TPS contour warping + ray-aligned coarse MoGe depth anchoring, watertight coarse Z-buffer front-visibility gating without back-side bleed, exposure-calibrated back/side colors, and budget-aware `3×3` / `2×2` / `1×1` tangent-plane front Gaussian subdivision with per-child photo RGB re-projection.
+  - Updated `splat_studio/layered/subject360_fuse.py` (`polish_sam3d_alignment`, `fuse_moge_and_sam3d`) and expanded `tests/test_subject360_fuse.py` (`17` tests covering telephoto shift recovery, TPS silhouette expansion, front-only photo retexturing, and budget-aware tangent-plane subdivision).
+- **Verification on `DSC_1256-2.jpg` (`diag_cache.npz` -> production `fuse_moge_and_sam3d`)**:
+  - `IoU(dil3)`: `0.6882` (raw) -> `0.8862` (aligned) -> `0.9259` (warped) -> **`0.9697`** (final fused, `312,597` subdivided front splats + `96,931` back/side splats in `4.93 s`); visual inspection across `0°`, `45°`, `90°`, and `180°` confirmed single-object geometry and crisp photo front detail without double buns, leg sheets, or back-side bleed.
+- **Full Quality Gates**:
+  - `uv run --no-sync ruff format --check splat_studio tests tools/export_desktop_onnx.py` — passed (`37` files).
+  - `uv run --no-sync ruff check splat_studio tests tools/export_desktop_onnx.py` — passed.
+  - `uv run --no-sync mypy splat_studio tests tools/export_desktop_onnx.py` — passed (`Success: no issues found in 37 source files`).
+  - `uv run --no-sync pytest -v` — **`107` passed, `2` skipped** (`test_layered_e2e.py`, `test_subject360_e2e.py`).
   - `node --test tests/viewer_zoom.test.mjs tests/viewer_360.test.mjs tests/mask_editor.test.mjs tests/video_export.test.mjs tests/workflow.test.mjs` — **`25/25` passed**.
