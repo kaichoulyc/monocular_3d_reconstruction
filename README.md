@@ -136,8 +136,8 @@ uv --directory tools/gs_refine run --no-sync gs-refine ../../photo.jpg --auto-ob
 uv run --no-sync python -m splat_studio.scene_objects ../../photo.jpg -o ../../out_objects --masks-only
 uv --directory tools/gs_refine run --no-sync gs-refine ../../photo.jpg --objects-dir ../../out_objects -o ../../out_3dgs.ply
 
-# High-resolution tiled full-SH 3DGS (full-frame MoGe-2 depth + tiled gsplat crop fitting + parallax-matched tiled Difix)
-uv --directory tools/gs_refine run --no-sync gs-refine ../../photo.jpg --tiled --max-edge 2560 --max-tilt 6.0 --preview-edge 1920 --preview-dir ../../preview_tiled -o ../../out_tiled.ply
+# High-resolution tiled full-SH 3DGS (default MoGe-3 depth + tiled gsplat crop fitting + parallax-matched tiled Difix; pass --moge-version 2 to fall back)
+uv --directory tools/gs_refine run --no-sync gs-refine ../../photo.jpg --tiled --max-edge 4580 --tile-size 1280 --max-tilt 6.0 --views-per-round 8 --warm-steps 1200 --round-steps 1600 --init-splats 1200000 --max-splats 2000000 --preview-edge 1920 --preview-dir ../../preview_tiled -o ../../out_tiled.ply
 ```
 
 Note that `uv --directory tools/gs_refine` runs with `tools/gs_refine/` as the working directory, so relative paths like `../../web/assets/example.webp` resolve relative to `tools/gs_refine/` (or pass absolute paths). Preview flags default to `--preview-edge 1280 --turntable-frames 120 --turntable-fps 30`. Requires a CUDA GPU and `models/big-lama.pt` (downloaded by `.\run.bat -SetupOnly`, or passed via `--lama-checkpoint`; falls back to bounded-frustum mode if omitted). Also invokable via `uv --directory tools/gs_refine run --no-sync python -m gs_refine`.

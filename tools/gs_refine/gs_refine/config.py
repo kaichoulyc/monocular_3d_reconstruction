@@ -37,10 +37,11 @@ class RefineConfig:
         turntable_fps: Frame rate for preview ``turntable.mp4``.
         turntable_frames: Number of orbit frames in preview ``turntable.mp4``.
         preview_edge: Long-edge pixel resolution for preview renders.
-        objects_compose_after: Optional flag to compose objects after Stage 4.
-        tiled: Enable global-anchored tiled high-res depth, opt, and Difix.
+        tiled: Enable full-frame MoGe geometry + tiled gsplat crop optimization.
         tile_size: Tile window edge in pixels (multiple of 8, >= 256).
         tile_overlap: Fractional overlap between adjacent tiles in [0.1, 0.5].
+        moge_version: MoGe model version (3 default, or 2 fallback).
+        moge_refine_steps: MoGe-3 sparse 3D refinement iterations (0..3).
     """
 
     max_edge: int = 1024
@@ -70,6 +71,8 @@ class RefineConfig:
     tiled: bool = False
     tile_size: int = 1024
     tile_overlap: float = 0.25
+    moge_version: int = 3
+    moge_refine_steps: int = 3
 
 
 @dataclass(frozen=True)

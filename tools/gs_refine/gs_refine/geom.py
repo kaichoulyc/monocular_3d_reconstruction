@@ -23,9 +23,11 @@ from gs_refine.config import (
     PreparedImage,
     RefineConfig,
 )
+from gs_refine.moge3 import MoGe3InferOptions, MoGe3Model
 
 logger = logging.getLogger(__name__)
 
+MOGE3_MODEL_ID = "microsoft/moge-3-vitl"
 MOGE_MODEL_ID = "microsoft/moge-2-vitl-normal"
 BIREFNET_MODEL_ID = "ZhengPeng7/BiRefNet"
 _BIREFNET_INPUT_SIZE = 1024
@@ -137,11 +139,31 @@ def _prepare_birefnet_input(
 
 
 class MogeGeometryModel:
-    """Lazy-loading MoGe-2 wrapper for metric 3D points and surface normals."""
+    """Lazy-loading MoGe-3 / MoGe-2 wrapper for metric 3D points & normals."""
 
-    def __init__(self, model_id: str = MOGE_MODEL_ID) -> None:
-        """Initialize the MoGe-2 wrapper without loading weights."""
-        self._model_id = model_id
+    def __init__(
+        self,
+        model_id: str | None = None,
+        *,
+        moge_version: int | None = None,
+        refine_steps: int = 3,
+    ) -> None:
+        """Initialize the MoGe wrapper without loading weights."""
+        if moge_version is None and model_id == MOGE_MODEL_ID:
+            self._version = 2
+        else:
+            self._version = 3 if moge_version is None else int(moge_version)
+        if self._version not in (2, 3):
+            raise ValueError(
+                f"moge_version must be 2 or 3, got {self._version}."
+            )
+        if not 0 <= refine_steps <= 3:
+            raise ValueError(
+                f"moge_refine_steps must be in 0..3, got {refine_steps}."
+            )
+        default_id = MOGE3_MODEL_ID if self._version == 3 else MOGE_MODEL_ID
+        self._model_id = model_id or default_id
+        self._refine_steps = int(refine_steps)
         self._model: Any = None  # MoGeModel lacks type stubs in strict mypy.
 
     def _ensure_loaded(
@@ -149,13 +171,41 @@ class MogeGeometryModel:
         device: torch.device,
     ) -> Any:  # MoGeModel lacks type stubs in strict mypy.
         if self._model is None:
-            from moge.model.v2 import MoGeModel
+            if self._version == 3:
+                model: Any = MoGe3Model.from_pretrained(self._model_id)
+            else:
+                from moge.model.v2 import MoGeModel
 
-            model = MoGeModel.from_pretrained(self._model_id)
+                model = MoGeModel.from_pretrained(self._model_id)
             model.eval()
             self._model = model
         self._model.to(device)
         return self._model
+
+    def _infer_raw(
+        self,
+        model: Any,
+        tensor: torch.Tensor,
+        fov_x: float,
+        use_fp16: bool,
+    ) -> dict[str, torch.Tensor]:
+        if self._version == 3:
+            opts = MoGe3InferOptions(
+                apply_mask=False,
+                fov_x=fov_x,
+                refine_steps=self._refine_steps,
+                use_fp16=use_fp16,
+            )
+            return cast(dict[str, torch.Tensor], model.infer(tensor, opts))
+        return cast(
+            dict[str, torch.Tensor],
+            model.infer(
+                tensor,
+                fov_x=fov_x,
+                apply_mask=False,
+                use_fp16=use_fp16,
+            ),
+        )
 
     def predict(
         self,
@@ -172,15 +222,7 @@ class MogeGeometryModel:
         tensor = torch.from_numpy(chw).div(255.0).to(device)
         model = self._ensure_loaded(device)
         with torch.no_grad():
-            out = cast(
-                dict[str, torch.Tensor],
-                model.infer(
-                    tensor,
-                    fov_x=fov_x,
-                    apply_mask=False,
-                    use_fp16=(device.type == "cuda"),
-                ),
-            )
+            out = self._infer_raw(model, tensor, fov_x, device.type == "cuda")
         points = np.asarray(
             out["points"].detach().float().cpu().numpy(), dtype=np.float32
         )
@@ -192,7 +234,7 @@ class MogeGeometryModel:
         return points, _normals_from_points(points, z_sign=-1.0)
 
     def unload(self) -> None:
-        """Release the MoGe-2 model from memory and clear CUDA cache."""
+        """Release the MoGe model from memory and clear CUDA cache."""
         self._model = None
         _release_cuda_cache()
 
@@ -1069,7 +1111,10 @@ def prepare_objects_bg_geometry(
         ``GeometryData`` with car-free ``bg_init_rgb`` and original inner
         ``rgb`` for photometric supervision.
     """
-    moge_model = models[0] or MogeGeometryModel()
+    moge_model = models[0] or MogeGeometryModel(
+        moge_version=config.moge_version,
+        refine_steps=config.moge_refine_steps,
+    )
     lama_model = models[1] or LamaOutpainter(config.lama_checkpoint)
     if not np.any(external_object_mask >= 128):
         return prepare_scene_geometry(
@@ -1113,7 +1158,10 @@ def prepare_scene_geometry(
     Returns:
         ``GeometryData`` for Stage 2 metric Gaussian warm-start.
     """
-    moge_model = moge or MogeGeometryModel()
+    moge_model = moge or MogeGeometryModel(
+        moge_version=config.moge_version,
+        refine_steps=config.moge_refine_steps,
+    )
     lama_model = lama or LamaOutpainter(config.lama_checkpoint)
     needs_lama = config.border_outpaint or config.layered
     if needs_lama and not config.lama_checkpoint.is_file():

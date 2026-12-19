@@ -24,6 +24,7 @@ from gs_refine.geom import (
     extrapolate_border_geometry,
     prepare_scene_geometry,
 )
+from gs_refine.moge3 import MoGe3InferOptions, MoGe3Model
 
 
 def _planar_points(
@@ -468,9 +469,42 @@ def test_lama_outpainter_torchscript_padding_and_missing(
         missing.inpaint(rgb, mask, torch.device("cpu"))
 
 
+class _FakeCoreMoge3:
+    def eval(self) -> None:
+        pass
+
+    def to(self, device: torch.device) -> _FakeCoreMoge3:
+        del device
+        return self
+
+    def infer(
+        self, image: torch.Tensor, options: MoGe3InferOptions
+    ) -> dict[str, torch.Tensor]:
+        assert image.shape == (3, 16, 24)
+        assert options.apply_mask is False
+        assert options.refine_steps == 3
+        return {
+            "points": torch.ones((16, 24, 3), dtype=torch.float32),
+            "normal": torch.zeros((16, 24, 3), dtype=torch.float32),
+        }
+
+
+def _load_fake_moge3(_model_id: str) -> _FakeCoreMoge3:
+    return _FakeCoreMoge3()
+
+
 def test_moge_wrapper_predict_and_unload(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(MoGe3Model, "from_pretrained", _load_fake_moge3)
+    moge3 = MogeGeometryModel()
+    pts3, nrm3 = moge3.predict(
+        np.zeros((16, 24, 3), dtype=np.uint8), 30.0, torch.device("cpu")
+    )
+    assert pts3.shape == (16, 24, 3) and pts3.dtype == np.float32
+    assert nrm3.shape == (16, 24, 3) and nrm3.dtype == np.float32
+    moge3.unload()
+
     fake_v2 = types.ModuleType("moge.model.v2")
     fake_v2.MoGeModel = types.SimpleNamespace(  # type: ignore[attr-defined]
         from_pretrained=_load_fake_moge
@@ -481,13 +515,30 @@ def test_moge_wrapper_predict_and_unload(
     )
     monkeypatch.setitem(sys.modules, "moge.model.v2", fake_v2)
 
-    moge = MogeGeometryModel()
-    pts, nrm = moge.predict(
+    moge2 = MogeGeometryModel(moge_version=2)
+    pts, nrm = moge2.predict(
         np.zeros((16, 24, 3), dtype=np.uint8), 30.0, torch.device("cpu")
     )
     assert pts.shape == (16, 24, 3) and pts.dtype == np.float32
     assert nrm.shape == (16, 24, 3) and nrm.dtype == np.float32
-    moge.unload()
+    moge2.unload()
+
+
+def test_cli_moge_version_and_refine_steps() -> None:
+    from gs_refine.cli import parse_args
+
+    _, _, default_cfg = parse_args(["photo.jpg"])
+    assert default_cfg.moge_version == 3
+    assert default_cfg.moge_refine_steps == 3
+
+    _, _, v2_cfg = parse_args(
+        ["photo.jpg", "--moge-version", "2", "--moge-refine-steps", "0"]
+    )
+    assert v2_cfg.moge_version == 2
+    assert v2_cfg.moge_refine_steps == 0
+
+    with pytest.raises(SystemExit):
+        parse_args(["photo.jpg", "--moge-refine-steps", "4"])
 
 
 def test_matting_wrapper_predict_and_unload(
