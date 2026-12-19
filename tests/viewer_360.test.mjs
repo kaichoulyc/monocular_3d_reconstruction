@@ -163,8 +163,14 @@ function createMockGl() {
     COLOR_BUFFER_BIT: 23,
     TRIANGLE_STRIP: 24,
     TEXTURE0: 25,
-    MAX_TEXTURE_SIZE: 26,
-    getParameter: param => (param === 26 ? 4096 : 0),
+    TEXTURE1: 26,
+    TEXTURE2: 27,
+    TEXTURE3: 28,
+    TEXTURE4: 29,
+    RGBA32F: 30,
+    RGBA: 31,
+    MAX_TEXTURE_SIZE: 32,
+    getParameter: param => (param === 32 ? 4096 : 0),
     createShader: () => ({ id: nextId++ }),
     shaderSource: () => {},
     compileShader: () => {},
@@ -291,7 +297,10 @@ test("SplatViewer handles 360 setShowBackground and setExportAngles synchronousl
     assert.deepEqual(subDataUploads.at(-1), [0, 1]);
     assert.equal(drawCalls.at(-1).instances, 2);
     assert.equal(drawCalls.at(-1).bgAlpha, 0);
-    assert.deepEqual(uniformValues.get("focusCenter"), [0.1, -0.2, 2.5]);
+    const camPos = uniformValues.get("cameraPos");
+    assert.ok(Math.abs(camPos[0] - 0.2) < 1e-12);
+    assert.ok(Math.abs(camPos[1] - 0) < 1e-12);
+    assert.ok(Math.abs(camPos[2] - 5) < 1e-12);
 
     viewer.setExportAngles([Math.PI / 2, 0]);
     assert.equal(drawCalls.at(-1).instances, 4);

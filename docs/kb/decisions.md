@@ -1,6 +1,6 @@
 # Standing Decisions
 
-Verified against: `37e5471` (`main`)
+Verified against: `c1a4fd2` (`main`)
 
 1. **Pure MoGe-2 + Self-Contained Gaussian Math (`Splat Studio`)**:
    - All Apple ML-SHARP checkpoints/sources (`third_party/ml-sharp/`), RK3588/RKNN NPU tooling (`tools/`, `rknn*.py`, `Dockerfile.compiler`, `run.sh`), and `push_bg_behind` ("move background to back") options were removed.
@@ -81,3 +81,8 @@ Verified against: `37e5471` (`main`)
     - Replaces the Web UI's `Full Scene` (no subject detection) path with `tools/gs_refine/` via a subprocess bridge (`gs_refine_bridge.py`, stripping `VIRTUAL_ENV`) whenever CUDA and `tools/gs_refine/.venv` are available, keeping the root Python 3.12 and `gs-refine` Python 3.10 environments strictly isolated and falling back to quick single-pass MoGe-3 on CPU-only machines.
     - Packs the retained lossless SH-3 `.ply` into `web/viewer.js`'s exact 32-byte `.splat` format using `diag(2*f/W, 2*f/H, 1)` NDC scaling and direct sRGB (no double gamma), while keeping the full `.ply` on disk for instant download.
     - Keeps SAM 3D object reconstruction intact and upgrades `Mask2FormerSegmenter` with `predict_tiled` (global + overlapping tile detection with edge-aware NMS preferring unclipped tiles for small/distant vehicles and global masks over clipped fragments for large foreground vehicles).
+
+17. **SuperSplat-Parity WebGL2 Viewer & `SPV1` Streaming Format (`splat_studio/viewer_pack.py`, `web/viewer.js`, `web/sort_worker.js`)**:
+    - Retains legacy `GET /api/jobs/{id}/scene` (32-byte `.splat`) and `POST/GET /api/jobs/{id}/scene.ply` untouched for compatibility while adding `GET /api/jobs/{id}/viewer` streaming compact GPU-ready `SPV1` binaries (`64`-byte header, `RGBA32F` metric positions/opacity, `RGBA32UI` FP16 log-scales/unbounded DC/smallest-3 `uint32` quaternions, and optional per-band `uint8` SH1–3 textures) and raising default `SPLAT_VIEW_SPLATS` to `2_500_000` so `high` (1.5M) and `full` (2.0M) `gs-refine` scenes render 100% of their splats with full view-dependent SH-3 lighting.
+    - Replaces the split `tilt`/`orbit` renderer with a unified texture-backed, dynamically sorted WebGL2 pipeline across all modes featuring Mip-Splatting EWA opacity compensation (`sqrt(detOrig / detBlur)`), EWA Jacobian tangent clamping (`±1.3 * halfFov`), tight `3.33σ` circular quads with `highp` fragment blending, IEEE-754 float32 log-depth counting sort + behind-camera culling for `Free 3D` mode, and a zero-jump **`Framed` | `Free 3D`** camera toggle preserving deterministic MP4 exports.
+    - Adds `POST /api/scenes/import` (`<= 1.5 GB`, `.ply` / `.splat` / `.spv1`) and the **Import splat** button / drag-and-drop flow so already exported scenes open directly in the upgraded viewer, converting `.ply` to `SPV1` with embedded Splat Studio `intrinsic`/`image_size` metadata when present, telephoto monocular FOV inference for camera-space `.ply`, or world-space `Free 3D` orbit framing for arbitrary negative-Z scenes.

@@ -99,6 +99,11 @@ button:not(:disabled) { cursor: pointer; }
   white-space: normal;
 }
 .sample-button img { width: 2.65rem; height: 2.1rem; border-radius: .32rem; object-fit: cover; flex: none; }
+.splat-thumb {
+  width: 2.65rem; height: 2.1rem; border-radius: .32rem; display: grid; place-items: center;
+  flex: none; background: var(--secondary); color: var(--muted-foreground);
+}
+.splat-thumb svg { inline-size: 1rem; block-size: 1rem; }
 .sample-button strong, .sample-button small { display: block; }
 .sample-button strong { font-size: .79rem; }
 .sample-button small { color: var(--muted-foreground); font-size: .73rem; }

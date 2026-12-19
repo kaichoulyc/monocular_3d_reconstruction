@@ -27,7 +27,9 @@ function Dashboard() {
   const [view, setView] = useState({
     mode: "photo",
     sceneReady: false,
+    hasPhoto: true,
     orbitMode: "tilt",
+    cameraMode: "framed",
     hasBackground: false,
     showBackground: true,
   });
@@ -119,11 +121,15 @@ function Dashboard() {
             <CardContent className="source-content">
               <FieldGroup>
                 <Field>
-                  <FieldDescription id="drop-caption">JPEG, PNG or WebP · up to 20 MB each</FieldDescription>
+                  <FieldDescription id="drop-caption">Images (JPEG, PNG, WebP) or splats (.ply, .splat)</FieldDescription>
                   <div className="drop-target" id="drop">
                     <input id="file" type="file" accept="image/jpeg,image/png,image/webp" aria-describedby="drop-caption" multiple hidden />
+                    <input id="splat-file" type="file" accept=".ply,.splat,.spv1" aria-describedby="drop-caption" multiple hidden />
                     <Button id="upload" variant="outline" className="w-full" type="button" onClick={() => document.getElementById("file").click()}>
                       <Upload data-icon="inline-start" aria-hidden="true" /> Upload images
+                    </Button>
+                    <Button id="import-splat" variant="outline" className="w-full mt-2" type="button" onClick={() => document.getElementById("splat-file").click()}>
+                      <Box data-icon="inline-start" aria-hidden="true" /> Import splat
                     </Button>
                   </div>
                 </Field>
@@ -143,7 +149,11 @@ function Dashboard() {
                     <Button className="sample-button min-w-0 w-full" variant="outline" type="button"
                       aria-pressed={sources.selected === item.id}
                       onClick={() => sourceAction("select", item.id)}>
-                      <img src={item.url} alt="" width="54" height="36" loading="lazy" />
+                      {item.kind === "splat" ? (
+                        <span className="splat-thumb" aria-hidden="true"><Box /></span>
+                      ) : (
+                        <img src={item.url} alt="" width="54" height="36" loading="lazy" />
+                      )}
                       <span className="min-w-0 grow text-left">
                         <strong className="truncate" title={item.name}>{item.name}</strong>
                         <small>{item.status}</small>
@@ -259,7 +269,7 @@ function Dashboard() {
                 <CardDescription id="source-current">Eileen Collins</CardDescription>
               </div>
               <ToggleGroup type="single" value={view.mode} aria-label="Preview mode" variant="outline" size="sm" hidden={maskState.active}>
-                <ToggleGroupItem id="view-photo" value="photo">Photo</ToggleGroupItem>
+                <ToggleGroupItem id="view-photo" value="photo" disabled={view.hasPhoto === false}>Photo</ToggleGroupItem>
                 <ToggleGroupItem id="view-scene" value="scene" disabled={!view.sceneReady}>3D scene</ToggleGroupItem>
               </ToggleGroup>
             </CardHeader>
@@ -373,6 +383,26 @@ function Dashboard() {
             <CardFooter className="preview-footer">
               <p id="scene-help" role="status">Upload a photo or open the example.</p>
               <div className="preview-actions">
+                {view.mode === "scene" && (
+                  <ToggleGroup
+                    id="camera-mode-toggle"
+                    type="single"
+                    value={view.cameraMode === "free" ? "free" : "framed"}
+                    aria-label="Camera navigation mode"
+                    variant="outline"
+                    size="sm"
+                    onValueChange={(value) => {
+                      if (value) {
+                        document.dispatchEvent(new CustomEvent("splat:camera-mode", {
+                          detail: { cameraMode: value },
+                        }));
+                      }
+                    }}
+                  >
+                    <ToggleGroupItem id="camera-mode-framed" value="framed">Framed</ToggleGroupItem>
+                    <ToggleGroupItem id="camera-mode-free" value="free">Free 3D</ToggleGroupItem>
+                  </ToggleGroup>
+                )}
                 {view.mode === "scene" && view.orbitMode === "360" && view.hasBackground && (
                   <ToggleGroup
                     id="layer-toggle"
