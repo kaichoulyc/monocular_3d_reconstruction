@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Splat Studio — Hybrid Mesh + 3DGS Viewer</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #0b0d12;
+        --panel: rgba(16, 20, 28, 0.86);
+        --border: rgba(255, 255, 255, 0.12);
+        --accent: #3b82f6;
+        --text: #e5e7eb;
+        --muted: #9ca3af;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        background: var(--bg);
+        color: var(--text);
+        font-family: system-ui, -apple-system, sans-serif;
+        overflow: hidden;
+      }
+      #viewport {
+        position: fixed;
+        inset: 0;
+      }
+      #hud {
+        position: fixed;
+        top: 14px;
+        left: 14px;
+        width: 280px;
+        max-height: calc(100vh - 28px);
+        overflow-y: auto;
+        background: var(--panel);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        padding: 14px;
+        backdrop-filter: blur(12px);
+        z-index: 10;
+        font-size: 13px;
+      }
+      #hud h1 {
+        margin: 0 0 8px 0;
+        font-size: 15px;
+        font-weight: 600;
+      }
+      .section {
+        margin-top: 12px;
+        padding-top: 10px;
+        border-top: 1px solid var(--border);
+      }
+      .label {
+        font-size: 11px;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        color: var(--muted);
+        margin-bottom: 6px;
+      }
+      .mode-grid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 6px;
+      }
+      button {
+        background: rgba(255, 255, 255, 0.06);
+        color: var(--text);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 6px 8px;
+        cursor: pointer;
+        font-size: 12px;
+      }
+      button:hover {
+        background: rgba(255, 255, 255, 0.12);
+      }
+      button.active {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: #fff;
+      }
+      .row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        margin: 5px 0;
+      }
+      .obj-list {
+        max-height: 220px;
+        overflow-y: auto;
+      }
+      .obj-item {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 3px 0;
+        font-size: 12px;
+      }
+      input[type="range"] {
+        width: 120px;
+      }
+      #status {
+        position: fixed;
+        bottom: 12px;
+        left: 14px;
+        background: var(--panel);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 6px 10px;
+        font-size: 12px;
+        color: var(--muted);
+        z-index: 10;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="viewport"></div>
+    <aside id="hud">
+      <h1>Hybrid Mesh + 3DGS</h1>
+      <div class="section">
+        <div class="label">View Mode</div>
+        <div class="mode-grid" id="mode-buttons">
+          <button data-mode="hybrid" class="active">Hybrid</button>
+          <button data-mode="meshes">Meshes Only</button>
+          <button data-mode="street">Street Splats</button>
+          <button data-mode="fused">Fused Splats</button>
+        </div>
+      </div>
+      <div class="section">
+        <div class="label">Mesh Options</div>
+        <div class="mode-grid" id="shading-buttons" style="margin-bottom: 8px">
+          <button data-shading="unlit" class="active">Unlit (Photo)</button>
+          <button data-shading="lit">Lit (PBR)</button>
+        </div>
+        <label class="row">
+          <span>Wireframe</span>
+          <input type="checkbox" id="wireframe-toggle" />
+        </label>
+        <label class="row">
+          <span>Brightness</span>
+          <input
+            type="range"
+            id="brightness-slider"
+            min="0.2"
+            max="2.5"
+            step="0.05"
+            value="1.0"
+          />
+        </label>
+        <div class="row">
+          <button id="reset-camera" style="width: 100%">Reset Camera</button>
+        </div>
+      </div>
+      <div class="section">
+        <div class="label">Objects</div>
+        <div class="obj-list" id="object-list"></div>
+      </div>
+    </aside>
+    <div id="status">Loading scene…</div>
+    <script type="module" src="/src/hybrid.js"></script>
+  </body>
+</html>

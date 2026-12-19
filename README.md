@@ -139,6 +139,10 @@ uv --directory tools/gs_refine run --no-sync gs-refine ../../photo.jpg --objects
 
 # High-resolution tiled full-SH 3DGS (default MoGe-3 depth + tiled gsplat crop fitting + parallax-matched tiled Difix; pass --moge-version 2 to fall back)
 uv --directory tools/gs_refine run --no-sync gs-refine ../../photo.jpg --tiled --max-edge 4580 --tile-size 1280 --max-tilt 6.0 --views-per-round 8 --warm-steps 1200 --round-steps 1600 --init-splats 1200000 --max-splats 2000000 --preview-edge 1920 --preview-dir ../../preview_tiled -o ../../out_tiled.ply
+
+# Export UV-mapped lossless PNG FlexiCubes .glb meshes alongside Full-SH 3DGS and view in the Hybrid Spark + Three.js viewer
+uv --directory tools/gs_refine run --no-sync gs-refine ../../photo.jpg --tiled --max-edge 2560 --auto-objects --max-objects 8 --mesh-tex-size 2048 --max-mesh-faces 50000 --hybrid-dir ../../out_hybrid -o ../../out_fused.ply
+uv run --no-sync python -m splat_studio.scene_objects.serve ../../out_hybrid --port 8769
 ```
 
 Note that `uv --directory tools/gs_refine` runs with `tools/gs_refine/` as the working directory, so relative paths like `../../web/assets/example.webp` resolve relative to `tools/gs_refine/` (or pass absolute paths). Preview flags default to `--preview-edge 1280 --turntable-frames 120 --turntable-fps 30`. Requires a CUDA GPU and `models/big-lama.pt` (downloaded by `.\run.bat -SetupOnly`, or passed via `--lama-checkpoint`; falls back to bounded-frustum mode if omitted). Also invokable via `uv --directory tools/gs_refine run --no-sync python -m gs_refine`.
