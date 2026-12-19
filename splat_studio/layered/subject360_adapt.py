@@ -46,6 +46,7 @@ class _WorkingGrid:
     focal: float
     sil: npt.NDArray[np.bool_]
     dt_out: npt.NDArray[np.float64]
+    occ_mask: npt.NDArray[np.bool_] | None = None
 
 
 @dataclass(frozen=True)
@@ -138,9 +139,11 @@ def _fg_valid_mask(
 
 
 def _build_working_grid(
-    sil: npt.NDArray[np.bool_], focal_px: float
+    sil: npt.NDArray[np.bool_],
+    focal_px: float,
+    occluder_mask: npt.NDArray[np.bool_] | None = None,
 ) -> _WorkingGrid:
-    """Build downsampled silhouette grid and outside distance field."""
+    """Build downsampled silhouette grid and occlusion-aware distance field."""
     height, width = sil.shape[:2]
     scale_opt = min(1.0, _OPT_LONG_EDGE / float(max(height, width)))
     w_out = max(8, round(width * scale_opt))
@@ -154,21 +157,41 @@ def _build_working_grid(
         > 0
     )
     dt_out = np.asarray(distance_transform_edt(~sil_o), dtype=np.float64)
+    occ_o: npt.NDArray[np.bool_] | None = None
+    if occluder_mask is not None and np.any(occluder_mask):
+        occ_o = (
+            cv2.resize(
+                occluder_mask.astype(np.uint8),
+                (w_out, h_out),
+                interpolation=cv2.INTER_NEAREST,
+            )
+            > 0
+        )
+        dt_out = np.where(occ_o, 0.0, dt_out)
     return _WorkingGrid(
         width=w_out,
         height=h_out,
         focal=max(focal_px, 1e-3) * scale_opt,
         sil=sil_o,
         dt_out=dt_out,
+        occ_mask=occ_o,
     )
 
 
 def _sample_target_xy(
-    sil_o: npt.NDArray[np.bool_], rng: np.random.Generator
+    sil_o: npt.NDArray[np.bool_],
+    rng: np.random.Generator,
+    occ_o: npt.NDArray[np.bool_] | None = None,
 ) -> npt.NDArray[np.float64]:
     """Sample balanced boundary and interior pixels from working silhouette."""
     dt_in = np.asarray(distance_transform_edt(sil_o), dtype=np.float64)
-    ey, ex = np.nonzero(sil_o & (dt_in <= 1.5))
+    edge_cand = sil_o & (dt_in <= 1.5)
+    if occ_o is not None:
+        dt_occ = np.asarray(distance_transform_edt(~occ_o), dtype=np.float64)
+        free_edge = edge_cand & (dt_occ > 1.5)
+        if np.any(free_edge):
+            edge_cand = free_edge
+    ey, ex = np.nonzero(edge_cand)
     sy, sx = np.nonzero(sil_o)
     n_edge = min(250, len(ex))
     n_int = min(250, len(sx))
@@ -330,7 +353,7 @@ def _build_align_context(
         pts_sub=pos_valid[p_idx] - pivot,
         pivot=pivot,
         grid=grid,
-        target_xy=_sample_target_xy(grid.sil, rng),
+        target_xy=_sample_target_xy(grid.sil, rng, grid.occ_mask),
         m_z_med=float(np.median(fg_pts[fg_valid, 2])),
     )
 
@@ -340,6 +363,8 @@ def align_gaussians_to_silhouette(
     fg_pts: npt.NDArray[np.float32],
     alpha: npt.NDArray[np.float32],
     focal_px: float,
+    *,
+    occluder_mask: npt.NDArray[np.bool_] | None = None,
 ) -> Gaussians3D:
     """Align 3D Gaussians to silhouette and metric depth (9-DoF bounded)."""
     valid_sam = _valid_gaussian_mask(gaussians)
@@ -351,7 +376,7 @@ def align_gaussians_to_silhouette(
     ):
         return gaussians
     grid = _build_working_grid(
-        np.asarray(alpha >= 0.5, dtype=np.bool_), focal_px
+        np.asarray(alpha >= 0.5, dtype=np.bool_), focal_px, occluder_mask
     )
     sy, sx = np.nonzero(grid.sil)
     if (
@@ -888,9 +913,13 @@ def densify_and_retexture_front_gaussians(
     alpha: npt.NDArray[np.float32],
     focal_px: float,
     subject_budget: int,
+    *,
+    occluder_mask: npt.NDArray[np.bool_] | None = None,
 ) -> tuple[Gaussians3D, Gaussians3D]:
     """Subdivide front-visible Gaussians on tangent planes with photo RGB."""
     sil = np.asarray(alpha >= 0.5, dtype=np.bool_)
+    if occluder_mask is not None and np.any(occluder_mask):
+        sil = sil & ~np.asarray(occluder_mask, dtype=np.bool_)
     cgrid = _coarse_grid_for_bbox(sil, focal_px, divisor=140.0, min_cell=2.0)
     if cgrid is None or gaussians.mean_vectors.shape[1] == 0:
         return _empty_gaussians_like(gaussians), gaussians
@@ -918,9 +947,33 @@ def densify_and_retexture_front_gaussians(
     return _pack_front_gaussians(gaussians, arrays, c_col), back_g
 
 
+def subsample_gaussians_by_importance(
+    gaussians: Gaussians3D, max_splats: int
+) -> Gaussians3D:
+    """Keep top ``max_splats`` Gaussians ranked by ``opacity * mean_scale``."""
+    count = int(gaussians.mean_vectors.shape[1])
+    if max_splats <= 0:
+        return _empty_gaussians_like(gaussians)
+    if count <= max_splats:
+        return gaussians
+    opac = gaussians.opacities.reshape(1, -1)[0]
+    mean_scale = gaussians.singular_values[0].mean(dim=-1)
+    scores = opac * mean_scale
+    keep = torch.topk(scores, max_splats, largest=True, sorted=False).indices
+    keep = torch.sort(keep).values
+    return Gaussians3D(
+        mean_vectors=gaussians.mean_vectors[:, keep],
+        singular_values=gaussians.singular_values[:, keep],
+        quaternions=gaussians.quaternions[:, keep],
+        colors=gaussians.colors[:, keep],
+        opacities=gaussians.opacities.reshape(1, -1)[:, keep],
+    )
+
+
 __all__ = [
     "align_gaussians_to_silhouette",
     "densify_and_retexture_front_gaussians",
     "retexture_front_gaussians",
+    "subsample_gaussians_by_importance",
     "warp_gaussians_to_moge",
 ]

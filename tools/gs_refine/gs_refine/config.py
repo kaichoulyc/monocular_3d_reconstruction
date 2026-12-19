@@ -59,6 +59,11 @@ class RefineConfig:
     turntable_frames: int = 120
     preview_edge: int = 1280
     seed: int = 42
+    objects_dir: Path | None = None
+    auto_objects: bool = False
+    max_objects: int = 8
+    object_classes: str = "car,bus,truck,motorcycle,bicycle"
+    objects_compose_after: bool = False
 
 
 @dataclass(frozen=True)
@@ -118,6 +123,9 @@ class GeometryData:
     extra_points: NDArray[np.float32] | None = None
     extra_normals: NDArray[np.float32] | None = None
     extra_rgb: NDArray[np.uint8] | None = None
+    object_union_mask: NDArray[np.bool_] | None = None
+    bg_init_rgb: NDArray[np.uint8] | None = None
+    object_depth_ref: NDArray[np.float32] | None = None
 
 
 @dataclass(frozen=True)

@@ -5,7 +5,7 @@ from __future__ import annotations
 import gc
 import itertools
 import os
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -93,6 +93,25 @@ class Sam3DCheckpoints:
 
 
 @dataclass(frozen=True)
+class Sam3DObjectRequest:
+    """Single masked object input for stage-batched SAM 3D 3DGS inference.
+
+    Attributes:
+        rgb: Full-frame ``(H, W, 3)`` uint8 RGB image.
+        mask: Full-frame ``(H, W)`` uint8 object mask.
+        pointmap: Metric OpenCV ``(H, W, 3)`` pointmap aligned to ``rgb``.
+        focal_px: Camera focal length in pixels.
+        object_id: Optional identifier for tracking/logging.
+    """
+
+    rgb: npt.NDArray[np.uint8]
+    mask: npt.NDArray[np.uint8]
+    pointmap: npt.NDArray[np.float32]
+    focal_px: float
+    object_id: str = ""
+
+
+@dataclass(frozen=True)
 class Sam3DPrediction:
     """Canonical local 3DGS output plus PyTorch3D metric layout transform."""
 
@@ -100,6 +119,17 @@ class Sam3DPrediction:
     rotation: npt.NDArray[np.float32]
     translation: npt.NDArray[np.float32]
     scale: npt.NDArray[np.float32]
+
+
+@dataclass(frozen=True)
+class _Stage1Output:
+    """CPU-cached Stage 1 voxel coords, metric layout pose, and grid size."""
+
+    coords: torch.Tensor
+    rotation: npt.NDArray[np.float32]
+    translation: npt.NDArray[np.float32]
+    scale: npt.NDArray[np.float32]
+    spatial_res: int
 
 
 @dataclass(frozen=True)
@@ -687,6 +717,78 @@ def _build_ss_euler_cfg(ctx: _StageContext) -> _EulerConfig:
     )
 
 
+def _inputs_to_device(
+    inp: _PreprocessedInputs, device: torch.device
+) -> _PreprocessedInputs:
+    return _PreprocessedInputs(
+        image=inp.image.to(device),
+        rgb_image=inp.rgb_image.to(device),
+        mask=inp.mask.to(device),
+        rgb_image_mask=inp.rgb_image_mask.to(device),
+        pointmap=inp.pointmap.to(device),
+        rgb_pointmap=inp.rgb_pointmap.to(device),
+        pointmap_scale=inp.pointmap_scale.to(device),
+        pointmap_shift=inp.pointmap_shift.to(device),
+    )
+
+
+def _run_stage1_single(
+    modules: tuple[nn.Module, MOTSparseStructureFlow, SparseStructureDecoder],
+    inp: _PreprocessedInputs,
+    ctx: _StageContext,
+    euler_cfg: _EulerConfig,
+) -> _Stage1Output:
+    fuser1, ss_gen, ss_dec = modules
+    dev_inp = _inputs_to_device(inp, ctx.device)
+    cond1 = fuser1(
+        image=dev_inp.image.to(ctx.dtype),
+        rgb_image=dev_inp.rgb_image.to(ctx.dtype),
+        mask=dev_inp.mask.to(ctx.dtype),
+        rgb_image_mask=dev_inp.rgb_image_mask.to(ctx.dtype),
+        pointmap=dev_inp.pointmap.to(ctx.dtype),
+        rgb_pointmap=dev_inp.rgb_pointmap.to(ctx.dtype),
+    )
+    out1 = _sample_mot_euler(ss_gen, cond1, euler_cfg)
+    occ = _decode_stage1_occ(ss_dec, out1["shape"], ctx.dtype)
+    coords = _extract_occupied_coords(occ, ctx.settings.downsample_ss_dist)
+    coords, ds_fac = _downsample_sparse_structure(coords)
+    rot, trans, scale = _decode_pose_arrays(out1, dev_inp, ds_fac)
+    return _Stage1Output(
+        coords=coords.detach().cpu(),
+        rotation=rot,
+        translation=trans,
+        scale=scale,
+        spatial_res=int(occ.shape[-1]),
+    )
+
+
+def _run_stage2_single(
+    modules: tuple[nn.Module, SLatFlowModel],
+    inp: _PreprocessedInputs,
+    coords_cpu: torch.Tensor,
+    ctx: _StageContext,
+    euler_cfg: _EulerConfig,
+) -> torch.Tensor:
+    fuser2, slat_gen = modules
+    dev_inp = _inputs_to_device(inp, ctx.device)
+    cond2 = fuser2(
+        image=dev_inp.image.to(ctx.dtype),
+        rgb_image=dev_inp.rgb_image.to(ctx.dtype),
+        mask=dev_inp.mask.to(ctx.dtype),
+        rgb_image_mask=dev_inp.rgb_image_mask.to(ctx.dtype),
+    )
+    slat_norm = _sample_slat_euler(
+        slat_gen, cond2, coords_cpu.to(ctx.device), euler_cfg
+    )
+    mean_t = torch.tensor(
+        ctx.settings.slat_mean, device=ctx.device, dtype=torch.float32
+    )
+    std_t = torch.tensor(
+        ctx.settings.slat_std, device=ctx.device, dtype=torch.float32
+    )
+    return (slat_norm * std_t + mean_t).detach().cpu()
+
+
 class Sam3DObjectsModel:
     """Sequential pure-PyTorch runner for SAM 3D Objects 3DGS inference."""
 
@@ -876,6 +978,114 @@ class Sam3DObjectsModel:
         gs = cast(Gaussians3D, dec_gs(sp_lat))
         return gs.to(torch.device("cpu"))
 
+    def _run_stage1_batch(
+        self,
+        ctx: _StageContext,
+        inputs_list: Sequence[_PreprocessedInputs],
+    ) -> list[_Stage1Output]:
+        modules = self._load_stage1_modules(ctx)
+        euler_cfg = _build_ss_euler_cfg(ctx)
+        results: list[_Stage1Output] = []
+        for inp in inputs_list:
+            results.append(_run_stage1_single(modules, inp, ctx, euler_cfg))
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        return results
+
+    def _run_stage2_batch(
+        self,
+        ctx: _StageContext,
+        inputs_list: Sequence[_PreprocessedInputs],
+        stage1_outputs: Sequence[_Stage1Output],
+    ) -> list[torch.Tensor]:
+        modules = self._load_stage2_modules(ctx)
+        euler_cfg = _EulerConfig(
+            ctx.settings.slat_steps,
+            ctx.settings.slat_cfg_strength,
+            ctx.settings.slat_rescale_t,
+        )
+        results: list[torch.Tensor] = []
+        for inp, st1 in zip(inputs_list, stage1_outputs, strict=True):
+            results.append(
+                _run_stage2_single(modules, inp, st1.coords, ctx, euler_cfg)
+            )
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        return results
+
+    def _run_stage3_batch(
+        self,
+        ctx: _StageContext,
+        stage1_outputs: Sequence[_Stage1Output],
+        slat_list: Sequence[torch.Tensor],
+    ) -> list[Gaussians3D]:
+        dec_gs = self._load_stage3_module(ctx)
+        results: list[Gaussians3D] = []
+        for st1, slat_feats in zip(stage1_outputs, slat_list, strict=True):
+            sp_lat = SparseTensor(
+                feats=slat_feats.to(device=ctx.device, dtype=ctx.dtype),
+                coords=st1.coords.to(device=ctx.device),
+                spatial_shape=(st1.spatial_res,) * 3,
+            )
+            gs = cast(Gaussians3D, dec_gs(sp_lat))
+            results.append(gs.to(torch.device("cpu")))
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        return results
+
+    @torch.inference_mode()
+    def predict_batch(
+        self,
+        requests: Sequence[Sam3DObjectRequest],
+        device: torch.device,
+    ) -> list[Sam3DPrediction]:
+        """Run stage-batched 3-stage SAM 3D 3DGS completion across objects.
+
+        Each checkpoint stage is loaded exactly once for the full batch and
+        unloaded before the next stage begins, keeping peak VRAM flat.
+
+        Args:
+            requests: Ordered sequence of masked object inputs.
+            device: Target PyTorch device for inference.
+
+        Returns:
+            List of ``Sam3DPrediction`` objects aligned with ``requests``.
+        """
+        if not requests:
+            return []
+        ckpts = self._resolve()
+        pipe = _read_yaml(ckpts.pipeline_yaml)
+        settings = _parse_pipeline_settings(
+            pipe, self._ss_steps, self._slat_steps
+        )
+        cpu = torch.device("cpu")
+        inputs_list = [
+            _preprocess_inputs(req.rgb, req.mask, req.pointmap, cpu)
+            for req in requests
+        ]
+        ctx = _StageContext(
+            ckpts=ckpts,
+            settings=settings,
+            inputs=inputs_list[0],
+            device=device,
+            dtype=_stage_dtype(device),
+        )
+        with self._stage_scope("stage1"):
+            stage1_outputs = self._run_stage1_batch(ctx, inputs_list)
+        with self._stage_scope("stage2"):
+            slat_list = self._run_stage2_batch(ctx, inputs_list, stage1_outputs)
+        with self._stage_scope("stage3"):
+            gs_list = self._run_stage3_batch(ctx, stage1_outputs, slat_list)
+        return [
+            Sam3DPrediction(
+                gaussians_local=gs_local,
+                rotation=st1.rotation,
+                translation=st1.translation,
+                scale=st1.scale,
+            )
+            for gs_local, st1 in zip(gs_list, stage1_outputs, strict=True)
+        ]
+
     @torch.inference_mode()
     def predict(
         self,
@@ -886,39 +1096,17 @@ class Sam3DObjectsModel:
         device: torch.device,
     ) -> Sam3DPrediction:
         """Run sequential 3-stage SAM 3D 3DGS completion on ``device``."""
-        del focal_px  # Normalized SSI pointmap carries projective geometry.
-        ckpts = self._resolve()
-        pipe = _read_yaml(ckpts.pipeline_yaml)
-        settings = _parse_pipeline_settings(
-            pipe, self._ss_steps, self._slat_steps
+        req = Sam3DObjectRequest(
+            rgb=rgb, mask=mask, pointmap=pointmap, focal_px=focal_px
         )
-        ctx = _StageContext(
-            ckpts=ckpts,
-            settings=settings,
-            inputs=_preprocess_inputs(rgb, mask, pointmap, device),
-            device=device,
-            dtype=_stage_dtype(device),
-        )
-        with self._stage_scope("stage1"):
-            coords, (rot, trans, scale), spatial_res = self._run_stage1(ctx)
-        with self._stage_scope("stage2"):
-            slat_feats = self._run_stage2(ctx, coords)
-        with self._stage_scope("stage3"):
-            gaussians_local = self._run_stage3(
-                ctx, coords, slat_feats, spatial_res
-            )
-        return Sam3DPrediction(
-            gaussians_local=gaussians_local,
-            rotation=rot,
-            translation=trans,
-            scale=scale,
-        )
+        return self.predict_batch([req], device)[0]
 
 
 __all__ = [
     "SAM3D_REPO_ID",
     "Sam3DAuthError",
     "Sam3DCheckpoints",
+    "Sam3DObjectRequest",
     "Sam3DObjectsModel",
     "Sam3DPrediction",
     "resolve_sam3d_checkpoints",

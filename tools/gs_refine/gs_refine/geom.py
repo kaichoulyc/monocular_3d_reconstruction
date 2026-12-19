@@ -978,6 +978,121 @@ def _run_layered_geometry(
     )
 
 
+def _assemble_objects_bg_geometry(bundle: _LayeredBundle) -> GeometryData:
+    prepared = bundle.prepared
+    height, width = prepared.rgb.shape[:2]
+    pad = bundle.pad
+    bg_filled_pts, bg_filled_nrm = _stitched_bg_geometry(bundle)
+    valid_fg = (
+        np.isfinite(bundle.fg_pts).all(axis=-1)
+        & (bundle.fg_pts[..., 2] > _MIN_DEPTH)
+        & np.isfinite(bundle.fg_nrm).all(axis=-1)
+    )
+    keep_fg = (bundle.hole_mask == 0) & valid_fg
+    bg_filled_pts[keep_fg] = bundle.fg_pts[keep_fg]
+    bg_filled_nrm[keep_fg] = bundle.fg_nrm[keep_fg]
+    ext_pts, ext_nrm, valid_ext = extrapolate_border_geometry(
+        bg_filled_pts, bg_filled_nrm, prepared.focal_px, pad
+    )
+    sup_rgb = bundle.bg_rgb_ext.copy()
+    sup_rgb[pad : pad + height, pad : pad + width] = prepared.rgb
+    source_mask = np.zeros(sup_rgb.shape[:2], dtype=bool)
+    source_mask[pad : pad + height, pad : pad + width] = True
+    union_ext = np.zeros(sup_rgb.shape[:2], dtype=bool)
+    union_ext[pad : pad + height, pad : pad + width] = bundle.matte >= 128
+    return GeometryData(
+        rgb=sup_rgb,
+        points_3d=ext_pts,
+        normals=ext_nrm,
+        valid_mask=valid_ext,
+        source_mask=source_mask,
+        focal_px=prepared.focal_px,
+        pad=pad,
+        object_union_mask=union_ext,
+        bg_init_rgb=bundle.bg_rgb_ext.copy(),
+        object_depth_ref=bundle.fg_pts[..., 2].astype(np.float32, copy=True),
+    )
+
+
+def _run_objects_bg_geometry(
+    prepared: PreparedImage,
+    config: RefineConfig,
+    device: torch.device,
+    external_mask: NDArray[np.uint8],
+    models: tuple[MogeGeometryModel, LamaOutpainter],
+) -> GeometryData:
+    moge, lama = models
+    pad = _resolve_border_pad(prepared, config)
+    hole_mask = _dilate_inpaint_mask(external_mask)
+    bg_rgb_ext, bg_inner = _inpaint_layered_bg(
+        prepared.rgb, hole_mask, pad, device, lama
+    )
+    bg_pts, fg_pts, fg_nrm = _predict_two_pass_moge(
+        bg_inner, prepared.rgb, prepared.focal_px, device, moge
+    )
+    return _assemble_objects_bg_geometry(
+        _LayeredBundle(
+            prepared=prepared,
+            bg_rgb_ext=bg_rgb_ext,
+            bg_pts=bg_pts,
+            fg_pts=fg_pts,
+            fg_nrm=fg_nrm,
+            matte=external_mask,
+            hole_mask=hole_mask,
+            pad=pad,
+        )
+    )
+
+
+def prepare_objects_bg_geometry(
+    prepared: PreparedImage,
+    config: RefineConfig,
+    device: torch.device,
+    external_object_mask: NDArray[np.uint8],
+    models: tuple[MogeGeometryModel | None, LamaOutpainter | None] = (
+        None,
+        None,
+    ),
+) -> GeometryData:
+    """Build car-free street geometry using an external union object mask.
+
+    Args:
+        prepared: EXIF-oriented, 8px-aligned RGB image and pixel focal length.
+        config: Pipeline configuration controlling border outpaint.
+        device: Target PyTorch device for model inference.
+        external_object_mask: Binary ``(H, W)`` uint8 mask of external objects
+            to LaMa-inpaint out of the background layer.
+        models: Optional ``(moge, lama)`` model instances for testing.
+
+    Returns:
+        ``GeometryData`` with car-free ``bg_init_rgb`` and original inner
+        ``rgb`` for photometric supervision.
+    """
+    moge_model = models[0] or MogeGeometryModel()
+    lama_model = models[1] or LamaOutpainter(config.lama_checkpoint)
+    if not np.any(external_object_mask >= 128):
+        return prepare_scene_geometry(
+            prepared, config, device, moge=moge_model, lama=lama_model
+        )
+    if not config.lama_checkpoint.is_file():
+        logger.warning(
+            "LaMa checkpoint missing at %s; disabling border outpainting "
+            "(pad=0) and falling back to bounded-frustum geometry.",
+            config.lama_checkpoint,
+        )
+        fallback_cfg = replace(config, border_outpaint=False, layered=False)
+        return _run_standard_geometry(
+            prepared, fallback_cfg, device, moge_model, lama_model
+        )
+    return _run_objects_bg_geometry(
+        prepared,
+        config,
+        device,
+        external_object_mask,
+        (moge_model, lama_model),
+    )
+
+
 def prepare_scene_geometry(
     prepared: PreparedImage,
     config: RefineConfig,
