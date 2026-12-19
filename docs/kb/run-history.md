@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `37e5471` (`main`)
+Verified against: `c1a4fd2` (`main`)
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -506,3 +506,24 @@ Verified against: `37e5471` (`main`)
 - **Quality Gates**:
   - Root: `ruff format --check` (`63` files), `ruff check`, strict `mypy` (`63` source files), `pytest -q` — **`141 passed, 4 skipped`**; JS `node --test` — **`25/25 passed`**.
   - `tools/gs_refine/`: `ruff format --check` (`28` files), `ruff check`, strict `mypy` (`28` source files), `pytest -q` — **`118 passed, 2 skipped`**.
+
+## 2026-12-19 — SuperSplat-Parity WebGL2 Splat Viewer & `SPV1` Streaming Format
+- **Implementation**:
+  - `splat_studio/viewer_pack.py`: Added compact GPU-ready `SPV1` binary packer (`64`-byte header, `RGBA32F` metric positions/opacity, `RGBA32UI` FP16 log-scales/unbounded DC/smallest-3 `uint32` quaternions, optional per-band `uint8` SH1–3 textures with channel-major -> basis-major transpose, importance-weighted capping preserving contiguous `subject_splats` prefixes, and atomic writes).
+  - `splat_studio/layered/{gs_refine_bridge.py, pipeline.py, subject360.py}` & `splat_studio/server.py`: Wired `SPV1` emission across all workflows (`ewa_filter=0.3` for `gs-refine`, `0.15` for MoGe-3 lifted scenes), raised default `SPLAT_VIEW_SPLATS` to `2500000`, added `GET /api/jobs/{id}/viewer` + `scene["viewer_url"]`, and updated `delete_scene_files` to clean up `.spv1` while keeping legacy `.splat` / `.ply` endpoints intact.
+  - `web/sort_worker.js` & `web/viewer.js`: Unified texture-backed WebGL2 pipeline across all modes (`tilt`, `360`, `free`) with lazy SH degree `0..3` GLSL ES 3.00 compilation, smallest-3 quaternion decoding, EWA Jacobian tangent clamping (`±1.3 * halfFov`), Mip-Splatting EWA opacity compensation (`sqrt(detOrig / detBlur)`), tight per-splat `3.33σ` circular quads with `highp` fragment blending and frustum culling, unconditional IEEE-754 float32 log-depth counting sort + behind-camera near-plane culling in both `framed` and `free` modes, and zero-jump **`Framed` | `Free 3D`** navigation (preserving active framed zoom, unrestricted orbit, dolly, 3D pan, `WASD`, and export state save/restore).
+  - `web/app.js`, `frontend/src/main.jsx` & rebuilt Vite bundle (`vite build` in `1.35s`, `viewer-B09r9t9q.js`, `index-DZgynyDj.js`): Added `SPV1` primary fetch with legacy `.splat` fallback, fidelity badge text (`Full SH-3 · Mip-AA`), and `#camera-mode-toggle` (`Framed` | `Free 3D`).
+  - Tests & Docs: Added `tests/test_viewer_pack.py` and `tests/viewer_fidelity.test.mjs`; updated `tests/viewer_360.test.mjs`, `docs/kb/{tools.md, decisions.md, run-history.md}`, and `README.md`.
+- **Quality Gates**:
+  - Root Python: `ruff format --check` (`65` files), `ruff check`, strict `mypy` (`65` source files), `pytest -v` — **`149 passed, 4 skipped`**.
+  - Frontend & Node: `vite build` (`1.35s`, copied to `web/ui/` + `web/index.html`); `node --test` (all 6 suites) — **`31/31 passed`**.
+
+## 2026-12-19 — Import Exported Splats (`.ply`, `.splat`, `.spv1`)
+- **Implementation**:
+  - `splat_studio/viewer_pack.py`: Added `allow_negative_z` to `Spv1PackOptions` / `_valid_mask` and distance-safe importance capping, plus `import_ply_to_spv1` (supporting embedded Splat Studio `intrinsic`/`image_size`, inferred monocular telephoto framing, and arbitrary world-space negative-Z `Free 3D` framing), `inspect_splat_file`, and `inspect_spv1_file`.
+  - `splat_studio/server.py`: Added streaming `POST /api/scenes/import` (`<= 1.5 GB`, `?filename=...`, `.ply`/`.splat`/`.spv1`) and exposed `max_import_bytes` on `GET /api/status`.
+  - `web/viewer.js`, `web/app.js`, `frontend/src/{main.jsx, styles.css}` & rebuilt Vite bundle (`vite build` in `3.01s`, `app-CB1Jqib6.js`, `viewer-Bfv_P-TY.js`, `index-Bw4L0WKW.js`): Added **Import splat** button + drag-and-drop routing, `default_camera_mode` / `orbit_distance` initialization + pose-aware `reset()`, disabled `Photo` toggle when no source image exists, styled `.splat-thumb` icon, and server-side cleanup on remove.
+  - Tests & Docs: Expanded `tests/test_viewer_pack.py` and `tests/viewer_fidelity.test.mjs`; updated `docs/kb/{tools.md, decisions.md, run-history.md}` and `README.md`.
+- **Quality Gates**:
+  - Root Python: `ruff format --check` (`65` files), `ruff check`, strict `mypy` (`65` source files), `pytest -v` — **`151 passed, 4 skipped`** (`150` passed in full run + `10/10` passed in `tests/test_viewer_pack.py` after fixing a Windows temp-file overwrite lock in the test fixture).
+  - Frontend & Node: `vite build` (`3.01s`, synced to `web/ui/` + `web/index.html`); `node --test` (all 6 suites) — **`32/32 passed`**.

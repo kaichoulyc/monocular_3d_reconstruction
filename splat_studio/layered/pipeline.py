@@ -52,6 +52,7 @@ from splat_studio.layered.merge import (
 from splat_studio.layered.sam3d import Sam3DObjectsModel
 from splat_studio.layered.sam3d_body import Sam3DBodyModel
 from splat_studio.model import pack_scene, read_image, retain_gaussians
+from splat_studio.viewer_pack import Spv1PackOptions, pack_gaussians_to_spv1
 
 _DEFAULT_FG_CONFIG = ForegroundConfig(
     max_long_edge=4096,
@@ -486,8 +487,20 @@ class LayeredRunner:
         pack_start = time.perf_counter()
         camera_xy = (width / (2.0 * focal), height / (2.0 * focal))
         pack_meta = pack_budgeted_scene(
-            fg, bg, request.splat_out, request.limit, camera_xy
+            fg, bg, request.splat_out, min(request.limit, 1_000_000), camera_xy
         )
+        spv1_meta = pack_gaussians_to_spv1(
+            merged,
+            request.splat_out.with_suffix(".spv1"),
+            (focal, (height, width)),
+            options=Spv1PackOptions(
+                limit=request.limit, ewa_filter=0.15, antialiased=True
+            ),
+        )
+        pack_meta["splats"] = spv1_meta["splats"]
+        pack_meta["sh_degree"] = 0
+        pack_meta["antialiased"] = True
+        pack_meta["ewa_filter"] = 0.15
         pack_elapsed = round(time.perf_counter() - pack_start, 3)
         return pack_meta, merge_elapsed, pack_elapsed
 
@@ -669,8 +682,25 @@ class LayeredRunner:
         )
         camera_xy = (width / (2.0 * focal), height / (2.0 * focal))
         meta = dict(
-            pack_scene(gaussians, request.splat_out, request.limit, camera_xy)
+            pack_scene(
+                gaussians,
+                request.splat_out,
+                min(request.limit, 1_000_000),
+                camera_xy,
+            )
         )
+        spv1_meta = pack_gaussians_to_spv1(
+            gaussians,
+            request.splat_out.with_suffix(".spv1"),
+            (focal, (height, width)),
+            options=Spv1PackOptions(
+                limit=request.limit, ewa_filter=0.15, antialiased=True
+            ),
+        )
+        meta["splats"] = spv1_meta["splats"]
+        meta["sh_degree"] = 0
+        meta["antialiased"] = True
+        meta["ewa_filter"] = 0.15
         retain_gaussians(gaussians, request.splat_out.with_suffix(".pt"))
         t_pack = round(time.perf_counter() - t_pack_start, 3)
         return {

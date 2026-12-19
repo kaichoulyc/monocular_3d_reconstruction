@@ -19,7 +19,9 @@ In all modes, the interactive **WebGL 2** preview lets you explore 3D parallax (
 - **Native-Resolution Foreground Lifting:** Dynamically sizes foreground splat resolution to use up to the `1,000,000` preview splat budget, uses uniform pinhole grid reconstruction with anisotropic grazing-angle tangent stretching, and blends edges smoothly.
 - **Subject 360° Engines (LHM++, SAM 3D Body & SAM 3D Objects):** Pure-PyTorch **LHM++ (Human)** (`aigc3d/LHM-plusplus`, `MultiHMR` SMPL-X pose + Sonata Point Transformer V3 + diffused voxel LBS skinning + energy-preserving `2×2` front subdivision and multi-view sparse CG photo distillation on CUDA, zero compiled CUDA/MSVC extensions) leads the 3-way selector alongside **Body (MHR)** (`facebook/sam-3d-body-dinov3`) and **General (Objects)** (`facebook/sam-3d-objects`), enabling full 360° orbit inspection (`web/sort_worker.js` dynamic 16-bit counting sort, smooth background auto-fade across `75°..105°`, and `Scene` / `Subject only` layer toggle).
 - **Interactive WebGL 2 Viewer & Exports:**
-  - `.splat` real-time preview (32 bytes per splat, default `1,000,000` splat limit)
+  - High-fidelity `SPV1` real-time viewer (`GET /api/jobs/{id}/viewer`, default `2,500,000` splat limit) preserving full metric precision, smallest-3 quaternions, FP16 log-scales, Spherical Harmonics degrees `0..3`, Mip-Splatting EWA anti-aliasing, dynamic off-thread depth sorting across all modes, and a **`Framed` | `Free 3D`** camera navigation toggle
+  - Import already exported `.ply`, `.splat`, or `.spv1` files (up to `1.5 GB`) via **Import splat** or drag-and-drop (`POST /api/scenes/import`), converting `.ply` directly into `SPV1` with automatic embedded, monocular, or world-space `Free 3D` framing
+  - Legacy `.splat` preview download (32 bytes per splat)
   - Binary `.ply` export unprojected to metric 3D coordinates (`ply_url`, supporting `?layer=subject` in `Subject 360°`)
   - Looping H.264 `.mp4` export (4-second parallax orbit for tilt scenes; 6-second 360° turntable for `Subject 360°`) via WebCodecs + `mp4-muxer`, native `MediaRecorder` MP4, or server-side `ffmpeg` fallback (`/api/video/mp4`)
 
@@ -95,7 +97,7 @@ BiRefNet (`ZhengPeng7/BiRefNet`) and MoGe-3 (`microsoft/moge-3-vitl`, with pure-
   - `SPLAT_SAM3D_DIR` — optional local directory containing `facebook/sam-3d-objects` `pipeline.yaml` and checkpoints
   - `HF_TOKEN` / `HUGGING_FACE_HUB_TOKEN` — Hugging Face token for gated `facebook/sam-3d-body-dinov3` / `facebook/sam-3d-objects` downloads (alternative to `hf auth login` or local checkpoint directories)
   - `SPLAT_FULL_BACKEND` — Web UI **Full Scene** backend (`auto` default uses isolated CUDA `gs-refine` with MoGe-3 + tiled Full-SH 3DGS + Difix + optional tiled SAM 3D objects; `legacy` forces quick single-pass MoGe-3)
-  - `SPLAT_VIEW_SPLATS` — maximum splats in `.splat` preview (default `1000000`)
+  - `SPLAT_VIEW_SPLATS` — maximum splats in viewer preview (default `2500000`)
   - `SPLAT_CPU_THREADS` — PyTorch CPU worker thread count
 
 ## Project Layout
@@ -104,6 +106,7 @@ BiRefNet (`ZhengPeng7/BiRefNet`) and MoGe-3 (`microsoft/moge-3-vitl`, with pure-
 | --- | --- |
 | `splat_studio/server.py` | FastAPI endpoints, job queue, scene streaming, MP4 transcode route |
 | `splat_studio/gaussians.py` | `Gaussians3D`, quaternion/covariance math, unprojection, binary `.ply` export |
+| `splat_studio/viewer_pack.py` | Compact GPU-ready `SPV1` binary packer (metric XYZ, FP16 log-scales, smallest-3 quats, SH degrees `0..3`) |
 | `splat_studio/model.py` | EXIF-aware image loading, device selection, `.splat` packing, PLY export |
 | `splat_studio/layered/` | BiRefNet matting, LaMa inpainting/outpainting, pure-PyTorch MoGe-3/MoGe-2 lifting, depth alignment, packing, video |
 | `splat_studio/scene_objects/` | Mask2Former vehicle segmentation, stage-batched SAM 3D extraction, occlusion-aware alignment, versioned Objects Bundle CLI |

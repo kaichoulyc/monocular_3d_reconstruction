@@ -22,8 +22,10 @@ from fastapi.staticfiles import StaticFiles
 
 ROOT = Path(__file__).resolve().parents[1]
 WEB = ROOT / "web"
-LIMIT = int(os.environ.get("SPLAT_VIEW_SPLATS", "1000000"))
+LIMIT = int(os.environ.get("SPLAT_VIEW_SPLATS", "2500000"))
 MAX_UPLOAD = 20 * 1024 * 1024
+MAX_IMPORT_BYTES = 1_500_000_000
+IMPORT_SUFFIXES = {".ply", ".splat", ".spv1"}
 MAX_ACTIVE = 3
 MAX_PAUSED = 8
 MAX_FINISHED = 8
@@ -135,6 +137,7 @@ def prune(state):
 
 def delete_scene_files(target: Path):
     target.unlink(missing_ok=True)
+    target.with_suffix(".spv1").unlink(missing_ok=True)
     target.with_suffix(".ply").unlink(missing_ok=True)
     target.with_suffix(".subject.ply").unlink(missing_ok=True)
     target.with_suffix(".pt").unlink(missing_ok=True)
@@ -260,6 +263,8 @@ async def process_full_job(
             opts,
         )
         scene["url"] = f"/api/jobs/{job['id']}/scene"
+        if target.with_suffix(".spv1").is_file():
+            scene["viewer_url"] = f"/api/jobs/{job['id']}/viewer"
         scene["ply_url"] = f"/api/jobs/{job['id']}/scene.ply"
         scene["prepare_ply_url"] = scene["ply_url"]
         job.update(phase="ready", progress=100, scene=scene)
@@ -365,6 +370,8 @@ async def reconstruct_job(task: _ReconstructTask) -> None:
         if retained_subject is not None:
             task.job["_retained_subject_splats"] = int(retained_subject)
         scene["url"] = f"/api/jobs/{task.job['id']}/scene"
+        if target.with_suffix(".spv1").is_file():
+            scene["viewer_url"] = f"/api/jobs/{task.job['id']}/viewer"
         scene["ply_url"] = f"/api/jobs/{task.job['id']}/scene.ply"
         scene["prepare_ply_url"] = scene["ply_url"]
         task.job.update(phase="ready", progress=100, scene=scene)
@@ -410,6 +417,7 @@ async def status():
         "detail": None,
         "example": (WEB / "assets/example.json").is_file(),
         "max_bytes": MAX_UPLOAD,
+        "max_import_bytes": MAX_IMPORT_BYTES,
         "gs_refine_available": gs_refine_available,
         "gs_refine_detail": gs_refine_detail,
         "lhmpp_available": lhmpp_available,
@@ -731,6 +739,103 @@ async def scene_file(identifier: str, request: Request):
         raise HTTPException(404, "This scene is unavailable.")
     return FileResponse(
         state.storage / f"{identifier}.splat",
+        media_type="application/octet-stream",
+        headers={"Cache-Control": "private, no-store"},
+    )
+
+
+async def _stream_import_upload(request: Request, dest: Path) -> None:
+    """Stream an exported splat upload up to MAX_IMPORT_BYTES."""
+    size = 0
+    with dest.open("wb") as file:
+        async with asyncio.timeout(300):
+            async for chunk in request.stream():
+                size += len(chunk)
+                if size > MAX_IMPORT_BYTES:
+                    raise HTTPException(
+                        413, "Choose a splat file under 1.5 GB."
+                    )
+                file.write(chunk)
+    if not size:
+        raise HTTPException(400, "Choose a splat file to import.")
+
+
+def _run_scene_import(
+    suffix: str, base: Path, identifier: str
+) -> dict[str, object]:
+    """Convert or inspect an imported splat file in the executor thread."""
+    from splat_studio.viewer_pack import (
+        import_ply_to_spv1,
+        inspect_splat_file,
+        inspect_spv1_file,
+    )
+
+    if suffix == ".ply":
+        meta = import_ply_to_spv1(
+            base.with_suffix(".ply"), base.with_suffix(".spv1"), limit=LIMIT
+        )
+        meta["viewer_url"] = f"/api/jobs/{identifier}/viewer"
+        meta["ply_url"] = f"/api/jobs/{identifier}/scene.ply"
+        return meta
+    if suffix == ".splat":
+        meta = inspect_splat_file(base)
+        meta["url"] = f"/api/jobs/{identifier}/scene"
+        return meta
+    meta = inspect_spv1_file(base.with_suffix(".spv1"))
+    meta["viewer_url"] = f"/api/jobs/{identifier}/viewer"
+    return meta
+
+
+@app.post("/api/scenes/import")
+async def import_scene(request: Request, filename: str = "scene.ply"):
+    """Import an already exported ``.ply``, ``.splat``, or ``.spv1`` scene."""
+    suffix = Path(filename).suffix.lower()
+    if suffix not in IMPORT_SUFFIXES:
+        raise HTTPException(400, "Choose a .ply, .splat, or .spv1 splat file.")
+    state = request.app.state
+    prune(state)
+    identifier = uuid.uuid4().hex
+    base = state.storage / f"{identifier}.splat"
+    dest = base if suffix == ".splat" else base.with_suffix(suffix)
+    t_start = time.monotonic()
+    try:
+        await _stream_import_upload(request, dest)
+        scene = await asyncio.get_running_loop().run_in_executor(
+            state.pool, _run_scene_import, suffix, base, identifier
+        )
+    except ValueError as exc:
+        delete_scene_files(base)
+        raise HTTPException(400, str(exc)) from exc
+    except BaseException:
+        delete_scene_files(base)
+        raise
+
+    now = time.monotonic()
+    job = {
+        "id": identifier,
+        "phase": "ready",
+        "progress": 100,
+        "mode": "import",
+        "scene": scene,
+        "finished": now,
+        "_step": None,
+        "_since": now,
+        "_seconds": {"pack": round(now - t_start, 3)},
+    }
+    state.jobs[identifier] = job
+    prune(state)
+    return public(job)
+
+
+@app.get("/api/jobs/{identifier}/viewer")
+async def viewer_file(identifier: str, request: Request):
+    state = request.app.state
+    job = state.jobs.get(identifier)
+    path = state.storage / f"{identifier}.spv1"
+    if job is None or job["phase"] != "ready" or not path.is_file():
+        raise HTTPException(404, "This viewer scene is unavailable.")
+    return FileResponse(
+        path,
         media_type="application/octet-stream",
         headers={"Cache-Control": "private, no-store"},
     )

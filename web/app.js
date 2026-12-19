@@ -3,6 +3,7 @@ import { Workflow } from "./workflow.js";
 
 const element = id => document.getElementById(id);
 const input = element("file");
+const splatInput = element("splat-file");
 const photo = element("photo");
 const stage = element("stage");
 const canvas = element("canvas");
@@ -81,14 +82,25 @@ function predictSeconds(scene) {
   return null;
 }
 
+function formatSceneInfo(scene) {
+  if (!scene) return "Ready when a 3D scene loads.";
+  const lead = scene.mode === "import"
+    ? "Imported splat"
+    : `${scene.width.toLocaleString()} × ${scene.height.toLocaleString()} source image`;
+  const parts = [lead];
+  if (Number.isFinite(scene.sh_degree) && scene.sh_degree > 0) {
+    parts.push(`Full SH-${scene.sh_degree}`);
+  }
+  if (scene.antialiased) parts.push("Mip-AA");
+  return parts.join(" · ");
+}
+
 function setMetrics(scene) {
   element("metric-preview").textContent = scene?.splats?.toLocaleString() ?? "—";
   element("metric-predicted").textContent = scene?.predicted?.toLocaleString() ?? "—";
   const inference = predictSeconds(scene);
   element("metric-inference").textContent = Number.isFinite(inference) ? `${inference.toFixed(1)} s` : "—";
-  element("scene-info").textContent = scene
-    ? `${scene.width.toLocaleString()} × ${scene.height.toLocaleString()} source image`
-    : "Ready when a 3D scene loads.";
+  element("scene-info").textContent = formatSceneInfo(scene);
 }
 
 async function jsonResponse(response) {
@@ -144,14 +156,15 @@ function dispatchMaskState() {
 }
 
 function updateControls() {
-  generate.disabled = !selected.file || !server.ready || Boolean(activeGeneration) ||
-    Boolean(selected.result) || selected.phase === "awaiting_mask";
+  generate.disabled = !selected.file || selected.kind === "splat" || !server.ready ||
+    Boolean(activeGeneration) || Boolean(selected.result) || selected.phase === "awaiting_mask";
   const plyURL = selected.result?.scene.ply_url;
   downloadPly.hidden = !plyURL;
   downloadVideo.hidden = !selected.result;
-  download.hidden = !selected.result;
-  if (selected.result) {
-    download.href = selected.result.url;
+  const splatURL = selected.result?.url;
+  download.hidden = !splatURL;
+  if (splatURL) {
+    download.href = splatURL;
     const name = selected.name.replace(/\.[^.]+$/, "") || "scene";
     download.download = `${name}.splat`;
   } else {
@@ -168,8 +181,9 @@ function updateControls() {
     exampleAvailable: Boolean(server.example || server.ready || example.result),
     photos: [...sources.values()].filter(entry => entry.file).map(entry => ({
       id: entry.id, name: entry.name, url: entry.url, pending: Boolean(entry.pending),
-      status: entry.result ? "Scene ready"
-        : entry.pending ? "Processing"
+      kind: entry.kind ?? "photo",
+      status: entry.result ? (entry.kind === "splat" ? "Imported splat" : "Scene ready")
+        : entry.pending ? (entry.kind === "splat" ? "Importing" : "Processing")
         : entry.phase === "awaiting_mask" ? "Mask preview"
         : entry.error ? "Failed"
         : "Photo",
@@ -217,6 +231,10 @@ function presentStatus() {
 }
 
 function sceneInstructions() {
+  if (selected.cameraMode === "free") {
+    if (!touchDevice) return "Drag to orbit 3D · scroll to dolly · Shift+drag to pan";
+    return "Drag to orbit 3D · pinch to dolly · two-finger drag to pan";
+  }
   if (currentScene?.orbit_mode === "360") {
     if (!touchDevice) return "Drag to orbit 360° · scroll to zoom · Shift+drag to pan";
     if (!isSecureContext) return "Drag to orbit 360° · pinch to zoom · phone motion needs HTTPS";
@@ -291,7 +309,9 @@ function dispatchView(showing) {
     detail: {
       mode: showing ? "scene" : "photo",
       sceneReady: Boolean(currentScene),
+      hasPhoto: selected.kind !== "splat",
       orbitMode: currentScene?.orbit_mode ?? "tilt",
+      cameraMode: selected.cameraMode ?? "framed",
       hasBackground,
       showBackground: selected.showBackground ?? true,
     },
@@ -301,7 +321,7 @@ function dispatchView(showing) {
 function mode(scene) {
   const showing = Boolean(scene && currentScene);
   const masking = selected.phase === "awaiting_mask" && !selected.pending && !showing;
-  photo.hidden = showing;
+  photo.hidden = showing || selected.kind === "splat";
   canvas.hidden = !showing;
   stage.toggleAttribute("data-scene", showing);
   if (showing || masking) photo.setAttribute("aria-hidden", "true");
@@ -387,8 +407,8 @@ function selectSource(entry, loadExample = true) {
   maskEditorEntryId = null;
   selected = entry;
   selectionVersion += 1;
-  photo.src = entry.url;
-  photo.alt = entry.file ? `Source photo ${entry.name}` : "NASA astronaut Eileen Collins";
+  photo.src = entry.url || "";
+  photo.alt = entry.kind === "splat" ? "" : (entry.file ? `Source photo ${entry.name}` : "NASA astronaut Eileen Collins");
   element("source-current").textContent = entry.name;
   currentScene = undefined;
   setMetrics(entry.result?.scene);
@@ -406,32 +426,83 @@ function selectSource(entry, loadExample = true) {
   else if (entry === example && loadExample) void run(entry);
 }
 
+function isSplatFile(file) {
+  return /\.(ply|splat|spv1)$/i.test(file?.name || "");
+}
+
+async function importSplatEntry(entry) {
+  entry.pending = true;
+  entry.phase = "uploading";
+  entry.error = "";
+  entry.progress = null;
+  entry.message = "Importing splat file…";
+  entry.workflow = { current: "upload", seconds: {} };
+  updateControls();
+  if (entry === selected) presentStatus();
+
+  try {
+    const job = await fetch(`/api/scenes/import?filename=${encodeURIComponent(entry.name)}`, {
+      method: "POST",
+      body: entry.file,
+    }).then(jsonResponse);
+    entry.jobId = job.id;
+    entry.workflow = job.workflow ?? emptyWorkflow;
+    await finalizeScene(entry, job.scene, false);
+    entry.cameraMode = job.scene.default_camera_mode === "free" ? "free" : "framed";
+    entry.message = `Imported ${job.scene.splats.toLocaleString()} splats.`;
+  } catch (error) {
+    entry.phase = "error";
+    entry.workflow = { ...entry.workflow, current: null };
+    entry.error = error.message;
+  } finally {
+    entry.pending = false;
+    updateControls();
+    if (entry === selected) presentStatus();
+    if (entry === selected && entry.result) void showResult(entry);
+  }
+}
+
 function choose(files) {
   let first;
   let skipped = 0;
+  const maxImport = server.max_import_bytes || 1_500_000_000;
+  const splatEntries = [];
   for (const file of files) {
+    if (isSplatFile(file)) {
+      if (!file.size || file.size > maxImport) {
+        skipped += 1;
+        continue;
+      }
+      const id = String(++nextSourceId);
+      const entry = { id, file, name: file.name, url: null, kind: "splat", mode: "import" };
+      sources.set(id, entry);
+      splatEntries.push(entry);
+      first ??= entry;
+      continue;
+    }
     if (!file.size || file.size > (server.max_bytes || 20 * 1024 * 1024) ||
         (file.type && !["image/jpeg", "image/png", "image/webp"].includes(file.type))) {
       skipped += 1;
       continue;
     }
     const id = String(++nextSourceId);
-    const entry = { id, file, name: file.name, url: URL.createObjectURL(file) };
+    const entry = { id, file, name: file.name, url: URL.createObjectURL(file), kind: "photo" };
     sources.set(id, entry);
     first ??= entry;
   }
   if (first) selectSource(first);
-  if (skipped) announce(`Skipped ${skipped} ${skipped === 1 ? "file" : "files"}. Choose JPEG, PNG or WebP up to 20 MB each.`, true);
+  for (const entry of splatEntries) void importSplatEntry(entry);
+  if (skipped) announce(`Skipped ${skipped} ${skipped === 1 ? "file" : "files"}. Choose JPEG/PNG/WebP (up to 20 MB) or .ply/.splat/.spv1 (up to 1.5 GB).`, true);
 }
 
 function removeSource(entry) {
   if (!entry.file || entry.pending) return;
-  if (entry.jobId && entry.phase === "awaiting_mask") {
+  if (entry.jobId && (entry.phase === "awaiting_mask" || entry.kind === "splat")) {
     fetch(`/api/jobs/${entry.jobId}`, { method: "DELETE" }).catch(() => {});
   }
   sources.delete(entry.id);
-  URL.revokeObjectURL(entry.url);
-  if (entry.result) URL.revokeObjectURL(entry.result.url);
+  if (entry.url) URL.revokeObjectURL(entry.url);
+  if (entry.result?.objectUrl) URL.revokeObjectURL(entry.result.objectUrl);
   if (entry === selected) {
     selectSource([...sources.values()].at(-1), false);
   } else {
@@ -457,6 +528,9 @@ async function showResult(entry) {
     const showBg = entry.showBackground ?? true;
     entry.showBackground = showBg;
     viewer.setShowBackground(showBg);
+    const cameraMode = entry.cameraMode === "free" ? "free" : "framed";
+    entry.cameraMode = cameraMode;
+    viewer.setCameraMode(cameraMode);
     currentScene = scene;
     mode(true);
   } catch (error) {
@@ -506,14 +580,17 @@ async function finalizeScene(entry, scene, builtIn) {
   entry.workflow = { current: "preview", seconds };
   if (entry === selected) presentStatus();
   const previewStart = performance.now();
-  const response = await fetch(scene.url);
+  const fetchUrl = scene.viewer_url || scene.url;
+  const response = await fetch(fetchUrl);
   if (!response.ok) throw new Error("The scene file could not be loaded.");
   const blob = await response.blob();
-  if (!Number.isSafeInteger(scene.splats) || scene.splats <= 0 || blob.size !== scene.splats * 32) {
+  const isSpv1 = blob.size >= 64 && (await blob.slice(0, 4).text()) === "SPV1";
+  if (!isSpv1 && (!Number.isSafeInteger(scene.splats) || scene.splats <= 0 || blob.size !== scene.splats * 32)) {
     throw new Error("The scene data is incomplete.");
   }
+  const objectUrl = scene.viewer_url ? null : URL.createObjectURL(blob);
   entry.phase = "ready";
-  entry.result = { scene, blob, url: URL.createObjectURL(blob) };
+  entry.result = { scene, blob, url: scene.viewer_url ? scene.url : objectUrl, objectUrl };
   entry.workflow = { current: null, seconds: {
     ...seconds, preview: (performance.now() - previewStart) / 1000,
   } };
@@ -662,6 +739,10 @@ input.addEventListener("change", () => {
   choose(input.files);
   input.value = "";
 });
+splatInput.addEventListener("change", () => {
+  choose(splatInput.files);
+  splatInput.value = "";
+});
 const drop = element("drop");
 drop.addEventListener("dragover", event => {
   event.preventDefault();
@@ -792,6 +873,14 @@ document.addEventListener("splat:layer-change", ({ detail }) => {
   const show = Boolean(detail.showBackground);
   selected.showBackground = show;
   viewer?.setShowBackground(show);
+  dispatchView(!canvas.hidden);
+});
+document.addEventListener("splat:camera-mode", ({ detail }) => {
+  if (!currentScene) return;
+  const next = detail.cameraMode === "free" ? "free" : "framed";
+  selected.cameraMode = next;
+  viewer?.setCameraMode(next);
+  sceneHelp.textContent = sceneInstructions();
   dispatchView(!canvas.hidden);
 });
 document.addEventListener("splat:mask-action", ({ detail }) => {

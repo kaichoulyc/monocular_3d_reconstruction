@@ -495,12 +495,25 @@ def run_gs_refine_full_scene(
     request.step("pack")
     request.publish("packing", 95)
     t_pack = time.perf_counter()
-    meta = pack_full_sh_ply_to_splat(
-        ply_out, request.splat_out, (focal, (height, width)), request.limit
+    from splat_studio.viewer_pack import pack_full_sh_ply_to_spv1
+
+    spv1_out = request.splat_out.with_suffix(".spv1")
+    spv1_meta = pack_full_sh_ply_to_spv1(ply_out, spv1_out, limit=request.limit)
+    pack_full_sh_ply_to_splat(
+        ply_out,
+        request.splat_out,
+        (focal, (height, width)),
+        min(request.limit, 1_000_000),
     )
     timings["pack"] = round(time.perf_counter() - t_pack, 3)
     return {
-        **meta,
+        "splats": spv1_meta["splats"],
+        "predicted": spv1_meta["predicted"],
+        "depth": spv1_meta["depth"],
+        "sh_degree": spv1_meta["sh_degree"],
+        "antialiased": bool(spv1_meta["antialiased"]),
+        "ewa_filter": float(spv1_meta["ewa_filter"]),
+        "max_tilt_deg": max_tilt,
         "width": int(width),
         "height": int(height),
         "focal": float(focal),

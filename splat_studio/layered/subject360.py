@@ -49,6 +49,7 @@ from splat_studio.layered.subject360_fuse import (
     fuse_moge_and_sam3d,
 )
 from splat_studio.model import read_image, retain_gaussians
+from splat_studio.viewer_pack import Spv1PackOptions, pack_gaussians_to_spv1
 
 if TYPE_CHECKING:
     from splat_studio.layered.pipeline import LayeredRunner, ReconstructRequest
@@ -378,8 +379,28 @@ def _pack_and_retain(
     retained_subject_splats = int(fused.subject_ndc.mean_vectors.shape[1])
     camera_xy = (width / (2.0 * focal), height / (2.0 * focal))
     pack_meta = pack_subject360_scene(
-        fused.subject_ndc, bg_g, request.splat_out, request.limit, camera_xy
+        fused.subject_ndc,
+        bg_g,
+        request.splat_out,
+        min(request.limit, 1_000_000),
+        camera_xy,
     )
+    spv1_meta = pack_gaussians_to_spv1(
+        merged,
+        request.splat_out.with_suffix(".spv1"),
+        (focal, (height, width)),
+        options=Spv1PackOptions(
+            limit=request.limit,
+            ewa_filter=0.15,
+            antialiased=True,
+            subject_splats=retained_subject_splats,
+        ),
+    )
+    pack_meta["splats"] = int(spv1_meta["splats"])
+    pack_meta["subject_splats"] = int(spv1_meta["subject_splats"])
+    pack_meta["sh_degree"] = 0
+    pack_meta["antialiased"] = True
+    pack_meta["ewa_filter"] = 0.15
     return (
         pack_meta,
         retained_subject_splats,
