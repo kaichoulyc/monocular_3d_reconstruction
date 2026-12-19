@@ -1,0 +1,416 @@
+"""CLI entrypoint for multi-object SAM 3D scene extraction."""
+
+from __future__ import annotations
+
+import argparse
+import gc
+import math
+import random
+import sys
+import time
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import cv2
+import numpy as np
+import numpy.typing as npt
+import torch
+
+from splat_studio.gaussians import Gaussians3D
+from splat_studio.layered.foreground import ForegroundGeometryModel
+from splat_studio.layered.sam3d import (
+    Sam3DAuthError,
+    Sam3DObjectRequest,
+    Sam3DObjectsModel,
+    Sam3DPrediction,
+)
+from splat_studio.layered.subject360_adapt import (
+    align_gaussians_to_silhouette,
+    densify_and_retexture_front_gaussians,
+    subsample_gaussians_by_importance,
+)
+from splat_studio.layered.subject360_fuse import transform_sam3d_to_opencv
+from splat_studio.model import device_for, read_image
+from splat_studio.scene_objects.bundle import (
+    BUNDLE_SCHEMA_VERSION,
+    ObjectBundleEntry,
+    SceneObjectsManifest,
+    save_mask_png,
+    save_object_splats,
+    save_preview_masks,
+    write_bundle_manifest,
+)
+from splat_studio.scene_objects.segmenter import (
+    DEFAULT_VEHICLE_CLASSES,
+    DetectedObject,
+    Mask2FormerSegmenter,
+    SegmentConfig,
+    filter_and_order_objects,
+    load_custom_masks,
+)
+
+
+@dataclass(frozen=True)
+class ExtractorConfig:
+    """Bundled CLI configuration for multi-object scene extraction."""
+
+    output_dir: Path
+    masks_only: bool = False
+    masks_dir: Path | None = None
+    segment: SegmentConfig = field(default_factory=SegmentConfig)
+    splats_per_object: int = 60_000
+    ss_steps: int | None = None
+    slat_steps: int | None = None
+    focal_mm: float | None = None
+    moge_version: int = 3
+    max_edge: int = 1600
+    seed: int = 42
+
+
+def _add_io_and_filter_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("input_image", type=Path, help="Input scene photo.")
+    parser.add_argument(
+        "-o",
+        "--output-dir",
+        type=Path,
+        required=True,
+        help="Destination directory for objects bundle.",
+    )
+    parser.add_argument(
+        "--masks-only",
+        action="store_true",
+        help="Export masks and preview_masks.png without running SAM 3D.",
+    )
+    parser.add_argument(
+        "--masks-dir",
+        type=Path,
+        default=None,
+        help="Optional directory of curated binary PNG masks.",
+    )
+    parser.add_argument(
+        "--classes",
+        type=str,
+        default=",".join(DEFAULT_VEHICLE_CLASSES),
+        help="Comma-separated COCO class names to segment.",
+    )
+    parser.add_argument(
+        "--max-objects",
+        type=int,
+        default=8,
+        help="Maximum foreground objects to reconstruct (default: 8).",
+    )
+    parser.add_argument(
+        "--min-score",
+        type=float,
+        default=0.55,
+        help="Minimum instance detector confidence (default: 0.55).",
+    )
+    parser.add_argument(
+        "--min-bbox-px",
+        type=int,
+        default=48,
+        help="Minimum long-side object bbox in working px (default: 48).",
+    )
+
+
+def _add_model_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--splats-per-object",
+        type=int,
+        default=60_000,
+        help="Maximum splats retained per reconstructed object.",
+    )
+    parser.add_argument("--ss-steps", type=int, default=None)
+    parser.add_argument("--slat-steps", type=int, default=None)
+    parser.add_argument("--focal-mm", type=float, default=None)
+    parser.add_argument("--moge-version", type=int, choices=(2, 3), default=3)
+    parser.add_argument("--max-edge", type=int, default=1600)
+    parser.add_argument("--seed", type=int, default=42)
+
+
+def _parse_classes(raw: str) -> tuple[str, ...]:
+    items = tuple(tok.strip().lower() for tok in raw.split(",") if tok.strip())
+    return items or DEFAULT_VEHICLE_CLASSES
+
+
+def _parse_args(argv: list[str] | None) -> tuple[Path, ExtractorConfig]:
+    parser = argparse.ArgumentParser(
+        prog="splat_studio.scene_objects",
+        description=(
+            "Segment vehicles/assets in a photo and reconstruct 3D Gaussian "
+            "objects with stage-batched SAM 3D Objects."
+        ),
+    )
+    _add_io_and_filter_args(parser)
+    _add_model_args(parser)
+    ns = parser.parse_args(argv)
+    if ns.max_objects < 1:
+        parser.error("--max-objects must be >= 1.")
+    if ns.splats_per_object < 1:
+        parser.error("--splats-per-object must be >= 1.")
+    seg = SegmentConfig(
+        classes=_parse_classes(ns.classes),
+        min_score=float(ns.min_score),
+        min_bbox_px=int(ns.min_bbox_px),
+        max_objects=int(ns.max_objects),
+    )
+    cfg = ExtractorConfig(
+        output_dir=ns.output_dir,
+        masks_only=bool(ns.masks_only),
+        masks_dir=ns.masks_dir,
+        segment=seg,
+        splats_per_object=int(ns.splats_per_object),
+        ss_steps=ns.ss_steps,
+        slat_steps=ns.slat_steps,
+        focal_mm=ns.focal_mm,
+        moge_version=int(ns.moge_version),
+        max_edge=int(ns.max_edge),
+        seed=int(ns.seed),
+    )
+    return ns.input_image, cfg
+
+
+def _set_seeds(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def _clear_cuda() -> None:
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def _prepare_working_image(
+    input_path: Path, max_edge: int, focal_mm: float | None
+) -> tuple[npt.NDArray[np.uint8], float]:
+    rgb, focal_px = read_image(input_path)
+    height, width = rgb.shape[:2]
+    if focal_mm is not None and math.isfinite(focal_mm) and focal_mm > 0.0:
+        focal_px = focal_mm * math.hypot(width, height) / math.hypot(36, 24)
+    long_edge = max(height, width)
+    if max_edge > 0 and long_edge > max_edge:
+        scale = max_edge / float(long_edge)
+        new_w = max(8, (round(width * scale) // 2) * 2)
+        new_h = max(8, (round(height * scale) // 2) * 2)
+        rgb = np.asarray(
+            cv2.resize(rgb, (new_w, new_h), interpolation=cv2.INTER_AREA),
+            dtype=np.uint8,
+        )
+        focal_px *= new_w / float(width)
+    return rgb, float(focal_px)
+
+
+def _detect_raw_objects(
+    rgb: npt.NDArray[np.uint8],
+    cfg: ExtractorConfig,
+    device: torch.device,
+) -> list[DetectedObject]:
+    if cfg.masks_dir is not None:
+        return load_custom_masks(cfg.masks_dir, rgb.shape[:2])
+    seg = Mask2FormerSegmenter()
+    try:
+        return seg.predict(rgb, cfg.segment, device)
+    finally:
+        seg.unload()
+
+
+def _predict_pointmap(
+    rgb: npt.NDArray[np.uint8],
+    focal_px: float,
+    moge_version: int,
+    device: torch.device,
+) -> npt.NDArray[np.float32]:
+    model = ForegroundGeometryModel(moge_version=moge_version)
+    try:
+        pts, _ = model.predict(rgb, focal_px, device)
+        return pts
+    finally:
+        model.unload()
+
+
+def _cap_front_back_budget(
+    front_cam: Gaussians3D,
+    back_cam: Gaussians3D,
+    budget: int,
+) -> tuple[Gaussians3D, Gaussians3D]:
+    n_front = int(front_cam.mean_vectors.shape[1])
+    n_back = int(back_cam.mean_vectors.shape[1])
+    if n_front + n_back <= budget:
+        return front_cam, back_cam
+    min_back = min(n_back, round(budget * 0.4))
+    front_cap = max(0, budget - min_back)
+    front_out = subsample_gaussians_by_importance(front_cam, front_cap)
+    back_cap = max(0, budget - int(front_out.mean_vectors.shape[1]))
+    back_out = subsample_gaussians_by_importance(back_cam, back_cap)
+    return front_out, back_out
+
+
+def _build_mask_only_entries(
+    objects: Sequence[DetectedObject],
+) -> tuple[ObjectBundleEntry, ...]:
+    entries: list[ObjectBundleEntry] = []
+    for idx, obj in enumerate(objects):
+        occ_ids = tuple(prev.object_id for prev in objects[:idx])
+        entries.append(
+            ObjectBundleEntry(
+                id=obj.object_id,
+                label=obj.label,
+                score=obj.score,
+                mask_file=f"masks/{obj.object_id}.png",
+                splat_file=None,
+                median_depth_m=obj.median_depth_m,
+                bbox_xyxy=obj.bbox_xyxy,
+                splat_count=0,
+                front_splat_count=0,
+                occluder_ids=occ_ids,
+            )
+        )
+    return tuple(entries)
+
+
+def _save_reconstructed_object(
+    obj: DetectedObject,
+    pred: Sam3DPrediction,
+    occ_mask: npt.NDArray[np.bool_],
+    scene_ctx: tuple[
+        npt.NDArray[np.uint8], npt.NDArray[np.float32], float, ExtractorConfig
+    ],
+    occ_ids: tuple[str, ...],
+) -> ObjectBundleEntry:
+    rgb, points_3d, focal_px, cfg = scene_ctx
+    alpha = (obj.mask >= 128).astype(np.float32)
+    sam3d_cam = transform_sam3d_to_opencv(pred)
+    aligned = align_gaussians_to_silhouette(
+        sam3d_cam, points_3d, alpha, focal_px, occluder_mask=occ_mask
+    )
+    front_raw, back_raw = densify_and_retexture_front_gaussians(
+        aligned,
+        rgb,
+        alpha,
+        focal_px,
+        cfg.splats_per_object,
+        occluder_mask=occ_mask,
+    )
+    front_c, back_c = _cap_front_back_budget(
+        front_raw, back_raw, cfg.splats_per_object
+    )
+    splat_rel = f"objects/{obj.object_id}.pt"
+    total_n, front_n = save_object_splats(
+        cfg.output_dir / splat_rel, front_c, back_c
+    )
+    return ObjectBundleEntry(
+        id=obj.object_id,
+        label=obj.label,
+        score=obj.score,
+        mask_file=f"masks/{obj.object_id}.png",
+        splat_file=splat_rel,
+        median_depth_m=obj.median_depth_m,
+        bbox_xyxy=obj.bbox_xyxy,
+        splat_count=total_n,
+        front_splat_count=front_n,
+        occluder_ids=occ_ids,
+    )
+
+
+def _reconstruct_objects_batch(
+    ordered: Sequence[DetectedObject],
+    occluders: Sequence[npt.NDArray[np.bool_]],
+    scene_ctx: tuple[
+        npt.NDArray[np.uint8], npt.NDArray[np.float32], float, ExtractorConfig
+    ],
+    device: torch.device,
+) -> tuple[ObjectBundleEntry, ...]:
+    rgb, points_3d, focal_px, cfg = scene_ctx
+    requests = [
+        Sam3DObjectRequest(
+            rgb=rgb,
+            mask=obj.mask,
+            pointmap=points_3d,
+            focal_px=focal_px,
+            object_id=obj.object_id,
+        )
+        for obj in ordered
+    ]
+    model = Sam3DObjectsModel(ss_steps=cfg.ss_steps, slat_steps=cfg.slat_steps)
+    try:
+        preds = model.predict_batch(requests, device)
+    finally:
+        model.unload()
+        _clear_cuda()
+    entries: list[ObjectBundleEntry] = []
+    for idx, (obj, pred, occ_mask) in enumerate(
+        zip(ordered, preds, occluders, strict=True)
+    ):
+        occ_ids = tuple(prev.object_id for prev in ordered[:idx])
+        entries.append(
+            _save_reconstructed_object(obj, pred, occ_mask, scene_ctx, occ_ids)
+        )
+    return tuple(entries)
+
+
+def run_extraction(
+    input_path: Path, cfg: ExtractorConfig
+) -> SceneObjectsManifest:
+    """Run segmentation, MoGe geometry, and stage-batched SAM 3D extraction."""
+    t0 = time.perf_counter()
+    _set_seeds(cfg.seed)
+    device = device_for()
+    rgb, focal_px = _prepare_working_image(
+        input_path, cfg.max_edge, cfg.focal_mm
+    )
+    raw = _detect_raw_objects(rgb, cfg, device)
+    _clear_cuda()
+    points_3d = _predict_pointmap(rgb, focal_px, cfg.moge_version, device)
+    _clear_cuda()
+    ordered, occluders = filter_and_order_objects(raw, points_3d, cfg.segment)
+    cfg.output_dir.mkdir(parents=True, exist_ok=True)
+    for obj in ordered:
+        save_mask_png(
+            obj.mask, cfg.output_dir / "masks" / f"{obj.object_id}.png"
+        )
+    save_preview_masks(rgb, ordered, cfg.output_dir / "preview_masks.png")
+    if cfg.masks_only or not ordered:
+        entries = _build_mask_only_entries(ordered)
+    else:
+        entries = _reconstruct_objects_batch(
+            ordered, occluders, (rgb, points_3d, focal_px, cfg), device
+        )
+    manifest = SceneObjectsManifest(
+        schema_version=BUNDLE_SCHEMA_VERSION,
+        image_hw=(int(rgb.shape[0]), int(rgb.shape[1])),
+        focal_px=focal_px,
+        moge_version=cfg.moge_version,
+        objects=entries,
+    )
+    write_bundle_manifest(cfg.output_dir, manifest)
+    total_splats = sum(e.splat_count for e in entries)
+    elapsed = time.perf_counter() - t0
+    print(
+        f"[scene-objects] Exported {len(entries)} objects "
+        f"({total_splats} splats) to {cfg.output_dir} in {elapsed:.2f}s",
+        file=sys.stderr,
+        flush=True,
+    )
+    return manifest
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint for ``python -m splat_studio.scene_objects``."""
+    input_path, cfg = _parse_args(argv)
+    if not input_path.is_file():
+        print(f"Error: Input image not found: {input_path}", file=sys.stderr)
+        return 1
+    try:
+        run_extraction(input_path, cfg)
+    except (Sam3DAuthError, OSError, ValueError, RuntimeError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+__all__ = ["ExtractorConfig", "main", "run_extraction"]

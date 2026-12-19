@@ -64,6 +64,7 @@ _LR_OPACITY = 5e-2
 _LR_LOG_SCALES = 5e-3
 _LR_QUATS = 1e-3
 _GROW_GRAD2D_ABSGRAD = 0.0008
+_BACK_GEOM_GRAD_SCALE = 0.15
 
 
 class _BackendShim(ModuleType):
@@ -129,6 +130,7 @@ class DistillRoundRequest:
     novel_views: list[NovelRender]
     config: RefineConfig
     round_idx: int
+    protected_mask: torch.Tensor | None = None
 
 
 class RasterizerFn(Protocol):
@@ -203,6 +205,7 @@ class _TrainState:
     means_scheduler: ExponentialLR
     density: _DensityController | None
     rasterizer: RasterizerFn
+    protected_mask: torch.Tensor | None = None
 
 
 def _ensure_gsplat_cuda_backend() -> None:
@@ -588,6 +591,13 @@ def _build_supervision_views(
     src_valid = torch.from_numpy(
         geom.valid_mask[pad : pad + inner_h, pad : pad + inner_w].astype(bool)
     ).to(device)
+    if geom.object_union_mask is not None:
+        obj_inner = torch.from_numpy(
+            geom.object_union_mask[
+                pad : pad + inner_h, pad : pad + inner_w
+            ].astype(bool)
+        ).to(device)
+        src_valid = src_valid & ~obj_inner
     scene_scale = max(0.1, compute_pivot_depth(geom.points_3d, geom.valid_mask))
     return _SupervisionViews(
         src_rgb_hw3=src_hw3,
@@ -739,6 +749,38 @@ def _compute_step_loss(
     return loss
 
 
+def _damp_protected_gradients(
+    param_dict: dict[str, torch.nn.Parameter],
+    protected_mask: torch.Tensor | None,
+) -> None:
+    if protected_mask is None or not bool(protected_mask.any().item()):
+        return
+    mask = protected_mask
+    for name in ("means", "quats", "scales", "opacities"):
+        grad = param_dict[name].grad
+        if grad is None or grad.shape[0] != mask.shape[0]:
+            continue
+        grad[mask] = grad[mask] * _BACK_GEOM_GRAD_SCALE
+
+
+def _attach_protected_mask(
+    state: _TrainState,
+    protected_mask: torch.Tensor | None,
+) -> _TrainState:
+    if protected_mask is None or not bool(protected_mask.any().item()):
+        return state
+    return _TrainState(
+        param_dict=state.param_dict,
+        optimizers=state.optimizers,
+        means_scheduler=state.means_scheduler,
+        density=None,
+        rasterizer=state.rasterizer,
+        protected_mask=protected_mask.to(
+            device=state.param_dict["means"].device, dtype=torch.bool
+        ),
+    )
+
+
 def _run_opt_step(
     state: _TrainState,
     target: _RenderTarget,
@@ -764,6 +806,7 @@ def _run_opt_step(
         rgb_hw3, depth_hw, _ = state.rasterizer(req)
     loss = _compute_step_loss(state, target, step_cfg, (rgb_hw3, depth_hw))
     torch.autograd.backward(loss)
+    _damp_protected_gradients(state.param_dict, state.protected_mask)
     for opt in state.optimizers.values():
         opt.step()
     state.means_scheduler.step()
@@ -1022,12 +1065,15 @@ def run_distillation_round(
     novel_targets = _prepare_novel_targets(
         request.novel_views, views.focal_px, device
     )
-    state = _make_train_state(
-        request.params,
-        views,
-        config,
-        rasterizer,
-        (config.round_steps, config.sh_degree > 0),
+    state = _attach_protected_mask(
+        _make_train_state(
+            request.params,
+            views,
+            config,
+            rasterizer,
+            (config.round_steps, config.sh_degree > 0),
+        ),
+        request.protected_mask,
     )
     _run_distill_steps(state, views, novel_targets, request)
     updated = _detached_params(state.param_dict)
