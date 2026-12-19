@@ -1,6 +1,6 @@
 # System Knowledge Base
 
-Verified against: `443c2ca` (`improve_back_geometry_reconstruction`)
+Verified against: `99287fc` (`improve_back_geometry_reconstruction`)
 
 This knowledge base documents the architecture, tooling, standing decisions, and verified run history for **Splat Studio**, tracked in [`kaichoulyc/monocular_gausian_splatting`](https://github.com/kaichoulyc/monocular_gausian_splatting).
 
@@ -14,6 +14,7 @@ Check each file's **Verified against** commit against `HEAD` before relying on i
 | [decisions.md](decisions.md) | Standing architectural, packaging, Windows, and macOS Apple Silicon compatibility decisions |
 | [run-history.md](run-history.md) | Chronological log of verified builds, tests, and GPU/CoreML inference runs |
 | [desktop-build-and-ship.md](../desktop-build-and-ship.md) | Windows & macOS desktop build, ONNX export, Hugging Face hosting, and installer shipping guide |
+| [hunyuan3d-subject360-research.md](../hunyuan3d-subject360-research.md) | Research notes, telephoto depth measurements, bust-grafting design, and benchmarks for pure-PyTorch Hunyuan3D Subject 360° |
 
 ## Quick Commands (Windows)
 
