@@ -460,3 +460,20 @@ Verified against: `37e5471` (`main`)
 - **Quality Gates**:
   - `tools/gs_refine/`: `ruff format --check` (`27` files), `ruff check`, strict `mypy` (`27` source files), `pytest -q` — **`117 passed, 2 skipped`**.
   - Root: `pytest -q` — **`133 passed, 4 skipped`**.
+
+## 2026-12-19 (`8471854`..HEAD, branch `tiled_highres_3dgs`) — Full-Frame MoGe-2 + Parallax-Matched Tiled Difix Curvature Fix
+- **Root-Cause Diagnosis (`diag_novel005_global_vs_tiled_moge.png`)**:
+  - Sub-cropping telephoto `DSC_2443.jpg` (`14.9°` full-frame FOV -> `7.5°` per `1024×1024` tile) pushed MoGe-2 outside its training FOV distribution, producing `-34%` to `+155%` mid-frequency dome/shear distortion (curved lampposts, tilted `P` sign, sheared bus, curved street).
+  - Single-pass full-frame MoGe-2 at `2560×2048` took only **`3.92s`** (`2,990.4 MB` VRAM) with laser-straight geometry.
+  - Additionally, unshifted `source_rgb` tile crops paired shifted foreground vehicles (`~500–750 px` parallax at `6°` orbit) with the wrong reference region during Stage 4 tiled Difix.
+- **Fixes Applied**:
+  - Reverted `geom.py` to single-pass full-frame `moge.predict` (preserving telephoto perspective priors) and removed the unused tiled-MoGe fusion helpers from `tiling.py`.
+  - Added `ParallaxContext` + `match_source_tile_window` in `tiling.py` and wired parallax-shifted source reference crops into `refine_tiled_with_difix` (`cli.py`).
+  - Updated `tools/gs_refine/tests/test_tiling.py` with identity, translation, boundary-clamp, and parallax-shifted Difix tests.
+- **Live GPU E2E (`DSC_2443.jpg`, `dsc2443_tiled_v2`, `--tiled --max-edge 2560 --max-tilt 6.0 --preview-edge 1920`)**:
+  - Stage timings & VRAM: `stage1_geometry=13.893s` (`2,990.42 MB`), `stage2_init=4.478s` (`198.0 MB`), `stage3_warm_fit=21.528s` (`2,184.74 MB`), `stage4_round1=185.458s` (`5,793.05 MB`), `stage4_round2=188.302s` (`6,137.47 MB`), `stage5_export=2.525s` (`1,103.09 MB`).
+  - **Total**: **`416.265s`**, peak VRAM **`6,137.47 MB`**, **`1,499,603` splats**, `warm_psnr_db=31.743`, `source_psnr_db=31.677` (`+0.11 dB` vs. v1), `source_ssim=0.92928`.
+  - **Visual inspection (`novel_005.png`, `compare_005.png`, `tiled_detail_crops.png`)**: Laser-straight left lamppost, upright blue `P` sign, upright solid bus and vehicles, straight street, zero tile seams, and improved `512×512` crop MAEs (`taxi 3.57`, `lanterns 6.07`, `mpv_peds 4.61`, `distant 5.94`).
+- **Quality Gates**:
+  - `tools/gs_refine/`: `ruff format --check` (`27` files), `ruff check`, strict `mypy` (`27` source files), `pytest -q` — **`117 passed, 2 skipped`**.
+  - Root: `pytest -q` — **`133 passed, 4 skipped`**.

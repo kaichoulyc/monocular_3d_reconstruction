@@ -58,7 +58,11 @@ from gs_refine.optimize import (
     run_warm_fit,
 )
 from gs_refine.seeding import SeedHoleRequest, seed_hole_gaussians
-from gs_refine.tiling import compute_tile_grid, refine_tiled_with_difix
+from gs_refine.tiling import (
+    ParallaxContext,
+    compute_tile_grid,
+    refine_tiled_with_difix,
+)
 
 
 @dataclass(frozen=True)
@@ -172,8 +176,8 @@ def _add_pipeline_args(parser: argparse.ArgumentParser) -> None:
         "--tiled",
         action="store_true",
         help=(
-            "Enable global-anchored tiled high-res depth, tiled gsplat crop"
-            " optimization, and tiled Difix novel-view refinement."
+            "Enable full-frame MoGe geometry + tiled gsplat crop optimization"
+            " + parallax-matched tiled Difix novel-view refinement."
         ),
     )
     parser.add_argument(
@@ -574,14 +578,21 @@ def _refine_single_render(
     source_rgb: NDArray[np.uint8],
     difix: DifixRefiner,
     config: RefineConfig,
-    seed: int,
+    seed_and_focal: tuple[int, float],
 ) -> NovelRender:
+    seed, focal_px = seed_and_focal
     if config.tiled and max(render.rgb.shape[:2]) > config.tile_size:
+        parallax = ParallaxContext(
+            depth_hw=render.depth,
+            world_to_cam=render.pose.world_to_cam,
+            focal_px=focal_px,
+        )
         fixed = refine_tiled_with_difix(
             render.rgb,
             source_rgb,
             difix,
             (config.tile_size, config.tile_overlap, seed),
+            parallax=parallax,
         )
     else:
         fixed = difix.refine(render.rgb, source_rgb, seed=seed)
@@ -592,9 +603,10 @@ def _refine_with_difix(
     renders: list[NovelRender],
     source_rgb: NDArray[np.uint8],
     config: RefineConfig,
-    round_idx: int,
+    round_and_focal: tuple[int, float],
     device: torch.device,
 ) -> list[NovelRender]:
+    round_idx, focal_px = round_and_focal
     difix = DifixRefiner()
     difix.load(device)
     try:
@@ -604,7 +616,7 @@ def _refine_with_difix(
                 source_rgb,
                 difix,
                 config,
-                config.seed + round_idx * 100 + view_idx,
+                (config.seed + round_idx * 100 + view_idx, focal_px),
             )
             for view_idx, render in enumerate(renders)
         ]
@@ -640,7 +652,11 @@ def _render_and_refine_views(
     )
     _release_cuda_cache()
     return _refine_with_difix(
-        renders, source_rgb, config, round_idx, params.means.device
+        renders,
+        source_rgb,
+        config,
+        (round_idx, geom.focal_px),
+        params.means.device,
     )
 
 
