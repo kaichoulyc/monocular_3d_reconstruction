@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `782928c` (`main`)
+Verified against: `37e5471` (`main`)
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -423,3 +423,24 @@ Verified against: `782928c` (`main`)
   - **Stage 0 (`--auto-objects --max-objects 8`)**: Cleanly segmented & reconstructed 8 hero vehicles in front-to-back order (`obj_00_car 40.3m`, `obj_01_car 48.2m`, `obj_02_car 55.9m`, `obj_03_car 58.8m`, `obj_04_car 61.3m`, `obj_05_bus 65.5m`, `obj_06_car 70.6m`, `obj_07_truck 75.7m`; `480,000` object splats, `243.62s` cold incl. initial Mask2Former download). Metric object extents matched real vehicles (`2.2–2.5 m` wide, `3.5–5.4 m` long, `2.1–2.7 m` tall).
   - **Run 1 (`--max-tilt 25.0`, cold)**: `999,980` splats (`480,000` obj + `129,106` seeded), `source_psnr_db=35.922`, `source_ssim=0.98552`, `peak_vram_mb=5304.01`, `total_elapsed_s=414.088s`. (`25°` exceeded the `14.9°` telephoto FOV, swinging novel views outside the frustum.)
   - **Run 2 (`--objects-dir`, `--max-tilt 6.0`, warm bundle reuse)**: `999,968` splats (`480,000` obj + `129,060` seeded), `warm_psnr_db=32.126`, `source_psnr_db=35.87`, `source_ssim=0.98442`, `peak_vram_mb=5310.59`, `total_elapsed_s=125.33s` (`stage1_geometry=6.80s`, `stage2_init=0.84s`, `stage3_warm_fit=11.70s`, `stage4_round1=59.67s`, `stage4_round2=44.52s`, `stage5_export=1.69s`). Sharp source-view alignment with zero double shells or gamma darkening, solid 3D vehicle parallax at `±6°` (`novel_005.png`, `compare_005.png`). Observed artifacts: bottom-left frame-cropped taxi (`obj_00_car`) shows a flat-cut bottom edge; Stage 4 hole seeding still adds mild speckling along occluded street edges.
+
+## 2026-12-19 (`37e5471`..HEAD) — LHM++ Multi-View Sparse CG Distillation (Replacing `0.90` Opacity Floor)
+- **Root-Cause Audit (`DSC_1256-2.jpg` under exact `web/viewer.js` `2.8σ` anisotropic math)**:
+  - The prior Gate 0 preview used clamped isotropic `<= 4 px` dots, masking how `densify_and_retexture_front_gaussians` + `opacity.clamp(min=0.90)` hardened soft overlapping head splats (raw median opacity `~0.15` on head) into dark chin smears and red lip blotches at `45°–90°`.
+  - Gate 0A tested upstream `MLPPixelShuffleDPTHead` (`neural_renderer`, `0.014s–0.023s/view`); it rendered cleanly but was only marginally sharper than raw GS due to `840×504` single-view inputs (~`80 px` head), so it was omitted from production.
+- **Implementation**:
+  - Added `splat_studio/layered/lhmpp_distill.py`: `DistillCamera`, `DistillConfig`, `DistillInput`, `subdivide_front_energy_preserving` (`2×2` split with energy-preserving opacity `1 - (1 - α)^0.55` capped to `subject_budget`), and `distill_lhmpp_multiview` (1-pass tile-skipped sparse transmittance `W_v`, interior-only photo masking `(alpha >= 0.90) & (trans <= 0.15)`, auto-framed upper-body/head closeup camera, non-conflicting orbit views `(-135°, -90°, -55°, 55°, 90°, 135°, 180°)`, `lam=0.25`, `wt_full=3.0`, `wt_face=5.0`, `wt_orbit=1.0`, `35` Jacobi-preconditioned CG iterations in sRGB space returning linear RGB CPU `Gaussians3D`).
+  - Updated `splat_studio/layered/lhmpp_fuse.py` (lowered `_MIN_INIT_OPACITY = 0.02`, removed `_FRONT_OPACITY_FLOOR` and `densify_and_retexture_front_gaussians`, added `device: torch.device | None = None`, runs `distill_lhmpp_multiview` on CUDA and clean aligned raw LHM++ on CPU) and `splat_studio/layered/subject360.py` (passes `device=request.device`).
+  - Added `tests/test_lhmpp_distill.py` and updated `tests/test_lhmpp_fuse.py` for soft-opacity preservation and `0.02` dust threshold.
+- **Gate 0C-v2 Verification (`DSC_1256-2.jpg`, exact `web/viewer.js` `2.8σ` anisotropic math)**:
+  - Subdivided `53,496` front splats → `N=315,876` (`op med=0.313`).
+  - Core distill timing: `11.32s` (`vis_0` + 7 orbit refs) + `30.49s` (9 sparse `W_v`, `11.63M` nnz) + `2.33s` (35 CG iters, `clamped pct=1.26%`) = **`44.14s`**, peak VRAM **`0.91 GB`**.
+  - `0deg fg MSE: 0.01427 -> 0.00286` (**5.0× drop**); `Face fg MSE: 0.01917 -> 0.00361` (**5.3× drop**); visually confirmed zero shoulder/leg rim ghost, sharp face/badge/zipper/floral print, clean `45°`/`90°` sides, and clean `180°` back.
+- **Live GPU E2E (`$env:SPLAT_RUN_LHMPP_E2E='1'; uv run --no-sync pytest tests/test_lhmpp_e2e.py -v -s`)**:
+  - **Result**: **`1 passed in 80.78s`** (`< 90s` target, `< 16 GB` peak VRAM).
+- **Full Quality Gates**:
+  - `uv run --no-sync ruff format --check splat_studio tests tools/export_desktop_onnx.py` — passed (`61` files).
+  - `uv run --no-sync ruff check splat_studio tests tools/export_desktop_onnx.py` — passed.
+  - `uv run --no-sync mypy splat_studio tests tools/export_desktop_onnx.py` — passed (`Success: no issues found in 61 source files`).
+  - `uv run --no-sync pytest -v` — **`133 passed, 4 skipped`** (`27.43s`).
+  - `node --test tests/viewer_zoom.test.mjs tests/viewer_360.test.mjs tests/mask_editor.test.mjs tests/video_export.test.mjs tests/workflow.test.mjs` — **`25/25 passed`**.

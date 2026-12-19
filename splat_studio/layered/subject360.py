@@ -320,6 +320,7 @@ def _fuse_and_push_bg(
                 focal_px=scene.focal,
                 lhmpp_pred=completion,
                 subject_budget=subject_budget,
+                device=request.device,
             )
         )
     elif isinstance(completion, Sam3DBodyPrediction):

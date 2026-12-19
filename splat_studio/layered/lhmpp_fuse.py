@@ -1,4 +1,4 @@
-"""Metric alignment, crop trimming, and front-photo retexturing for LHM++."""
+"""Metric alignment, crop trimming, and multi-view distillation for LHM++."""
 
 from __future__ import annotations
 
@@ -10,11 +10,11 @@ import torch
 
 from splat_studio.gaussians import Gaussians3D
 from splat_studio.layered.lhmpp import LhmppPrediction
-from splat_studio.layered.merge import merge_gaussians
-from splat_studio.layered.subject360_adapt import (
-    align_gaussians_to_silhouette,
-    densify_and_retexture_front_gaussians,
+from splat_studio.layered.lhmpp_distill import (
+    DistillInput,
+    distill_lhmpp_multiview,
 )
+from splat_studio.layered.subject360_adapt import align_gaussians_to_silhouette
 from splat_studio.layered.subject360_fuse import (
     Subject360FuseResult,
     _mask_gaussians,
@@ -25,8 +25,7 @@ from splat_studio.layered.subject360_fuse import (
 
 _MIN_DEPTH = 1e-4
 _MIN_VALID_SPLATS = 16
-_MIN_INIT_OPACITY = 0.05
-_FRONT_OPACITY_FLOOR = 0.90
+_MIN_INIT_OPACITY = 0.02
 _BOTTOM_TOUCH_ROWS = 5
 _BOTTOM_CROP_MARGIN_PX = 2.0
 
@@ -42,6 +41,7 @@ class LhmppFuseInput:
         focal_px: Camera focal length in pixels.
         lhmpp_pred: Raw posed LHM++ 3D Gaussian prediction.
         subject_budget: Maximum total splat budget allocated to the subject.
+        device: Optional compute device; enables GPU sparse CG distillation.
     """
 
     fg_rgb: npt.NDArray[np.uint8]
@@ -50,6 +50,7 @@ class LhmppFuseInput:
     focal_px: float
     lhmpp_pred: LhmppPrediction
     subject_budget: int
+    device: torch.device | None = None
 
 
 def srgb_to_linear(
@@ -171,16 +172,33 @@ def trim_bottom_cropped_gaussians(
     return _mask_gaussians(gaussians, keep)
 
 
+def _clamp_to_budget(gaussians: Gaussians3D, budget: int) -> Gaussians3D:
+    """Keep top ``budget`` highest-opacity Gaussians when over budget."""
+    total = int(gaussians.mean_vectors.shape[1])
+    if total <= budget:
+        return gaussians
+    scores = gaussians.opacities[0].reshape(-1)
+    top_idx = torch.topk(scores, k=budget).indices
+    return Gaussians3D(
+        mean_vectors=gaussians.mean_vectors[:, top_idx],
+        singular_values=gaussians.singular_values[:, top_idx],
+        quaternions=gaussians.quaternions[:, top_idx],
+        colors=gaussians.colors[:, top_idx],
+        opacities=gaussians.opacities[:, top_idx],
+    )
+
+
 def fuse_moge_and_lhmpp(inputs: LhmppFuseInput) -> Subject360FuseResult:
-    """Align LHM++ to silhouette, retexture front from photo, convert to NDC.
+    """Align LHM++ to silhouette, distill photo colors on CUDA, convert to NDC.
 
     Uses silhouette alignment without MoGe-3 ray Z-warping so LHM++ keeps its
-    natural anatomical 3D nose/chin/head profile while front-facing child
-    splats inherit crisp photo texture with a ``0.90`` opacity floor.
+    natural anatomical 3D nose/chin/head profile. On CUDA, front-visible splats
+    undergo energy-preserving ``2x2`` subdivision and global multi-view sparse
+    CG color distillation against the interior-masked photo and orbit views.
 
     Args:
-        inputs: Foreground RGB, matte, MoGe-3 points, focal, LHM++ output, and
-            subject splat budget.
+        inputs: Foreground RGB, matte, MoGe-3 points, focal, LHM++ output,
+            subject splat budget, and optional compute device.
 
     Returns:
         ``Subject360FuseResult`` in NDC-scaled space with metric focus center.
@@ -197,22 +215,32 @@ def fuse_moge_and_lhmpp(inputs: LhmppFuseInput) -> Subject360FuseResult:
     g_trimmed = trim_bottom_cropped_gaussians(
         g_aligned, inputs.alpha, inputs.focal_px
     )
-    front_g, back_g = densify_and_retexture_front_gaussians(
-        g_trimmed,
-        inputs.fg_rgb,
-        inputs.alpha,
-        inputs.focal_px,
-        inputs.subject_budget,
+    g_trimmed = _clamp_to_budget(g_trimmed, inputs.subject_budget)
+    use_cuda = (
+        inputs.device is not None
+        and inputs.device.type == "cuda"
+        and torch.cuda.is_available()
     )
-    if front_g.mean_vectors.shape[1] > 0:
-        front_g = front_g._replace(
-            opacities=front_g.opacities.clamp(min=_FRONT_OPACITY_FLOOR)
+    if use_cuda:
+        subject_metric, front_count = distill_lhmpp_multiview(
+            DistillInput(
+                gaussians=g_trimmed,
+                fg_rgb=inputs.fg_rgb,
+                alpha=inputs.alpha,
+                focal_px=inputs.focal_px,
+                subject_budget=inputs.subject_budget,
+                device=inputs.device,
+            )
         )
-    subject_metric = merge_gaussians(front_g, back_g)
+    else:
+        subject_metric, front_count = g_trimmed, 0
+
     valid = _valid_gaussian_mask(subject_metric)
     subject_metric = _mask_gaussians(subject_metric, valid)
-    if subject_metric.mean_vectors.shape[1] == 0:
+    total = int(subject_metric.mean_vectors.shape[1])
+    if total == 0:
         raise ValueError("Fused LHM++ 360° subject contains zero valid splats.")
+    front_count = min(front_count, total)
 
     height, width = inputs.fg_rgb.shape[:2]
     focus_pts = subject_metric.mean_vectors[0].detach().float().cpu().numpy()
@@ -223,8 +251,8 @@ def fuse_moge_and_lhmpp(inputs: LhmppFuseInput) -> Subject360FuseResult:
     return Subject360FuseResult(
         subject_ndc=subject_ndc,
         focus_center=focus_center,
-        moge_count=int(front_g.mean_vectors.shape[1]),
-        sam3d_count=int(back_g.mean_vectors.shape[1]),
+        moge_count=front_count,
+        sam3d_count=total - front_count,
     )
 
 
