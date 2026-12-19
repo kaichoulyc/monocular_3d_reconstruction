@@ -86,8 +86,12 @@ def _make_ndc_gaussians(count: int, z_val: float = 2.0) -> Gaussians3D:
 
 
 def test_status_exposes_sam3d_availability_without_blocking() -> None:
-    """Verify /api/status surfaces lhmpp, sam3d, and sam3d_body status."""
+    """Verify /api/status surfaces hunyuan3d, lhmpp, sam3d, and body status."""
     with (
+        patch(
+            "splat_studio.layered.hunyuan3d.hunyuan3d_status",
+            return_value=(True, "Hunyuan3D ready"),
+        ),
         patch(
             "splat_studio.layered.lhmpp.lhmpp_status",
             return_value=(True, "LHM++ ready"),
@@ -104,6 +108,8 @@ def test_status_exposes_sam3d_availability_without_blocking() -> None:
     ):
         data = client.get("/api/status").json()
     assert data["ready"] is True
+    assert data["hunyuan3d_available"] is True
+    assert "Hunyuan3D ready" in data["hunyuan3d_detail"]
     assert data["lhmpp_available"] is True
     assert "LHM++ ready" in data["lhmpp_detail"]
     assert data["sam3d_available"] is False
@@ -768,8 +774,23 @@ def test_subject360_engine_routing_and_validation(
 def test_lhmpp_default_priority_and_orchestrator_routing(
     tmp_path: Path,
 ) -> None:
-    """Verify lhmpp->body->objects default priority and lhmpp routing."""
+    """Verify hunyuan3d->lhmpp->body->objects priority and lhmpp routing."""
     with (
+        patch(
+            "splat_studio.layered.hunyuan3d.hunyuan3d_status",
+            return_value=(True, "ok"),
+        ),
+        patch(
+            "splat_studio.layered.lhmpp.lhmpp_status",
+            return_value=(True, "ok"),
+        ),
+    ):
+        assert server.resolve_subject360_engine(None) == "hunyuan3d"
+    with (
+        patch(
+            "splat_studio.layered.hunyuan3d.hunyuan3d_status",
+            return_value=(False, "missing"),
+        ),
         patch(
             "splat_studio.layered.lhmpp.lhmpp_status",
             return_value=(True, "ok"),
@@ -782,6 +803,10 @@ def test_lhmpp_default_priority_and_orchestrator_routing(
         assert server.resolve_subject360_engine(None) == "lhmpp"
     with (
         patch(
+            "splat_studio.layered.hunyuan3d.hunyuan3d_status",
+            return_value=(False, "missing"),
+        ),
+        patch(
             "splat_studio.layered.lhmpp.lhmpp_status",
             return_value=(False, "missing"),
         ),
@@ -792,6 +817,10 @@ def test_lhmpp_default_priority_and_orchestrator_routing(
     ):
         assert server.resolve_subject360_engine(None) == "body"
     with (
+        patch(
+            "splat_studio.layered.hunyuan3d.hunyuan3d_status",
+            return_value=(False, "missing"),
+        ),
         patch(
             "splat_studio.layered.lhmpp.lhmpp_status",
             return_value=(False, "missing"),
@@ -870,4 +899,64 @@ def test_lhmpp_default_priority_and_orchestrator_routing(
     lhmpp.unload.assert_called_once()
     p_fuse.assert_called_once()
     assert meta["engine"] == "lhmpp"
+    assert meta["orbit_mode"] == "360"
+
+
+def test_hunyuan3d_orchestrator_routing(tmp_path: Path) -> None:
+    """Verify reconstruct_subject360 routes engine='hunyuan3d' cleanly."""
+    from splat_studio.layered import subject360 as s360_mod
+    from splat_studio.layered.hunyuan3d import Hunyuan3DPrediction
+    from splat_studio.layered.subject360_fuse import Subject360FuseResult
+
+    src = tmp_path / "hy.png"
+    mask = tmp_path / "hym.png"
+    Image.new("RGB", (32, 32), color=(90, 120, 150)).save(src)
+    m_arr = np.zeros((32, 32), dtype=np.uint8)
+    m_arr[8:24, 8:24] = 255
+    Image.fromarray(m_arr, mode="L").save(mask)
+    xs = np.linspace(-0.2, 0.2, 32, dtype=np.float32)
+    ys = np.linspace(-0.2, 0.2, 32, dtype=np.float32)
+    gx, gy = np.meshgrid(xs, ys)
+    pts = np.stack([gx * 2.0, gy * 2.0, np.full_like(gx, 2.0)], axis=-1)
+    nrm = np.zeros((32, 32, 3), dtype=np.float32)
+    nrm[..., 2] = -1.0
+    fg = MagicMock()
+    fg.predict.return_value = (pts, nrm)
+    hy3d = MagicMock()
+    hy3d.predict.return_value = MagicMock(spec=Hunyuan3DPrediction)
+    fake_fused = Subject360FuseResult(
+        subject_ndc=_make_ndc_gaussians(12),
+        focus_center=(0.0, 0.0, 2.0),
+        moge_count=8,
+        sam3d_count=4,
+    )
+    runner = LayeredRunner(
+        inpainter=MagicMock(),
+        foreground=fg,
+        sam3d=MagicMock(),
+        sam3d_body=MagicMock(),
+        lhmpp=MagicMock(),
+        hunyuan3d=hy3d,
+    )
+    with patch.object(
+        s360_mod, "fuse_moge_and_hunyuan3d", return_value=fake_fused
+    ) as p_fuse:
+        meta = s360_mod.reconstruct_subject360(
+            runner,
+            ReconstructRequest(
+                source=src,
+                mask_path=mask,
+                splat_out=tmp_path / "hy360.splat",
+                settings=MaskSettings(inpaint_bg=False),
+                device=torch.device("cpu"),
+                limit=500,
+                publish=lambda *_: None,
+                step=lambda *_: None,
+                subject360_engine="hunyuan3d",
+            ),
+        )
+    hy3d.predict.assert_called_once()
+    hy3d.unload.assert_called_once()
+    p_fuse.assert_called_once()
+    assert meta["engine"] == "hunyuan3d"
     assert meta["orbit_mode"] == "360"

@@ -168,18 +168,24 @@ def resolve_mode(raw_mode: str | None) -> str:
 
 
 def resolve_subject360_engine(raw_engine: str | None) -> str:
-    """Resolve Subject 360° engine ('lhmpp', 'body', or 'objects')."""
+    """Resolve Subject 360° engine ('hunyuan3d', 'lhmpp', 'body', 'objects')."""
     if raw_engine is None:
+        from splat_studio.layered.hunyuan3d import hunyuan3d_status
         from splat_studio.layered.lhmpp import lhmpp_status
         from splat_studio.layered.sam3d_body import sam3d_body_status
 
+        hunyuan_ok, _ = hunyuan3d_status()
+        if hunyuan_ok:
+            return "hunyuan3d"
         lhmpp_ok, _ = lhmpp_status()
         if lhmpp_ok:
             return "lhmpp"
         body_ok, _ = sam3d_body_status()
         return "body" if body_ok else "objects"
-    if raw_engine not in {"lhmpp", "body", "objects"}:
-        raise HTTPException(400, "Engine must be lhmpp, body, or objects.")
+    if raw_engine not in {"hunyuan3d", "lhmpp", "body", "objects"}:
+        raise HTTPException(
+            400, "Engine must be hunyuan3d, lhmpp, body, or objects."
+        )
     return raw_engine
 
 
@@ -402,11 +408,13 @@ def runtime_device() -> str:
 @app.get("/api/status")
 async def status():
     from splat_studio.layered.gs_refine_bridge import gs_refine_status
+    from splat_studio.layered.hunyuan3d import hunyuan3d_status
     from splat_studio.layered.lhmpp import lhmpp_status
     from splat_studio.layered.sam3d import sam3d_status
     from splat_studio.layered.sam3d_body import sam3d_body_status
 
     gs_refine_available, gs_refine_detail = gs_refine_status()
+    hunyuan3d_available, hunyuan3d_detail = hunyuan3d_status()
     lhmpp_available, lhmpp_detail = lhmpp_status()
     sam3d_available, sam3d_detail = sam3d_status()
     sam3d_body_available, sam3d_body_detail = sam3d_body_status()
@@ -420,6 +428,8 @@ async def status():
         "max_import_bytes": MAX_IMPORT_BYTES,
         "gs_refine_available": gs_refine_available,
         "gs_refine_detail": gs_refine_detail,
+        "hunyuan3d_available": hunyuan3d_available,
+        "hunyuan3d_detail": hunyuan3d_detail,
         "lhmpp_available": lhmpp_available,
         "lhmpp_detail": lhmpp_detail,
         "sam3d_available": sam3d_available,

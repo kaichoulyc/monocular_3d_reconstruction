@@ -20,6 +20,11 @@ from splat_studio.layered.foreground import (
     clean_foreground_edge_depth,
     decontaminate_edge_colors,
 )
+from splat_studio.layered.hunyuan3d import Hunyuan3DPrediction
+from splat_studio.layered.hunyuan3d_fuse import (
+    Hunyuan3DFuseInput,
+    fuse_moge_and_hunyuan3d,
+)
 from splat_studio.layered.lhmpp import LhmppPrediction
 from splat_studio.layered.lhmpp_fuse import (
     LhmppFuseInput,
@@ -261,6 +266,25 @@ def _run_lhmpp_completion(
     return prediction, round(time.perf_counter() - start, 3)
 
 
+def _run_hunyuan3d_completion(
+    runner: LayeredRunner,
+    scene: _SceneInputs,
+    request: ReconstructRequest,
+) -> tuple[Hunyuan3DPrediction, float]:
+    """Run sequential pure-PyTorch Hunyuan3D shape+paint and unload."""
+    request.step("complete_360")
+    request.publish("completing_360", 60)
+    binary_mask = ((scene.alpha >= 0.5).astype(np.uint8) * 255).astype(np.uint8)
+    start = time.perf_counter()
+    try:
+        prediction = runner.hunyuan3d.predict(
+            scene.rgb, binary_mask, scene.focal, request.device
+        )
+    finally:
+        runner.hunyuan3d.unload()
+    return prediction, round(time.perf_counter() - start, 3)
+
+
 def _empty_gaussians(device: torch.device) -> Gaussians3D:
     """Return an empty ``Gaussians3D`` container on ``device``."""
     return Gaussians3D(
@@ -296,11 +320,19 @@ def _lift_optional_bg(
     return _lift_moge_background(bg_lift, bg_budget)
 
 
+_CompletionPred = (
+    Sam3DPrediction
+    | Sam3DBodyPrediction
+    | LhmppPrediction
+    | Hunyuan3DPrediction
+)
+
+
 def _fuse_and_push_bg(
     runner: LayeredRunner,
     scene: _SceneInputs,
     geom: _MogeGeometry,
-    completion: Sam3DPrediction | Sam3DBodyPrediction | LhmppPrediction,
+    completion: _CompletionPred,
     request: ReconstructRequest,
 ) -> tuple[Subject360FuseResult, Gaussians3D, float]:
     """Align/fuse MoGe-3 front + 360° back and push in-hole BG behind 360°."""
@@ -312,7 +344,19 @@ def _fuse_and_push_bg(
     raw_bg_g = _lift_optional_bg(runner, scene, geom, bg_budget)
     bg_count = 0 if raw_bg_g is None else int(raw_bg_g.mean_vectors.shape[1])
     subject_budget = max(1, request.limit - min(bg_budget, bg_count))
-    if isinstance(completion, LhmppPrediction):
+    if isinstance(completion, Hunyuan3DPrediction):
+        fused = fuse_moge_and_hunyuan3d(
+            Hunyuan3DFuseInput(
+                fg_rgb=geom.fg_rgb,
+                alpha=scene.alpha,
+                clean_pts=geom.clean_pts,
+                focal_px=scene.focal,
+                pred=completion,
+                subject_budget=subject_budget,
+                device=request.device,
+            )
+        )
+    elif isinstance(completion, LhmppPrediction):
         fused = fuse_moge_and_lhmpp(
             LhmppFuseInput(
                 fg_rgb=geom.fg_rgb,
@@ -434,8 +478,12 @@ def reconstruct_subject360(
     bg_rgb, t_inpaint = _run_hole_inpaint(runner, scene, hole_mask, request)
     geom = _predict_moge_geometry(runner, scene, bg_rgb, hole_mask, request)
     engine = request.subject360_engine
-    completion: Sam3DPrediction | Sam3DBodyPrediction | LhmppPrediction
-    if engine == "lhmpp":
+    completion: _CompletionPred
+    if engine == "hunyuan3d":
+        completion, t_complete = _run_hunyuan3d_completion(
+            runner, scene, request
+        )
+    elif engine == "lhmpp":
         completion, t_complete = _run_lhmpp_completion(runner, scene, request)
     elif engine == "body":
         completion, t_complete = _run_sam3d_body_completion(
@@ -448,7 +496,7 @@ def reconstruct_subject360(
     else:
         raise ValueError(
             f"Unknown subject360_engine: {engine!r} "
-            "(expected 'lhmpp', 'body', or 'objects')."
+            "(expected 'hunyuan3d', 'lhmpp', 'body', or 'objects')."
         )
     fused, bg_g, t_fuse = _fuse_and_push_bg(
         runner, scene, geom, completion, request

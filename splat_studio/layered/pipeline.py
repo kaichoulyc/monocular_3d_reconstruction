@@ -28,6 +28,7 @@ from splat_studio.layered.foreground import (
     decontaminate_edge_colors,
     lift_foreground_gaussians,
 )
+from splat_studio.layered.hunyuan3d import Hunyuan3DModel
 from splat_studio.layered.inpaint import (
     LAMA_CHECKPOINT,
     BackgroundInpainter,
@@ -77,8 +78,8 @@ class ReconstructRequest:
         limit: Maximum splat count in the packed ``.splat`` preview.
         publish: Callback receiving ``(phase, percent)`` status updates.
         step: Callback receiving the current stage name.
-        subject360_engine: Subject 360° engine (``"lhmpp"``, ``"body"``, or
-            ``"objects"``).
+        subject360_engine: Subject 360° engine (``"hunyuan3d"``, ``"lhmpp"``,
+            ``"body"``, or ``"objects"``).
     """
 
     source: Path
@@ -241,6 +242,7 @@ class LayeredRunner:
         sam3d: Sam3DObjectsModel | None = None,
         sam3d_body: Sam3DBodyModel | None = None,
         lhmpp: LhmppModel | None = None,
+        hunyuan3d: Hunyuan3DModel | None = None,
     ) -> None:
         """Initialize the runner with lazy-loading stage models."""
         self._matting = matting or SubjectMattingModel()
@@ -250,6 +252,7 @@ class LayeredRunner:
         self._sam3d = sam3d or Sam3DObjectsModel()
         self._sam3d_body = sam3d_body or Sam3DBodyModel()
         self._lhmpp = lhmpp or LhmppModel()
+        self._hunyuan3d = hunyuan3d or Hunyuan3DModel()
 
     @property
     def inpainter(self) -> BackgroundInpainter:
@@ -280,6 +283,11 @@ class LayeredRunner:
     def lhmpp(self) -> LhmppModel:
         """Return the configured pure-PyTorch LHM++ runner."""
         return self._lhmpp
+
+    @property
+    def hunyuan3d(self) -> Hunyuan3DModel:
+        """Return the configured pure-PyTorch Hunyuan3D runner."""
+        return self._hunyuan3d
 
     def segment(
         self,

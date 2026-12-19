@@ -130,10 +130,11 @@ function dispatchMode() {
 }
 
 function default360Engine() {
+  if (server.hunyuan3d_available !== false) return "hunyuan3d";
   if (server.lhmpp_available !== false) return "lhmpp";
   if (server.sam3d_body_available !== false) return "body";
   if (server.sam3d_available) return "objects";
-  return "lhmpp";
+  return "hunyuan3d";
 }
 
 function dispatchMaskState() {
@@ -206,7 +207,9 @@ function presentStatus() {
   const activeEngine = selected.subject360Engine ?? default360Engine();
   let sam3dHint = "";
   if (server.ready && activeMode === "subject360" && !selected.result && !selected.pending) {
-    if (activeEngine === "lhmpp" && server.lhmpp_available === false) {
+    if (activeEngine === "hunyuan3d" && server.hunyuan3d_available === false) {
+      sam3dHint = server.hunyuan3d_detail || "Hunyuan3D (Sculpted) requires Hunyuan3D-2.1 shape and Paint-v2-0 checkpoints.";
+    } else if (activeEngine === "lhmpp" && server.lhmpp_available === false) {
       sam3dHint = server.lhmpp_detail || "LHM++ (Human) requires LHMPP-700M weights and prior files.";
     } else if (activeEngine === "body" && server.sam3d_body_available === false) {
       sam3dHint = server.sam3d_body_detail || "Body (MHR) requires SAM 3D Body weights or Hugging Face authentication.";
@@ -909,7 +912,10 @@ document.addEventListener("splat:mask-action", ({ detail }) => {
     selected.inpaintBg = Boolean(value);
     dispatchMaskState();
   } else if (action === "subject360Engine") {
-    selected.subject360Engine = value === "objects" ? "objects" : value === "body" ? "body" : "lhmpp";
+    selected.subject360Engine = value === "objects" ? "objects"
+      : value === "body" ? "body"
+      : value === "lhmpp" ? "lhmpp"
+      : "hunyuan3d";
     dispatchMaskState();
     presentStatus();
   } else if (action === "undo") {

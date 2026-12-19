@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `c1a4fd2` (`main`)
+Verified against: `4a38b60` (`improve_back_geometry_reconstruction`)
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -530,3 +530,23 @@ Verified against: `c1a4fd2` (`main`)
 
 ## 2026-12-19 — Fix GLSL `a0`/`d0` Redefinition in SH Vertex Shader (`web/viewer.js`)
 - Scoped `buildShBlock` inside `{ ... }` and prefixed SH locals (`shDir`, `shX/Y/Z`, `shS0..2`, `shA0..3`, `shB0..3`, `shD0..3`, `shC0..14`) to eliminate WebGL2 redefinition errors against `main()`'s `float a0` / `float d0` covariance variables on SH-1/2/3 `.ply` imports. Added a shader declaration regression test across SH degrees `0..3` in `tests/viewer_fidelity.test.mjs`.
+
+## 2026-12-19 — Subject 360° Pure-PyTorch Hunyuan3D (`Hunyuan3D-2.1` Shape + `Paint-v2-0`)
+- **Implementation**:
+  - Added pure-PyTorch `splat_studio/layered/{hunyuan3d_shape.py, hunyuan3d_raster.py, hunyuan3d_paint.py, hunyuan3d.py, hunyuan3d_fuse.py}` with zero MSVC/CUDA C++ extensions (`custom_rasterizer`, `nvdiffrast`, `xatlas`).
+  - Added `diffusers>=0.32,<1` (`0.39.0`) and `scikit-image>=0.24,<1` (`0.26.0`) to `pyproject.toml`/`uv.lock`.
+  - Fixed `HunYuanDiTPlain` interleaved QKV/KV `cat -> view -> split`, stripped non-finite `marching_cubes` vertices from `np.nan` sentinel voxels, separated unflipped `vertex_normals` (for Paint conditioning) from signed-volume `outward_normals`, corrected `canonical_to_opencv_base_rotation()` to `diag([1, 1, -1]) @ w2c_front[:3, :3]`, dilated paint view backgrounds via `distance_transform_edt`, raised `_RADIUS_FACTOR` to `1.45`, added edge-midpoint + 3×3 `minimum_filter` front Z-buffer, and feathered front photo blending with `_smoothstep(0.50, 0.90, a_s)`.
+  - Wired `hunyuan3d` into `pipeline.py`, `subject360.py`, `server.py` (`hunyuan3d_available`/`hunyuan3d_detail`, default priority `hunyuan3d -> lhmpp -> body -> objects`), `frontend/src/main.jsx` (4-way `#mask-360-engine`), and `web/app.js`; rebuilt Vite frontend (`vite build`, `3.05s`) and synced to `web/`.
+  - Added `tests/test_hunyuan3d.py`, `tests/test_hunyuan3d_fuse.py`, `tests/test_hunyuan3d_e2e.py`, and updated `tests/test_subject360_api.py`.
+  - Synced `docs/kb/{tools.md, decisions.md, run-history.md, README.md}` and `README.md` (with required *"Powered by Tencent Hunyuan"* notice).
+- **Gate 0 & Live GPU E2E (`DSC_1256-2.jpg`, `2932×2932`, RTX 4090 Laptop 16 GB)**:
+  - Gate 0 Stage A Shape: **`43.87s`, `peak=6.42 GB`**, `V=52,751`, `F=105,502`, raw span `[0.567, 1.986, 0.517]` (`finite=True`).
+  - Gate 0 Stage B Paint: **`23.55s`, `peak=4.34 GB`** (`6` coherent multi-view renders).
+  - Gate 0 Stage C Fuse: **`3.82s`, `peak=0.03 GB`**, `400,000` splats, `metric_span=[0.744, 2.628, 0.616]`, **`Z/X=0.828`**.
+  - Live E2E (`$env:SPLAT_RUN_HUNYUAN3D_E2E="1"; uv run --no-sync pytest tests/test_hunyuan3d_e2e.py -v -s`): **1/1 PASSED in `125.14s`**, **`peak=6.42 GB`** (`< 14.5 GB`), `splats=569,784` (`subject=420,000`), `timings={'inpaint': 2.611, 'predict_bg': 7.111, 'predict_fg': 1.418, 'complete_360': 82.021, 'fuse': 6.742, 'pack': 2.897}`, `metric_span=[0.746, 2.633, 0.621]`, **`Z/X=0.832`**.
+- **Quality Gates**:
+  - `ruff format --check`: **`73` files already formatted** (and `tests/test_hunyuan3d_e2e.py` re-checked clean after tuple fix).
+  - `ruff check`: **All checks passed**.
+  - `mypy` (strict): **`Success: no issues found in 73 source files`**.
+  - `pytest -v`: **`160 passed, 5 skipped`** (`39.54s`), plus live E2E **`1 passed`** (`125.14s`).
+  - `node --test`: **`33/33 passed`** (`0.82s`).
