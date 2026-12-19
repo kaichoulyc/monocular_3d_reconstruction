@@ -1,4 +1,4 @@
-"""Unit tests for global-anchored tiled depth, 3DGS opt, and tiled Difix."""
+"""Unit tests for tiled gsplat optimization & parallax-matched Difix."""
 
 from __future__ import annotations
 
@@ -22,10 +22,10 @@ from gs_refine.optimize import (
     run_warm_fit,
 )
 from gs_refine.tiling import (
-    TiledMogeRequest,
-    align_tile_inv_depth_to_global,
+    ParallaxContext,
+    TileWindow,
     compute_tile_grid,
-    predict_tiled_moge_geometry,
+    match_source_tile_window,
     refine_tiled_with_difix,
     tile_blend_weights,
     tile_intrinsics,
@@ -86,85 +86,47 @@ def test_tile_blend_weights_preserve_outer_borders() -> None:
     assert float(w_sum.min()) > 0.05
 
 
-def test_align_tile_inv_depth_recovers_scale_shift_and_edge() -> None:
-    """Verify Huber affine + low-pass residual removes scale/shift errors."""
-    yy, xx = np.mgrid[0:256, 0:256].astype(np.float32)
-    true_inv = 0.05 + 0.01 * (yy / 255.0)
-    true_inv[100:160, 100:160] += 0.03  # sharp foreground step
-    blurred_inv = true_inv.copy()
-    blurred_inv[96:164, 96:164] = 0.065
-    # Inject wrong scale and shift on tile inverse depth
-    corrupt_tile_z = (1.0 / np.maximum(true_inv * 1.8 - 0.02, 1e-4)).astype(
-        np.float32
+def test_match_source_tile_window_identity_and_translation() -> None:
+    """Verify parallax matching preserves identity and shifts by -f*dx/z."""
+    full_hw = (1200, 1600)
+    win = TileWindow(y0=300, x0=500, y1=812, x1=1012, row=0, col=0)
+    depth = np.full(full_hw, 20.0, dtype=np.float32)
+    eye = np.eye(4, dtype=np.float32)
+    same = match_source_tile_window(
+        win, ParallaxContext(depth, eye, focal_px=1000.0), full_hw
     )
-    aligned = align_tile_inv_depth_to_global(corrupt_tile_z, blurred_inv)
-    bg_err = float(np.median(np.abs(aligned[:80, :] - true_inv[:80, :])))
-    step_val = float(aligned[130, 130] - aligned[130, 60])
-    assert bg_err < 0.004
-    assert step_val > 0.02
-
-
-class _FakeTiledMoge:
-    """Injects different scale/shift per crop to test seam-free alignment."""
-
-    def __init__(self, true_z: NDArray[np.float32]) -> None:
-        self._true_z = true_z
-        self.calls = 0
-
-    def predict(
-        self,
-        rgb: NDArray[np.uint8],
-        focal_px: float,
-        device: torch.device,
-    ) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
-        del device, focal_px
-        self.calls += 1
-        h, w = rgb.shape[:2]
-        if self.calls == 1:
-            # Global pass returns smooth base depth encoded in channel 0
-            z = rgb[..., 0].astype(np.float32) * 0.1 + 10.0
-        else:
-            # Tile passes return true depth encoded in channel 1 with bias
-            scale = 0.6 + 0.25 * (self.calls % 3)
-            z = (rgb[..., 1].astype(np.float32) * 0.1 + 10.0) * scale
-        pts = np.zeros((h, w, 3), dtype=np.float32)
-        pts[..., 2] = z
-        nrm = np.zeros((h, w, 3), dtype=np.float32)
-        nrm[..., 2] = -1.0
-        return pts, nrm
-
-
-def test_predict_tiled_moge_geometry_aligns_seams() -> None:
-    """Verify multi-tile MoGe predictions fuse smoothly with global scale."""
-    rgb = np.zeros((1024, 1536, 3), dtype=np.uint8)
-    # Channel 0: global smooth ramp, Channel 1: same ramp + sharp square
-    yy = np.linspace(0, 100, 1024, dtype=np.float32)[:, None]
-    rgb[..., 0] = np.clip(np.round(yy), 0, 255).astype(np.uint8)
-    rgb[..., 1] = rgb[..., 0]
-    rgb[400:600, 650:850, 1] = 200
-    true_z = rgb[..., 1].astype(np.float32) * 0.1 + 10.0
-    fake = _FakeTiledMoge(true_z)
-    pts, nrm = predict_tiled_moge_geometry(
-        TiledMogeRequest(
-            rgb=rgb,
-            focal_px=1500.0,
-            tile_size=768,
-            overlap=0.25,
-            device=torch.device("cpu"),
-        ),
-        fake,
+    assert (same.y0, same.x0, same.y1, same.x1) == (
+        win.y0,
+        win.x0,
+        win.y1,
+        win.x1,
     )
-    assert fake.calls >= 3
-    assert pts.shape == (1024, 1536, 3)
-    assert nrm.shape == (1024, 1536, 3)
-    # Global ramp should stay close to true_z outside the sharp box
-    err = float(np.median(np.abs(pts[:300, :, 2] - true_z[:300, :])))
-    assert err < 0.8
+    # Camera translates +2.0m in X (world point moves -2.0m in cam X)
+    # In source frame, same point is shifted by +f*dx/z = +100 px right.
+    w2c = np.eye(4, dtype=np.float32)
+    w2c[0, 3] = -2.0
+    shifted = match_source_tile_window(
+        win, ParallaxContext(depth, w2c, focal_px=1000.0), full_hw
+    )
+    assert shifted.height == win.height
+    assert shifted.width == win.width
+    assert shifted.x0 == win.x0 + 100
+    assert shifted.y0 == win.y0
+
+    # Large translation clamps cleanly within [0, full_w - win.width].
+    w2c_far = np.eye(4, dtype=np.float32)
+    w2c_far[0, 3] = -50.0
+    clamped = match_source_tile_window(
+        win, ParallaxContext(depth, w2c_far, focal_px=1000.0), full_hw
+    )
+    assert clamped.x1 == full_hw[1]
+    assert clamped.width == win.width
 
 
 class _FakeDifix:
     def __init__(self) -> None:
         self.shapes: list[tuple[int, int]] = []
+        self.ref_means: list[float] = []
 
     def refine(
         self,
@@ -172,8 +134,9 @@ class _FakeDifix:
         ref_rgb: NDArray[np.uint8],
         seed: int = 42,
     ) -> NDArray[np.uint8]:
-        del ref_rgb, seed
+        del seed
         self.shapes.append((novel_rgb.shape[0], novel_rgb.shape[1]))
+        self.ref_means.append(float(ref_rgb.mean()))
         return np.clip(novel_rgb.astype(np.int16) + 10, 0, 255).astype(np.uint8)
 
 
@@ -186,6 +149,32 @@ def test_refine_tiled_with_difix_blends_uniform_gain() -> None:
     assert len(fake.shapes) >= 4
     assert all(max(s) <= 512 for s in fake.shapes)
     assert np.allclose(out, 110, atol=1)
+
+
+def test_refine_tiled_with_difix_uses_parallax_shifted_source_crop() -> None:
+    """Verify parallax context shifts the reference tile passed to Difix."""
+    hw = (1024, 1024)
+    novel = np.full((*hw, 3), 80, dtype=np.uint8)
+    source = np.zeros((*hw, 3), dtype=np.uint8)
+    # Encode horizontal coordinate into source intensity.
+    source[..., :] = (
+        np.linspace(0, 255, hw[1], dtype=np.float32)[None, :, None]
+    ).astype(np.uint8)
+    depth = np.full(hw, 10.0, dtype=np.float32)
+    w2c = np.eye(4, dtype=np.float32)
+    w2c[0, 3] = -2.0  # shifts source crop right -> higher mean intensity
+
+    fake_no_p = _FakeDifix()
+    fake_p = _FakeDifix()
+    refine_tiled_with_difix(novel, source, fake_no_p, (512, 0.25, 1))
+    refine_tiled_with_difix(
+        novel,
+        source,
+        fake_p,
+        (512, 0.25, 1),
+        parallax=ParallaxContext(depth, w2c, focal_px=1000.0),
+    )
+    assert fake_p.ref_means[0] > fake_no_p.ref_means[0] + 20.0
 
 
 def test_cli_tiled_defaults_and_overrides() -> None:

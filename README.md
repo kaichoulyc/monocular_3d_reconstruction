@@ -136,7 +136,7 @@ uv --directory tools/gs_refine run --no-sync gs-refine ../../photo.jpg --auto-ob
 uv run --no-sync python -m splat_studio.scene_objects ../../photo.jpg -o ../../out_objects --masks-only
 uv --directory tools/gs_refine run --no-sync gs-refine ../../photo.jpg --objects-dir ../../out_objects -o ../../out_3dgs.ply
 
-# High-resolution global-anchored tiled full-SH 3DGS (tiled MoGe depth + tiled gsplat crop fitting + tiled Difix)
+# High-resolution tiled full-SH 3DGS (full-frame MoGe-2 depth + tiled gsplat crop fitting + parallax-matched tiled Difix)
 uv --directory tools/gs_refine run --no-sync gs-refine ../../photo.jpg --tiled --max-edge 2560 --max-tilt 6.0 --preview-edge 1920 --preview-dir ../../preview_tiled -o ../../out_tiled.ply
 ```
 

@@ -1,4 +1,4 @@
-"""Global-anchored tiling utilities for high-resolution depth, 3DGS, & Difix."""
+"""Tiling utilities for high-res gsplat optimization & parallax Difix."""
 
 from __future__ import annotations
 
@@ -6,17 +6,15 @@ import math
 from dataclasses import dataclass
 from typing import Protocol
 
-import cv2
 import numpy as np
 import torch
 from numpy.typing import NDArray
 
 __all__ = [
+    "ParallaxContext",
     "TileWindow",
-    "TiledMogeRequest",
-    "align_tile_inv_depth_to_global",
     "compute_tile_grid",
-    "predict_tiled_moge_geometry",
+    "match_source_tile_window",
     "refine_tiled_with_difix",
     "select_border_tile_windows",
     "tile_blend_weights",
@@ -24,22 +22,7 @@ __all__ = [
 ]
 
 _MIN_DEPTH = 1e-4
-_GLOBAL_MOGE_EDGE = 1024
-_HUBER_ITERS = 6
 _MIN_BLEND_WEIGHT = 0.02
-_RESIDUAL_MAX_EDGE = 128
-
-
-class MogePredictorLike(Protocol):
-    """Minimal protocol for MoGe geometry inference."""
-
-    def predict(
-        self,
-        rgb: NDArray[np.uint8],
-        focal_px: float,
-        device: torch.device,
-    ) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
-        """Predict metric 3D points and unit surface normals."""
 
 
 class DifixRefinerLike(Protocol):
@@ -77,14 +60,12 @@ class TileWindow:
 
 
 @dataclass(frozen=True)
-class TiledMogeRequest:
-    """Inputs for global-anchored overlapping tiled MoGe geometry."""
+class ParallaxContext:
+    """Novel-view depth and pose context for source-tile parallax matching."""
 
-    rgb: NDArray[np.uint8]
+    depth_hw: NDArray[np.float32]
+    world_to_cam: NDArray[np.float32]
     focal_px: float
-    tile_size: int
-    overlap: float
-    device: torch.device
 
 
 def _align_down_8(value: int) -> int:
@@ -217,208 +198,54 @@ def tile_blend_weights(
     return np.asarray(wy[:, None] * wx[None, :], dtype=np.float32)
 
 
-def _weighted_affine(
-    x: NDArray[np.float64],
-    y: NDArray[np.float64],
-    w: NDArray[np.float64],
-) -> tuple[float, float] | None:
-    w_sum = float(np.sum(w))
-    if w_sum <= 1e-12:
-        return None
-    xm = float(np.sum(w * x) / w_sum)
-    ym = float(np.sum(w * y) / w_sum)
-    dx = x - xm
-    denom = float(np.sum(w * dx * dx))
-    if denom <= 1e-18:
-        return None
-    slope = float(np.sum(w * dx * (y - ym)) / denom)
-    return slope, ym - slope * xm
-
-
-def _fit_huber_affine(
-    x: NDArray[np.float64],
-    y: NDArray[np.float64],
-) -> tuple[float, float]:
-    med_x = float(np.median(x))
-    med_y = float(np.median(y))
-    fallback = (med_y / max(med_x, _MIN_DEPTH), 0.0)
-    if float(np.std(x)) < 1e-7:
-        return fallback
-    fit = _weighted_affine(x, y, np.ones_like(x))
-    if fit is None or fit[0] <= 0.0:
-        return fallback
-    y_scale = max(abs(med_y), 1e-6)
-    for _ in range(_HUBER_ITERS):
-        res = np.abs(y - (fit[0] * x + fit[1]))
-        mad = float(np.median(np.abs(res - np.median(res))))
-        delta = max(1.4826 * mad, 1e-4 * y_scale)
-        w = np.where(res <= delta, 1.0, delta / np.maximum(res, 1e-12))
-        nxt = _weighted_affine(x, y, w)
-        if nxt is None or not (math.isfinite(nxt[0]) and nxt[0] > 0.0):
-            break
-        fit = nxt
-    return fit
-
-
-def _lowpass_residual(
-    residual: NDArray[np.float32],
-    valid: NDArray[np.bool_],
-) -> NDArray[np.float32]:
-    height, width = residual.shape[:2]
-    long_edge = max(height, width)
-    scale = min(1.0, _RESIDUAL_MAX_EDGE / float(long_edge))
-    wh = max(4, round(height * scale))
-    ww = max(4, round(width * scale))
-    clean = np.where(valid, residual, 0.0).astype(np.float32)
-    mask_f = valid.astype(np.float32)
-    small_r = cv2.resize(clean, (ww, wh), interpolation=cv2.INTER_AREA)
-    small_m = cv2.resize(mask_f, (ww, wh), interpolation=cv2.INTER_AREA)
-    sigma = max(2.0, min(wh, ww) / 6.0)
-    blur_r = cv2.GaussianBlur(small_r, (0, 0), sigmaX=sigma, sigmaY=sigma)
-    blur_m = cv2.GaussianBlur(small_m, (0, 0), sigmaX=sigma, sigmaY=sigma)
-    small_out = blur_r / np.maximum(blur_m, 1e-4)
-    return np.asarray(
-        cv2.resize(small_out, (width, height), interpolation=cv2.INTER_LINEAR),
-        dtype=np.float32,
-    )
-
-
-def align_tile_inv_depth_to_global(
-    tile_z: NDArray[np.float32],
-    global_inv: NDArray[np.float32],
-) -> NDArray[np.float32]:
-    """Align tile inverse depth to global guide preserving sharp edges.
-
-    Fits a robust Huber affine transform on ``1/Z`` and adds a low-frequency
-    residual field so global scale, road slope, and tilt match the full frame.
+def match_source_tile_window(
+    win: TileWindow,
+    ctx: ParallaxContext,
+    full_hw: tuple[int, int],
+) -> TileWindow:
+    """Reproject a novel-view tile center back to source-frame coordinates.
 
     Args:
-        tile_z: Metric depth map predicted on one crop ``(h, w)``.
-        global_inv: Corresponding global inverse-depth guide ``(h, w)``.
+        win: Novel-view tile window.
+        ctx: Rendered novel depth, ``world_to_cam`` matrix, and ``focal_px``.
+        full_hw: Full frame ``(height, width)`` in pixels.
 
     Returns:
-        Aligned inverse-depth map ``(h, w)`` float32.
+        Source ``TileWindow`` with identical size centered on the matched
+        region and clamped inside ``full_hw``.
     """
-    valid = (
-        np.isfinite(tile_z)
-        & (tile_z > _MIN_DEPTH)
-        & np.isfinite(global_inv)
-        & (global_inv > _MIN_DEPTH)
+    full_h, full_w = full_hw
+    depth_crop = ctx.depth_hw[win.y0 : win.y1, win.x0 : win.x1]
+    valid = np.isfinite(depth_crop) & (depth_crop > _MIN_DEPTH)
+    if not np.any(valid):
+        return win
+    z_med = float(np.median(depth_crop[valid]))
+    focal = max(float(ctx.focal_px), 1e-3)
+    uc = 0.5 * (win.x0 + win.x1)
+    vc = 0.5 * (win.y0 + win.y1)
+    p_cam = np.array(
+        [
+            (uc - full_w * 0.5) * z_med / focal,
+            (vc - full_h * 0.5) * z_med / focal,
+            z_med,
+            1.0,
+        ],
+        dtype=np.float64,
     )
-    if int(np.sum(valid)) < 16:
-        return global_inv.astype(np.float32, copy=True)
-    inv_tile = np.where(
-        valid, 1.0 / np.maximum(tile_z, _MIN_DEPTH), 0.0
-    ).astype(np.float32)
-    x = inv_tile[valid].astype(np.float64)
-    y = global_inv[valid].astype(np.float64)
-    slope, shift = _fit_huber_affine(x, y)
-    affine_inv = (slope * inv_tile + shift).astype(np.float32)
-    delta_low = _lowpass_residual(global_inv - affine_inv, valid)
-    g_vals = global_inv[valid]
-    low = max(_MIN_DEPTH, float(np.min(g_vals)) * 0.5)
-    high = max(low, float(np.max(g_vals)) * 2.0)
-    aligned = np.clip(affine_inv + delta_low, low, high).astype(np.float32)
-    return np.asarray(np.where(valid, aligned, global_inv), dtype=np.float32)
-
-
-def _unproject_pinhole_points(
-    z_map: NDArray[np.float32], focal_px: float
-) -> NDArray[np.float32]:
-    height, width = z_map.shape[:2]
-    f_safe = max(focal_px, 1e-3)
-    u = (np.arange(width, dtype=np.float32) + 0.5 - width * 0.5) / f_safe
-    v = (np.arange(height, dtype=np.float32) + 0.5 - height * 0.5) / f_safe
-    gx, gy = np.meshgrid(u, v)
-    return np.asarray(
-        np.stack([gx * z_map, gy * z_map, z_map], axis=-1), dtype=np.float32
-    )
-
-
-def _normals_from_points(pts: NDArray[np.float32]) -> NDArray[np.float32]:
-    height, width = pts.shape[:2]
-    if height < 2 or width < 2:
-        out = np.zeros_like(pts, dtype=np.float32)
-        out[..., 2] = -1.0
-        return out
-    dx = np.empty_like(pts)
-    dy = np.empty_like(pts)
-    dx[:, 1:-1] = (pts[:, 2:] - pts[:, :-2]) * 0.5
-    dx[:, 0] = pts[:, 1] - pts[:, 0]
-    dx[:, -1] = pts[:, -1] - pts[:, -2]
-    dy[1:-1, :] = (pts[2:, :] - pts[:-2, :]) * 0.5
-    dy[0, :] = pts[1, :] - pts[0, :]
-    dy[-1, :] = pts[-1, :] - pts[-2, :]
-    cross = np.cross(dx, dy).astype(np.float32)
-    norms = np.linalg.norm(cross, axis=-1, keepdims=True)
-    unit = np.where(norms > 1e-8, cross / np.maximum(norms, 1e-8), 0.0)
-    flip = np.sum(unit * np.array([0.0, 0.0, -1.0], np.float32), axis=-1) < 0.0
-    unit = np.where(flip[..., None], -unit, unit)
-    bad = norms[..., 0] <= 1e-8
-    if np.any(bad):
-        unit[bad] = np.array([0.0, 0.0, -1.0], dtype=np.float32)
-    return np.asarray(unit, dtype=np.float32)
-
-
-def _global_inv_depth(
-    req: TiledMogeRequest, moge: MogePredictorLike
-) -> NDArray[np.float32]:
-    height, width = req.rgb.shape[:2]
-    long_edge = max(height, width)
-    scale = min(1.0, _GLOBAL_MOGE_EDGE / float(long_edge))
-    if scale < 1.0:
-        gw = max(8, round(width * scale))
-        gh = max(8, round(height * scale))
-        g_rgb = np.asarray(
-            cv2.resize(req.rgb, (gw, gh), interpolation=cv2.INTER_AREA),
-            dtype=np.uint8,
-        )
-        g_focal = req.focal_px * (gw / float(width))
-    else:
-        g_rgb = req.rgb
-        g_focal = req.focal_px
-    g_pts, _ = moge.predict(g_rgb, g_focal, req.device)
-    g_z = np.asarray(g_pts[..., 2], dtype=np.float32)
-    if g_z.shape != (height, width):
-        g_z = np.asarray(
-            cv2.resize(g_z, (width, height), interpolation=cv2.INTER_LINEAR),
-            dtype=np.float32,
-        )
-    return np.asarray(1.0 / np.maximum(g_z, _MIN_DEPTH), dtype=np.float32)
-
-
-def predict_tiled_moge_geometry(
-    req: TiledMogeRequest,
-    moge: MogePredictorLike,
-) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
-    """Run global-anchored overlapping tiled MoGe depth and unproject points.
-
-    Args:
-        req: Image, focal length, tiling configuration, and compute device.
-        moge: Lazy-loading ``MogeGeometryModel`` (or compatible test fake).
-
-    Returns:
-        Tuple ``(points_3d, normals)`` at full ``req.rgb`` resolution.
-    """
-    height, width = req.rgb.shape[:2]
-    if max(height, width) <= req.tile_size:
-        return moge.predict(req.rgb, req.focal_px, req.device)
-    global_inv = _global_inv_depth(req, moge)
-    inv_accum = np.zeros((height, width), dtype=np.float64)
-    w_accum = np.zeros((height, width), dtype=np.float64)
-    for win in compute_tile_grid(height, width, req.tile_size, req.overlap):
-        tile_rgb = req.rgb[win.y0 : win.y1, win.x0 : win.x1]
-        t_pts, _ = moge.predict(tile_rgb, req.focal_px, req.device)
-        t_z = np.asarray(t_pts[..., 2], dtype=np.float32)
-        g_slice = global_inv[win.y0 : win.y1, win.x0 : win.x1]
-        aligned = align_tile_inv_depth_to_global(t_z, g_slice)
-        weights = tile_blend_weights(win, (height, width), req.overlap)
-        inv_accum[win.y0 : win.y1, win.x0 : win.x1] += weights * aligned
-        w_accum[win.y0 : win.y1, win.x0 : win.x1] += weights
-    fused_inv = (inv_accum / np.maximum(w_accum, 1e-6)).astype(np.float32)
-    z_fused = (1.0 / np.maximum(fused_inv, _MIN_DEPTH)).astype(np.float32)
-    pts = _unproject_pinhole_points(z_fused, req.focal_px)
-    return pts, _normals_from_points(pts)
+    try:
+        c2w = np.linalg.inv(np.asarray(ctx.world_to_cam, dtype=np.float64))
+    except np.linalg.LinAlgError:
+        return win
+    p_world = c2w @ p_cam
+    if not np.all(np.isfinite(p_world)) or p_world[2] <= _MIN_DEPTH:
+        return win
+    u_src = focal * (p_world[0] / p_world[2]) + full_w * 0.5
+    v_src = focal * (p_world[1] / p_world[2]) + full_h * 0.5
+    x0 = int(round(u_src - win.width * 0.5))
+    y0 = int(round(v_src - win.height * 0.5))
+    x0 = max(0, min(full_w - win.width, x0))
+    y0 = max(0, min(full_h - win.height, y0))
+    return TileWindow(y0, x0, y0 + win.height, x0 + win.width, win.row, win.col)
 
 
 def refine_tiled_with_difix(
@@ -426,6 +253,7 @@ def refine_tiled_with_difix(
     source_rgb: NDArray[np.uint8],
     difix: DifixRefinerLike,
     tile_cfg: tuple[int, float, int],
+    parallax: ParallaxContext | None = None,
 ) -> NDArray[np.uint8]:
     """Refine a high-resolution novel view via feathered overlapping tiles.
 
@@ -434,6 +262,8 @@ def refine_tiled_with_difix(
         source_rgb: Reference source RGB uint8 image ``(H, W, 3)``.
         difix: Loaded ``DifixRefiner`` (or compatible test fake).
         tile_cfg: Tuple ``(tile_size, overlap, base_seed)``.
+        parallax: Optional novel-view depth/pose context to shift each source
+            reference crop to match the novel tile's projected viewpoint.
 
     Returns:
         Blended Difix-refined RGB uint8 image ``(H, W, 3)``.
@@ -446,8 +276,13 @@ def refine_tiled_with_difix(
     w_accum = np.zeros((height, width), dtype=np.float64)
     windows = compute_tile_grid(height, width, tile_size, overlap)
     for idx, win in enumerate(windows):
+        src_win = (
+            match_source_tile_window(win, parallax, (height, width))
+            if parallax is not None
+            else win
+        )
         n_tile = novel_rgb[win.y0 : win.y1, win.x0 : win.x1]
-        s_tile = source_rgb[win.y0 : win.y1, win.x0 : win.x1]
+        s_tile = source_rgb[src_win.y0 : src_win.y1, src_win.x0 : src_win.x1]
         fixed = difix.refine(n_tile, s_tile, seed=base_seed + idx)
         weights = tile_blend_weights(win, (height, width), overlap)
         rgb_accum[win.y0 : win.y1, win.x0 : win.x1] += weights[

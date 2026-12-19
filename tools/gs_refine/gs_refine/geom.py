@@ -23,7 +23,6 @@ from gs_refine.config import (
     PreparedImage,
     RefineConfig,
 )
-from gs_refine.tiling import TiledMogeRequest, predict_tiled_moge_geometry
 
 logger = logging.getLogger(__name__)
 
@@ -877,25 +876,6 @@ def _resolve_border_pad(
     )
 
 
-def _predict_moge_geometry(
-    rgb: NDArray[np.uint8],
-    focal_px: float,
-    config: RefineConfig,
-    device: torch.device,
-    moge: MogeGeometryModel,
-) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
-    if config.tiled and max(rgb.shape[:2]) > config.tile_size:
-        req = TiledMogeRequest(
-            rgb=rgb,
-            focal_px=focal_px,
-            tile_size=config.tile_size,
-            overlap=config.tile_overlap,
-            device=device,
-        )
-        return predict_tiled_moge_geometry(req, moge)
-    return moge.predict(rgb, focal_px, device)
-
-
 def _run_standard_geometry(
     prepared: PreparedImage,
     config: RefineConfig,
@@ -906,9 +886,7 @@ def _run_standard_geometry(
     height, width = prepared.rgb.shape[:2]
     pad = _resolve_border_pad(prepared, config)
     try:
-        pts, nrm = _predict_moge_geometry(
-            prepared.rgb, prepared.focal_px, config, device, moge
-        )
+        pts, nrm = moge.predict(prepared.rgb, prepared.focal_px, device)
     finally:
         moge.unload()
     ext_rgb = _outpaint_border_rgb(prepared.rgb, pad, device, lama)
@@ -935,14 +913,10 @@ def _predict_two_pass_moge(
     device: torch.device,
     moge: MogeGeometryModel,
 ) -> tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.float32]]:
-    focal_px, config = focal_cfg
+    focal_px, _ = focal_cfg
     try:
-        bg_pts, _ = _predict_moge_geometry(
-            bg_inner, focal_px, config, device, moge
-        )
-        fg_pts, fg_nrm = _predict_moge_geometry(
-            fg_rgb, focal_px, config, device, moge
-        )
+        bg_pts, _ = moge.predict(bg_inner, focal_px, device)
+        fg_pts, fg_nrm = moge.predict(fg_rgb, focal_px, device)
     finally:
         moge.unload()
     return bg_pts, fg_pts, fg_nrm
