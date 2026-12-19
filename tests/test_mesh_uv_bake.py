@@ -184,6 +184,50 @@ def test_cull_interior_faces_drops_hidden_inner_box() -> None:
     assert float(np.abs(culled.vertices).min()) >= 0.99
 
 
+def test_front_anchored_class_aspect_prior_stretches_short_bus() -> None:
+    """Short head-on bus stretches backward to ~10m with front Z pinned."""
+    from splat_studio.scene_objects.mesh_export import (
+        apply_stretch_to_gaussians,
+        apply_stretch_to_mesh,
+        compute_front_anchored_stretch,
+    )
+
+    box = trimesh.creation.box(extents=(2.6, 3.0, 5.0)).subdivide()
+    verts = np.asarray(box.vertices, dtype=np.float32) + np.array(
+        [0.0, 0.0, 65.0], dtype=np.float32
+    )
+    mesh = Mesh3D(vertices=verts, faces=np.asarray(box.faces, dtype=np.int32))
+    stretch = compute_front_anchored_stretch(mesh.vertices, "bus")
+    assert stretch is not None
+    stretched = apply_stretch_to_mesh(mesh, stretch)
+    new_len = float(
+        stretched.vertices[:, 2].max() - stretched.vertices[:, 2].min()
+    )
+    assert 9.5 <= new_len <= 11.0
+    assert abs(float(stretched.vertices[:, 2].min()) - 62.5) < 0.25
+
+    gs = _make_single_gauss((0.0, 0.0, 67.5), (0.2, 0.4, 0.2))
+    gs_st = apply_stretch_to_gaussians(gs, stretch)
+    assert float(gs_st.mean_vectors[0, 0, 2]) > 70.0
+    assert float(gs_st.singular_values[0, 0, 2]) > 0.25
+
+    # Shallow 1.8m head-on wide bus slab stretches cleanly without >10.8m blowup.
+    slab = trimesh.creation.box(extents=(3.35, 2.0, 1.8)).subdivide()
+    slab_v = np.asarray(slab.vertices, dtype=np.float32) + np.array(
+        [0.0, 0.0, 65.0], dtype=np.float32
+    )
+    slab_mesh = Mesh3D(
+        vertices=slab_v, faces=np.asarray(slab.faces, dtype=np.int32)
+    )
+    slab_st = compute_front_anchored_stretch(slab_mesh.vertices, "bus")
+    assert slab_st is not None
+    slab_out = apply_stretch_to_mesh(slab_mesh, slab_st)
+    slab_len = float(
+        slab_out.vertices[:, 2].max() - slab_out.vertices[:, 2].min()
+    )
+    assert 9.5 <= slab_len <= 10.8
+
+
 def test_bake_and_export_textured_glb_unlit_and_png(tmp_path: Path) -> None:
     """GLB embeds lossless PNG, TEXCOORD_0, NORMAL, and KHR_materials_unlit."""
     mesh = _make_front_quad_mesh(z_depth=5.0)

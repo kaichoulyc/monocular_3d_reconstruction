@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `37e5471` (`main`)
+Verified against: `5048649` (branch `flexicubes_uv_png`)
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -522,3 +522,22 @@ Verified against: `37e5471` (`main`)
   - Root: `ruff format --check` (`70` files), `ruff check`, strict `mypy` (`70` source files), `pytest -q` — **`153 passed, 4 skipped`**.
   - `tools/gs_refine/`: `ruff format --check` (`29` files), `ruff check`, strict `mypy` (`29` source files), `pytest -q` — **`122 passed, 2 skipped`**.
   - JS: `node --test` — **`25/25 passed`**; Vite multi-entry build OK (`8.58s`).
+
+## 2026-12-19 (`5048649`..HEAD, branch `flexicubes_uv_png`) — Watertight FlexiCubes, Mask/Sliver/Bus Fixes, Fallback Splats & Inline Hybrid 3D Web UI
+- **Implementation**:
+  - **Watertight meshes (`splat_studio/layered/sam3d_mesh.py`, `splat_studio/scene_objects/mesh_export.py`)**: Clamped sparse narrow-band boundary corners (`counts < 8`) to `sdf_avg.clamp(min=1e-3)` in `_scatter_corner_attributes`; replaced per-face `cull_interior_faces` with component-level `cull_interior_components` (keeps largest shell and components with `>= 2%` visible exterior faces).
+  - **Mask holes, interior drivers, partial slivers, left-lane coverage & presets (`segmenter.py`, `cli.py`)**: Added `STREET_OBJECT_CLASSES`, `CLASS_PRESETS` (`vehicles|street|all`), `--class-preset`, `--max-occlusion-ratio 0.35`, `--keep-partial-objects`, `--no-class-length-priors`, default `--max-objects 12` when `--tiled`, `scipy.ndimage.binary_fill_holes` + `5×5` close, exterior `person` occluder pass skipping interior drivers (`>= 65%` enclosed inside a vehicle mask), straddling bottom/side partial-sliver rejection (marking skipped masks as `claimed` to prevent cascading slivers behind them), and occlusion checks prior to truncation.
+  - **Front-anchored class aspect-ratio prior (`mesh_export.py`)**: Added `CLASS_ASPECT_PRIORS` (`bus (3.2, 3.9, 5.5, 10.8)`, `truck (2.3, 2.8, 3.2, 7.5)`, `car (1.9, 2.3, 2.2, 5.0)`), `LongitudinalStretch`, `compute_front_anchored_stretch`, `apply_stretch_to_mesh`, and `apply_stretch_to_gaussians`.
+  - **Per-object fallback splats & Hybrid Viewer (`tools/gs_refine/gs_refine/{config,objects,cli}.py`, `frontend/hybrid.html`, `frontend/src/hybrid.js`)**: Tracked `obj_owner` across optimization, exported `objects/<id>_splat.ply` alongside `.glb`s (`bundle_idx`-matched), added `?embed=1` collapsible HUD, 3-state **`Mesh | Splat | Off`** toggle lazy-loading `_splat.ply`, and live front-anchored **Length** slider (`0.5×–2.5×`).
+  - **Inline Hybrid 3D Web UI (`gs_refine_bridge.py`, `pipeline.py`, `server.py`, `frontend/src/main.jsx`, `web/app.js`)**: Added `export_meshes` & `object_preset` query params, safe static route `GET /api/jobs/{id}/hybrid/{rel_path:path}`, `scene["hybrid_url"]`, `<stem>_hybrid/` cleanup, **Export 3D meshes (UV PNG)** + **Objects scope** (`Vehicles | Street | All`) controls, shortened `Focus | 360° | Full Scene` buttons, and inline **`Hybrid 3D`** iframe tab + **Open Fullscreen** link; rebuilt Vite bundle (`4.96s`) into `web/`.
+- **Live GPU & Browser Verification (`DSC_2443.jpg`, `NVIDIA GeForce RTX 4090 Laptop GPU`)**:
+  - **Street preset masks (`dsc2443_street_masks`, `--masks-only --tiled --class-preset street --max-objects 20`)**: `77.12s`, `20` objects (`11 car`, `6 person`, `1 traffic light`, `1 bus`, `1 truck`), `TOTAL_MASK_HOLE_PX: 0`.
+  - **v4 vehicles masks gate (`dsc2443_v4_masks`, `--masks-only --tiled --class-preset vehicles --max-objects 12`)**: `50.49s`, `12` clean vehicles (zero partial slivers, `TOTAL_MASK_HOLE_PX: 0`, including `4` left-lane rear-facing cars `79.0m–115.2m`).
+  - **Full Hybrid v4 E2E (`dsc2443_hybrid_v4`)**: `1,999,255` fused splats (`720,000` object splats), `warm_psnr_db=30.02`, `source_psnr_db=30.477`, `source_ssim=0.91779`, peak VRAM **`6,668.29 MB`**, total **`1,435.558s`** (`stage0_objects=921.81s`, `stage1_geometry=20.84s`, `stage2_init=4.54s`, `stage3_warm_fit=21.69s`, `stage4_round1=226.89s`, `stage4_round2=226.98s`, `stage5_export=3.33s`).
+  - **GLB topology & dimensions (`v2 -> v4`)**: Boundary edges dropped from `4238 / 2444` (`v2`) to **`0` on `10/12` vehicles** (`0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 0`); connected components dropped from `457 / 888` to **`1–7` solid shells**; `TOTAL_MASK_HOLE_PX: 0` (fixed `obj_07_truck` `2208 px` interior driver hole); Kyoto bus `obj_04_bus` automatically stretched to **`3.36W × 2.56H × 8.66L m`** (vs. `5.11L m` in `v2`); `12/12` fallback `objects/<id>_splat.ply` exported (`59,506–60,000` splats each).
+  - **Browser Hybrid v4 (`http://127.0.0.1:8770/hybrid.html?scene=/scene/scene.json`)**: `71–81 FPS`, `0` console/page errors, `0` failed requests (`GET /scene/objects/obj_01_car_splat.ply 200 OK`); confirmed watertight `obj_00_car`, clean right-lane cars & `obj_07_truck` cab, `4` solid left-lane cars, full-length `obj_04_bus` at default `1.00×`, and clean `Mesh -> Splat -> Off -> Mesh` toggle.
+  - **Browser Main Web UI (`http://127.0.0.1:8771/` at `1280×800`)**: `0` console/page errors, `7/7` HTTP `200`, non-overlapping `Focus | 360° | Full Scene`, `Export 3D meshes (UV PNG)`, and `Objects scope: Vehicles | Street | All`.
+- **Quality Gates**:
+  - Root: `ruff format --check` (`70` files), `ruff check`, strict `mypy` (`70` source files), `pytest -q` — **`158 passed, 4 skipped`** (`28.06s`).
+  - `tools/gs_refine/`: `ruff format --check` (`29` files), `ruff check`, strict `mypy` (`29` source files), `pytest -q` — **`122 passed, 2 skipped`** (`19.59s`).
+  - JS: `node --test` — **`25/25 passed`** (`821ms`).

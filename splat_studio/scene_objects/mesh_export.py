@@ -41,6 +41,22 @@ _BIN_CHUNK = 0x004E4942
 _TAUBIN_LAMBDA = 0.5
 _TAUBIN_MU = -0.53
 
+# (min_L_over_W, target_L_over_W, max_stretch, max_len_m) for head-on views.
+CLASS_ASPECT_PRIORS: dict[str, tuple[float, float, float, float]] = {
+    "bus": (3.2, 3.9, 5.5, 10.8),
+    "truck": (2.3, 2.8, 3.2, 7.5),
+    "car": (1.9, 2.3, 2.2, 5.0),
+}
+
+
+@dataclass(frozen=True)
+class LongitudinalStretch:
+    """Front-anchored horizontal stretch along a vehicle's heading axis."""
+
+    axis_long: npt.NDArray[np.float32]
+    z_front: float
+    factor: float
+
 
 @dataclass(frozen=True)
 class MeshExportConfig:
@@ -52,6 +68,7 @@ class MeshExportConfig:
     smooth_iters: int = 4
     save_png_path: Path | None = None
     unlit: bool = True
+    stretch: LongitudinalStretch | None = None
 
 
 def transform_mesh_to_opencv(
@@ -210,27 +227,137 @@ def _compact_mesh(
     )
 
 
+def compute_front_anchored_stretch(
+    verts_cv: npt.NDArray[np.float32], label: str
+) -> LongitudinalStretch | None:
+    """Compute front-anchored length stretch for head-on/tail-on vehicles."""
+    prior = CLASS_ASPECT_PRIORS.get(label.strip().lower())
+    if prior is None or verts_cv.shape[0] < 16:
+        return None
+    min_lw, target_lw, max_stretch, max_len_m = prior
+    xz = np.asarray(verts_cv[:, [0, 2]], dtype=np.float64)
+    xz_c = xz - xz.mean(axis=0, keepdims=True)
+    cov = (xz_c.T @ xz_c) / max(float(xz_c.shape[0]), 1.0)
+    _, eigvecs = np.linalg.eigh(cov)
+    # Pick horizontal axis most aligned with camera +Z depth axis.
+    if abs(float(eigvecs[1, 0])) >= abs(float(eigvecs[1, 1])):
+        v_long = eigvecs[:, 0].copy()
+    else:
+        v_long = eigvecs[:, 1].copy()
+    if v_long[1] < 0.0:
+        v_long = -v_long
+    if abs(float(v_long[1])) < 0.65:
+        return None
+    a_long = np.array([v_long[0], 0.0, v_long[1]], dtype=np.float64)
+    a_long /= max(float(np.linalg.norm(a_long)), 1e-8)
+    a_lat = np.array([a_long[2], 0.0, -a_long[0]], dtype=np.float64)
+    proj_l = np.asarray(verts_cv, dtype=np.float64) @ a_long
+    proj_w = np.asarray(verts_cv, dtype=np.float64) @ a_lat
+    length = float(np.percentile(proj_l, 98) - np.percentile(proj_l, 2))
+    width = float(np.percentile(proj_w, 98) - np.percentile(proj_w, 2))
+    if width <= 0.2 or length <= 0.2 or (length / width) >= min_lw:
+        return None
+    target_len = min(width * target_lw, max_len_m)
+    factor = min(max_stretch, target_len / length)
+    if factor <= 1.05:
+        return None
+    z_front = float(np.percentile(proj_l, 2))
+    return LongitudinalStretch(
+        axis_long=np.asarray(a_long, dtype=np.float32),
+        z_front=z_front,
+        factor=float(factor),
+    )
+
+
+def apply_stretch_to_mesh(
+    mesh_cam: Mesh3D, stretch: LongitudinalStretch | None
+) -> Mesh3D:
+    """Apply a front-anchored longitudinal stretch to ``Mesh3D`` vertices."""
+    if stretch is None or mesh_cam.vertices.shape[0] == 0:
+        return mesh_cam
+    axis = np.asarray(stretch.axis_long, dtype=np.float64)
+    verts = np.asarray(mesh_cam.vertices, dtype=np.float64)
+    proj = verts @ axis
+    delta = np.maximum(0.0, proj - stretch.z_front)
+    stretched = verts + ((stretch.factor - 1.0) * delta)[:, None] * axis[None]
+    return Mesh3D(
+        vertices=np.asarray(stretched, dtype=np.float32),
+        faces=mesh_cam.faces.copy(),
+        vertex_colors=mesh_cam.vertex_colors,
+        uvs=mesh_cam.uvs,
+        vertex_normals=mesh_cam.vertex_normals,
+        albedo_png=mesh_cam.albedo_png,
+    )
+
+
+def apply_stretch_to_gaussians(
+    gaussians: Gaussians3D, stretch: LongitudinalStretch | None
+) -> Gaussians3D:
+    """Apply the matching front-anchored stretch to aligned ``Gaussians3D``."""
+    if stretch is None or gaussians.mean_vectors.shape[1] == 0:
+        return gaussians
+    from splat_studio.gaussians import rotation_matrices_from_quaternions
+
+    pos = gaussians.mean_vectors
+    axis = torch.from_numpy(stretch.axis_long).to(
+        device=pos.device, dtype=pos.dtype
+    )
+    proj = (pos * axis.view(1, 1, 3)).sum(dim=-1, keepdim=True)
+    delta = (proj - float(stretch.z_front)).clamp(min=0.0)
+    new_pos = pos + (float(stretch.factor) - 1.0) * delta * axis.view(1, 1, 3)
+    rmat = rotation_matrices_from_quaternions(gaussians.quaternions[0])
+    align = (rmat.transpose(-1, -2) @ axis.view(3, 1)).squeeze(-1).abs()
+    s_mul = 1.0 + (float(stretch.factor) - 1.0) * align.clamp(0.0, 1.0)
+    new_scales = gaussians.singular_values * s_mul.unsqueeze(0)
+    return gaussians._replace(mean_vectors=new_pos, singular_values=new_scales)
+
+
 @torch.inference_mode()
-def cull_interior_faces(
+def cull_interior_components(
     mesh_cam: Mesh3D, device: torch.device | None = None
 ) -> Mesh3D:
-    """Drop hidden interior double-wall faces unseen from 18 exterior views."""
+    """Drop whole hidden interior components unseen from 18 exterior views.
+
+    Unlike per-face culling, this never deletes individual triangles from an
+    exterior body shell, preserving watertight topology.
+    """
     if mesh_cam.vertices.shape[0] == 0 or mesh_cam.faces.shape[0] == 0:
         return mesh_cam
+    tm = trimesh.Trimesh(
+        vertices=mesh_cam.vertices, faces=mesh_cam.faces, process=True
+    )
+    comps = tm.split(only_watertight=False)
+    if len(comps) <= 1:
+        return mesh_cam
+    v_parts: list[npt.NDArray[np.float32]] = []
+    f_parts: list[npt.NDArray[np.int32]] = []
+    comp_ids: list[npt.NDArray[np.int32]] = []
+    sizes: list[int] = []
+    v_off = 0
+    for cid, comp in enumerate(comps):
+        cv = np.asarray(comp.vertices, dtype=np.float32)
+        cf = np.asarray(comp.faces, dtype=np.int32)
+        v_parts.append(cv)
+        f_parts.append(cf + v_off)
+        comp_ids.append(np.full((cf.shape[0],), cid, dtype=np.int32))
+        sizes.append(int(cf.shape[0]))
+        v_off += int(cv.shape[0])
+    verts_all = np.concatenate(v_parts, axis=0)
+    faces_all = np.concatenate(f_parts, axis=0)
+    f_cid = np.concatenate(comp_ids, axis=0)
     dev = device or (
         torch.device("cuda")
         if torch.cuda.is_available()
         else torch.device("cpu")
     )
     size = 256
-    v_min = mesh_cam.vertices.min(axis=0)
-    v_max = mesh_cam.vertices.max(axis=0)
+    v_min, v_max = verts_all.min(axis=0), verts_all.max(axis=0)
     center = (0.5 * (v_min + v_max)).astype(np.float32)
     radius = max(float(np.linalg.norm(v_max - v_min)) * 0.5, 1e-3)
     cams = _build_cull_cameras(center, radius, size, dev)
-    verts_t = torch.from_numpy(mesh_cam.vertices).to(dev, torch.float32)
-    faces_t = torch.from_numpy(mesh_cam.faces).to(dev, torch.int64)
-    centroids_t = (
+    verts_t = torch.from_numpy(verts_all).to(dev, torch.float32)
+    faces_t = torch.from_numpy(faces_all).to(dev, torch.int64)
+    cent_t = (
         verts_t[faces_t[:, 0]] + verts_t[faces_t[:, 1]] + verts_t[faces_t[:, 2]]
     ) / 3.0
     vis_face = torch.zeros((faces_t.shape[0],), dtype=torch.bool, device=dev)
@@ -238,30 +365,29 @@ def cull_interior_faces(
     for cam in cams:
         v_uvz = _project_points_orbit(verts_t, cam)
         z_buf = rasterize_camera_zbuffer(faces_t, v_uvz, (size, size))
-        c_uvz = _project_points_orbit(centroids_t, cam)
-        for pts_uvz, is_vert in ((c_uvz, False), (v_uvz, True)):
-            ui = torch.floor(pts_uvz[:, 0]).to(torch.int64).clamp(0, size - 1)
-            vi = torch.floor(pts_uvz[:, 1]).to(torch.int64).clamp(0, size - 1)
-            in_b = (
-                (pts_uvz[:, 2] > 1e-4)
-                & (pts_uvz[:, 0] >= 0.0)
-                & (pts_uvz[:, 0] < float(size))
-                & (pts_uvz[:, 1] >= 0.0)
-                & (pts_uvz[:, 1] < float(size))
-            )
-            hit = in_b & (pts_uvz[:, 2] <= z_buf[vi, ui] + tol)
-            if is_vert:
-                vis_face |= (
-                    hit[faces_t[:, 0]] | hit[faces_t[:, 1]] | hit[faces_t[:, 2]]
-                )
-            else:
-                vis_face |= hit
-    keep_np = vis_face.detach().cpu().numpy()
-    if int(np.count_nonzero(keep_np)) < max(
-        1, int(0.2 * mesh_cam.faces.shape[0])
-    ):
-        return mesh_cam
-    return _compact_mesh(mesh_cam.vertices, mesh_cam.faces[keep_np])
+        c_uvz = _project_points_orbit(cent_t, cam)
+        ui = torch.floor(c_uvz[:, 0]).to(torch.int64).clamp(0, size - 1)
+        vi = torch.floor(c_uvz[:, 1]).to(torch.int64).clamp(0, size - 1)
+        in_b = (
+            (c_uvz[:, 2] > 1e-4)
+            & (c_uvz[:, 0] >= 0.0)
+            & (c_uvz[:, 0] < float(size))
+            & (c_uvz[:, 1] >= 0.0)
+            & (c_uvz[:, 1] < float(size))
+        )
+        vis_face |= in_b & (c_uvz[:, 2] <= z_buf[vi, ui] + tol)
+    vis_np = vis_face.detach().cpu().numpy()
+    largest_cid = int(np.argmax(sizes))
+    keep_cids = {
+        cid
+        for cid in range(len(comps))
+        if cid == largest_cid or float(np.mean(vis_np[f_cid == cid])) >= 0.02
+    }
+    keep_face = np.isin(f_cid, list(keep_cids))
+    return _compact_mesh(verts_all, faces_all[keep_face])
+
+
+cull_interior_faces = cull_interior_components
 
 
 def compute_vertex_normals(
@@ -418,7 +544,8 @@ def bake_and_export_mesh(
     )
     mesh_cv = transform_mesh_to_opencv(cleaned, pred)
     mesh_aligned = align_mesh_with_pose(mesh_cv, pose)
-    mesh_ext = cull_interior_faces(mesh_aligned)
+    mesh_stretched = apply_stretch_to_mesh(mesh_aligned, export_cfg.stretch)
+    mesh_ext = cull_interior_components(mesh_stretched)
     mesh_uv = unwrap_mesh_uvs(mesh_ext, tex_size=export_cfg.tex_size)
     if mesh_uv.vertices.shape[0] == 0 or mesh_uv.faces.shape[0] == 0:
         return 0, 0
@@ -441,12 +568,18 @@ def bake_and_export_mesh(
 
 
 __all__ = [
+    "CLASS_ASPECT_PRIORS",
+    "LongitudinalStretch",
     "Mesh3D",
     "MeshExportConfig",
     "align_mesh_with_pose",
+    "apply_stretch_to_gaussians",
+    "apply_stretch_to_mesh",
     "bake_and_export_mesh",
     "clean_and_decimate_mesh",
+    "compute_front_anchored_stretch",
     "compute_vertex_normals",
+    "cull_interior_components",
     "cull_interior_faces",
     "export_textured_mesh_glb",
     "transform_mesh_to_opencv",

@@ -44,14 +44,19 @@ from splat_studio.scene_objects.bundle import (
 )
 from splat_studio.scene_objects.mesh_bake import PhotoBakeSource
 from splat_studio.scene_objects.mesh_export import (
+    LongitudinalStretch,
     MeshExportConfig,
+    apply_stretch_to_gaussians,
     bake_and_export_mesh,
+    compute_front_anchored_stretch,
 )
 from splat_studio.scene_objects.segmenter import (
+    CLASS_PRESETS,
     DEFAULT_VEHICLE_CLASSES,
     DetectedObject,
     Mask2FormerSegmenter,
     SegmentConfig,
+    classes_for_preset,
     filter_and_order_objects,
     load_custom_masks,
 )
@@ -79,6 +84,7 @@ class ExtractorConfig:
     max_mesh_faces: int = 50_000
     mesh_tex_size: int = 2048
     save_texture_png: bool = True
+    apply_class_length_priors: bool = True
 
 
 def _add_io_and_filter_args(parser: argparse.ArgumentParser) -> None:
@@ -108,10 +114,28 @@ def _add_io_and_filter_args(parser: argparse.ArgumentParser) -> None:
         help="Comma-separated COCO class names to segment.",
     )
     parser.add_argument(
+        "--class-preset",
+        type=str,
+        choices=tuple(CLASS_PRESETS.keys()),
+        default=None,
+        help="Preset class list: vehicles, street (+people/lights), or all.",
+    )
+    parser.add_argument(
         "--max-objects",
         type=int,
-        default=8,
-        help="Maximum foreground objects to reconstruct (default: 8).",
+        default=None,
+        help="Max objects to reconstruct (default: 8, or 12 when --tiled).",
+    )
+    parser.add_argument(
+        "--max-occlusion-ratio",
+        type=float,
+        default=0.35,
+        help="Skip vehicle slivers hidden past this ratio (default: 0.35).",
+    )
+    parser.add_argument(
+        "--keep-partial-objects",
+        action="store_true",
+        help="Keep heavily occluded partial vehicle slivers.",
     )
     parser.add_argument(
         "--min-score",
@@ -170,6 +194,11 @@ def _add_model_args(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Embed PNG inside .glb only without saving *_albedo.png.",
     )
+    parser.add_argument(
+        "--no-class-length-priors",
+        action="store_true",
+        help="Disable front-anchored bus/truck/car length priors.",
+    )
 
 
 def _parse_classes(raw: str) -> tuple[str, ...]:
@@ -188,17 +217,29 @@ def _parse_args(argv: list[str] | None) -> tuple[Path, ExtractorConfig]:
     _add_io_and_filter_args(parser)
     _add_model_args(parser)
     ns = parser.parse_args(argv)
-    if ns.max_objects < 1:
+    tiled = bool(ns.tiled)
+    max_objects = (
+        int(ns.max_objects)
+        if ns.max_objects is not None
+        else (12 if tiled else 8)
+    )
+    if max_objects < 1:
         parser.error("--max-objects must be >= 1.")
     if ns.splats_per_object < 1:
         parser.error("--splats-per-object must be >= 1.")
+    classes = (
+        classes_for_preset(str(ns.class_preset))
+        if ns.class_preset
+        else _parse_classes(ns.classes)
+    )
     seg = SegmentConfig(
-        classes=_parse_classes(ns.classes),
+        classes=classes,
         min_score=float(ns.min_score),
         min_bbox_px=int(ns.min_bbox_px),
-        max_objects=int(ns.max_objects),
+        max_objects=max_objects,
+        max_occlusion_ratio=float(ns.max_occlusion_ratio),
+        skip_partial_slivers=not bool(ns.keep_partial_objects),
     )
-    tiled = bool(ns.tiled)
     max_edge = (
         int(ns.max_edge)
         if ns.max_edge is not None
@@ -223,6 +264,7 @@ def _parse_args(argv: list[str] | None) -> tuple[Path, ExtractorConfig]:
         max_mesh_faces=int(ns.max_mesh_faces),
         mesh_tex_size=int(ns.mesh_tex_size),
         save_texture_png=not bool(ns.no_save_texture_png),
+        apply_class_length_priors=not bool(ns.no_class_length_priors),
     )
     return ns.input_image, cfg
 
@@ -281,22 +323,44 @@ def _detect_raw_objects(
     rgb: npt.NDArray[np.uint8],
     cfg: ExtractorConfig,
     device: torch.device,
-) -> list[DetectedObject]:
+) -> tuple[list[DetectedObject], list[DetectedObject]]:
     if cfg.masks_dir is not None:
-        return load_custom_masks(cfg.masks_dir, rgb.shape[:2])
+        return load_custom_masks(cfg.masks_dir, rgb.shape[:2]), []
+    want_person_occ = (
+        cfg.segment.include_person_occluders
+        and "person" not in cfg.segment.classes
+        and "*" not in cfg.segment.classes
+    )
+    query_cfg = (
+        SegmentConfig(
+            classes=(*cfg.segment.classes, "person"),
+            min_score=cfg.segment.min_score,
+            min_bbox_px=cfg.segment.min_bbox_px,
+            max_objects=cfg.segment.max_objects,
+            min_area_ratio=cfg.segment.min_area_ratio,
+        )
+        if want_person_occ
+        else cfg.segment
+    )
     seg = Mask2FormerSegmenter()
     try:
         if cfg.tiled and max(rgb.shape[:2]) > cfg.tile_size:
-            return seg.predict_tiled(
+            raw = seg.predict_tiled(
                 rgb,
-                cfg.segment,
+                query_cfg,
                 device,
                 tile_size=cfg.tile_size,
                 overlap=cfg.tile_overlap,
             )
-        return seg.predict(rgb, cfg.segment, device)
+        else:
+            raw = seg.predict(rgb, query_cfg, device)
     finally:
         seg.unload()
+    if not want_person_occ:
+        return raw, []
+    targets = [d for d in raw if d.label.lower() != "person"]
+    persons = [d for d in raw if d.label.lower() == "person"]
+    return targets, persons
 
 
 def _predict_pointmap(
@@ -386,10 +450,13 @@ def _export_optional_glb(
     pose: tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]] | None,
     aligned_gs: Gaussians3D,
     bake_args: tuple[
-        _SceneContext, npt.NDArray[np.float32], npt.NDArray[np.bool_]
+        _SceneContext,
+        npt.NDArray[np.float32],
+        npt.NDArray[np.bool_],
+        LongitudinalStretch | None,
     ],
 ) -> tuple[str | None, int, str | None, int]:
-    scene_ctx, alpha, occ_mask = bake_args
+    scene_ctx, alpha, occ_mask, stretch = bake_args
     cfg = scene_ctx.cfg
     if not cfg.export_meshes or pred.mesh_local is None:
         return None, 0, None, 0
@@ -405,6 +472,7 @@ def _export_optional_glb(
         tex_size=cfg.mesh_tex_size,
         save_png_path=png_path,
         unlit=True,
+        stretch=stretch,
     )
     face_count, tex_size = bake_and_export_mesh(
         pred.mesh_local, pred, pose, aligned_gs, (photo_src, export_cfg)
@@ -433,6 +501,16 @@ def _save_reconstructed_object(
         sam3d_cam, points_3d, alpha, focal_px, occluder_mask=occ_mask
     )
     aligned = sam3d_cam if pose is None else _apply_aniso_se3(sam3d_cam, *pose)
+    stretch = (
+        compute_front_anchored_stretch(
+            aligned.mean_vectors[0].detach().cpu().numpy().astype(np.float32),
+            obj.label,
+        )
+        if cfg.apply_class_length_priors
+        else None
+    )
+    if stretch is not None:
+        aligned = apply_stretch_to_gaussians(aligned, stretch)
     front_raw, back_raw = densify_and_retexture_front_gaussians(
         aligned,
         rgb,
@@ -449,7 +527,7 @@ def _save_reconstructed_object(
         cfg.output_dir / splat_rel, front_c, back_c
     )
     mesh_rel, face_count, tex_rel, tex_size = _export_optional_glb(
-        obj, pred, pose, aligned, (scene_ctx, alpha, occ_mask)
+        obj, pred, pose, aligned, (scene_ctx, alpha, occ_mask, stretch)
     )
     return ObjectBundleEntry(
         id=obj.object_id,
@@ -524,11 +602,13 @@ def run_extraction(
     rgb, focal_px, rgb_full, focal_full_px = _prepare_working_image(
         input_path, cfg.max_edge, cfg.focal_mm
     )
-    raw = _detect_raw_objects(rgb, cfg, device)
+    raw, person_occs = _detect_raw_objects(rgb, cfg, device)
     _clear_cuda()
     points_3d = _predict_pointmap(rgb, focal_px, cfg.moge_version, device)
     _clear_cuda()
-    ordered, occluders = filter_and_order_objects(raw, points_3d, cfg.segment)
+    ordered, occluders = filter_and_order_objects(
+        raw, points_3d, cfg.segment, extra_occluders=person_occs
+    )
     cfg.output_dir.mkdir(parents=True, exist_ok=True)
     for obj in ordered:
         save_mask_png(

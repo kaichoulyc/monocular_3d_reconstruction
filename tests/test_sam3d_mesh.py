@@ -75,6 +75,8 @@ def test_slat_mesh_decoder_forward_shapes() -> None:
 
 def test_extract_mesh_from_synthetic_sphere_sdf() -> None:
     """Verify FlexiCubes dual contouring produces a valid closed sphere."""
+    import trimesh
+
     feats, coords = _make_sphere_sparse_features(res=8, radius=2.4)
     mesh = extract_mesh_from_sparse_features(feats, coords, res=8)
     assert mesh.vertices.shape[0] > 20
@@ -84,6 +86,23 @@ def test_extract_mesh_from_synthetic_sphere_sdf() -> None:
     assert np.isfinite(mesh.vertices).all()
     assert mesh.faces.min() >= 0
     assert mesh.faces.max() < mesh.vertices.shape[0]
+    tm = trimesh.Trimesh(vertices=mesh.vertices, faces=mesh.faces, process=True)
+    _, cnt = np.unique(tm.edges_sorted, axis=0, return_counts=True)
+    assert int((cnt == 1).sum()) == 0
+
+
+def test_extract_mesh_closes_truncated_narrow_band_boundary() -> None:
+    """Boundary corners (counts < 8) close cleanly with zero open edges."""
+    import trimesh
+
+    feats, coords = _make_sphere_sparse_features(res=8, radius=3.5)
+    # Remove top slice so SDF cuts directly across the narrow-band border.
+    keep = coords[:, 3] < 5
+    mesh = extract_mesh_from_sparse_features(feats[keep], coords[keep], res=8)
+    assert mesh.faces.shape[0] > 20
+    tm = trimesh.Trimesh(vertices=mesh.vertices, faces=mesh.faces, process=True)
+    _, cnt = np.unique(tm.edges_sorted, axis=0, return_counts=True)
+    assert int((cnt == 1).sum()) == 0
 
 
 def test_mesh_transform_and_pose_alignment() -> None:

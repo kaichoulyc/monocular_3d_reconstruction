@@ -45,6 +45,7 @@ class RefineConfig:
         hybrid_dir: Optional output directory for hybrid Mesh + 3DGS bundle.
         mesh_tex_size: UV PNG albedo atlas size for hybrid meshes.
         max_mesh_faces: Target decimated face count per hybrid mesh.
+        object_preset: Class preset (``vehicles``, ``street``, or ``all``).
     """
 
     max_edge: int = 1024
@@ -79,6 +80,7 @@ class RefineConfig:
     hybrid_dir: Path | None = None
     mesh_tex_size: int = 2048
     max_mesh_faces: int = 50_000
+    object_preset: str | None = None
 
 
 @dataclass(frozen=True)

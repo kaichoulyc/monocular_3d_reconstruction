@@ -140,8 +140,8 @@ uv --directory tools/gs_refine run --no-sync gs-refine ../../photo.jpg --objects
 # High-resolution tiled full-SH 3DGS (default MoGe-3 depth + tiled gsplat crop fitting + parallax-matched tiled Difix; pass --moge-version 2 to fall back)
 uv --directory tools/gs_refine run --no-sync gs-refine ../../photo.jpg --tiled --max-edge 4580 --tile-size 1280 --max-tilt 6.0 --views-per-round 8 --warm-steps 1200 --round-steps 1600 --init-splats 1200000 --max-splats 2000000 --preview-edge 1920 --preview-dir ../../preview_tiled -o ../../out_tiled.ply
 
-# Export UV-mapped lossless PNG FlexiCubes .glb meshes alongside Full-SH 3DGS and view in the Hybrid Spark + Three.js viewer
-uv --directory tools/gs_refine run --no-sync gs-refine ../../photo.jpg --tiled --max-edge 2560 --auto-objects --max-objects 8 --mesh-tex-size 2048 --max-mesh-faces 50000 --hybrid-dir ../../out_hybrid -o ../../out_fused.ply
+# Export UV-mapped lossless PNG FlexiCubes .glb meshes alongside Full-SH 3DGS (with per-object fallback _splat.ply) and view in the Hybrid Spark + Three.js viewer
+uv --directory tools/gs_refine run --no-sync gs-refine ../../photo.jpg --tiled --max-edge 2560 --auto-objects --class-preset vehicles --max-objects 12 --mesh-tex-size 2048 --max-mesh-faces 50000 --hybrid-dir ../../out_hybrid -o ../../out_fused.ply
 uv run --no-sync python -m splat_studio.scene_objects.serve ../../out_hybrid --port 8769
 ```
 

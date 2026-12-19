@@ -92,15 +92,66 @@
         margin: 5px 0;
       }
       .obj-list {
-        max-height: 220px;
+        max-height: 260px;
         overflow-y: auto;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
       }
       .obj-item {
         display: flex;
-        align-items: center;
-        gap: 8px;
-        padding: 3px 0;
-        font-size: 12px;
+        flex-direction: column;
+        gap: 4px;
+        padding: 5px 6px;
+        border-radius: 7px;
+        border: 1px solid transparent;
+        background: rgba(255, 255, 255, 0.03);
+        font-size: 11px;
+        cursor: pointer;
+      }
+      .obj-item.selected {
+        border-color: var(--accent);
+        background: rgba(59, 130, 246, 0.14);
+      }
+      .obj-head {
+        display: flex;
+        justify-content: space-between;
+        gap: 6px;
+      }
+      .obj-modes {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 3px;
+      }
+      .obj-modes button {
+        padding: 3px 4px;
+        font-size: 10px;
+        border-radius: 5px;
+      }
+      .obj-modes button:disabled {
+        opacity: 0.4;
+        cursor: not-allowed;
+      }
+      #hud-toggle {
+        display: none;
+        position: fixed;
+        top: 10px;
+        left: 10px;
+        z-index: 20;
+        background: var(--panel);
+        border: 1px solid var(--border);
+      }
+      body.embed #hud-toggle {
+        display: block;
+      }
+      body.embed #hud {
+        top: 46px;
+        left: 10px;
+        width: 248px;
+        padding: 10px;
+      }
+      body.embed #hud.collapsed {
+        display: none;
       }
       input[type="range"] {
         width: 120px;
@@ -121,6 +172,7 @@
   </head>
   <body>
     <div id="viewport"></div>
+    <button id="hud-toggle" type="button">Controls</button>
     <aside id="hud">
       <h1>Hybrid Mesh + 3DGS</h1>
       <div class="section">
@@ -159,6 +211,17 @@
       </div>
       <div class="section">
         <div class="label">Objects</div>
+        <label class="row" id="length-row" style="display: none; font-size: 11px">
+          <span id="length-label">Length: 1.00×</span>
+          <input
+            type="range"
+            id="length-slider"
+            min="0.5"
+            max="2.5"
+            step="0.05"
+            value="1.0"
+          />
+        </label>
         <div class="obj-list" id="object-list"></div>
       </div>
     </aside>

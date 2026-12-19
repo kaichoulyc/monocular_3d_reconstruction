@@ -224,9 +224,12 @@ def _scatter_corner_attributes(
     sdf.index_add_(0, inv, sdf_raw)
     deform.index_add_(0, inv, deform_raw)
     color.index_add_(0, inv, color_raw)
+    sdf_avg = (sdf * inv_cnt).squeeze(1)
+    # Close narrow-band exterior corners (counts < 8) so no quads are dropped.
+    sdf_closed = torch.where(counts < 8.0, sdf_avg.clamp(min=1e-3), sdf_avg)
     return _CornerGrid(
         keys=uniq_keys,
-        sdf=(sdf * inv_cnt).squeeze(1),
+        sdf=sdf_closed,
         deform=deform * inv_cnt,
         color=color * inv_cnt,
     )
