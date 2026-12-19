@@ -33,7 +33,15 @@ function Dashboard() {
   });
   const [progress, setProgress] = useState(undefined);
   const [sources, setSources] = useState({ selected: "example", photos: [], exampleAvailable: false });
-  const [reconMode, setReconMode] = useState({ mode: "layered", locked: false, awaitingMask: false });
+  const [reconMode, setReconMode] = useState({
+    mode: "layered",
+    locked: false,
+    awaitingMask: false,
+    fullQuality: "high",
+    fullAutoObjects: false,
+    gsRefineAvailable: false,
+    sam3dAvailable: false,
+  });
   const [maskState, setMaskState] = useState({
     active: false,
     view: "overlay",
@@ -179,6 +187,54 @@ function Dashboard() {
                   </ToggleGroupItem>
                 </ToggleGroup>
               </div>
+              {reconMode.mode === "full" && (
+                <div className="mode-section" id="full-options-panel">
+                  <span className="mode-label" id="full-quality-label">Full Scene quality</span>
+                  <ToggleGroup
+                    type="single"
+                    value={reconMode.fullQuality || "high"}
+                    aria-labelledby="full-quality-label"
+                    variant="outline"
+                    size="sm"
+                    spacing={1}
+                    className="mode-toggle w-full flex-wrap"
+                    onValueChange={(value) => {
+                      if (value) {
+                        document.dispatchEvent(new CustomEvent("splat:full-options", { detail: { quality: value } }));
+                      }
+                    }}
+                  >
+                    <ToggleGroupItem id="full-quality-fast" value="fast" title="Fast (1024px)" className="min-w-0 flex-1 px-2 text-xs" disabled={reconMode.locked}>
+                      Fast
+                    </ToggleGroupItem>
+                    <ToggleGroupItem id="full-quality-high" value="high" title="High (2560px)" className="min-w-0 flex-1 px-2 text-xs" disabled={reconMode.locked}>
+                      High
+                    </ToggleGroupItem>
+                    <ToggleGroupItem id="full-quality-full" value="full" title="Full Frame" className="min-w-0 flex-1 px-2 text-xs" disabled={reconMode.locked}>
+                      Full
+                    </ToggleGroupItem>
+                  </ToggleGroup>
+                  <label className="mt-2 flex items-center gap-2 text-xs" htmlFor="full-auto-objects">
+                    <input
+                      id="full-auto-objects"
+                      type="checkbox"
+                      checked={Boolean(reconMode.fullAutoObjects)}
+                      disabled={reconMode.locked || !reconMode.sam3dAvailable}
+                      onChange={(event) => {
+                        document.dispatchEvent(new CustomEvent("splat:full-options", {
+                          detail: { autoObjects: event.target.checked },
+                        }));
+                      }}
+                    />
+                    <span>Reconstruct objects (SAM 3D)</span>
+                  </label>
+                  <p className="mt-1 text-[11px] text-muted-foreground">
+                    {reconMode.gsRefineAvailable
+                      ? "MoGe-3 + Full-SH 3DGS + Tiled Difix"
+                      : "Quick MoGe-3 fallback (CUDA gs-refine unavailable)"}
+                  </p>
+                </div>
+              )}
               <Button id="generate" className="w-full" type="button" disabled>
                 <Layers3 data-icon="inline-start" aria-hidden="true" /> Generate scene
               </Button>

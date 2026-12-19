@@ -40,6 +40,9 @@ uv --directory tools/gs_refine run --no-sync gs-refine ../../photo.jpg --auto-ob
 
 # Full-frame MoGe-3 depth + tiled high-res full-SH 3DGS + parallax-matched tiled Difix
 uv --directory tools/gs_refine run --no-sync gs-refine ../../photo.jpg --tiled --max-edge 4580 --tile-size 1280 --max-tilt 6.0 --views-per-round 8 --warm-steps 1200 --round-steps 1600 --init-splats 1200000 --max-splats 2000000 --preview-edge 1920 --preview-dir ../../preview_tiled -o ../../out_tiled.ply
+
+# Tiled Mask2Former detection + SAM 3D object reconstruction
+uv run --no-sync python -m splat_studio.scene_objects ../../photo.jpg -o ../../out_objects_tiled --tiled --max-edge 2560 --max-objects 12 --masks-only
 ```
 
 ## Quick Commands (macOS Apple Silicon)

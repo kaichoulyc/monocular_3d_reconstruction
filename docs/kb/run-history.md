@@ -491,3 +491,18 @@ Verified against: `37e5471` (`main`)
 - **Quality Gates**:
   - `tools/gs_refine/`: `ruff format --check` (`28` files), `ruff check`, strict `mypy` (`28` source files), `pytest -q` — **`118 passed, 2 skipped`**.
   - Root: `pytest -q` — **`133 passed, 4 skipped`**.
+
+## 2026-12-19 (`dc340de`..HEAD) — Web UI `Full Scene` Replacement via `gs-refine` & Tiled SAM 3D Object Detection
+- **Implementation**:
+  - `splat_studio/scene_objects/{segmenter.py, cli.py}` & `tools/gs_refine/gs_refine/{objects.py, cli.py}`: Added global + overlapping tiled `Mask2FormerSegmenter.predict_tiled` with edge-aware NMS (`merge_tiled_detections`), `--tiled`/`--tile-size`/`--tile-overlap` flags, default `--max-edge 2560` when tiled, forwarded `--tiled`/`--tile-size`/`--tile-overlap`/`--max-edge`/`--moge-version` from `run_auto_objects_extractor`, and auto-raised `--max-splats` to `2_000_000` for `--tiled --auto-objects`.
+  - `splat_studio/layered/gs_refine_bridge.py`: Subprocess bridge invoking isolated `tools/gs_refine/.venv` (`VIRTUAL_ENV` stripped) with `fast`/`high`/`full` presets, `auto_max_tilt_deg`, streaming stderr progress callbacks, `pack_full_sh_ply_to_splat` (exact `diag(2*f/W, 2*f/H, 1)` NDC transform + direct sRGB 32-byte `.splat`), and retained lossless SH-3 `.ply`.
+  - `splat_studio/layered/pipeline.py` & `splat_studio/server.py`: Replaced `Full Scene` (no subject detection) with `gs-refine` on CUDA (fallback to quick MoGe-3 on CPU or `SPLAT_FULL_BACKEND=legacy`), exposed `gs_refine_available`/`gs_refine_detail` in `GET /api/status`, and accepted `quality` + `auto_objects` on `POST /api/jobs` and `/reconstruct`.
+  - `frontend/src/main.jsx`, `web/workflow.js`, `web/app.js` & rebuilt Vite bundle (`index-Ddr9qb2p.js`, `1.29s`): Added **Full Scene quality** (`Fast` / `High` / `Full` with tooltips), **Reconstruct objects (SAM 3D)** toggle, subtitle `MoGe-3 + Full-SH 3DGS + Tiled Difix`, and 8-stage `fullStages`.
+  - Tests: Added `tests/test_gs_refine_bridge.py`, expanded `tests/test_scene_objects.py` & `tools/gs_refine/tests/test_objects.py`, and updated `tests/workflow.test.mjs`.
+- **Live Verification**:
+  - **Tiled Mask2Former (`DSC_2443.jpg`, `--tiled --max-edge 2560 --max-objects 12 --masks-only`)**: **`13.35s`**, cleanly detected `12` front-to-back vehicles (`40.7m`–`89.1m`, incl. distant left-lane cars `79.0m` & `89.1m`) with zero duplicates or clipped tile fragments (`preview_masks.png`).
+  - **Live Web API E2E (`POST /api/jobs?mode=full&quality=fast`, `web/assets/example.webp`)**: Hit real CUDA `gs-refine` subprocess -> `phase=ready`, `backend=gs_refine`, `591,315` splats (`geometry=6.32s`, `warm_fit=4.37s`, `refine=25.98s`, `pack=1.211s`), exact `.splat` (`18,922,080` bytes = `591,315 * 32`), lossless `.ply` (`146,647,651` bytes).
+  - **Live Browser UI (`http://127.0.0.1:8768/`)**: Zero console/network errors, `Fast` / `High` / `Full` buttons cleanly spaced side-by-side (`final_step_20.png`), `Reconstruct objects (SAM 3D)` enabled, and all 8 workflow steps displayed.
+- **Quality Gates**:
+  - Root: `ruff format --check` (`63` files), `ruff check`, strict `mypy` (`63` source files), `pytest -q` — **`141 passed, 4 skipped`**; JS `node --test` — **`25/25 passed`**.
+  - `tools/gs_refine/`: `ruff format --check` (`28` files), `ruff check`, strict `mypy` (`28` source files), `pytest -q` — **`118 passed, 2 skipped`**.

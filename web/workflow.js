@@ -1,9 +1,10 @@
 const fullStages = [
   ["upload", "Upload photo"],
   ["queue", "Wait for processor"],
-  ["prepare", "Prepare image"],
-  ["predict", "Estimate 3D"],
-  ["inpaint", "Outpaint borders"],
+  ["objects", "Reconstruct objects"],
+  ["geometry", "MoGe-3 geometry"],
+  ["warm_fit", "3DGS warm fit"],
+  ["refine", "Tiled Difix & SH refine"],
   ["pack", "Pack preview"],
   ["preview", "Load 3D preview"],
 ];
