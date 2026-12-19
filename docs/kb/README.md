@@ -37,6 +37,9 @@ uv --directory tools/gs_refine run --no-sync gs-refine ../../web/assets/example.
 # Extract multi-object vehicle SAM 3D bundle (or use --auto-objects inside gs-refine)
 uv run --no-sync python -m splat_studio.scene_objects ../../photo.jpg -o ../../out_objects --masks-only
 uv --directory tools/gs_refine run --no-sync gs-refine ../../photo.jpg --auto-objects --max-objects 8 -o ../../out_3dgs.ply
+
+# Global-anchored tiled high-res full-SH 3DGS (default --max-edge 2560, --max-splats 1500000)
+uv --directory tools/gs_refine run --no-sync gs-refine ../../photo.jpg --tiled --max-edge 2560 --max-tilt 6.0 --preview-edge 1920 --preview-dir ../../preview_tiled -o ../../out_tiled.ply
 ```
 
 ## Quick Commands (macOS Apple Silicon)

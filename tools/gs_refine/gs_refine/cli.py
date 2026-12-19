@@ -49,13 +49,16 @@ from gs_refine.optimize import (
     DistillRoundRequest,
     RasterizeRequest,
     RenderViewsRequest,
+    TiledRenderRequest,
     gsplat_rasterize,
     iter_novel_renders,
     render_novel_views,
+    render_tiled_frame,
     run_distillation_round,
     run_warm_fit,
 )
 from gs_refine.seeding import SeedHoleRequest, seed_hole_gaussians
+from gs_refine.tiling import compute_tile_grid, refine_tiled_with_difix
 
 
 @dataclass(frozen=True)
@@ -166,7 +169,30 @@ def _add_pipeline_args(parser: argparse.ArgumentParser) -> None:
         help="Composite SAM 3D objects right before export instead of jointly.",
     )
     parser.add_argument(
-        "--max-edge", type=int, default=1024, help="Max working long edge (px)."
+        "--tiled",
+        action="store_true",
+        help=(
+            "Enable global-anchored tiled high-res depth, tiled gsplat crop"
+            " optimization, and tiled Difix novel-view refinement."
+        ),
+    )
+    parser.add_argument(
+        "--tile-size",
+        type=int,
+        default=1024,
+        help="Tile window edge in px (multiple of 8, >= 256, default: 1024).",
+    )
+    parser.add_argument(
+        "--tile-overlap",
+        type=float,
+        default=0.25,
+        help="Fractional overlap between adjacent tiles in [0.1, 0.5].",
+    )
+    parser.add_argument(
+        "--max-edge",
+        type=int,
+        default=None,
+        help="Max working long edge in px (default: 1024, or 2560 --tiled).",
     )
     parser.add_argument(
         "--max-tilt",
@@ -190,10 +216,16 @@ def _add_opt_args(parser: argparse.ArgumentParser) -> None:
         help="Novel views rendered and refined per round.",
     )
     parser.add_argument(
-        "--warm-steps", type=int, default=500, help="Stage 3 warm steps."
+        "--warm-steps",
+        type=int,
+        default=None,
+        help="Stage 3 warm steps (default: 500, or 900 with --tiled).",
     )
     parser.add_argument(
-        "--round-steps", type=int, default=800, help="Stage 4 round steps."
+        "--round-steps",
+        type=int,
+        default=None,
+        help="Stage 4 round steps (default: 800, or 1200 with --tiled).",
     )
     parser.add_argument(
         "--sh-degree",
@@ -258,6 +290,8 @@ def _build_parser() -> argparse.ArgumentParser:
 def _effective_max_splats(ns: argparse.Namespace) -> int:
     if ns.max_splats is not None:
         return int(ns.max_splats)
+    if bool(ns.tiled):
+        return 1_500_000
     has_objects = ns.objects_dir is not None or bool(ns.auto_objects)
     return 1_000_000 if has_objects else 600_000
 
@@ -265,15 +299,34 @@ def _effective_max_splats(ns: argparse.Namespace) -> int:
 def _validation_checks(ns: argparse.Namespace) -> list[tuple[bool, str]]:
     eff_max = _effective_max_splats(ns)
     return [
-        (ns.max_edge < 8, "--max-edge must be at least 8."),
+        (
+            ns.max_edge is not None and ns.max_edge < 8,
+            "--max-edge must be at least 8.",
+        ),
+        (
+            ns.tile_size < 256 or ns.tile_size % 8 != 0,
+            "--tile-size must be >= 256 and a multiple of 8.",
+        ),
+        (
+            not math.isfinite(ns.tile_overlap)
+            or ns.tile_overlap < 0.1
+            or ns.tile_overlap > 0.5,
+            "--tile-overlap must be finite and in [0.1, 0.5].",
+        ),
         (
             not math.isfinite(ns.max_tilt) or ns.max_tilt < 0.0,
             "--max-tilt must be finite and >= 0.",
         ),
         (ns.rounds < 0, "--rounds must be >= 0."),
         (ns.views_per_round < 1, "--views-per-round must be >= 1."),
-        (ns.warm_steps < 0, "--warm-steps must be >= 0."),
-        (ns.round_steps < 0, "--round-steps must be >= 0."),
+        (
+            ns.warm_steps is not None and ns.warm_steps < 0,
+            "--warm-steps must be >= 0.",
+        ),
+        (
+            ns.round_steps is not None and ns.round_steps < 0,
+            "--round-steps must be >= 0.",
+        ),
         (
             ns.init_splats is not None and ns.init_splats < 1,
             "--init-splats must be >= 1.",
@@ -312,23 +365,36 @@ def _config_from_ns(ns: argparse.Namespace) -> RefineConfig:
         if ns.sh_degree is not None
         else (0 if ns.no_difix else 3)
     )
-    has_objects = ns.objects_dir is not None or bool(ns.auto_objects)
-    default_max = 1_000_000 if has_objects else 600_000
-    max_splats = (
-        int(ns.max_splats) if ns.max_splats is not None else default_max
-    )
+    tiled = bool(ns.tiled)
+    max_splats = _effective_max_splats(ns)
+    default_init = 800_000 if tiled else RefineConfig().init_splats
     init_splats = (
         int(ns.init_splats)
         if ns.init_splats is not None
-        else min(RefineConfig().init_splats, max_splats)
+        else min(default_init, max_splats)
+    )
+    max_edge = (
+        int(ns.max_edge)
+        if ns.max_edge is not None
+        else (2560 if tiled else 1024)
+    )
+    warm_steps = (
+        int(ns.warm_steps)
+        if ns.warm_steps is not None
+        else (900 if tiled else 500)
+    )
+    round_steps = (
+        int(ns.round_steps)
+        if ns.round_steps is not None
+        else (1200 if tiled else 800)
     )
     return RefineConfig(
-        max_edge=int(ns.max_edge),
+        max_edge=max_edge,
         max_tilt_deg=float(ns.max_tilt),
         rounds=int(ns.rounds),
         views_per_round=int(ns.views_per_round),
-        warm_steps=int(ns.warm_steps),
-        round_steps=int(ns.round_steps),
+        warm_steps=warm_steps,
+        round_steps=round_steps,
         sh_degree=sh_degree,
         init_splats=init_splats,
         max_splats=max_splats,
@@ -347,6 +413,9 @@ def _config_from_ns(ns: argparse.Namespace) -> RefineConfig:
         max_objects=int(ns.max_objects),
         object_classes=str(ns.object_classes),
         objects_compose_after=bool(ns.objects_compose_after),
+        tiled=tiled,
+        tile_size=int(ns.tile_size),
+        tile_overlap=float(ns.tile_overlap),
     )
 
 
@@ -428,34 +497,61 @@ def _extract_inner_crop(
     return geom.rgb[pad : pad + inner_h, pad : pad + inner_w], inner_h, inner_w
 
 
+def _compute_tiled_ssim(
+    pred_bchw: torch.Tensor,
+    target_bchw: torch.Tensor,
+    tile_size: int,
+) -> float:
+    _, _, h, w = pred_bchw.shape
+    windows = compute_tile_grid(h, w, tile_size, 0.0)
+    total = 0.0
+    for win in windows:
+        p_t = pred_bchw[:, :, win.y0 : win.y1, win.x0 : win.x1]
+        t_t = target_bchw[:, :, win.y0 : win.y1, win.x0 : win.x1]
+        total += 1.0 - float(ssim_loss(p_t, t_t).item())
+    return total / max(1, len(windows))
+
+
 def _evaluate_source_metrics(
-    params: GaussianParams, geom: GeometryData, sh_degree: int
+    params: GaussianParams, geom: GeometryData, config: RefineConfig
 ) -> tuple[float, float | None]:
     if not params.means.is_cuda:
         return 0.0, None
     src_rgb, inner_h, inner_w = _extract_inner_crop(geom)
     device = params.means.device
     eye = torch.eye(4, dtype=torch.float32, device=device)
-    intrinsics = torch.tensor(
-        [
-            [geom.focal_px, 0.0, inner_w * 0.5],
-            [0.0, geom.focal_px, inner_h * 0.5],
-            [0.0, 0.0, 1.0],
-        ],
-        dtype=torch.float32,
-        device=device,
-    )
+    use_tiled = config.tiled and max(inner_h, inner_w) > config.tile_size
     with torch.no_grad():
-        rgb_hw3, _, _ = gsplat_rasterize(
-            RasterizeRequest(
-                params=params,
-                world_to_cam=eye,
-                intrinsics=intrinsics,
-                width=inner_w,
-                height=inner_h,
-                sh_degree=sh_degree,
+        if use_tiled:
+            rgb_hw3, _, _ = render_tiled_frame(
+                TiledRenderRequest(
+                    params=params,
+                    world_to_cam=eye,
+                    focal_px=geom.focal_px,
+                    image_hw=(inner_h, inner_w),
+                    spec=(config.sh_degree, config.tile_size),
+                )
             )
-        )
+        else:
+            intrinsics = torch.tensor(
+                [
+                    [geom.focal_px, 0.0, inner_w * 0.5],
+                    [0.0, geom.focal_px, inner_h * 0.5],
+                    [0.0, 0.0, 1.0],
+                ],
+                dtype=torch.float32,
+                device=device,
+            )
+            rgb_hw3, _, _ = gsplat_rasterize(
+                RasterizeRequest(
+                    params=params,
+                    world_to_cam=eye,
+                    intrinsics=intrinsics,
+                    width=inner_w,
+                    height=inner_h,
+                    sh_degree=config.sh_degree,
+                )
+            )
         pred_bchw = rgb_hw3.clamp(0.0, 1.0).permute(2, 0, 1).unsqueeze(0)
         target_bchw = (
             torch.from_numpy(src_rgb.astype(np.float32) / 255.0)
@@ -464,9 +560,32 @@ def _evaluate_source_metrics(
             .unsqueeze(0)
         )
         mse = float(torch.mean((pred_bchw - target_bchw) ** 2).item())
-        ssim = 1.0 - float(ssim_loss(pred_bchw, target_bchw).item())
+        ssim = (
+            _compute_tiled_ssim(pred_bchw, target_bchw, config.tile_size)
+            if use_tiled
+            else 1.0 - float(ssim_loss(pred_bchw, target_bchw).item())
+        )
     psnr = 10.0 * math.log10(1.0 / max(mse, 1e-10))
     return psnr, ssim
+
+
+def _refine_single_render(
+    render: NovelRender,
+    source_rgb: NDArray[np.uint8],
+    difix: DifixRefiner,
+    config: RefineConfig,
+    seed: int,
+) -> NovelRender:
+    if config.tiled and max(render.rgb.shape[:2]) > config.tile_size:
+        fixed = refine_tiled_with_difix(
+            render.rgb,
+            source_rgb,
+            difix,
+            (config.tile_size, config.tile_overlap, seed),
+        )
+    else:
+        fixed = difix.refine(render.rgb, source_rgb, seed=seed)
+    return replace(render, fixed_rgb=fixed)
 
 
 def _refine_with_difix(
@@ -480,13 +599,12 @@ def _refine_with_difix(
     difix.load(device)
     try:
         return [
-            replace(
+            _refine_single_render(
                 render,
-                fixed_rgb=difix.refine(
-                    render.rgb,
-                    source_rgb,
-                    seed=config.seed + round_idx * 100 + view_idx,
-                ),
+                source_rgb,
+                difix,
+                config,
+                config.seed + round_idx * 100 + view_idx,
             )
             for view_idx, render in enumerate(renders)
         ]
@@ -517,6 +635,7 @@ def _render_and_refine_views(
             focal_px=geom.focal_px,
             image_hw=(inner_h, inner_w),
             sh_degree=config.sh_degree,
+            tile_size=config.tile_size if config.tiled else None,
         )
     )
     _release_cuda_cache()
@@ -589,6 +708,9 @@ def _build_metrics_dict(bundle: _MetricsInput) -> dict[str, object]:
         "use_difix": bundle.config.use_difix,
         "border_outpaint": bundle.config.border_outpaint,
         "layered": bundle.config.layered,
+        "tiled": bundle.config.tiled,
+        "tile_size": bundle.config.tile_size,
+        "tile_overlap": bundle.config.tile_overlap,
         "image_hw": [inner_h, inner_w],
         "pad_px": bundle.geom.pad,
         "focal_px": round(float(bundle.geom.focal_px), 3),
@@ -907,9 +1029,7 @@ def _run_stage5_export(
     device = params.means.device
     _reset_cuda_peak(device)
     t0 = time.perf_counter()
-    eval_psnr, source_ssim = _evaluate_source_metrics(
-        params, geom, config.sh_degree
-    )
+    eval_psnr, source_ssim = _evaluate_source_metrics(params, geom, config)
     splat_count = save_full_sh_ply(params, output_ply, config.sh_degree)
     _release_cuda_cache()
     _record_stage(stage_metrics, "stage5_export", t0, device)

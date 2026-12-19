@@ -37,7 +37,10 @@ class RefineConfig:
         turntable_fps: Frame rate for preview ``turntable.mp4``.
         turntable_frames: Number of orbit frames in preview ``turntable.mp4``.
         preview_edge: Long-edge pixel resolution for preview renders.
-        seed: Random seed for reproducible optimization and diffusion.
+        objects_compose_after: Optional flag to compose objects after Stage 4.
+        tiled: Enable global-anchored tiled high-res depth, opt, and Difix.
+        tile_size: Tile window edge in pixels (multiple of 8, >= 256).
+        tile_overlap: Fractional overlap between adjacent tiles in [0.1, 0.5].
     """
 
     max_edge: int = 1024
@@ -64,6 +67,9 @@ class RefineConfig:
     max_objects: int = 8
     object_classes: str = "car,bus,truck,motorcycle,bicycle"
     objects_compose_after: bool = False
+    tiled: bool = False
+    tile_size: int = 1024
+    tile_overlap: float = 0.25
 
 
 @dataclass(frozen=True)

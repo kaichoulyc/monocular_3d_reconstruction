@@ -23,6 +23,7 @@ from gs_refine.config import (
     PreparedImage,
     RefineConfig,
 )
+from gs_refine.tiling import TiledMogeRequest, predict_tiled_moge_geometry
 
 logger = logging.getLogger(__name__)
 
@@ -876,6 +877,25 @@ def _resolve_border_pad(
     )
 
 
+def _predict_moge_geometry(
+    rgb: NDArray[np.uint8],
+    focal_px: float,
+    config: RefineConfig,
+    device: torch.device,
+    moge: MogeGeometryModel,
+) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
+    if config.tiled and max(rgb.shape[:2]) > config.tile_size:
+        req = TiledMogeRequest(
+            rgb=rgb,
+            focal_px=focal_px,
+            tile_size=config.tile_size,
+            overlap=config.tile_overlap,
+            device=device,
+        )
+        return predict_tiled_moge_geometry(req, moge)
+    return moge.predict(rgb, focal_px, device)
+
+
 def _run_standard_geometry(
     prepared: PreparedImage,
     config: RefineConfig,
@@ -886,7 +906,9 @@ def _run_standard_geometry(
     height, width = prepared.rgb.shape[:2]
     pad = _resolve_border_pad(prepared, config)
     try:
-        pts, nrm = moge.predict(prepared.rgb, prepared.focal_px, device)
+        pts, nrm = _predict_moge_geometry(
+            prepared.rgb, prepared.focal_px, config, device, moge
+        )
     finally:
         moge.unload()
     ext_rgb = _outpaint_border_rgb(prepared.rgb, pad, device, lama)
@@ -909,13 +931,18 @@ def _run_standard_geometry(
 def _predict_two_pass_moge(
     bg_inner: NDArray[np.uint8],
     fg_rgb: NDArray[np.uint8],
-    focal_px: float,
+    focal_cfg: tuple[float, RefineConfig],
     device: torch.device,
     moge: MogeGeometryModel,
 ) -> tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.float32]]:
+    focal_px, config = focal_cfg
     try:
-        bg_pts, _ = moge.predict(bg_inner, focal_px, device)
-        fg_pts, fg_nrm = moge.predict(fg_rgb, focal_px, device)
+        bg_pts, _ = _predict_moge_geometry(
+            bg_inner, focal_px, config, device, moge
+        )
+        fg_pts, fg_nrm = _predict_moge_geometry(
+            fg_rgb, focal_px, config, device, moge
+        )
     finally:
         moge.unload()
     return bg_pts, fg_pts, fg_nrm
@@ -962,7 +989,7 @@ def _run_layered_geometry(
         prepared.rgb, hole_mask, pad, device, lama
     )
     bg_pts, fg_pts, fg_nrm = _predict_two_pass_moge(
-        bg_inner, prepared.rgb, prepared.focal_px, device, moge
+        bg_inner, prepared.rgb, (prepared.focal_px, config), device, moge
     )
     return _assemble_layered_geometry(
         _LayeredBundle(
@@ -1028,7 +1055,7 @@ def _run_objects_bg_geometry(
         prepared.rgb, hole_mask, pad, device, lama
     )
     bg_pts, fg_pts, fg_nrm = _predict_two_pass_moge(
-        bg_inner, prepared.rgb, prepared.focal_px, device, moge
+        bg_inner, prepared.rgb, (prepared.focal_px, config), device, moge
     )
     return _assemble_objects_bg_geometry(
         _LayeredBundle(
