@@ -111,6 +111,9 @@ class CmdSpec:
     auto_objects: bool
     max_tilt_deg: float
     objects_bundle_dir: Path | None = None
+    export_meshes: bool = False
+    object_preset: str = "vehicles"
+    hybrid_dir: Path | None = None
 
 
 def preset_for_quality(quality: str) -> FullPreset:
@@ -207,8 +210,23 @@ def build_gs_refine_cmd(py_exe: Path, spec: CmdSpec) -> list[str]:
         cmd.extend(["--tiled", "--tile-size", str(preset.tile_size)])
     if spec.auto_objects:
         cmd.append("--auto-objects")
+        if spec.object_preset:
+            cmd.extend(["--class-preset", spec.object_preset])
         if spec.objects_bundle_dir is not None:
             cmd.extend(["--preview-dir", str(spec.objects_bundle_dir)])
+        if spec.export_meshes and spec.hybrid_dir is not None:
+            cmd.extend(
+                [
+                    "--hybrid-dir",
+                    str(spec.hybrid_dir),
+                    "--mesh-tex-size",
+                    "2048",
+                    "--max-mesh-faces",
+                    "50000",
+                ]
+            )
+            if preset.tiled:
+                cmd.extend(["--max-objects", "12"])
     return cmd
 
 
@@ -461,6 +479,10 @@ def run_gs_refine_full_scene(
     height, width = rgb_raw.shape[:2]
     quality = str(getattr(request, "quality", "high"))
     auto_objects = bool(getattr(request, "auto_objects", False))
+    export_meshes = bool(getattr(request, "export_meshes", False))
+    object_preset = str(getattr(request, "object_preset", "vehicles"))
+    hybrid_dir_raw = getattr(request, "hybrid_dir", None)
+    hybrid_dir = Path(hybrid_dir_raw) if hybrid_dir_raw is not None else None
     max_tilt = auto_max_tilt_deg(width, height, focal)
     ply_out = request.splat_out.with_suffix(".ply")
     request.step("objects" if auto_objects else "geometry")
@@ -475,6 +497,9 @@ def run_gs_refine_full_scene(
                 auto_objects=auto_objects,
                 max_tilt_deg=max_tilt,
                 objects_bundle_dir=Path(tmp_dir) if auto_objects else None,
+                export_meshes=export_meshes,
+                object_preset=object_preset,
+                hybrid_dir=hybrid_dir,
             ),
         )
         proc = subprocess.Popen(
@@ -506,6 +531,9 @@ def run_gs_refine_full_scene(
         min(request.limit, 1_000_000),
     )
     timings["pack"] = round(time.perf_counter() - t_pack, 3)
+    has_hybrid = (
+        hybrid_dir is not None and (hybrid_dir / "scene.json").is_file()
+    )
     return {
         "splats": spv1_meta["splats"],
         "predicted": spv1_meta["predicted"],
@@ -521,5 +549,8 @@ def run_gs_refine_full_scene(
         "mode": "full",
         "quality": quality,
         "auto_objects": auto_objects,
+        "export_meshes": export_meshes,
+        "object_preset": object_preset,
+        "has_hybrid": has_hybrid,
         "timings": timings,
     }

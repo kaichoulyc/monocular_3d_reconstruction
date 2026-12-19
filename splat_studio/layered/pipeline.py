@@ -113,6 +113,9 @@ class FullSceneRequest:
     step: Callable[[str], None]
     quality: str = "high"
     auto_objects: bool = False
+    export_meshes: bool = False
+    object_preset: str = "vehicles"
+    hybrid_dir: Path | None = None
 
 
 @dataclass(frozen=True)

@@ -40,7 +40,9 @@ from gs_refine.image_io import load_and_prepare_image
 from gs_refine.init import concatenate_gaussians, initialize_gaussians
 from gs_refine.losses import ssim_loss
 from gs_refine.objects import (
+    HybridExportRequest,
     LoadedObjectsBundle,
+    export_hybrid_scene_bundle,
     load_objects_gaussians,
     load_objects_masks,
     run_auto_objects_extractor,
@@ -84,6 +86,8 @@ class _MetricsInput:
     objects_count: int = 0
     object_splats: int = 0
     objects_dir: Path | None = None
+    hybrid_dir: Path | None = None
+    street_splats: int = 0
 
 
 @dataclass(frozen=True)
@@ -158,8 +162,8 @@ def _add_pipeline_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--max-objects",
         type=int,
-        default=8,
-        help="Maximum objects extracted when --auto-objects is set.",
+        default=None,
+        help="Max objects for --auto-objects (default: 8, or 12 if --tiled).",
     )
     parser.add_argument(
         "--object-classes",
@@ -168,9 +172,38 @@ def _add_pipeline_args(parser: argparse.ArgumentParser) -> None:
         help="Comma-separated COCO classes for --auto-objects.",
     )
     parser.add_argument(
+        "--class-preset",
+        type=str,
+        choices=("vehicles", "street", "all"),
+        default=None,
+        help="Class preset for --auto-objects (overrides --object-classes).",
+    )
+    parser.add_argument(
         "--objects-compose-after",
         action="store_true",
         help="Composite SAM 3D objects right before export instead of jointly.",
+    )
+    parser.add_argument(
+        "--hybrid-dir",
+        type=Path,
+        default=None,
+        help=(
+            "Export a hybrid Mesh+3DGS bundle (street_3dgs.ply, objects/*.glb,"
+            " scene.json) alongside the fused splat-only .ply."
+        ),
+    )
+    parser.add_argument(
+        "--mesh-tex-size",
+        type=int,
+        choices=(512, 1024, 2048, 4096),
+        default=2048,
+        help="UV PNG albedo atlas size for hybrid meshes (default: 2048).",
+    )
+    parser.add_argument(
+        "--max-mesh-faces",
+        type=int,
+        default=50_000,
+        help="Target decimated face count for hybrid meshes (default: 50000).",
     )
     parser.add_argument(
         "--tiled",
@@ -362,7 +395,10 @@ def _validation_checks(ns: argparse.Namespace) -> list[tuple[bool, str]]:
             ns.init_splats is not None and ns.init_splats > eff_max,
             "--init-splats must be <= --max-splats.",
         ),
-        (ns.max_objects < 1, "--max-objects must be >= 1."),
+        (
+            ns.max_objects is not None and ns.max_objects < 1,
+            "--max-objects must be >= 1.",
+        ),
         (
             ns.focal_mm is not None
             and (not math.isfinite(ns.focal_mm) or ns.focal_mm <= 0.0),
@@ -433,14 +469,22 @@ def _config_from_ns(ns: argparse.Namespace) -> RefineConfig:
         seed=int(ns.seed),
         objects_dir=ns.objects_dir,
         auto_objects=bool(ns.auto_objects),
-        max_objects=int(ns.max_objects),
+        max_objects=(
+            int(ns.max_objects)
+            if ns.max_objects is not None
+            else (12 if tiled else 8)
+        ),
         object_classes=str(ns.object_classes),
+        object_preset=None if ns.class_preset is None else str(ns.class_preset),
         objects_compose_after=bool(ns.objects_compose_after),
         tiled=tiled,
         tile_size=int(ns.tile_size),
         tile_overlap=float(ns.tile_overlap),
         moge_version=int(ns.moge_version),
         moge_refine_steps=int(ns.moge_refine_steps),
+        hybrid_dir=ns.hybrid_dir,
+        mesh_tex_size=int(ns.mesh_tex_size),
+        max_mesh_faces=int(ns.max_mesh_faces),
     )
 
 
@@ -770,6 +814,10 @@ def _build_metrics_dict(bundle: _MetricsInput) -> dict[str, object]:
         "objects_dir": (
             str(bundle.objects_dir) if bundle.objects_dir is not None else None
         ),
+        "hybrid_dir": (
+            str(bundle.hybrid_dir) if bundle.hybrid_dir is not None else None
+        ),
+        "street_splats": bundle.street_splats,
         "peak_vram_mb": round(peak_mb, 2),
         "total_elapsed_s": round(bundle.total_elapsed_s, 3),
         "stages": [
@@ -1051,11 +1099,18 @@ def _run_stage3_warm(
     geom: GeometryData,
     config: RefineConfig,
     stage_metrics: list[StageMetrics],
+    *,
+    preserve_indices: bool = False,
 ) -> tuple[GaussianParams, float]:
     device = params.means.device
     _reset_cuda_peak(device)
     t0 = time.perf_counter()
-    updated, warm_psnr = run_warm_fit(params, geom, config)
+    if preserve_indices:
+        updated, warm_psnr = run_warm_fit(
+            params, geom, config, preserve_indices=True
+        )
+    else:
+        updated, warm_psnr = run_warm_fit(params, geom, config)
     _release_cuda_cache()
     _record_stage(stage_metrics, "stage3_warm_fit", t0, device)
     return updated, warm_psnr
@@ -1117,6 +1172,100 @@ def _compose_after_if_requested(
     )
 
 
+def _slice_gaussian_params(
+    params: GaussianParams, mask: torch.Tensor
+) -> GaussianParams:
+    return GaussianParams(
+        means=params.means[mask],
+        quats=params.quats[mask],
+        log_scales=params.log_scales[mask],
+        opacity_logits=params.opacity_logits[mask],
+        sh0=params.sh0[mask],
+        sh_n=params.sh_n[mask],
+    )
+
+
+def _extend_obj_owner(
+    owner: torch.Tensor | None,
+    total_len: int,
+    device: torch.device,
+) -> torch.Tensor | None:
+    if owner is None:
+        return None
+    if owner.shape[0] == total_len:
+        return owner
+    pad_n = max(0, total_len - int(owner.shape[0]))
+    if pad_n == 0:
+        return owner[:total_len]
+    extra = torch.full((pad_n,), -1, dtype=torch.int16, device=device)
+    return torch.cat([owner.to(device), extra], dim=0)
+
+
+def _export_hybrid_if_requested(
+    params: GaussianParams,
+    obj_owner: torch.Tensor | None,
+    bundle: LoadedObjectsBundle | None,
+    ctx: tuple[Path, GeometryData, RefineConfig, float],
+) -> int:
+    output_ply, geom, config, pivot_depth = ctx
+    if config.hybrid_dir is None or bundle is None:
+        return 0
+    obj_params_by_id: dict[str, GaussianParams] = {}
+    if obj_owner is not None:
+        padded = _extend_obj_owner(
+            obj_owner, int(params.means.shape[0]), params.means.device
+        )
+        assert padded is not None
+        street_params = _slice_gaussian_params(params, padded < 0)
+        for entry in bundle.object_mesh_entries:
+            obj_params_by_id[entry.id] = _slice_gaussian_params(
+                params, padded == entry.bundle_idx
+            )
+    else:
+        street_params = params
+    export_hybrid_scene_bundle(
+        HybridExportRequest(
+            hybrid_dir=config.hybrid_dir,
+            street_params=street_params,
+            fused_ply=output_ply,
+            bundle=bundle,
+            geom=geom,
+            config=config,
+            pivot_depth_m=pivot_depth,
+            obj_params_by_id=obj_params_by_id,
+        )
+    )
+    return int(street_params.means.shape[0])
+
+
+def _build_initial_obj_owner(
+    bg_count: int,
+    bundle: LoadedObjectsBundle | None,
+    config: RefineConfig,
+    device: torch.device,
+) -> torch.Tensor | None:
+    if bundle is None or config.hybrid_dir is None:
+        return None
+    bg_ids = torch.full((bg_count,), -1, dtype=torch.int16, device=device)
+    if config.objects_compose_after:
+        return bg_ids
+    f_ids = bundle.front_obj_ids
+    if f_ids is None:
+        n_front = int(bundle.front_params.means.shape[0])
+        f_ids = torch.zeros((n_front,), dtype=torch.int16, device=device)
+    return torch.cat([bg_ids, f_ids.to(device)], dim=0)
+
+
+def _append_back_obj_owner(
+    owner: torch.Tensor | None,
+    ids_to_add: torch.Tensor | None,
+    device: torch.device,
+) -> torch.Tensor | None:
+    if owner is None or ids_to_add is None or ids_to_add.numel() == 0:
+        return owner
+    return torch.cat([owner, ids_to_add.to(device)], dim=0)
+
+
 def _run_stages_and_collect(
     input_path: Path,
     output_ply: Path,
@@ -1136,14 +1285,41 @@ def _run_stages_and_collect(
     bg_params = _run_stage2_init(geom, config, device, stage_metrics)
     bundle = _load_bundle_if_active(bundle_dir, geom, config, device)
     warm_in = _prepare_warm_params(bg_params, bundle, config)
-    params, warm_psnr = _run_stage3_warm(warm_in, geom, config, stage_metrics)
+    preserve_obj = bundle is not None and config.hybrid_dir is not None
+    n_bg_kept = (
+        int(warm_in.means.shape[0])
+        if (bundle is None or config.objects_compose_after)
+        else int(warm_in.means.shape[0])
+        - int(bundle.front_params.means.shape[0])
+    )
+    obj_owner = _build_initial_obj_owner(n_bg_kept, bundle, config, device)
+    params, warm_psnr = _run_stage3_warm(
+        warm_in, geom, config, stage_metrics, preserve_indices=preserve_obj
+    )
     params, prot_mask = _attach_back_objects(params, bundle, config)
+    if prot_mask is not None and bundle is not None:
+        obj_owner = _append_back_obj_owner(
+            obj_owner, bundle.back_obj_ids, device
+        )
     pivot_depth = compute_pivot_depth(geom.points_3d, geom.valid_mask)
     s4_ctx = _Stage4Ctx(geom, pivot_depth, config, stage_metrics, prot_mask)
     params, round_psnr, seeded, last_difix = _run_stage4_loop(params, s4_ctx)
+    if config.objects_compose_after and bundle is not None:
+        obj_owner = _extend_obj_owner(
+            obj_owner, int(params.means.shape[0]), device
+        )
+        obj_owner = _append_back_obj_owner(
+            obj_owner, bundle.front_obj_ids, device
+        )
+        obj_owner = _append_back_obj_owner(
+            obj_owner, bundle.back_obj_ids, device
+        )
     params = _compose_after_if_requested(params, bundle, config)
     splats, eval_psnr, ssim = _run_stage5_export(
         params, geom, output_ply, config, stage_metrics
+    )
+    street_splats = _export_hybrid_if_requested(
+        params, obj_owner, bundle, (output_ply, geom, config, pivot_depth)
     )
     psnr = _resolve_source_psnr(eval_psnr, ssim, round_psnr, warm_psnr, config)
     obj_count = 0 if bundle is None else bundle.object_count
@@ -1169,6 +1345,8 @@ def _run_stages_and_collect(
         objects_count=obj_count,
         object_splats=obj_splats,
         objects_dir=bundle_dir,
+        hybrid_dir=config.hybrid_dir,
+        street_splats=street_splats,
     )
     return params, geom, pivot_depth, summary, last_difix
 

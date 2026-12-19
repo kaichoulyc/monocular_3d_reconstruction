@@ -28,6 +28,7 @@ function Dashboard() {
     mode: "photo",
     sceneReady: false,
     hasPhoto: true,
+    hybridUrl: null,
     orbitMode: "tilt",
     cameraMode: "framed",
     hasBackground: false,
@@ -41,6 +42,8 @@ function Dashboard() {
     awaitingMask: false,
     fullQuality: "high",
     fullAutoObjects: false,
+    fullExportMeshes: false,
+    fullObjectPreset: "vehicles",
     gsRefineAvailable: false,
     sam3dAvailable: false,
   });
@@ -183,15 +186,15 @@ function Dashboard() {
                     }
                   }}
                 >
-                  <ToggleGroupItem id="mode-layered" value="layered" className="flex-1 px-2 text-xs"
+                  <ToggleGroupItem id="mode-layered" value="layered" className="min-w-0 flex-1 whitespace-nowrap px-1.5 text-[11px]"
                     disabled={reconMode.locked && !reconMode.awaitingMask}>
-                    Subject Focus
+                    Focus
                   </ToggleGroupItem>
-                  <ToggleGroupItem id="mode-subject360" value="subject360" className="flex-1 px-2 text-xs"
+                  <ToggleGroupItem id="mode-subject360" value="subject360" className="min-w-0 flex-1 whitespace-nowrap px-1.5 text-[11px]"
                     disabled={reconMode.locked && !reconMode.awaitingMask}>
-                    Subject 360°
+                    360°
                   </ToggleGroupItem>
-                  <ToggleGroupItem id="mode-full" value="full" className="flex-1 px-2 text-xs"
+                  <ToggleGroupItem id="mode-full" value="full" className="min-w-0 flex-1 whitespace-nowrap px-1.5 text-[11px]"
                     disabled={reconMode.locked}>
                     Full Scene
                   </ToggleGroupItem>
@@ -238,6 +241,51 @@ function Dashboard() {
                     />
                     <span>Reconstruct objects (SAM 3D)</span>
                   </label>
+                  {reconMode.fullAutoObjects && (
+                    <div className="mt-2 space-y-2">
+                      <label className="flex items-center gap-2 text-xs" htmlFor="full-export-meshes">
+                        <input
+                          id="full-export-meshes"
+                          type="checkbox"
+                          checked={Boolean(reconMode.fullExportMeshes)}
+                          disabled={reconMode.locked || !reconMode.sam3dAvailable}
+                          onChange={(event) => {
+                            document.dispatchEvent(new CustomEvent("splat:full-options", {
+                              detail: { exportMeshes: event.target.checked },
+                            }));
+                          }}
+                        />
+                        <span>Export 3D meshes (UV PNG)</span>
+                      </label>
+                      <div>
+                        <span className="mode-label" id="full-preset-label">Objects scope</span>
+                        <ToggleGroup
+                          type="single"
+                          value={reconMode.fullObjectPreset || "vehicles"}
+                          aria-labelledby="full-preset-label"
+                          variant="outline"
+                          size="sm"
+                          spacing={1}
+                          className="mode-toggle w-full"
+                          onValueChange={(value) => {
+                            if (value) {
+                              document.dispatchEvent(new CustomEvent("splat:full-options", { detail: { objectPreset: value } }));
+                            }
+                          }}
+                        >
+                          <ToggleGroupItem id="full-preset-vehicles" value="vehicles" className="min-w-0 flex-1 px-1.5 text-[11px]" disabled={reconMode.locked}>
+                            Vehicles
+                          </ToggleGroupItem>
+                          <ToggleGroupItem id="full-preset-street" value="street" className="min-w-0 flex-1 px-1.5 text-[11px]" disabled={reconMode.locked}>
+                            Street
+                          </ToggleGroupItem>
+                          <ToggleGroupItem id="full-preset-all" value="all" className="min-w-0 flex-1 px-1.5 text-[11px]" disabled={reconMode.locked}>
+                            All
+                          </ToggleGroupItem>
+                        </ToggleGroup>
+                      </div>
+                    </div>
+                  )}
                   <p className="mt-1 text-[11px] text-muted-foreground">
                     {reconMode.gsRefineAvailable
                       ? "MoGe-3 + Full-SH 3DGS + Tiled Difix"
@@ -271,6 +319,9 @@ function Dashboard() {
               <ToggleGroup type="single" value={view.mode} aria-label="Preview mode" variant="outline" size="sm" hidden={maskState.active}>
                 <ToggleGroupItem id="view-photo" value="photo" disabled={view.hasPhoto === false}>Photo</ToggleGroupItem>
                 <ToggleGroupItem id="view-scene" value="scene" disabled={!view.sceneReady}>3D scene</ToggleGroupItem>
+                {view.hybridUrl && (
+                  <ToggleGroupItem id="view-hybrid" value="hybrid">Hybrid 3D</ToggleGroupItem>
+                )}
               </ToggleGroup>
             </CardHeader>
             <CardContent className="preview-content">
@@ -279,6 +330,15 @@ function Dashboard() {
                   <img id="photo" src={sample} alt="NASA astronaut Eileen Collins" width="512" height="512" fetchPriority="high" />
                   <canvas id="mask-canvas" aria-label="Subject mask editor. Paint to add or erase the foreground subject." hidden={!maskState.active} />
                   <canvas id="canvas" aria-label="Interactive 3D scene. Use arrows to look around, plus or minus to zoom, and Shift plus drag to pan." tabIndex={0} hidden />
+                  {view.mode === "hybrid" && view.hybridUrl && (
+                    <iframe
+                      id="hybrid-frame"
+                      title="Hybrid Mesh and 3DGS Viewer"
+                      src={`${view.hybridUrl}&embed=1`}
+                      style={{ position: "absolute", inset: 0, width: "100%", height: "100%", border: 0 }}
+                      allowFullScreen
+                    />
+                  )}
                 </div>
                 <Badge id="view-tag" className="view-tag" variant="secondary">Example photo</Badge>
               </figure>
@@ -431,6 +491,13 @@ function Dashboard() {
                 <Button id="phone-motion" variant="outline" size="sm" type="button" aria-pressed="false" hidden><Smartphone data-icon="inline-start" aria-hidden="true" /> Phone motion</Button>
                 <Button id="reset" variant="outline" size="sm" type="button" hidden><RotateCcw data-icon="inline-start" aria-hidden="true" /> Reset view</Button>
                 <Button id="expand" variant="ghost" size="icon" type="button" aria-label="Expand preview" title="Expand preview" hidden><Maximize2 aria-hidden="true" /></Button>
+                {view.hybridUrl && (
+                  <Button variant="outline" size="sm" asChild>
+                    <a id="open-hybrid-fullscreen" href={view.hybridUrl} target="_blank" rel="noopener noreferrer">
+                      <ArrowUpRight data-icon="inline-start" aria-hidden="true" /> Open Fullscreen
+                    </a>
+                  </Button>
+                )}
               </div>
             </CardFooter>
           </Card>

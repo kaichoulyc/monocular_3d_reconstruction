@@ -26,7 +26,8 @@ from splat_studio.layered.sam3d import (
     Sam3DPrediction,
 )
 from splat_studio.layered.subject360_adapt import (
-    align_gaussians_to_silhouette,
+    _apply_aniso_se3,
+    compute_silhouette_alignment_pose,
     densify_and_retexture_front_gaussians,
     subsample_gaussians_by_importance,
 )
@@ -41,11 +42,21 @@ from splat_studio.scene_objects.bundle import (
     save_preview_masks,
     write_bundle_manifest,
 )
+from splat_studio.scene_objects.mesh_bake import PhotoBakeSource
+from splat_studio.scene_objects.mesh_export import (
+    LongitudinalStretch,
+    MeshExportConfig,
+    apply_stretch_to_gaussians,
+    bake_and_export_mesh,
+    compute_front_anchored_stretch,
+)
 from splat_studio.scene_objects.segmenter import (
+    CLASS_PRESETS,
     DEFAULT_VEHICLE_CLASSES,
     DetectedObject,
     Mask2FormerSegmenter,
     SegmentConfig,
+    classes_for_preset,
     filter_and_order_objects,
     load_custom_masks,
 )
@@ -69,6 +80,11 @@ class ExtractorConfig:
     tiled: bool = False
     tile_size: int = 1024
     tile_overlap: float = 0.25
+    export_meshes: bool = False
+    max_mesh_faces: int = 50_000
+    mesh_tex_size: int = 2048
+    save_texture_png: bool = True
+    apply_class_length_priors: bool = True
 
 
 def _add_io_and_filter_args(parser: argparse.ArgumentParser) -> None:
@@ -98,10 +114,28 @@ def _add_io_and_filter_args(parser: argparse.ArgumentParser) -> None:
         help="Comma-separated COCO class names to segment.",
     )
     parser.add_argument(
+        "--class-preset",
+        type=str,
+        choices=tuple(CLASS_PRESETS.keys()),
+        default=None,
+        help="Preset class list: vehicles, street (+people/lights), or all.",
+    )
+    parser.add_argument(
         "--max-objects",
         type=int,
-        default=8,
-        help="Maximum foreground objects to reconstruct (default: 8).",
+        default=None,
+        help="Max objects to reconstruct (default: 8, or 12 when --tiled).",
+    )
+    parser.add_argument(
+        "--max-occlusion-ratio",
+        type=float,
+        default=0.35,
+        help="Skip vehicle slivers hidden past this ratio (default: 0.35).",
+    )
+    parser.add_argument(
+        "--keep-partial-objects",
+        action="store_true",
+        help="Keep heavily occluded partial vehicle slivers.",
     )
     parser.add_argument(
         "--min-score",
@@ -137,6 +171,34 @@ def _add_model_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("--tile-size", type=int, default=1024)
     parser.add_argument("--tile-overlap", type=float, default=0.25)
+    parser.add_argument(
+        "--export-meshes",
+        action="store_true",
+        help="Decode FlexiCubes .glb meshes with UV-mapped PNG textures.",
+    )
+    parser.add_argument(
+        "--max-mesh-faces",
+        type=int,
+        default=50_000,
+        help="Target decimated face count per exported mesh (default: 50000).",
+    )
+    parser.add_argument(
+        "--mesh-tex-size",
+        type=int,
+        choices=(512, 1024, 2048, 4096),
+        default=2048,
+        help="UV PNG albedo atlas resolution (default: 2048).",
+    )
+    parser.add_argument(
+        "--no-save-texture-png",
+        action="store_true",
+        help="Embed PNG inside .glb only without saving *_albedo.png.",
+    )
+    parser.add_argument(
+        "--no-class-length-priors",
+        action="store_true",
+        help="Disable front-anchored bus/truck/car length priors.",
+    )
 
 
 def _parse_classes(raw: str) -> tuple[str, ...]:
@@ -155,17 +217,29 @@ def _parse_args(argv: list[str] | None) -> tuple[Path, ExtractorConfig]:
     _add_io_and_filter_args(parser)
     _add_model_args(parser)
     ns = parser.parse_args(argv)
-    if ns.max_objects < 1:
+    tiled = bool(ns.tiled)
+    max_objects = (
+        int(ns.max_objects)
+        if ns.max_objects is not None
+        else (12 if tiled else 8)
+    )
+    if max_objects < 1:
         parser.error("--max-objects must be >= 1.")
     if ns.splats_per_object < 1:
         parser.error("--splats-per-object must be >= 1.")
+    classes = (
+        classes_for_preset(str(ns.class_preset))
+        if ns.class_preset
+        else _parse_classes(ns.classes)
+    )
     seg = SegmentConfig(
-        classes=_parse_classes(ns.classes),
+        classes=classes,
         min_score=float(ns.min_score),
         min_bbox_px=int(ns.min_bbox_px),
-        max_objects=int(ns.max_objects),
+        max_objects=max_objects,
+        max_occlusion_ratio=float(ns.max_occlusion_ratio),
+        skip_partial_slivers=not bool(ns.keep_partial_objects),
     )
-    tiled = bool(ns.tiled)
     max_edge = (
         int(ns.max_edge)
         if ns.max_edge is not None
@@ -186,6 +260,11 @@ def _parse_args(argv: list[str] | None) -> tuple[Path, ExtractorConfig]:
         tiled=tiled,
         tile_size=int(ns.tile_size),
         tile_overlap=float(ns.tile_overlap),
+        export_meshes=bool(ns.export_meshes),
+        max_mesh_faces=int(ns.max_mesh_faces),
+        mesh_tex_size=int(ns.mesh_tex_size),
+        save_texture_png=not bool(ns.no_save_texture_png),
+        apply_class_length_priors=not bool(ns.no_class_length_priors),
     )
     return ns.input_image, cfg
 
@@ -204,46 +283,84 @@ def _clear_cuda() -> None:
         torch.cuda.empty_cache()
 
 
+@dataclass(frozen=True)
+class _SceneContext:
+    """Working image, MoGe points, native full photo, and extraction cfg."""
+
+    rgb: npt.NDArray[np.uint8]
+    points_3d: npt.NDArray[np.float32]
+    focal_px: float
+    cfg: ExtractorConfig
+    rgb_full: npt.NDArray[np.uint8]
+    focal_full_px: float
+
+
 def _prepare_working_image(
     input_path: Path, max_edge: int, focal_mm: float | None
-) -> tuple[npt.NDArray[np.uint8], float]:
-    rgb, focal_px = read_image(input_path)
-    height, width = rgb.shape[:2]
+) -> tuple[npt.NDArray[np.uint8], float, npt.NDArray[np.uint8], float]:
+    rgb_full, focal_full_px = read_image(input_path)
+    height, width = rgb_full.shape[:2]
     if focal_mm is not None and math.isfinite(focal_mm) and focal_mm > 0.0:
-        focal_px = focal_mm * math.hypot(width, height) / math.hypot(36, 24)
+        focal_full_px = (
+            focal_mm * math.hypot(width, height) / math.hypot(36, 24)
+        )
+    rgb = rgb_full
+    focal_px = float(focal_full_px)
     long_edge = max(height, width)
     if max_edge > 0 and long_edge > max_edge:
         scale = max_edge / float(long_edge)
         new_w = max(8, (round(width * scale) // 2) * 2)
         new_h = max(8, (round(height * scale) // 2) * 2)
         rgb = np.asarray(
-            cv2.resize(rgb, (new_w, new_h), interpolation=cv2.INTER_AREA),
+            cv2.resize(rgb_full, (new_w, new_h), interpolation=cv2.INTER_AREA),
             dtype=np.uint8,
         )
         focal_px *= new_w / float(width)
-    return rgb, float(focal_px)
+    return rgb, float(focal_px), rgb_full, float(focal_full_px)
 
 
 def _detect_raw_objects(
     rgb: npt.NDArray[np.uint8],
     cfg: ExtractorConfig,
     device: torch.device,
-) -> list[DetectedObject]:
+) -> tuple[list[DetectedObject], list[DetectedObject]]:
     if cfg.masks_dir is not None:
-        return load_custom_masks(cfg.masks_dir, rgb.shape[:2])
+        return load_custom_masks(cfg.masks_dir, rgb.shape[:2]), []
+    want_person_occ = (
+        cfg.segment.include_person_occluders
+        and "person" not in cfg.segment.classes
+        and "*" not in cfg.segment.classes
+    )
+    query_cfg = (
+        SegmentConfig(
+            classes=(*cfg.segment.classes, "person"),
+            min_score=cfg.segment.min_score,
+            min_bbox_px=cfg.segment.min_bbox_px,
+            max_objects=cfg.segment.max_objects,
+            min_area_ratio=cfg.segment.min_area_ratio,
+        )
+        if want_person_occ
+        else cfg.segment
+    )
     seg = Mask2FormerSegmenter()
     try:
         if cfg.tiled and max(rgb.shape[:2]) > cfg.tile_size:
-            return seg.predict_tiled(
+            raw = seg.predict_tiled(
                 rgb,
-                cfg.segment,
+                query_cfg,
                 device,
                 tile_size=cfg.tile_size,
                 overlap=cfg.tile_overlap,
             )
-        return seg.predict(rgb, cfg.segment, device)
+        else:
+            raw = seg.predict(rgb, query_cfg, device)
     finally:
         seg.unload()
+    if not want_person_occ:
+        return raw, []
+    targets = [d for d in raw if d.label.lower() != "person"]
+    persons = [d for d in raw if d.label.lower() == "person"]
+    return targets, persons
 
 
 def _predict_pointmap(
@@ -300,21 +417,100 @@ def _build_mask_only_entries(
     return tuple(entries)
 
 
+def _build_full_photo_source(
+    scene_ctx: _SceneContext,
+    alpha: npt.NDArray[np.float32],
+    occ_mask: npt.NDArray[np.bool_],
+) -> PhotoBakeSource:
+    fh, fw = scene_ctx.rgb_full.shape[:2]
+    if alpha.shape[:2] == (fh, fw):
+        return PhotoBakeSource(
+            rgb_full=scene_ctx.rgb_full,
+            alpha_full=alpha,
+            focal_full_px=scene_ctx.focal_full_px,
+            occluder_full=occ_mask,
+        )
+    alpha_full = np.asarray(
+        cv2.resize(alpha, (fw, fh), interpolation=cv2.INTER_LINEAR),
+        dtype=np.float32,
+    )
+    occ_u8 = occ_mask.astype(np.uint8)
+    occ_full = cv2.resize(occ_u8, (fw, fh), interpolation=cv2.INTER_NEAREST) > 0
+    return PhotoBakeSource(
+        rgb_full=scene_ctx.rgb_full,
+        alpha_full=alpha_full,
+        focal_full_px=scene_ctx.focal_full_px,
+        occluder_full=occ_full,
+    )
+
+
+def _export_optional_glb(
+    obj: DetectedObject,
+    pred: Sam3DPrediction,
+    pose: tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]] | None,
+    aligned_gs: Gaussians3D,
+    bake_args: tuple[
+        _SceneContext,
+        npt.NDArray[np.float32],
+        npt.NDArray[np.bool_],
+        LongitudinalStretch | None,
+    ],
+) -> tuple[str | None, int, str | None, int]:
+    scene_ctx, alpha, occ_mask, stretch = bake_args
+    cfg = scene_ctx.cfg
+    if not cfg.export_meshes or pred.mesh_local is None:
+        return None, 0, None, 0
+    mesh_rel = f"objects/{obj.object_id}.glb"
+    tex_rel = (
+        f"objects/{obj.object_id}_albedo.png" if cfg.save_texture_png else None
+    )
+    png_path = cfg.output_dir / tex_rel if tex_rel is not None else None
+    photo_src = _build_full_photo_source(scene_ctx, alpha, occ_mask)
+    export_cfg = MeshExportConfig(
+        out_glb_path=cfg.output_dir / mesh_rel,
+        max_faces=cfg.max_mesh_faces,
+        tex_size=cfg.mesh_tex_size,
+        save_png_path=png_path,
+        unlit=True,
+        stretch=stretch,
+    )
+    face_count, tex_size = bake_and_export_mesh(
+        pred.mesh_local, pred, pose, aligned_gs, (photo_src, export_cfg)
+    )
+    if face_count <= 0:
+        return None, 0, None, 0
+    return mesh_rel, face_count, tex_rel, tex_size
+
+
 def _save_reconstructed_object(
     obj: DetectedObject,
     pred: Sam3DPrediction,
     occ_mask: npt.NDArray[np.bool_],
-    scene_ctx: tuple[
-        npt.NDArray[np.uint8], npt.NDArray[np.float32], float, ExtractorConfig
-    ],
+    scene_ctx: _SceneContext,
     occ_ids: tuple[str, ...],
 ) -> ObjectBundleEntry:
-    rgb, points_3d, focal_px, cfg = scene_ctx
+    rgb, points_3d, focal_px, cfg = (
+        scene_ctx.rgb,
+        scene_ctx.points_3d,
+        scene_ctx.focal_px,
+        scene_ctx.cfg,
+    )
     alpha = (obj.mask >= 128).astype(np.float32)
     sam3d_cam = transform_sam3d_to_opencv(pred)
-    aligned = align_gaussians_to_silhouette(
+    pose = compute_silhouette_alignment_pose(
         sam3d_cam, points_3d, alpha, focal_px, occluder_mask=occ_mask
     )
+    aligned = sam3d_cam if pose is None else _apply_aniso_se3(sam3d_cam, *pose)
+    stretch = (
+        compute_front_anchored_stretch(
+            aligned.mean_vectors[0].detach().cpu().numpy().astype(np.float32),
+            obj.label,
+        )
+        if cfg.apply_class_length_priors
+        else None
+    )
+    if stretch is not None:
+        aligned = apply_stretch_to_gaussians(aligned, stretch)
     front_raw, back_raw = densify_and_retexture_front_gaussians(
         aligned,
         rgb,
@@ -330,6 +526,9 @@ def _save_reconstructed_object(
     total_n, front_n = save_object_splats(
         cfg.output_dir / splat_rel, front_c, back_c
     )
+    mesh_rel, face_count, tex_rel, tex_size = _export_optional_glb(
+        obj, pred, pose, aligned, (scene_ctx, alpha, occ_mask, stretch)
+    )
     return ObjectBundleEntry(
         id=obj.object_id,
         label=obj.label,
@@ -341,18 +540,25 @@ def _save_reconstructed_object(
         splat_count=total_n,
         front_splat_count=front_n,
         occluder_ids=occ_ids,
+        mesh_file=mesh_rel,
+        mesh_face_count=face_count,
+        texture_file=tex_rel,
+        texture_size=tex_size,
     )
 
 
 def _reconstruct_objects_batch(
     ordered: Sequence[DetectedObject],
     occluders: Sequence[npt.NDArray[np.bool_]],
-    scene_ctx: tuple[
-        npt.NDArray[np.uint8], npt.NDArray[np.float32], float, ExtractorConfig
-    ],
+    scene_ctx: _SceneContext,
     device: torch.device,
 ) -> tuple[ObjectBundleEntry, ...]:
-    rgb, points_3d, focal_px, cfg = scene_ctx
+    rgb, points_3d, focal_px, cfg = (
+        scene_ctx.rgb,
+        scene_ctx.points_3d,
+        scene_ctx.focal_px,
+        scene_ctx.cfg,
+    )
     requests = [
         Sam3DObjectRequest(
             rgb=rgb,
@@ -363,9 +569,15 @@ def _reconstruct_objects_batch(
         )
         for obj in ordered
     ]
-    model = Sam3DObjectsModel(ss_steps=cfg.ss_steps, slat_steps=cfg.slat_steps)
+    model = Sam3DObjectsModel(
+        ss_steps=cfg.ss_steps,
+        slat_steps=cfg.slat_steps,
+        include_mesh=cfg.export_meshes,
+    )
     try:
-        preds = model.predict_batch(requests, device)
+        preds = model.predict_batch(
+            requests, device, decode_meshes=cfg.export_meshes
+        )
     finally:
         model.unload()
         _clear_cuda()
@@ -387,14 +599,16 @@ def run_extraction(
     t0 = time.perf_counter()
     _set_seeds(cfg.seed)
     device = device_for()
-    rgb, focal_px = _prepare_working_image(
+    rgb, focal_px, rgb_full, focal_full_px = _prepare_working_image(
         input_path, cfg.max_edge, cfg.focal_mm
     )
-    raw = _detect_raw_objects(rgb, cfg, device)
+    raw, person_occs = _detect_raw_objects(rgb, cfg, device)
     _clear_cuda()
     points_3d = _predict_pointmap(rgb, focal_px, cfg.moge_version, device)
     _clear_cuda()
-    ordered, occluders = filter_and_order_objects(raw, points_3d, cfg.segment)
+    ordered, occluders = filter_and_order_objects(
+        raw, points_3d, cfg.segment, extra_occluders=person_occs
+    )
     cfg.output_dir.mkdir(parents=True, exist_ok=True)
     for obj in ordered:
         save_mask_png(
@@ -404,8 +618,16 @@ def run_extraction(
     if cfg.masks_only or not ordered:
         entries = _build_mask_only_entries(ordered)
     else:
+        scene_ctx = _SceneContext(
+            rgb=rgb,
+            points_3d=points_3d,
+            focal_px=focal_px,
+            cfg=cfg,
+            rgb_full=rgb_full,
+            focal_full_px=focal_full_px,
+        )
         entries = _reconstruct_objects_batch(
-            ordered, occluders, (rgb, points_3d, focal_px, cfg), device
+            ordered, occluders, scene_ctx, device
         )
     manifest = SceneObjectsManifest(
         schema_version=BUNDLE_SCHEMA_VERSION,

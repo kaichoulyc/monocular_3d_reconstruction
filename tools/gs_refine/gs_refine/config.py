@@ -42,6 +42,10 @@ class RefineConfig:
         tile_overlap: Fractional overlap between adjacent tiles in [0.1, 0.5].
         moge_version: MoGe model version (3 default, or 2 fallback).
         moge_refine_steps: MoGe-3 sparse 3D refinement iterations (0..3).
+        hybrid_dir: Optional output directory for hybrid Mesh + 3DGS bundle.
+        mesh_tex_size: UV PNG albedo atlas size for hybrid meshes.
+        max_mesh_faces: Target decimated face count per hybrid mesh.
+        object_preset: Class preset (``vehicles``, ``street``, or ``all``).
     """
 
     max_edge: int = 1024
@@ -73,6 +77,10 @@ class RefineConfig:
     tile_overlap: float = 0.25
     moge_version: int = 3
     moge_refine_steps: int = 3
+    hybrid_dir: Path | None = None
+    mesh_tex_size: int = 2048
+    max_mesh_faces: int = 50_000
+    object_preset: str | None = None
 
 
 @dataclass(frozen=True)

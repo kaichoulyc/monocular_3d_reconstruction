@@ -143,6 +143,11 @@ def delete_scene_files(target: Path):
     target.with_suffix(".pt").unlink(missing_ok=True)
     target.with_suffix(".upload").unlink(missing_ok=True)
     target.with_suffix(".mask.png").unlink(missing_ok=True)
+    hybrid_dir = target.parent / f"{target.stem}_hybrid"
+    if hybrid_dir.is_dir():
+        import shutil
+
+        shutil.rmtree(hybrid_dir, ignore_errors=True)
 
 
 def _active_count(jobs: dict) -> int:
@@ -230,7 +235,12 @@ def _run_full_scene(state, source: Path, target: Path, publish, step, opts):
     from splat_studio.layered.pipeline import FullSceneRequest
     from splat_studio.model import device_for
 
-    quality, auto_objects = opts
+    quality, auto_objects, export_meshes, object_preset = opts
+    hybrid_dir = (
+        target.parent / f"{target.stem}_hybrid"
+        if (auto_objects and export_meshes)
+        else None
+    )
     req = FullSceneRequest(
         source=source,
         splat_out=target,
@@ -240,17 +250,26 @@ def _run_full_scene(state, source: Path, target: Path, publish, step, opts):
         step=step,
         quality=quality,
         auto_objects=auto_objects,
+        export_meshes=export_meshes,
+        object_preset=object_preset,
+        hybrid_dir=hybrid_dir,
     )
     return state.layered_runner.reconstruct_full(req)
 
 
 async def process_full_job(
-    state, job, source: Path, quality: str = "high", auto_objects: bool = False
+    state,
+    job,
+    source: Path,
+    quality: str = "high",
+    auto_objects: bool = False,
+    export_meshes: bool = False,
+    object_preset: str = "vehicles",
 ) -> None:
     """Run full-scene reconstruction in the executor thread."""
     loop, publish, step = _make_job_callbacks(job)
     target = state.storage / f"{job['id']}.splat"
-    opts = (quality, auto_objects)
+    opts = (quality, auto_objects, export_meshes, object_preset)
     try:
         scene = await loop.run_in_executor(
             state.pool,
@@ -267,6 +286,10 @@ async def process_full_job(
             scene["viewer_url"] = f"/api/jobs/{job['id']}/viewer"
         scene["ply_url"] = f"/api/jobs/{job['id']}/scene.ply"
         scene["prepare_ply_url"] = scene["ply_url"]
+        if scene.get("has_hybrid"):
+            scene["hybrid_url"] = (
+                f"/hybrid.html?scene=/api/jobs/{job['id']}/hybrid/scene.json"
+            )
         job.update(phase="ready", progress=100, scene=scene)
     except ValueError as exc:
         _fail_job(job, target, str(exc))
@@ -449,9 +472,16 @@ async def create_job(
     mode: str | None = None,
     quality: str | None = None,
     auto_objects: bool = False,
+    export_meshes: bool = False,
+    object_preset: str = "vehicles",
 ):
     resolved_mode = resolve_mode(mode)
     resolved_quality = resolve_full_quality(quality)
+    preset = object_preset.strip().lower()
+    if preset not in {"vehicles", "street", "all"}:
+        raise HTTPException(
+            400, "object_preset must be vehicles, street, or all."
+        )
     state = request.app.state
     prune(state)
     if _active_count(state.jobs) >= MAX_ACTIVE:
@@ -497,12 +527,41 @@ async def create_job(
             source,
             quality=resolved_quality,
             auto_objects=auto_objects,
+            export_meshes=export_meshes,
+            object_preset=preset,
         )
     )
     task = asyncio.create_task(coro)
     state.tasks.add(task)
     task.add_done_callback(state.tasks.discard)
     return public(job)
+
+
+@app.get("/api/jobs/{identifier}/hybrid/{rel_path:path}")
+async def hybrid_asset(identifier: str, rel_path: str, request: Request):
+    """Serve assets inside a job's hybrid Mesh + 3DGS bundle safely."""
+    state = request.app.state
+    prune(state)
+    job = state.jobs.get(identifier)
+    if job is None or job.get("phase") == "error":
+        raise HTTPException(404, "Hybrid bundle unavailable.")
+    base_dir = (state.storage / f"{identifier}_hybrid").resolve()
+    target = (base_dir / rel_path).resolve()
+    if not target.is_relative_to(base_dir) or not target.is_file():
+        raise HTTPException(404, "Hybrid asset not found.")
+    mime_map = {
+        ".json": "application/json",
+        ".glb": "model/gltf-binary",
+        ".gltf": "model/gltf+json",
+        ".png": "image/png",
+        ".ply": "application/octet-stream",
+    }
+    media_type = mime_map.get(target.suffix.lower(), "application/octet-stream")
+    return FileResponse(
+        target,
+        media_type=media_type,
+        headers={"Cache-Control": "private, max-age=300"},
+    )
 
 
 @app.get("/api/jobs/{identifier}/mask")

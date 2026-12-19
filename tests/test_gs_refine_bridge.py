@@ -191,15 +191,25 @@ def test_run_gs_refine_full_scene_streams_stages(tmp_path: Path) -> None:
 def test_server_status_and_full_options_forwarding(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify /api/status exposes gs_refine_available and forwards options."""
-    captured: list[tuple[str, bool]] = []
+    """Verify /api/status exposes gs_refine_available and hybrid route works."""
+    captured: list[tuple[str, bool, bool, str]] = []
 
     def _fake_full(
         self: LayeredRunner, req: FullSceneRequest
     ) -> dict[str, Any]:
         del self
-        captured.append((req.quality, req.auto_objects))
+        captured.append(
+            (
+                req.quality,
+                req.auto_objects,
+                req.export_meshes,
+                req.object_preset,
+            )
+        )
         req.splat_out.write_bytes(b"\x00" * 32)
+        if req.hybrid_dir is not None:
+            req.hybrid_dir.mkdir(parents=True, exist_ok=True)
+            (req.hybrid_dir / "scene.json").write_text("{}", encoding="utf-8")
         return {
             "splats": 1,
             "predicted": 1,
@@ -209,6 +219,7 @@ def test_server_status_and_full_options_forwarding(
             "focal": 20.0,
             "backend": "gs_refine",
             "mode": "full",
+            "has_hybrid": req.hybrid_dir is not None,
             "timings": {"geometry": 0.1, "pack": 0.1},
         }
 
@@ -228,7 +239,8 @@ def test_server_status_and_full_options_forwarding(
         assert bad.status_code == 400
 
         resp = client.post(
-            "/api/jobs?mode=full&quality=fast&auto_objects=true",
+            "/api/jobs?mode=full&quality=fast&auto_objects=true"
+            "&export_meshes=true&object_preset=street",
             content=buf.getvalue(),
             headers={"content-type": "image/png"},
         )
@@ -241,7 +253,10 @@ def test_server_status_and_full_options_forwarding(
                 break
             time.sleep(0.02)
         assert js["phase"] == "ready"
-    assert captured == [("fast", True)]
+        assert "hybrid_url" in js["scene"]
+        hy = client.get(f"/api/jobs/{jid}/hybrid/scene.json")
+        assert hy.status_code == 200
+    assert captured == [("fast", True, True, "street")]
 
 
 @pytest.mark.parametrize("bad_quality", ["ultra", ""])
