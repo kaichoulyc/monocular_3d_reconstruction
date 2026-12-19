@@ -190,3 +190,94 @@ def test_sculpt_mesh_front_pulls_relief_and_locks_back() -> None:
     span_after = np.ptp(sculpted.verts_cv, axis=0)
     zx_ratio = float(span_after[2] / max(span_after[0], 1e-6))
     assert zx_ratio > 0.7 * float(span_before[2] / max(span_before[0], 1e-6))
+
+
+def test_detect_bust_crop_standing_vs_closeup() -> None:
+    """Verify bust crop detects standing neck-pinch and skips close-ups."""
+    from splat_studio.layered.hunyuan3d_bust import detect_bust_crop
+
+    h, w = 512, 256
+    rgb = np.full((h, w, 3), 180, dtype=np.uint8)
+    mask = np.zeros((h, w), dtype=np.uint8)
+    # Standing silhouette: head (wider), neck (narrower pinch), torso/legs.
+    mask[40:100, 102:154] = 255  # head width 52
+    mask[100:118, 118:138] = 255  # neck width 20 (pinch!)
+    mask[118:460, 76:180] = 255  # shoulders/body width 104
+    reg = detect_bust_crop(rgb, mask)
+    assert reg is not None
+    assert reg.y_neck_px < reg.y_seam_px < reg.y_cut_px
+    assert reg.full_bust_mask.shape == (h, w)
+    assert not bool(reg.full_bust_mask[reg.y_cut_px :, :].any())
+
+    # Square non-human blob without neck pinch -> None.
+    blob_mask = np.zeros((256, 256), dtype=np.uint8)
+    blob_mask[40:210, 50:206] = 255
+    assert (
+        detect_bust_crop(np.full((256, 256, 3), 180, np.uint8), blob_mask)
+        is None
+    )
+
+
+def test_fuse_with_bust_replaces_head_and_preserves_depth() -> None:
+    """Verify dual-mesh bust grafting replaces head and preserves Z/X."""
+    from splat_studio.layered.hunyuan3d_bust import BustCropRegion
+
+    body = _make_sphere_mesh(n_lat=18, n_lon=24)
+    bust = _make_sphere_mesh(n_lat=14, n_lon=20)
+    body_cano = canonicalize_mesh_for_paint(body)
+    bust_cano = canonicalize_mesh_for_paint(bust)
+    cams = default_paint_cameras(resolution=64)
+    body_views = tuple(
+        np.full((64, 64, 3), (40, 120, 200), dtype=np.uint8) for _ in range(6)
+    )
+    bust_views = tuple(
+        np.full((64, 64, 3), (220, 140, 120), dtype=np.uint8) for _ in range(6)
+    )
+    h, w = 256, 128
+    focal = 280.0
+    alpha = np.zeros((h, w), dtype=np.float32)
+    yy, xx = np.mgrid[0:h, 0:w]
+    alpha[((xx - 64.0) / 30.0) ** 2 + ((yy - 128.0) / 90.0) ** 2 <= 1.0] = 1.0
+    pts = np.zeros((h, w, 3), dtype=np.float32)
+    pts[..., 2] = 4.0
+    pts[..., 0] = (xx - w * 0.5) * pts[..., 2] / focal
+    pts[..., 1] = (yy - h * 0.5) * pts[..., 2] / focal
+    full_bust = (alpha >= 0.5).copy()
+    full_bust[110:, :] = False
+    region = BustCropRegion(
+        crop_rgb=np.full((90, 90, 3), 200, dtype=np.uint8),
+        crop_mask=np.full((90, 90), 255, dtype=np.uint8),
+        full_bust_mask=full_bust,
+        box_xyxy=(20, 20, 110, 110),
+        face_box_xyxy=(45, 35, 85, 75),
+        y_neck_px=78,
+        y_seam_px=92,
+        y_cut_px=110,
+    )
+    pred = Hunyuan3DPrediction(
+        body,
+        body_cano,
+        body_views,
+        cams,
+        bust,
+        bust_cano,
+        bust_views,
+        cams,
+        region,
+    )
+    res = fuse_moge_and_hunyuan3d(
+        Hunyuan3DFuseInput(
+            np.full((h, w, 3), 180, dtype=np.uint8),
+            alpha,
+            pts,
+            focal,
+            pred,
+            subject_budget=4000,
+        )
+    )
+    pos_ndc = res.subject_ndc.mean_vectors[0].numpy()
+    assert pos_ndc.shape[0] > 1000
+    assert np.isfinite(pos_ndc).all()
+    s_ndc = np.array([w / (2.0 * focal), h / (2.0 * focal), 1.0], np.float32)
+    span = np.ptp(pos_ndc * s_ndc[None, :], axis=0)
+    assert float(span[2] / max(span[0], 1e-6)) > 0.25

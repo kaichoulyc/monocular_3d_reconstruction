@@ -451,6 +451,7 @@ def _run_denoise_loop(
     cfg: HunyuanPaintConfig,
 ) -> torch.Tensor:
     device = cond_latents[0].device
+    sched.set_timesteps(cfg.num_inference_steps, device=device)
     n_gen = len(cams)
     gen = torch.Generator(device=device).manual_seed(cfg.seed)
     ls = cfg.resolution // 8
@@ -488,23 +489,91 @@ def _clear_cuda(device: torch.device) -> None:
         torch.cuda.empty_cache()
 
 
-def _encode_paint_conditions(
+def _prep_paint_item(
+    mesh_cano: CanonicalPaintMesh,
+    ref_rgb_mask: tuple[npt.NDArray[np.uint8], npt.NDArray[np.uint8]],
+    cfg: HunyuanPaintConfig,
+) -> tuple[
+    npt.NDArray[np.uint8],
+    list[npt.NDArray[np.uint8]],
+    list[npt.NDArray[np.uint8]],
+]:
+    cams = default_paint_cameras(cfg.resolution)
+    bufs = [rasterize_mesh_buffers(mesh_cano, cam) for cam in cams]
+    nrms = [b.normal_rgb for b in bufs]
+    poss = [b.position_rgb for b in bufs]
+    ref_img = _prepare_ref_image(
+        ref_rgb_mask[0], ref_rgb_mask[1], cfg.resolution, cfg.border_ratio
+    )
+    return ref_img, nrms, poss
+
+
+def _encode_paint_batch(
     paths: HunyuanPaintPaths,
-    ref_img: npt.NDArray[np.uint8],
-    nrms: list[npt.NDArray[np.uint8]],
-    poss: list[npt.NDArray[np.uint8]],
+    prepped: list[
+        tuple[
+            npt.NDArray[np.uint8],
+            list[npt.NDArray[np.uint8]],
+            list[npt.NDArray[np.uint8]],
+        ]
+    ],
     device: torch.device,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
     vae = _load_paint_vae(paths, device)
     try:
-        return (
-            _encode_single_views(vae, [ref_img], device),
-            _encode_single_views(vae, nrms, device),
-            _encode_single_views(vae, poss, device),
-        )
+        return [
+            (
+                _encode_single_views(vae, [ref_img], device),
+                _encode_single_views(vae, nrms, device),
+                _encode_single_views(vae, poss, device),
+            )
+            for ref_img, nrms, poss in prepped
+        ]
     finally:
         del vae
         _clear_cuda(device)
+
+
+def run_hunyuan3d_paint_batch(
+    items: list[
+        tuple[
+            CanonicalPaintMesh,
+            tuple[npt.NDArray[np.uint8], npt.NDArray[np.uint8]],
+        ]
+    ],
+    paths: HunyuanPaintPaths,
+    device: torch.device,
+    config: HunyuanPaintConfig | None = None,
+) -> list[HunyuanPaintResult]:
+    """Load Paint stages once and synthesize multi-view RGB for all items."""
+    cfg = config or HunyuanPaintConfig()
+    cams = default_paint_cameras(cfg.resolution)
+    prepped = [_prep_paint_item(mesh, ref, cfg) for mesh, ref in items]
+    cond_list = _encode_paint_batch(paths, prepped, device)
+    unet = _load_paint_unet(paths, device)
+    sched = _load_paint_scheduler(paths, cfg.num_inference_steps, device)
+    try:
+        lat_list = [
+            _run_denoise_loop(unet, sched, cl, cams, cfg) for cl in cond_list
+        ]
+    finally:
+        del unet, sched, cond_list
+        _clear_cuda(device)
+    vae_dec = _load_paint_vae(paths, device)
+    try:
+        views_list = [_decode_single_views(vae_dec, lat) for lat in lat_list]
+    finally:
+        del vae_dec, lat_list
+        _clear_cuda(device)
+    return [
+        HunyuanPaintResult(
+            views_rgb=views,
+            cameras=cams,
+            normal_maps=tuple(nrms),
+            position_maps=tuple(poss),
+        )
+        for views, (_, nrms, poss) in zip(views_list, prepped, strict=True)
+    ]
 
 
 def run_hunyuan3d_paint(
@@ -515,31 +584,6 @@ def run_hunyuan3d_paint(
     config: HunyuanPaintConfig | None = None,
 ) -> HunyuanPaintResult:
     """Render 6 canonical normal/position maps and synthesize RGB views."""
-    cfg = config or HunyuanPaintConfig()
-    cams = default_paint_cameras(cfg.resolution)
-    bufs = [rasterize_mesh_buffers(mesh_cano, cam) for cam in cams]
-    nrms = [b.normal_rgb for b in bufs]
-    poss = [b.position_rgb for b in bufs]
-    ref_img = _prepare_ref_image(
-        ref_rgb_mask[0], ref_rgb_mask[1], cfg.resolution, cfg.border_ratio
-    )
-    cond_lats = _encode_paint_conditions(paths, ref_img, nrms, poss, device)
-    unet = _load_paint_unet(paths, device)
-    sched = _load_paint_scheduler(paths, cfg.num_inference_steps, device)
-    try:
-        lat_out = _run_denoise_loop(unet, sched, cond_lats, cams, cfg)
-    finally:
-        del unet, sched, cond_lats
-        _clear_cuda(device)
-    vae_dec = _load_paint_vae(paths, device)
-    try:
-        views = _decode_single_views(vae_dec, lat_out)
-    finally:
-        del vae_dec, lat_out
-        _clear_cuda(device)
-    return HunyuanPaintResult(
-        views_rgb=views,
-        cameras=cams,
-        normal_maps=tuple(nrms),
-        position_maps=tuple(poss),
-    )
+    return run_hunyuan3d_paint_batch(
+        [(mesh_cano, ref_rgb_mask)], paths, device, config
+    )[0]

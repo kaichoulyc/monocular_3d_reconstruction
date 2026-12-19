@@ -11,10 +11,14 @@ import numpy as np
 import numpy.typing as npt
 import torch
 
+from splat_studio.layered.hunyuan3d_bust import (
+    BustCropRegion,
+    detect_bust_crop,
+)
 from splat_studio.layered.hunyuan3d_paint import (
     HunyuanPaintConfig,
     HunyuanPaintPaths,
-    run_hunyuan3d_paint,
+    run_hunyuan3d_paint_batch,
 )
 from splat_studio.layered.hunyuan3d_raster import (
     CanonicalPaintMesh,
@@ -24,7 +28,7 @@ from splat_studio.layered.hunyuan3d_raster import (
 from splat_studio.layered.hunyuan3d_shape import (
     HunyuanShapeConfig,
     HunyuanShapeMesh,
-    run_hunyuan3d_shape,
+    run_hunyuan3d_shape_batch,
 )
 
 HUNYUAN3D_SHAPE_REPO = "tencent/Hunyuan3D-2.1"
@@ -61,6 +65,11 @@ class Hunyuan3DPrediction:
     cano_mesh: CanonicalPaintMesh
     paint_views: tuple[npt.NDArray[np.uint8], ...]
     paint_cameras: tuple[PaintCamera, ...]
+    bust_shape: HunyuanShapeMesh | None = None
+    bust_cano: CanonicalPaintMesh | None = None
+    bust_paint_views: tuple[npt.NDArray[np.uint8], ...] | None = None
+    bust_paint_cameras: tuple[PaintCamera, ...] | None = None
+    bust_region: BustCropRegion | None = None
 
 
 def _default_hunyuan3d_dir() -> Path:
@@ -155,12 +164,80 @@ class Hunyuan3DModel:
         shape_config: HunyuanShapeConfig | None = None,
         paint_config: HunyuanPaintConfig | None = None,
     ) -> None:
-        self._shape_config = shape_config or HunyuanShapeConfig()
+        self._shape_config = shape_config
         self._paint_config = paint_config or HunyuanPaintConfig()
 
     def unload(self) -> None:
         """Clear any residual CUDA allocations."""
         _clear_cuda()
+
+    def _predict_single(
+        self,
+        ckpts: Hunyuan3DCheckpoints,
+        rgb: npt.NDArray[np.uint8],
+        mask: npt.NDArray[np.uint8],
+        device: torch.device,
+    ) -> Hunyuan3DPrediction:
+        single_cfg = self._shape_config or HunyuanShapeConfig(
+            octree_resolution=320, num_inference_steps=40
+        )
+        shape_mesh = run_hunyuan3d_shape_batch(
+            ckpts.shape_ckpt, [(rgb, mask)], device, single_cfg
+        )[0]
+        _clear_cuda()
+        cano_mesh = canonicalize_mesh_for_paint(shape_mesh)
+        paint_res = run_hunyuan3d_paint_batch(
+            [(cano_mesh, (rgb, mask))],
+            ckpts.paint,
+            device,
+            self._paint_config,
+        )[0]
+        _clear_cuda()
+        return Hunyuan3DPrediction(
+            shape_mesh=shape_mesh,
+            cano_mesh=cano_mesh,
+            paint_views=paint_res.views_rgb,
+            paint_cameras=paint_res.cameras,
+        )
+
+    def _predict_with_bust(
+        self,
+        ckpts: Hunyuan3DCheckpoints,
+        full_pair: tuple[npt.NDArray[np.uint8], npt.NDArray[np.uint8]],
+        bust: BustCropRegion,
+        device: torch.device,
+    ) -> Hunyuan3DPrediction:
+        dual_cfg = self._shape_config or HunyuanShapeConfig()
+        full_shape, bust_shape = run_hunyuan3d_shape_batch(
+            ckpts.shape_ckpt,
+            [full_pair, (bust.crop_rgb, bust.crop_mask)],
+            device,
+            dual_cfg,
+        )
+        _clear_cuda()
+        full_cano = canonicalize_mesh_for_paint(full_shape)
+        bust_cano = canonicalize_mesh_for_paint(bust_shape)
+        full_paint, bust_paint = run_hunyuan3d_paint_batch(
+            [
+                (full_cano, full_pair),
+                (bust_cano, (bust.crop_rgb, bust.crop_mask)),
+            ],
+            ckpts.paint,
+            device,
+            self._paint_config,
+        )
+        _clear_cuda()
+        return Hunyuan3DPrediction(
+            shape_mesh=full_shape,
+            cano_mesh=full_cano,
+            paint_views=full_paint.views_rgb,
+            paint_cameras=full_paint.cameras,
+            bust_shape=bust_shape,
+            bust_cano=bust_cano,
+            bust_paint_views=bust_paint.views_rgb,
+            bust_paint_cameras=bust_paint.cameras,
+            bust_region=bust,
+        )
 
     def predict(
         self,
@@ -169,21 +246,10 @@ class Hunyuan3DModel:
         focal_px: float,
         device: torch.device,
     ) -> Hunyuan3DPrediction:
-        """Reconstruct a sculpted mesh and 6 painted canonical RGB views."""
+        """Reconstruct a sculpted mesh and painted views (dual-pass bust)."""
         del focal_px
         ckpts = resolve_hunyuan3d_checkpoints(allow_download=True)
-        shape_mesh = run_hunyuan3d_shape(
-            ckpts.shape_ckpt, rgb, mask, device, self._shape_config
-        )
-        _clear_cuda()
-        cano_mesh = canonicalize_mesh_for_paint(shape_mesh)
-        paint_res = run_hunyuan3d_paint(
-            cano_mesh, (rgb, mask), ckpts.paint, device, self._paint_config
-        )
-        _clear_cuda()
-        return Hunyuan3DPrediction(
-            shape_mesh=shape_mesh,
-            cano_mesh=cano_mesh,
-            paint_views=paint_res.views_rgb,
-            paint_cameras=paint_res.cameras,
-        )
+        bust = detect_bust_crop(rgb, mask)
+        if bust is None:
+            return self._predict_single(ckpts, rgb, mask, device)
+        return self._predict_with_bust(ckpts, (rgb, mask), bust, device)

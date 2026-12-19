@@ -38,9 +38,9 @@ class HunyuanShapeConfig:
     vae_decoder_layers: int = 16
     vae_num_freqs: int = 8
     vae_scale_factor: float = 1.0039506158752403
-    num_inference_steps: int = 40
+    num_inference_steps: int = 30
     guidance_scale: float = 5.0
-    octree_resolution: int = 320
+    octree_resolution: int = 256
     box_bounds: float = 1.01
     chunk_size: int = 8192
     image_size: int = 512
@@ -854,12 +854,12 @@ def _flow_match_sigmas(steps: int, device: torch.device) -> torch.Tensor:
     )
 
 
-def _run_conditioner_stage(
+def _encode_conditioner_batch(
     ckpt: dict[str, Any],
-    image_norm: torch.Tensor,
+    images: list[torch.Tensor],
     device: torch.device,
     cfg: HunyuanShapeConfig,
-) -> torch.Tensor:
+) -> list[torch.Tensor]:
     cond_model = DinoV2Conditioner(cfg.dino_image_size)
     cond_state = {
         k.removeprefix("main_image_encoder."): v
@@ -867,45 +867,76 @@ def _run_conditioner_stage(
     }
     _strict_load(cond_model, cond_state, "HunyuanShape conditioner")
     cond_model = cond_model.to(device=device, dtype=torch.float16).eval()
+    pairs: list[torch.Tensor] = []
     with torch.no_grad():
-        feat = cond_model(image_norm.to(device=device, dtype=torch.float16))
-        uncond = torch.zeros_like(feat)
-    cond_pair = torch.cat([feat, uncond], dim=0)
+        for img_norm in images:
+            feat = cond_model(img_norm.to(device=device, dtype=torch.float16))
+            pairs.append(torch.cat([feat, torch.zeros_like(feat)], dim=0))
     del cond_model
     if device.type == "cuda":
         torch.cuda.empty_cache()
-    return cond_pair
+    return pairs
 
 
-def _run_dit_stage(
+def _denoise_dit_batch(
     ckpt: dict[str, Any],
-    cond_pair: torch.Tensor,
+    cond_pairs: list[torch.Tensor],
     device: torch.device,
     cfg: HunyuanShapeConfig,
-) -> torch.Tensor:
+) -> list[torch.Tensor]:
     dit = HunYuanDiTPlain(cfg)
     _strict_load(dit, ckpt["model"], "HunyuanShape DiT")
     dit = dit.to(device=device, dtype=torch.float16).eval()
-    gen = torch.Generator(device=device).manual_seed(42)
-    latents = torch.randn(
-        (1, cfg.num_latents, cfg.in_channels),
-        generator=gen,
-        device=device,
-        dtype=torch.float16,
-    )
     sigmas = _flow_match_sigmas(cfg.num_inference_steps, device)
+    outs: list[torch.Tensor] = []
     with torch.no_grad():
-        for idx in range(cfg.num_inference_steps):
-            t_val = sigmas[idx].expand(2).to(torch.float16)
-            pred = dit(torch.cat([latents, latents], dim=0), t_val, cond_pair)
-            pred_cond, pred_uncond = pred.chunk(2, dim=0)
-            vel = pred_uncond + cfg.guidance_scale * (pred_cond - pred_uncond)
-            dt = (sigmas[idx + 1] - sigmas[idx]).float()
-            latents = (latents.float() + dt * vel.float()).to(torch.float16)
+        for cond_pair in cond_pairs:
+            gen = torch.Generator(device=device).manual_seed(42)
+            lat = torch.randn(
+                (1, cfg.num_latents, cfg.in_channels),
+                generator=gen,
+                device=device,
+                dtype=torch.float16,
+            )
+            for idx in range(cfg.num_inference_steps):
+                t_val = sigmas[idx].expand(2).to(torch.float16)
+                pred = dit(torch.cat([lat, lat], dim=0), t_val, cond_pair)
+                p_c, p_u = pred.chunk(2, dim=0)
+                vel = p_u + cfg.guidance_scale * (p_c - p_u)
+                dt = (sigmas[idx + 1] - sigmas[idx]).float()
+                lat = (lat.float() + dt * vel.float()).to(torch.float16)
+            outs.append(lat)
     del dit
     if device.type == "cuda":
         torch.cuda.empty_cache()
-    return latents
+    return outs
+
+
+def run_hunyuan3d_shape_batch(
+    ckpt_path: Path,
+    items: list[tuple[npt.NDArray[np.uint8], npt.NDArray[np.uint8]]],
+    device: torch.device,
+    config: HunyuanShapeConfig | None = None,
+) -> list[HunyuanShapeMesh]:
+    """Load each Shape stage once and generate meshes for all ``items``."""
+    cfg = config or HunyuanShapeConfig()
+    images = [prepare_shape_image(rgb, mask, cfg) for rgb, mask in items]
+    ckpt = _load_ckpt_dict(ckpt_path)
+    cond_pairs = _encode_conditioner_batch(ckpt, images, device, cfg)
+    latents_list = _denoise_dit_batch(ckpt, cond_pairs, device, cfg)
+    del cond_pairs
+    vae = ShapeDecoderVAE(cfg)
+    _strict_load(
+        vae, _filter_vae_decoder_state(ckpt["vae"]), "HunyuanShape VAE"
+    )
+    del ckpt
+    vae = vae.to(device=device, dtype=torch.float16).eval()
+    try:
+        return [extract_mesh_octree(vae, lat, cfg) for lat in latents_list]
+    finally:
+        del vae, latents_list
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
 
 
 def run_hunyuan3d_shape(
@@ -916,22 +947,6 @@ def run_hunyuan3d_shape(
     config: HunyuanShapeConfig | None = None,
 ) -> HunyuanShapeMesh:
     """Run sequential DINOv2 -> MoE DiT -> ShapeVAE octree MC on GPU."""
-    cfg = config or HunyuanShapeConfig()
-    img_norm = prepare_shape_image(rgb, mask, cfg)
-    ckpt = _load_ckpt_dict(ckpt_path)
-    cond_pair = _run_conditioner_stage(ckpt, img_norm, device, cfg)
-    latents = _run_dit_stage(ckpt, cond_pair, device, cfg)
-    del cond_pair
-    vae = ShapeDecoderVAE(cfg)
-    _strict_load(
-        vae, _filter_vae_decoder_state(ckpt["vae"]), "HunyuanShape VAE"
-    )
-    del ckpt
-    vae = vae.to(device=device, dtype=torch.float16).eval()
-    try:
-        mesh = extract_mesh_octree(vae, latents, cfg)
-    finally:
-        del vae, latents
-        if device.type == "cuda":
-            torch.cuda.empty_cache()
-    return mesh
+    return run_hunyuan3d_shape_batch(ckpt_path, [(rgb, mask)], device, config)[
+        0
+    ]

@@ -1,6 +1,6 @@
 # System Knowledge Base
 
-Verified against: `b6cf9af` (`improve_back_geometry_reconstruction`)
+Verified against: `443c2ca` (`improve_back_geometry_reconstruction`)
 
 This knowledge base documents the architecture, tooling, standing decisions, and verified run history for **Splat Studio**, tracked in [`kaichoulyc/monocular_gausian_splatting`](https://github.com/kaichoulyc/monocular_gausian_splatting).
 

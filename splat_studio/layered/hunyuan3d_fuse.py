@@ -24,6 +24,7 @@ from scipy.spatial.transform import Rotation
 from splat_studio.gaussians import Gaussians3D
 from splat_studio.layered.foreground import normals_to_quaternions
 from splat_studio.layered.hunyuan3d import Hunyuan3DPrediction
+from splat_studio.layered.hunyuan3d_bust import BustCropRegion
 from splat_studio.layered.hunyuan3d_raster import (
     DEFAULT_PAINT_WEIGHTS,
     CanonicalPaintMesh,
@@ -807,30 +808,240 @@ def _compute_front_blend_weights(
     return u, v, vis, a_s, np.where(vis, w_f, 0.0).astype(np.float32)
 
 
+def _exposure_match_paint(
+    paint_srgb: npt.NDArray[np.float32],
+    photo_s: npt.NDArray[np.float32],
+    calib_mask: npt.NDArray[np.bool_],
+) -> npt.NDArray[np.float32]:
+    if int(np.count_nonzero(calib_mask)) < 32:
+        return paint_srgb
+    med_p = np.median(photo_s[calib_mask], axis=0)
+    med_m = np.median(paint_srgb[calib_mask], axis=0)
+    if not (np.all(med_m > 0.04) and np.all(med_p > 0.04)):
+        return paint_srgb
+    gain = np.clip(med_p / med_m, 0.80, 1.25).astype(np.float32)
+    return np.asarray(
+        np.clip(paint_srgb * gain[None, :], 0.0, 1.0), dtype=np.float32
+    )
+
+
 def _blend_real_photo_front(
     surf: _SampledSurface,
     paint_srgb: npt.NDArray[np.float32],
     inputs: Hunyuan3DFuseInput,
-    verts_cv: npt.NDArray[np.float32],
+    mesh_cv: tuple[npt.NDArray[np.float32], npt.NDArray[np.int32]],
 ) -> npt.NDArray[np.float32]:
     h, w = inputs.fg_rgb.shape[:2]
     zbuf, _ = _rasterize_opencv_depth(
-        verts_cv, inputs.pred.cano_mesh.faces, (h, w), inputs.focal_px
+        mesh_cv[0], mesh_cv[1], (h, w), inputs.focal_px
     )
     u, v, front_vis, a_s, w_front = _compute_front_blend_weights(
         surf, inputs.alpha, zbuf, inputs.focal_px
     )
-    photo_f = inputs.fg_rgb.astype(np.float32) / 255.0
-    photo_s = _bilinear_sample_rgb(photo_f, u, v)
-    calib_mask = front_vis & (surf.nrm_cv[:, 2] < -0.55) & (a_s >= 0.90)
-    if int(np.count_nonzero(calib_mask)) >= 32:
-        med_p = np.median(photo_s[calib_mask], axis=0)
-        med_m = np.median(paint_srgb[calib_mask], axis=0)
-        if np.all(med_m > 0.04) and np.all(med_p > 0.04):
-            gain = np.clip(med_p / med_m, 0.80, 1.25).astype(np.float32)
-            paint_srgb = np.clip(paint_srgb * gain[None, :], 0.0, 1.0)
+    photo_s = _bilinear_sample_rgb(
+        inputs.fg_rgb.astype(np.float32) / 255.0, u, v
+    )
+    calib = front_vis & (surf.nrm_cv[:, 2] < -0.55) & (a_s >= 0.90)
+    paint_srgb = _exposure_match_paint(paint_srgb, photo_s, calib)
     blended = photo_s * w_front[:, None] + paint_srgb * (1.0 - w_front[:, None])
     return np.asarray(np.clip(blended, 0.0, 1.0), dtype=np.float32)
+
+
+@dataclass(frozen=True)
+class _BustAlignCtx:
+    sil_ctx: _SilCtx
+    anchor_sub: npt.NDArray[np.float64]
+    body_tree: cKDTree
+
+
+def _bust_align_objective(
+    params: npt.NDArray[np.float64], ctx: _BustAlignCtx
+) -> float:
+    trans, scale, rot = _clamp_7dof(params)
+    s = ctx.sil_ctx
+    pts = ((s.pts_sub * scale) @ rot.T) + s.pivot + trans
+    z = np.maximum(pts[:, 2], _MIN_DEPTH)
+    u = s.focal * pts[:, 0] / z + s.grid_w * 0.5
+    v = s.focal * pts[:, 1] / z + s.grid_h * 0.5
+    ui = np.clip(np.rint(u).astype(np.intp), 0, s.grid_w - 1)
+    vi = np.clip(np.rint(v).astype(np.intp), 0, s.grid_h - 1)
+    oob = (
+        np.maximum(0.0, -u)
+        + np.maximum(0.0, u - (s.grid_w - 1))
+        + np.maximum(0.0, -v)
+        + np.maximum(0.0, v - (s.grid_h - 1))
+    )
+    loss_out = float(np.mean((s.dt_out[vi, ui] + oob) ** 2))
+    d_cov, _ = cKDTree(np.stack([u, v], axis=1)).query(s.target_xy)
+    loss_cov = float(np.mean(d_cov**2))
+    anc_pts = ((ctx.anchor_sub * scale) @ rot.T) + s.pivot + trans
+    d3, _ = ctx.body_tree.query(anc_pts)
+    loss_3d = float(np.mean(d3**2))
+    rvec = np.asarray(params[4:7], dtype=np.float64)
+    return (
+        loss_out
+        + 2.5 * loss_cov
+        + 40.0 * loss_3d
+        + 3.0 * float(np.sum(rvec**2))
+    )
+
+
+def _bust_initial_pose(
+    v_rot: npt.NDArray[np.float32],
+    full_verts_cv: npt.NDArray[np.float32],
+    bust_region: BustCropRegion,
+    focal_px: float,
+) -> tuple[float, npt.NDArray[np.float32], npt.NDArray[np.float32]]:
+    h = bust_region.full_bust_mask.shape[0]
+    z_f = np.maximum(full_verts_cv[:, 2], _MIN_DEPTH)
+    v_f = focal_px * full_verts_cv[:, 1] / z_f + h * 0.5
+    band = full_verts_cv[v_f <= bust_region.y_cut_px + 20]
+    if len(band) < 16:
+        band = full_verts_cv
+    b_lo, b_hi = np.percentile(band, [2, 98], axis=0)
+    p_lo, p_hi = np.percentile(v_rot, [2, 98], axis=0)
+    init_s = float(b_hi[1] - b_lo[1]) / max(float(p_hi[1] - p_lo[1]), 1e-3)
+    init_t = (0.5 * (b_lo + b_hi)).astype(np.float32)
+    return init_s, init_t, band
+
+
+def _build_bust_align_ctx(
+    pts_init: npt.NDArray[np.float32],
+    full_verts_cv: npt.NDArray[np.float32],
+    bust_region: BustCropRegion,
+    focal_px: float,
+) -> _BustAlignCtx:
+    h = bust_region.full_bust_mask.shape[0]
+    z_f = np.maximum(full_verts_cv[:, 2], _MIN_DEPTH)
+    v_f = focal_px * full_verts_cv[:, 1] / z_f + h * 0.5
+    body_band = full_verts_cv[
+        (v_f >= bust_region.y_neck_px - 10) & (v_f <= bust_region.y_cut_px + 20)
+    ]
+    if len(body_band) < 16:
+        body_band = full_verts_cv
+    sil_ctx = _build_sil_ctx(
+        pts_init,
+        bust_region.full_bust_mask.astype(np.float32),
+        focal_px,
+        float(np.median(body_band[:, 2])),
+    )
+    y_lo, y_hi = float(pts_init[:, 1].min()), float(pts_init[:, 1].max())
+    y_rel = (pts_init[:, 1] - y_lo) / max(y_hi - y_lo, 1e-4)
+    anc_idx = np.flatnonzero((y_rel >= 0.55) & (y_rel <= 0.88))
+    if anc_idx.size < 16:
+        anc_idx = np.arange(len(pts_init))
+    rng = np.random.default_rng(11)
+    pick = rng.choice(anc_idx, size=min(1500, anc_idx.size), replace=False)
+    anc_sub = pts_init[pick].astype(np.float64) - sil_ctx.pivot
+    return _BustAlignCtx(sil_ctx, anc_sub, cKDTree(body_band))
+
+
+def align_bust_to_body_and_silhouette(
+    bust_cano: CanonicalPaintMesh,
+    full_verts_cv: npt.NDArray[np.float32],
+    bust_region: BustCropRegion,
+    focal_px: float,
+) -> IsotropicSimilarity:
+    """Align high-res bust mesh jointly to photo silhouette and torso depth."""
+    base_rot = canonical_to_opencv_base_rotation()
+    v_cano = bust_cano.vertices
+    pivot = np.median(v_cano, axis=0).astype(np.float32)
+    v_rot = ((v_cano - pivot[None, :]) @ base_rot.T).astype(np.float32)
+    init_s, init_t, _ = _bust_initial_pose(
+        v_rot, full_verts_cv, bust_region, focal_px
+    )
+    pts_init = (v_rot * init_s + init_t[None, :]).astype(np.float32)
+    ctx = _build_bust_align_ctx(pts_init, full_verts_cv, bust_region, focal_px)
+    x0 = np.zeros(7, dtype=np.float64)
+    res = minimize(
+        _bust_align_objective,
+        x0,
+        args=(ctx,),
+        method="Powell",
+        options={"maxiter": 45, "ftol": 1e-3},
+    )
+    d_t, d_s, d_r = _clamp_7dof(res.x if np.isfinite(res.x).all() else x0)
+    rot_final = (d_r @ base_rot.astype(np.float64)).astype(np.float32)
+    t_final = (
+        d_r @ (d_s * (init_t.astype(np.float64) - ctx.sil_ctx.pivot))
+        + ctx.sil_ctx.pivot
+        + d_t
+    ).astype(np.float32)
+    return IsotropicSimilarity(
+        rotation=rot_final,
+        scale=float(init_s * d_s),
+        translation=t_final,
+        pivot=pivot,
+    )
+
+
+def _blend_bust_seam_to_body(
+    bust_verts_cv: npt.NDArray[np.float32],
+    full_verts_cv: npt.NDArray[np.float32],
+    y_neck_m: float,
+    y_seam_m: float,
+) -> npt.NDArray[np.float32]:
+    """Ramp lower bust collar/shoulder vertices flush onto full-body mesh."""
+    out = bust_verts_cv.copy()
+    mask = out[:, 1] > y_neck_m
+    if not np.any(mask):
+        return out
+    body_band = full_verts_cv[
+        (full_verts_cv[:, 1] >= y_neck_m - 0.05)
+        & (full_verts_cv[:, 1] <= y_seam_m + 0.15)
+    ]
+    if len(body_band) < 8:
+        return out
+    _, nn = cKDTree(body_band).query(out[mask], k=1)
+    delta = body_band[nn] - out[mask]
+    mag = np.linalg.norm(delta, axis=1, keepdims=True)
+    delta = delta * np.minimum(1.0, 0.05 / np.maximum(mag, 1e-6))
+    t = _smoothstep(y_neck_m, max(y_seam_m, y_neck_m + 1e-3), out[mask, 1])
+    out[mask] += (t[:, None] * delta).astype(np.float32)
+    return out
+
+
+def _filter_mesh_faces(
+    verts: npt.NDArray[np.float32],
+    faces: npt.NDArray[np.int32],
+    keep_mask: npt.NDArray[np.bool_],
+) -> npt.NDArray[np.int32]:
+    del verts
+    return np.ascontiguousarray(faces[keep_mask], dtype=np.int32)
+
+
+def _sample_subset_surface(
+    cano_mesh: CanonicalPaintMesh,
+    sculpted: SculptedMesh,
+    faces_sub: npt.NDArray[np.int32],
+    budget: int,
+) -> _SampledSurface:
+    sub_cano = CanonicalPaintMesh(
+        vertices=cano_mesh.vertices,
+        faces=faces_sub,
+        vertex_normals=cano_mesh.vertex_normals,
+        outward_normals=cano_mesh.outward_normals,
+        center=cano_mesh.center,
+        norm_scale=cano_mesh.norm_scale,
+        scale_factor=cano_mesh.scale_factor,
+    )
+    identity = IsotropicSimilarity(
+        rotation=np.eye(3, dtype=np.float32),
+        scale=sculpted.scale,
+        translation=np.zeros(3, dtype=np.float32),
+        pivot=np.zeros(3, dtype=np.float32),
+    )
+    return sample_surface_gaussians(sub_cano, identity, budget, sculpted)
+
+
+def _concat_surfaces(a: _SampledSurface, b: _SampledSurface) -> _SampledSurface:
+    return _SampledSurface(
+        pts_cano=np.concatenate([a.pts_cano, b.pts_cano], axis=0),
+        nrm_cano=np.concatenate([a.nrm_cano, b.nrm_cano], axis=0),
+        pts_cv=np.concatenate([a.pts_cv, b.pts_cv], axis=0),
+        nrm_cv=np.concatenate([a.nrm_cv, b.nrm_cv], axis=0),
+        radii_tan=np.concatenate([a.radii_tan, b.radii_tan], axis=0),
+    )
 
 
 def _build_surface_gaussians(
@@ -853,6 +1064,167 @@ def _build_surface_gaussians(
     return _mask_gaussians(subject_metric, _valid_gaussian_mask(subject_metric))
 
 
+def _finalize_fuse_result(
+    surf: _SampledSurface,
+    final_srgb: npt.NDArray[np.float32],
+    shape_hw: tuple[int, int],
+    focal_px: float,
+) -> Subject360FuseResult:
+    subject_metric = _build_surface_gaussians(surf, final_srgb)
+    total = int(subject_metric.mean_vectors.shape[1])
+    if total == 0:
+        raise ValueError("Fused Hunyuan3D subject contains zero valid splats.")
+    height, width = shape_hw
+    focus_pts = subject_metric.mean_vectors[0].detach().float().cpu().numpy()
+    subject_ndc = _to_ndc_gaussians(subject_metric, width, height, focal_px)
+    front_count = int(np.count_nonzero(surf.nrm_cv[:, 2] < -0.15))
+    return Subject360FuseResult(
+        subject_ndc=subject_ndc,
+        focus_center=_trimmed_metric_median(focus_pts),
+        moge_count=min(front_count, total),
+        sam3d_count=max(0, total - front_count),
+    )
+
+
+@dataclass(frozen=True)
+class _GraftedBatch:
+    surf: _SampledSurface
+    paint_srgb: npt.NDArray[np.float32]
+    n_bust: int
+    comb_v: npt.NDArray[np.float32]
+    comb_f: npt.NDArray[np.int32]
+
+
+def _prepare_grafted_geometry(
+    inputs: Hunyuan3DFuseInput,
+    full_verts_cv: npt.NDArray[np.float32],
+) -> tuple[
+    npt.NDArray[np.float32],
+    npt.NDArray[np.float32],
+    npt.NDArray[np.int32],
+    npt.NDArray[np.int32],
+    float,
+]:
+    pred = inputs.pred
+    assert pred.bust_cano is not None and pred.bust_region is not None
+    region = pred.bust_region
+    sim_b = align_bust_to_body_and_silhouette(
+        pred.bust_cano, full_verts_cv, region, inputs.focal_px
+    )
+    bust_raw_v = sim_b.apply_points(pred.bust_cano.vertices)
+    h = inputs.fg_rgb.shape[0]
+    z_neck = float(np.median(bust_raw_v[:, 2]))
+    y_neck_m = (region.y_neck_px - h * 0.5) * z_neck / inputs.focal_px
+    y_seam_m = (region.y_seam_px - h * 0.5) * z_neck / inputs.focal_px
+    bust_v = _blend_bust_seam_to_body(
+        bust_raw_v, full_verts_cv, y_neck_m, y_seam_m
+    )
+    bust_n = _compute_outward_normals_cv(bust_v, pred.bust_cano.faces)
+    b_cy = bust_v[pred.bust_cano.faces, 1].mean(axis=1)
+    f_cy = full_verts_cv[pred.cano_mesh.faces, 1].mean(axis=1)
+    b_faces = _filter_mesh_faces(bust_v, pred.bust_cano.faces, b_cy <= y_seam_m)
+    f_faces = _filter_mesh_faces(
+        full_verts_cv, pred.cano_mesh.faces, f_cy > y_seam_m - 0.012
+    )
+    return bust_v, bust_n, b_faces, f_faces, sim_b.scale
+
+
+def _graft_bust_meshes(
+    inputs: Hunyuan3DFuseInput, full_verts_cv: npt.NDArray[np.float32]
+) -> _GraftedBatch:
+    pred = inputs.pred
+    b_cano, b_views, b_cams = (
+        pred.bust_cano,
+        pred.bust_paint_views,
+        pred.bust_paint_cameras,
+    )
+    assert b_cano is not None and b_views is not None and b_cams is not None
+    bv, bn, bf, ff, bs = _prepare_grafted_geometry(inputs, full_verts_cv)
+    fn = _compute_outward_normals_cv(full_verts_cv, pred.cano_mesh.faces)
+    b_bud = max(64, round(inputs.subject_budget * 0.40))
+    f_bud = max(64, inputs.subject_budget - b_bud)
+    sb = _sample_subset_surface(b_cano, SculptedMesh(bv, bn, bs), bf, b_bud)
+    sf = _sample_subset_surface(
+        pred.cano_mesh, SculptedMesh(full_verts_cv, fn, 1.0), ff, f_bud
+    )
+    pb, _ = _bake_paint_colors(sb, b_cano, b_views, b_cams)
+    pf, _ = _bake_paint_colors(
+        sf, pred.cano_mesh, pred.paint_views, pred.paint_cameras
+    )
+    comb_v = np.concatenate([bv, full_verts_cv], axis=0)
+    comb_f = np.concatenate([bf, ff + len(bv)], axis=0)
+    return _GraftedBatch(
+        _concat_surfaces(sb, sf),
+        np.concatenate([pb, pf], axis=0),
+        len(sb.pts_cano),
+        comb_v,
+        comb_f,
+    )
+
+
+def _feather_bust_back_seam_color(
+    p_out: npt.NDArray[np.float32],
+    pts_cv: npt.NDArray[np.float32],
+    nrm_cv: npt.NDArray[np.float32],
+    n_bust: int,
+    y_seam_m: float,
+) -> npt.NDArray[np.float32]:
+    """Blend lower back-of-bust jacket tones smoothly to match the body."""
+    y_b, z_b = pts_cv[:n_bust, 1], nrm_cv[:n_bust, 2]
+    y_f, z_f = pts_cv[n_bust:, 1], nrm_cv[n_bust:, 2]
+    band_b = (y_b >= y_seam_m - 0.05) & (y_b <= y_seam_m) & (z_b > -0.1)
+    band_f = (y_f >= y_seam_m) & (y_f <= y_seam_m + 0.06) & (z_f > -0.1)
+    if int(band_b.sum()) < 24 or int(band_f.sum()) < 24:
+        return p_out
+    med_b = np.median(p_out[:n_bust][band_b], axis=0)
+    med_f = np.median(p_out[n_bust:][band_f], axis=0)
+    ratio = np.clip(med_f / np.maximum(med_b, 0.04), 0.78, 1.28).astype(
+        np.float32
+    )
+    w_y = _smoothstep(y_seam_m - 0.08, y_seam_m, y_b)
+    w_back = _smoothstep(-0.15, 0.25, z_b)
+    wt = (w_y * w_back)[:, None]
+    out = p_out.copy()
+    shifted = np.clip(out[:n_bust] * ratio[None, :], 0.0, 1.0)
+    out[:n_bust] = out[:n_bust] * (1.0 - wt) + shifted * wt
+    return out
+
+
+def _fuse_with_bust(
+    inputs: Hunyuan3DFuseInput,
+    sim_full: IsotropicSimilarity,
+) -> Subject360FuseResult:
+    full_v = sim_full.apply_points(inputs.pred.cano_mesh.vertices)
+    batch = _graft_bust_meshes(inputs, full_v)
+    h, w = inputs.fg_rgb.shape[:2]
+    zbuf, _ = _rasterize_opencv_depth(
+        batch.comb_v, batch.comb_f, (h, w), inputs.focal_px
+    )
+    u, v, front_vis, a_s, w_front = _compute_front_blend_weights(
+        batch.surf, inputs.alpha, zbuf, inputs.focal_px
+    )
+    photo_s = _bilinear_sample_rgb(
+        inputs.fg_rgb.astype(np.float32) / 255.0, u, v
+    )
+    calib = front_vis & (batch.surf.nrm_cv[:, 2] < -0.55) & (a_s >= 0.90)
+    p_out = batch.paint_srgb.copy()
+    nb = batch.n_bust
+    p_out[:nb] = _exposure_match_paint(p_out[:nb], photo_s[:nb], calib[:nb])
+    p_out[nb:] = _exposure_match_paint(p_out[nb:], photo_s[nb:], calib[nb:])
+    region = inputs.pred.bust_region
+    assert region is not None
+    z_n = float(np.median(batch.surf.pts_cv[:nb, 2]))
+    y_seam_m = (region.y_seam_px - h * 0.5) * z_n / inputs.focal_px
+    p_out = _feather_bust_back_seam_color(
+        p_out, batch.surf.pts_cv, batch.surf.nrm_cv, nb, y_seam_m
+    )
+    blended = photo_s * w_front[:, None] + p_out * (1.0 - w_front[:, None])
+    final_srgb = np.asarray(np.clip(blended, 0.0, 1.0), dtype=np.float32)
+    return _finalize_fuse_result(
+        batch.surf, final_srgb, (h, w), inputs.focal_px
+    )
+
+
 def fuse_moge_and_hunyuan3d(
     inputs: Hunyuan3DFuseInput,
 ) -> Subject360FuseResult:
@@ -861,6 +1233,13 @@ def fuse_moge_and_hunyuan3d(
     sim = align_mesh_to_silhouette_isotropic(
         cano, inputs.clean_pts, inputs.alpha, inputs.focal_px
     )
+    if (
+        inputs.pred.bust_cano is not None
+        and inputs.pred.bust_region is not None
+        and inputs.pred.bust_paint_views is not None
+        and inputs.pred.bust_paint_cameras is not None
+    ):
+        return _fuse_with_bust(inputs, sim)
     sculpted = sculpt_mesh_front_to_moge(cano, sim, inputs)
     surf = sample_surface_gaussians(
         cano, sim, inputs.subject_budget, sculpted=sculpted
@@ -869,21 +1248,8 @@ def fuse_moge_and_hunyuan3d(
         surf, cano, inputs.pred.paint_views, inputs.pred.paint_cameras
     )
     final_srgb = _blend_real_photo_front(
-        surf, paint_srgb, inputs, sculpted.verts_cv
+        surf, paint_srgb, inputs, (sculpted.verts_cv, cano.faces)
     )
-    subject_metric = _build_surface_gaussians(surf, final_srgb)
-    total = int(subject_metric.mean_vectors.shape[1])
-    if total == 0:
-        raise ValueError("Fused Hunyuan3D subject contains zero valid splats.")
-    height, width = inputs.fg_rgb.shape[:2]
-    focus_pts = subject_metric.mean_vectors[0].detach().float().cpu().numpy()
-    subject_ndc = _to_ndc_gaussians(
-        subject_metric, width, height, inputs.focal_px
-    )
-    front_count = int(np.count_nonzero(surf.nrm_cv[:, 2] < -0.15))
-    return Subject360FuseResult(
-        subject_ndc=subject_ndc,
-        focus_center=_trimmed_metric_median(focus_pts),
-        moge_count=min(front_count, total),
-        sam3d_count=max(0, total - front_count),
+    return _finalize_fuse_result(
+        surf, final_srgb, inputs.fg_rgb.shape[:2], inputs.focal_px
     )

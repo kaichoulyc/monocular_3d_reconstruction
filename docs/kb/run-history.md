@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `b6cf9af` (`improve_back_geometry_reconstruction`)
+Verified against: `443c2ca` (`improve_back_geometry_reconstruction`)
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -565,3 +565,23 @@ Verified against: `b6cf9af` (`improve_back_geometry_reconstruction`)
   - `Shape 320/40` benchmark: `60.98s`, **`peak=6.42 GB`**, `V=82,770`, `F=165,540` (+57% mesh density at identical peak VRAM).
   - Live E2E (`SPLAT_RUN_HUNYUAN3D_E2E=1 pytest tests/test_hunyuan3d_e2e.py -v -s`): **1/1 PASSED in `136.61s`**, **`peak=6.42 GB`**, `splats=569,784` (`subject=420,000`), `timings={'inpaint': 2.975, 'predict_bg': 7.155, 'predict_fg': 1.435, 'complete_360': 92.639, 'fuse': 10.29, 'pack': 2.862}`, `metric_span=[0.727, 2.629, 0.627]`, **`Z/X=0.861`**.
   - Quality gates: `ruff format --check` (`73` files), `ruff check`, strict `mypy` (`73` source files), `pytest -v` (**`162 passed, 5 skipped`** in `27.96s`), `node --test` (**`33/33 passed`**).
+
+## 2026-12-19 — Automatic Dual-Pass Bust Sculpting & Collar/Shoulder Grafting (`443c2ca`+)
+- **Root cause:** Standing full-body framing leaves only `~3×4 = 12` DINOv2 tokens for the head, causing bloated/rounded face proportions, a compressed neck, and slight 3/4 cheek convexity asymmetry. Cropping head+shoulders into a dedicated bust pass yields `~21×21 = 441` tokens (**36× more conditioning resolution**) and sharper multi-view Paint textures.
+- **Implementation:**
+  - `splat_studio/layered/hunyuan3d_bust.py`: Added `BustCropRegion` and `detect_bust_crop` using bundled OpenCV frontal/profile Haar cascades preferring the topmost valid face inside `cy <= y0 + 0.22 * subj_h`, `fw >= 0.04 * subj_h`, `fh <= 0.28 * subj_h` (rejecting chest badges/jackets), triggering only when `fh / subj_h < 0.28` (skipping close-up portraits), with a standing-silhouette neck-pinch fallback when `subj_h / subj_w >= 1.55` and collar seam at `y_seam = int(y_neck + 0.24 * (y_cut - y_neck))`.
+  - `splat_studio/layered/hunyuan3d_shape.py` & `hunyuan3d_paint.py`: Added batched sequential loading/unloading (`run_hunyuan3d_shape_batch` defaulting to `256³ / 30`, `run_hunyuan3d_paint_batch`) so DINOv2, DiT, ShapeVAE, Paint VAE (encode/decode), and Paint UNet load once across `[full, bust]`. Reset `sched.set_timesteps(cfg.num_inference_steps, device=device)` inside `_run_denoise_loop` after live E2E caught `EulerAncestralDiscreteScheduler` retaining `step_index=25` across batch items (`IndexError: index 26`).
+  - `splat_studio/layered/hunyuan3d.py`: Added optional bust fields on `Hunyuan3DPrediction` and split `predict` into `_predict_single` (`320³ / 40` portrait fallback) and `_predict_with_bust` (`256³ / 30` automatic dual-pass, no UI toggle).
+  - `splat_studio/layered/hunyuan3d_fuse.py`: Added `align_bust_to_body_and_silhouette` (7-DoF isotropic similarity combining 2D silhouette Chamfer + 3D collar/shoulder `cKDTree` anchor), `_blend_bust_seam_to_body` (zero displacement above `y_neck_m`, cubic ramp onto `full_verts_cv` at `y_seam_m` clamped `<= 0.05 m`), `_prepare_grafted_geometry` / `_graft_bust_meshes` (`40%` bust / `60%` body splat budget, separate Paint baking), `_exposure_match_paint`, `_feather_bust_back_seam_color` (removes horizontal `180°` back jacket brightness step), and `_fuse_with_bust`. Single-pass `sculpt_mesh_front_to_moge` path preserved when `pred.bust_cano is None`.
+  - `tests/test_hunyuan3d_fuse.py`: Added `test_detect_bust_crop_standing_vs_closeup` and `test_fuse_with_bust_replaces_head_and_preserves_depth`.
+  - Synced `docs/kb/{README.md, tools.md, decisions.md, run-history.md}` and `README.md`.
+- **Gate 0 & Live GPU E2E (`DSC_1256-2.jpg`, `2932×2932`, RTX 4090 Laptop 16 GB):**
+  - Bust detection: `box=(684, 271, 1373, 1069)`, `face=(936, 403, 1196, 663)`, `y_neck=702`, `y_seam=776`, `y_cut=1014`.
+  - Gate 0 Bust Shape: **`51.89s`** (`V=158,346`, `F=316,688`); Gate 0 Bust Paint: **`31.36s`**; fused output: `420,000` splats (`168,000` bust), `span=[0.744, 2.635, 0.624]`, **`Z/X=0.839`**.
+  - Live E2E (`$env:SPLAT_RUN_HUNYUAN3D_E2E="1"; uv run --no-sync pytest tests/test_hunyuan3d_e2e.py -v -s`): **1/1 PASSED in `182.93s`**, **`peak=6.42 GB`** (`< 14.5 GB`), `splats=600,000` (`subject=450,216`), `timings={'inpaint': 2.99, 'predict_bg': 7.443, 'predict_fg': 1.401, 'complete_360': 129.405, 'fuse': 12.055, 'pack': 2.916}`, `metric_span=[0.744, 2.648, 0.620]`, **`Z/X=0.834`**.
+  - Visual verification: slim oval face, distinct slender neck rising from a 3D sculpted zip collar with wrapping purple medal ribbon, balanced symmetric cheeks, and seamless `180°` back jacket after `y_seam` `0.45 -> 0.24` + `_feather_bust_back_seam_color`.
+- **Quality Gates:**
+  - AST function audit across all 6 `hunyuan3d*.py` files: **`0` over-limit functions** (all `<= 40` lines, `<= 5` params).
+  - `ruff format --check` (`74` files), `ruff check`, strict `mypy` (`74` source files, plus `hunyuan3d_paint.py` re-verified after scheduler fix) — **passed**.
+  - `pytest -v`: **`164 passed, 5 skipped`** (`31.39s`), plus live E2E **`1 passed`** (`182.93s`).
+  - `node --test` (all 6 JS suites): **`33/33 passed`** (`0.84s`).
