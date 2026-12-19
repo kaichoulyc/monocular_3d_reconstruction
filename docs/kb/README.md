@@ -1,6 +1,6 @@
 # System Knowledge Base
 
-Verified against: `f2df74f` (`main`)
+Verified against: `782928c` (`main`)
 
 This knowledge base documents the architecture, tooling, standing decisions, and verified run history for **Splat Studio**, tracked in [`kaichoulyc/monocular_gausian_splatting`](https://github.com/kaichoulyc/monocular_gausian_splatting).
 
@@ -10,7 +10,7 @@ Check each file's **Verified against** commit against `HEAD` before relying on i
 
 | Document | Contents |
 | --- | --- |
-| [tools.md](tools.md) | Launchers, FastAPI server, Python pipeline, native Rust desktop app, NSIS/`.dmg` packagers, standalone `gs-refine` CLI, and quality tools |
+| [tools.md](tools.md) | Launchers, FastAPI server, Python pipeline (incl. pure-PyTorch LHM++), native Rust desktop app, NSIS/`.dmg` packagers, standalone `gs-refine` CLI, and quality tools |
 | [decisions.md](decisions.md) | Standing architectural, packaging, Windows, and macOS Apple Silicon compatibility decisions |
 | [run-history.md](run-history.md) | Chronological log of verified builds, tests, and GPU/CoreML inference runs |
 | [desktop-build-and-ship.md](../desktop-build-and-ship.md) | Windows & macOS desktop build, ONNX export, Hugging Face hosting, and installer shipping guide |

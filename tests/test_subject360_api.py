@@ -86,8 +86,12 @@ def _make_ndc_gaussians(count: int, z_val: float = 2.0) -> Gaussians3D:
 
 
 def test_status_exposes_sam3d_availability_without_blocking() -> None:
-    """Verify /api/status surfaces sam3d and sam3d_body availability."""
+    """Verify /api/status surfaces lhmpp, sam3d, and sam3d_body status."""
     with (
+        patch(
+            "splat_studio.layered.lhmpp.lhmpp_status",
+            return_value=(True, "LHM++ ready"),
+        ),
         patch(
             "splat_studio.layered.sam3d.sam3d_status",
             return_value=(False, "Run hf auth login"),
@@ -100,6 +104,8 @@ def test_status_exposes_sam3d_availability_without_blocking() -> None:
     ):
         data = client.get("/api/status").json()
     assert data["ready"] is True
+    assert data["lhmpp_available"] is True
+    assert "LHM++ ready" in data["lhmpp_detail"]
     assert data["sam3d_available"] is False
     assert "hf auth login" in data["sam3d_detail"]
     assert data["sam3d_body_available"] is False
@@ -756,4 +762,112 @@ def test_subject360_engine_routing_and_validation(
     sam3d_body.unload.assert_called_once()
     p_fuse.assert_called_once()
     assert meta["engine"] == "body"
+    assert meta["orbit_mode"] == "360"
+
+
+def test_lhmpp_default_priority_and_orchestrator_routing(
+    tmp_path: Path,
+) -> None:
+    """Verify lhmpp->body->objects default priority and lhmpp routing."""
+    with (
+        patch(
+            "splat_studio.layered.lhmpp.lhmpp_status",
+            return_value=(True, "ok"),
+        ),
+        patch(
+            "splat_studio.layered.sam3d_body.sam3d_body_status",
+            return_value=(True, "ok"),
+        ),
+    ):
+        assert server.resolve_subject360_engine(None) == "lhmpp"
+    with (
+        patch(
+            "splat_studio.layered.lhmpp.lhmpp_status",
+            return_value=(False, "missing"),
+        ),
+        patch(
+            "splat_studio.layered.sam3d_body.sam3d_body_status",
+            return_value=(True, "ok"),
+        ),
+    ):
+        assert server.resolve_subject360_engine(None) == "body"
+    with (
+        patch(
+            "splat_studio.layered.lhmpp.lhmpp_status",
+            return_value=(False, "missing"),
+        ),
+        patch(
+            "splat_studio.layered.sam3d_body.sam3d_body_status",
+            return_value=(False, "missing"),
+        ),
+    ):
+        assert server.resolve_subject360_engine(None) == "objects"
+
+    from splat_studio.layered import subject360 as s360_mod
+    from splat_studio.layered.lhmpp import LhmppPrediction
+    from splat_studio.layered.subject360_fuse import Subject360FuseResult
+
+    src = tmp_path / "l.png"
+    mask = tmp_path / "lm.png"
+    Image.new("RGB", (32, 32), color=(90, 120, 150)).save(src)
+    m_arr = np.zeros((32, 32), dtype=np.uint8)
+    m_arr[8:24, 8:24] = 255
+    Image.fromarray(m_arr, mode="L").save(mask)
+
+    xs = np.linspace(-0.2, 0.2, 32, dtype=np.float32)
+    ys = np.linspace(-0.2, 0.2, 32, dtype=np.float32)
+    gx, gy = np.meshgrid(xs, ys)
+    pts = np.stack([gx * 2.0, gy * 2.0, np.full_like(gx, 2.0)], axis=-1)
+    nrm = np.zeros((32, 32, 3), dtype=np.float32)
+    nrm[..., 2] = -1.0
+    fg = MagicMock()
+    fg.predict.return_value = (pts, nrm)
+
+    lhmpp_pred = LhmppPrediction(
+        xyz=np.zeros((16, 3), dtype=np.float32),
+        scaling=np.full((16, 3), 0.01, dtype=np.float32),
+        rotation_wxyz=np.tile(
+            np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32), (16, 1)
+        ),
+        opacity=np.full((16,), 0.8, dtype=np.float32),
+        rgb_srgb=np.full((16, 3), 0.5, dtype=np.float32),
+        pose_is_fallback=False,
+        pred_betas=np.zeros((10,), dtype=np.float32),
+    )
+    lhmpp = MagicMock()
+    lhmpp.predict.return_value = lhmpp_pred
+    fake_fused = Subject360FuseResult(
+        subject_ndc=_make_ndc_gaussians(12),
+        focus_center=(0.0, 0.0, 2.0),
+        moge_count=8,
+        sam3d_count=4,
+    )
+    runner = LayeredRunner(
+        inpainter=MagicMock(),
+        foreground=fg,
+        sam3d=MagicMock(),
+        sam3d_body=MagicMock(),
+        lhmpp=lhmpp,
+    )
+    with patch.object(
+        s360_mod, "fuse_moge_and_lhmpp", return_value=fake_fused
+    ) as p_fuse:
+        meta = s360_mod.reconstruct_subject360(
+            runner,
+            ReconstructRequest(
+                source=src,
+                mask_path=mask,
+                splat_out=tmp_path / "lhmpp360.splat",
+                settings=MaskSettings(inpaint_bg=False),
+                device=torch.device("cpu"),
+                limit=500,
+                publish=lambda *_: None,
+                step=lambda *_: None,
+                subject360_engine="lhmpp",
+            ),
+        )
+    lhmpp.predict.assert_called_once()
+    lhmpp.unload.assert_called_once()
+    p_fuse.assert_called_once()
+    assert meta["engine"] == "lhmpp"
     assert meta["orbit_mode"] == "360"

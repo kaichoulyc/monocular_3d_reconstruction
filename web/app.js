@@ -98,7 +98,10 @@ function dispatchMode() {
 }
 
 function default360Engine() {
-  return server.sam3d_body_available === false && server.sam3d_available ? "objects" : "body";
+  if (server.lhmpp_available !== false) return "lhmpp";
+  if (server.sam3d_body_available !== false) return "body";
+  if (server.sam3d_available) return "objects";
+  return "lhmpp";
 }
 
 function dispatchMaskState() {
@@ -169,7 +172,9 @@ function presentStatus() {
   const activeEngine = selected.subject360Engine ?? default360Engine();
   let sam3dHint = "";
   if (server.ready && activeMode === "subject360" && !selected.result && !selected.pending) {
-    if (activeEngine === "body" && server.sam3d_body_available === false) {
+    if (activeEngine === "lhmpp" && server.lhmpp_available === false) {
+      sam3dHint = server.lhmpp_detail || "LHM++ (Human) requires LHMPP-700M weights and prior files.";
+    } else if (activeEngine === "body" && server.sam3d_body_available === false) {
       sam3dHint = server.sam3d_body_detail || "Body (MHR) requires SAM 3D Body weights or Hugging Face authentication.";
     } else if (activeEngine === "objects" && server.sam3d_available === false) {
       sam3dHint = server.sam3d_detail || "General (Objects) requires SAM 3D Objects weights or Hugging Face authentication.";
@@ -776,7 +781,7 @@ document.addEventListener("splat:mask-action", ({ detail }) => {
     selected.inpaintBg = Boolean(value);
     dispatchMaskState();
   } else if (action === "subject360Engine") {
-    selected.subject360Engine = value === "objects" ? "objects" : "body";
+    selected.subject360Engine = value === "objects" ? "objects" : value === "body" ? "body" : "lhmpp";
     dispatchMaskState();
     presentStatus();
   } else if (action === "undo") {

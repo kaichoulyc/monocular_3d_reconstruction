@@ -33,6 +33,7 @@ from splat_studio.layered.inpaint import (
     compute_tilt_border_pad,
     pad_for_outpaint,
 )
+from splat_studio.layered.lhmpp import LhmppModel
 from splat_studio.layered.matting import (
     MaskSettings,
     SubjectMattingModel,
@@ -74,7 +75,8 @@ class ReconstructRequest:
         limit: Maximum splat count in the packed ``.splat`` preview.
         publish: Callback receiving ``(phase, percent)`` status updates.
         step: Callback receiving the current stage name.
-        subject360_engine: Subject 360° engine (``"body"`` or ``"objects"``).
+        subject360_engine: Subject 360° engine (``"lhmpp"``, ``"body"``, or
+            ``"objects"``).
     """
 
     source: Path
@@ -234,6 +236,7 @@ class LayeredRunner:
         fg_config: ForegroundConfig | None = None,
         sam3d: Sam3DObjectsModel | None = None,
         sam3d_body: Sam3DBodyModel | None = None,
+        lhmpp: LhmppModel | None = None,
     ) -> None:
         """Initialize the runner with lazy-loading stage models."""
         self._matting = matting or SubjectMattingModel()
@@ -242,6 +245,7 @@ class LayeredRunner:
         self._fg_config = fg_config or _DEFAULT_FG_CONFIG
         self._sam3d = sam3d or Sam3DObjectsModel()
         self._sam3d_body = sam3d_body or Sam3DBodyModel()
+        self._lhmpp = lhmpp or LhmppModel()
 
     @property
     def inpainter(self) -> BackgroundInpainter:
@@ -267,6 +271,11 @@ class LayeredRunner:
     def sam3d_body(self) -> Sam3DBodyModel:
         """Return the configured SAM 3D Body (MHR) runner."""
         return self._sam3d_body
+
+    @property
+    def lhmpp(self) -> LhmppModel:
+        """Return the configured pure-PyTorch LHM++ runner."""
+        return self._lhmpp
 
     def segment(
         self,

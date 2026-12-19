@@ -290,12 +290,13 @@ function Dashboard() {
                         <ToggleGroup
                           id="mask-360-engine"
                           type="single"
-                          value={maskState.subject360Engine || "body"}
+                          value={maskState.subject360Engine || "lhmpp"}
                           aria-label="Subject 360 engine"
                           variant="outline"
                           size="sm"
                           onValueChange={(value) => value && maskAction("subject360Engine", value)}
                         >
+                          <ToggleGroupItem id="mask-engine-lhmpp" value="lhmpp">LHM++ (Human)</ToggleGroupItem>
                           <ToggleGroupItem id="mask-engine-body" value="body">Body (MHR)</ToggleGroupItem>
                           <ToggleGroupItem id="mask-engine-objects" value="objects">General (Objects)</ToggleGroupItem>
                         </ToggleGroup>
