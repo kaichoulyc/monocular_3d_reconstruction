@@ -9,12 +9,36 @@ Every major change should be commited.
 ## Documentation Sync Policy
 
 - Any commit that modifies code, UI, launchers, dependencies, or tests
-  (`splat_studio/`, `web/`, `frontend/`, `run.ps1`, `run.bat`,
-  `pyproject.toml`, `Makefile`, `tests/`) MUST update the relevant files in
-  `docs/kb/` (`tools.md`, `decisions.md`, `run-history.md`, `README.md`) and
-  `README.md` (when user-facing) in the same commit.
-- Refresh the `Verified against: <commit>` line in updated `docs/kb/*.md`
-  files.
+  (`splat_studio/`, `web/`, `frontend/`, `desktop/`, `tools/`, `run.ps1`,
+  `run.bat`, `pyproject.toml`, `Makefile`, `tests/`) MUST update the relevant
+  files in `docs/kb/` (`tools.md`, `decisions.md`, `run-history.md`,
+  `features/*.md`, `README.md`), `README.md` (when user-facing), and
+  `THIRD_PARTY_NOTICES.md` (when models/licenses change) in the same commit.
+- **README & Model Licenses:**
+  - Whenever a main or user-facing feature, workflow, mode, viewer capability,
+    or CLI capability is added or meaningfully changed, update `README.md`
+    (Overview, Features, Quick Start / env vars, or CLI usage as applicable) in
+    the same commit.
+  - Whenever any pretrained model, checkpoint, prior bundle, or major
+    third-party library is added (Hugging Face, ModelScope, GitHub, or bundled),
+    document it in `README.md` (`## Licenses & Model Attribution` and
+    `## Citations`) and `THIRD_PARTY_NOTICES.md` in the same commit — including
+    the exact upstream source, license terms (explicitly calling out
+    non-commercial, research-only, or gated-access restrictions), distinct
+    licenses of any bundled sub-assets (such as SMPL-X or Multi-HMR inside a
+    prior bundle), and local notice/license files in `docs/licenses/` when
+    applicable.
+- **Feature "How It Works" Docs (`docs/kb/features/`):**
+  - For every new major feature or significant behavioral change to an existing
+    feature, create or update a feature guide in `docs/kb/features/<feature>.md`
+    (and link it from `docs/kb/README.md`) explaining how the feature works:
+    purpose, end-to-end architecture and data flow, models/algorithms/coordinate
+    spaces, key invariants and edge cases, UI/API/CLI controls & env vars, and
+    failure/fallback modes.
+  - Keep `docs/kb/tools.md`, `docs/kb/decisions.md`, `docs/kb/run-history.md`,
+    `docs/kb/features/*.md`, and `docs/kb/README.md` synchronized and refresh
+    the `Verified against: <commit>` line in every updated `docs/kb/**/*.md`
+    file.
 - `.agents/hooks.json` enforces this automatically on `git commit` and before
   completing a turn with uncommitted code changes (for purely internal
   refactors with no doc impact, pass `DOCS_SYNC_SKIP=1`).

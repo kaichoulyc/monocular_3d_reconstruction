@@ -20,7 +20,7 @@ CODE_PREFIXES = (
 )
 CODE_FILES = frozenset({"run.ps1", "run.bat", "pyproject.toml", "Makefile"})
 DOC_PREFIXES = ("docs/kb/",)
-DOC_FILES = frozenset({"README.md"})
+DOC_FILES = frozenset({"README.md", "THIRD_PARTY_NOTICES.md"})
 COMMIT_RE = re.compile(r"\bgit(?:\s+[^\n;|&]+)?\s+commit\b")
 GIT_FALLBACK = Path(r"C:\Program Files\Git\cmd\git.exe")
 
@@ -69,9 +69,11 @@ def evaluate_pre_tool_use(
         return {
             "decision": "deny",
             "reason": (
-                "Code/test files are staged without docs/kb/ or README.md "
-                "updates. Update documentation per AGENTS.md (or set "
-                "DOCS_SYNC_SKIP=1 for purely internal refactors)."
+                "Code/test files are staged without docs/kb/ (incl. "
+                "docs/kb/features/), README.md (main features & model "
+                "licenses), or THIRD_PARTY_NOTICES.md updates. Update "
+                "documentation per AGENTS.md (or set DOCS_SYNC_SKIP=1 for "
+                "purely internal refactors)."
             ),
         }
     return {}
@@ -89,9 +91,10 @@ def evaluate_stop(
         return {
             "decision": "continue",
             "reason": (
-                "You modified code/test files without updating docs/kb/ or "
-                "README.md. Update the documentation per AGENTS.md before "
-                "finishing."
+                "You modified code/test files without updating docs/kb/ "
+                "(incl. docs/kb/features/), README.md (main features & model "
+                "licenses), or THIRD_PARTY_NOTICES.md. Update the "
+                "documentation per AGENTS.md before finishing."
             ),
         }
     return {}

@@ -1,29 +1,31 @@
 # Splat Studio
 
-Local monocular 3D Gaussian Splatting workbench for turning single photos into interactive, tilt-explorable 3D scenes on Windows (x64, DirectML/CUDA/CPU) and macOS Apple Silicon (`arm64`, Apple Silicon CPU/Metal).
+Local monocular 3D Gaussian Splatting workbench for turning single photos into interactive, explorable 3D scenes on Windows (x64, DirectML/CUDA/CPU) and macOS Apple Silicon (`arm64`, Apple Silicon CPU/Metal).
 
 ## Overview
 
-Splat Studio provides three reconstruction workflows in the Python Web UI (**Subject Focus**, **Subject 360°**, and **Full Scene**) and two workflows (**Subject Focus** and **Full Scene**) in the standalone native Desktop app from a single photograph (JPEG, PNG, or WebP in the Python Web UI; the native Desktop app also supports BMP, GIF, TIFF, ICO, TGA, QOI, PNM, plus HEIC, HEIF, AVIF, and JP2 on macOS):
+Splat Studio provides three reconstruction workflows in the Python Web UI (**Focus** / Subject Focus, **360°** / Subject 360°, and **Full Scene**) and two workflows (**Subject Focus** and **Full Scene**) in the standalone native Desktop app from a single photograph (JPEG, PNG, or WebP in the Python Web UI; the native Desktop app also supports BMP, GIF, TIFF, ICO, TGA, QOI, PNM, plus HEIC, HEIF, AVIF, and JP2 on macOS):
 
-- **Subject Focus (Layered Mode):** Segments the foreground subject with **BiRefNet**, allows interactive mask refinement (`Overlay`/`Cutout`, brush add/erase, edge grow/softness, optional LaMa background inpainting), reconstructs unified metric geometry for foreground and background with **MoGe-3** in the Python Web UI (or **MoGe-2** ONNX in the Desktop app), aligns inpainted holes and outpainted borders seamlessly via inverse-depth Poisson stitching, and lifts both layers into a merged 3D Gaussian scene.
-- **Subject 360° (Python Web UI):** Segments the subject with **BiRefNet**, optionally inpaints only the occluded hole behind the subject with **LaMa** (skipping outer border outpainting), predicts metric geometry with **MoGe-3**, lets you pick **LHM++ (Human)** (default, public `Damo_XR_Lab/LHMPP-700M-PixelShuffle` + `3DAIGC/LHMPP-Prior` in pure PyTorch with crisp photo-retextured front and natural 3D face/head profile), **Body (MHR)** (`facebook/sam-3d-body-dinov3`), or **General (Objects)** (`facebook/sam-3d-objects`) in the Mask Preview bar, and unlocks a full 360° orbit viewer with off-thread depth sorting, background auto-fade behind ~90°, `Scene` / `Subject only` layer toggling (and `.ply` export), and 6-second 360° turntable MP4 export.
-- **Full Scene:** Runs single-pass **MoGe-3** (Python Web UI) / **MoGe-2** (Desktop ONNX) depth and surface normal estimation with tilt-aware **LaMa** border outpainting and packs a budget-sized 3D Gaussian scene.
+- **Subject Focus (`Focus`, Layered Mode):** Segments the foreground subject with **BiRefNet**, allows interactive mask refinement (`Overlay`/`Cutout`, brush add/erase, edge grow/softness, `Inpaint`/`No inpaint` background toggle), reconstructs unified metric geometry for foreground and background with **MoGe-3** in the Python Web UI (or **MoGe-2** ONNX in the Desktop app), aligns inpainted holes and outpainted borders seamlessly via inverse-depth Poisson stitching, and lifts both layers into a merged 3D Gaussian scene.
+- **Subject 360° (`360°`, Python Web UI):** Segments the subject with **BiRefNet**, optionally inpaints only the occluded hole behind the subject with **LaMa** (skipping outer border outpainting), predicts metric geometry with **MoGe-3**, lets you pick **LHM++ (Human)** (default, public `Damo_XR_Lab/LHMPP-700M-PixelShuffle` + `3DAIGC/LHMPP-Prior` in pure PyTorch with multi-view sparse CG photo distillation), **Body (MHR)** (`facebook/sam-3d-body-dinov3`), or **General (Objects)** (`facebook/sam-3d-objects`) in the Mask Preview bar, and unlocks a full 360° orbit viewer with off-thread depth sorting, background auto-fade (`75°..105°`), `Scene` / `Subject only` layer toggling (and `.ply` export), and 6-second 360° turntable MP4 export.
+- **Full Scene (`Full Scene`):** In the Python Web UI on CUDA (when `tools/gs_refine/.venv` is synced), runs the isolated **`gs-refine`** pipeline (full-frame **MoGe-3** geometry + tiled **Full-SH 3DGS** + parallax-matched tiled **Difix3D+**) with **Fast (`1024px`) | High (`2560px`) | Full Frame** quality presets, optional **Reconstruct objects (SAM 3D)** (tiled **Mask2Former** detection with `Vehicles | Street | All` scope + stage-batched **SAM 3D Objects**), optional **Export 3D meshes (UV PNG)** (watertight **FlexiCubes** `.glb` meshes with `2048×2048` lossless UV-mapped PNG textures + per-object fallback splats), and an inline **Hybrid 3D** viewer tab (`Spark + Three.js`). On CPU-only machines (or `SPLAT_FULL_BACKEND=legacy`) and in the standalone Desktop app, runs single-pass **MoGe-3** (Web UI) / **MoGe-2** (Desktop ONNX) depth and surface normal estimation with tilt-aware **LaMa** border outpainting.
 
-In all modes, the interactive **WebGL 2** preview lets you explore 3D parallax (`9°` tilt in tilt scenes, or full 360° yaw / `±75°` pitch in `Subject 360°`), zoom (`0.5×`–`4.0×`) and pan (`Shift`+drag / right-drag), download compact `.splat` previews, export metric `.ply` point/Gaussian clouds (`layer=all` or `layer=subject` in `Subject 360°`), or export seamless looping **H.264 MP4** orbit videos.
+In all modes, the interactive **WebGL 2** preview lets you explore 3D parallax (`9°` tilt in tilt scenes, `scene.max_tilt_deg` when provided, or full 360° yaw / `±75°` pitch in `Subject 360°`), switch between **`Framed` | `Free 3D`** navigation, zoom (`0.5×`–`4.0×`) and pan (`Shift`+drag / right-drag), import already exported `.ply`/`.splat`/`.spv1` scenes, download compact `.splat` previews, export metric `.ply` point/Gaussian clouds (`?layer=all` or `?layer=subject` in `Subject 360°`), or export seamless looping **H.264 MP4** orbit videos.
 
 ## Features
 
-- **Subject Mask Editor:** Inspect and paint-refine the BiRefNet alpha mask, adjust morphological `Edge grow` and Gaussian `Edge softness`, and toggle background inpainting before 3D lifting.
-- **Inpainted Depth Alignment:** Inverse-depth Poisson solver matches inpainted regions and extrapolated borders smoothly to real background geometry while keeping reconstructed hole regions behind the subject.
-- **Native-Resolution Foreground Lifting:** Dynamically sizes foreground splat resolution to use up to the `1,000,000` preview splat budget, uses uniform pinhole grid reconstruction with anisotropic grazing-angle tangent stretching, and blends edges smoothly.
-- **Subject 360° Engines (LHM++, SAM 3D Body & SAM 3D Objects):** Pure-PyTorch **LHM++ (Human)** (`aigc3d/LHM-plusplus`, `MultiHMR` SMPL-X pose + Sonata Point Transformer V3 + diffused voxel LBS skinning + energy-preserving `2×2` front subdivision and multi-view sparse CG photo distillation on CUDA, zero compiled CUDA/MSVC extensions) leads the 3-way selector alongside **Body (MHR)** (`facebook/sam-3d-body-dinov3`) and **General (Objects)** (`facebook/sam-3d-objects`), enabling full 360° orbit inspection (`web/sort_worker.js` dynamic 16-bit counting sort, smooth background auto-fade across `75°..105°`, and `Scene` / `Subject only` layer toggle).
-- **Interactive WebGL 2 Viewer & Exports:**
-  - High-fidelity `SPV1` real-time viewer (`GET /api/jobs/{id}/viewer`, default `2,500,000` splat limit) preserving full metric precision, smallest-3 quaternions, FP16 log-scales, Spherical Harmonics degrees `0..3`, Mip-Splatting EWA anti-aliasing, dynamic off-thread depth sorting across all modes, and a **`Framed` | `Free 3D`** camera navigation toggle
-  - Import already exported `.ply`, `.splat`, or `.spv1` files (up to `1.5 GB`) via **Import splat** or drag-and-drop (`POST /api/scenes/import`), converting `.ply` directly into `SPV1` with automatic embedded, monocular, or world-space `Free 3D` framing
+- **Subject Mask Editor:** Inspect and paint-refine the BiRefNet alpha mask (`Overlay`/`Cutout`, `Add`/`Erase`, brush size, `Undo`/`Reset`), adjust morphological `Edge grow` (`-10..+10px`) and Gaussian `Edge softness` (`0..10px`), and toggle background inpainting (`Inpaint` / `No inpaint`) before 3D lifting.
+- **Inpainted Depth Alignment & Native-Resolution Foreground Lifting:** Inverse-depth Poisson solver matches inpainted regions and extrapolated borders smoothly to real background geometry while keeping reconstructed hole regions behind the subject. Foreground lifting dynamically sizes resolution to use up to the preview splat budget, uses uniform pinhole grid reconstruction with anisotropic grazing-angle tangent stretching, snaps flying silhouette rim pixels, and blends edges smoothly.
+- **Subject 360° Engines (LHM++, SAM 3D Body MHR & SAM 3D Objects):** Pure-PyTorch **LHM++ (Human)** (`aigc3d/LHM-plusplus`, `MultiHMR` 53-joint SMPL-X pose + Sonata Point Transformer V3 + diffused voxel LBS skinning + energy-preserving `2×2` front subdivision and multi-view sparse CG photo distillation on CUDA, zero compiled CUDA/MSVC extensions) leads the 3-way selector alongside **Body (MHR)** (`facebook/sam-3d-body-dinov3`, 100% native MoGe-3 front preservation + screened Laplacian sculpting + MHR-70 anatomical back texturing) and **General (Objects)** (`facebook/sam-3d-objects`, 4-checkpoint 3DGS inference + occlusion-aware alignment + Z-buffer front retexturing).
+- **High-Resolution Tiled Full-SH 3DGS & Multi-Object Reconstruction:** Web UI **Full Scene** delegates to the isolated CUDA `gs-refine` pipeline (`Fast 1024px`, `High 2560px`, `Full Frame`) with full-frame MoGe-3 perspective geometry, shifted-intrinsics tiled `gsplat` crop optimization, and parallax-matched tiled `Difix3D+` novel-view refinement. Enabling **Reconstruct objects (SAM 3D)** runs global + overlapping tiled **Mask2Former** detection (`Vehicles | Street | All` scope, interior mask hole sealing, exterior `person` occluder pass, partial-sliver rejection) and stage-batched **SAM 3D Objects** reconstruction with protected back-side geometry gradients.
+- **Watertight UV-Mapped FlexiCubes 3D Meshes & Hybrid 3D Viewer:** Optional **Export 3D meshes (UV PNG)** decodes watertight **FlexiCubes** `.glb` meshes from SAM 3D latents (narrow-band boundary clamping, hole filling, quadric decimation, Taubin smoothing, component-level exterior culling, front-anchored class aspect-ratio priors for buses/trucks/cars), unwraps with `xatlas` (`2048×2048`), bakes side/roof/back texels from 20 pure-PyTorch CUDA 3DGS orbit renders, projects front texels from the unscaled native full-resolution photo, embeds lossless PNG textures with `KHR_materials_unlit`, and exports per-object fallback `_splat.ply` files. Explore results inline under the **Hybrid 3D** tab (or fullscreen via `hybrid.html`, powered by **Spark + Three.js**) with `Hybrid | Meshes Only | Street Splats | Fused Splats` modes, `Unlit (Photo) | Lit (PBR)` shading, wireframe, brightness, per-object `Mesh | Splat | Off` lazy fallback toggles, and a live front-anchored `Length` slider (`0.5×–2.5×`).
+- **Interactive WebGL 2 Viewer, Splat Import & Exports:**
+  - High-fidelity `SPV1` real-time viewer (`GET /api/jobs/{id}/viewer`, default `2,500,000` splat limit) preserving full metric precision, smallest-3 quaternions, FP16 log-scales, Spherical Harmonics degrees `0..3`, Mip-Splatting EWA anti-aliasing, dynamic off-thread depth sorting across all modes (`web/sort_worker.js`), and a **`Framed` | `Free 3D`** camera navigation toggle
+  - Import already exported `.ply`, `.splat`, or `.spv1` files (up to `1.5 GB`) via **Import splat** or drag-and-drop (`POST /api/scenes/import`), converting `.ply` directly into `SPV1` with automatic embedded, monocular telephoto, or world-space `Free 3D` framing
   - Legacy `.splat` preview download (32 bytes per splat)
-  - Binary `.ply` export unprojected to metric 3D coordinates (`ply_url`, supporting `?layer=subject` in `Subject 360°`)
+  - Binary `.ply` export unprojected to metric 3D coordinates (`ply_url`, supporting `?layer=subject` in `Subject 360°`, and lossless SH-3 `.ply` in `gs-refine` Full Scene)
   - Looping H.264 `.mp4` export (4-second parallax orbit for tilt scenes; 6-second 360° turntable for `Subject 360°`) via WebCodecs + `mp4-muxer`, native `MediaRecorder` MP4, or server-side `ffmpeg` fallback (`/api/video/mp4`)
+- **Standalone Native Desktop App (`desktop/`):** Zero-prerequisite Rust app for Windows x64 (ONNX Runtime **DirectML**, `wgpu` DX12/Vulkan/WARP, Media Foundation H.264) and macOS Apple Silicon `arm64` (ONNX Runtime **Apple Silicon CPU MLAS/NEON**, `wgpu` Metal, AVFoundation/VideoToolbox H.264), with resumable Hugging Face ONNX downloads (`Kaichoulyc/splat-studio-onnx`), local folder import, manual **Auto (GPU → CPU) / CPU Only** toggle, native 2D mask editor, and broad image format decoding (including macOS `ImageIO` HEIC/HEIF/AVIF/JP2 support).
 
 ## Quick Start
 
@@ -58,6 +60,7 @@ For build prerequisites, ONNX model export, Hugging Face hosting, Gatekeeper/Sma
 - [`uv`](https://docs.astral.sh/uv/)
 - [Node.js 22 or newer](https://nodejs.org/) and `npm`
 - **NVIDIA GPU** with CUDA support (detected automatically via `nvidia-smi` for PyTorch `cu128`; falls back to CPU PyTorch when unavailable)
+- Optional: sync `tools/gs_refine/` (`uv --directory tools/gs_refine sync --python 3.10`) to unlock the CUDA `gs-refine` backend inside Web UI **Full Scene**
 - Optional: `ffmpeg` on `PATH` for server-side MP4 fallback conversion in browsers without H.264 WebCodecs
 
 #### Launch
@@ -76,10 +79,14 @@ On first run, `run.ps1`:
 
 1. Installs Python 3.12 dependencies into `.venv` via `uv`.
 2. Downloads the LaMa TorchScript inpainting weights (`models/big-lama.pt`, ~196 MB).
-3. Builds the React + Vite frontend bundle (`web/index.html` and `web/ui/`).
+3. Builds the React + Vite multi-entry frontend bundle (`web/index.html`, `web/hybrid.html`, and `web/ui/`).
 4. Starts FastAPI + Uvicorn at `http://127.0.0.1:8765/`.
 
-BiRefNet (`ZhengPeng7/BiRefNet`) and MoGe-3 (`microsoft/moge-3-vitl`, with pure-PyTorch CPU/CUDA sparse 3D refinement and zero `FlexGEMM`/`Triton` dependencies; or `microsoft/moge-2-vitl-normal` when `SPLAT_MOGE_VERSION=2`) weights are downloaded on demand and cached by Hugging Face. For **Subject 360°**, **LHM++ (Human)** uses public, ungated weights (`Damo_XR_Lab/LHMPP-700M-PixelShuffle` on ModelScope + selective `3DAIGC/LHMPP-Prior` files on Hugging Face, cached under `%LOCALAPPDATA%\splat-studio\lhmpp\` or `SPLAT_LHMPP_DIR`). Optionally, accept the gated model terms on Hugging Face for [`facebook/sam-3d-body-dinov3`](https://huggingface.co/facebook/sam-3d-body-dinov3) (**Body (MHR)**) and/or [`facebook/sam-3d-objects`](https://huggingface.co/facebook/sam-3d-objects) (**General (Objects)**) and authenticate via `hf auth login`, `HF_TOKEN`, or local `SPLAT_SAM3D_BODY_DIR` / `SPLAT_SAM3D_DIR` directories (missing credentials never affect server startup, `Subject Focus`, or `Full Scene`).
+Pretrained weights downloaded on demand:
+
+- **BiRefNet** (`ZhengPeng7/BiRefNet`), **MoGe-3** (`microsoft/moge-3-vitl`, pure-PyTorch CPU/CUDA sparse 3D refinement with zero `FlexGEMM`/`Triton` dependencies; or `microsoft/moge-2-vitl-normal` when `SPLAT_MOGE_VERSION=2`), **Mask2Former** (`facebook/mask2former-swin-large-coco-instance`, for multi-object extraction), and **Difix3D+** (`nvidia/difix_ref`, for `gs-refine` Stage 4 novel-view refinement) are cached automatically by Hugging Face.
+- **LHM++ (Human)** for **Subject 360°** uses public, ungated weights (`Damo_XR_Lab/LHMPP-700M-PixelShuffle` on ModelScope + selective `3DAIGC/LHMPP-Prior` files including `multiHMR_896_L.pt` and `SMPLX_NEUTRAL.npz` on Hugging Face, cached under `%LOCALAPPDATA%\splat-studio\lhmpp\` or `SPLAT_LHMPP_DIR`).
+- **Body (MHR)** (`facebook/sam-3d-body-dinov3`) and **General (Objects)** (`facebook/sam-3d-objects`, also used by `--auto-objects` / multi-object Full Scene) are gated on Hugging Face: accept the upstream SAM License terms and authenticate via `hf auth login`, `HF_TOKEN`, or local `SPLAT_SAM3D_BODY_DIR` / `SPLAT_SAM3D_DIR` directories. Missing credentials never affect server startup, `Subject Focus`, or basic `Full Scene`.
 
 ##### Launcher Options & Environment Variables
 
@@ -104,15 +111,16 @@ BiRefNet (`ZhengPeng7/BiRefNet`) and MoGe-3 (`microsoft/moge-3-vitl`, with pure-
 
 | Path | Purpose |
 | --- | --- |
-| `splat_studio/server.py` | FastAPI endpoints, job queue, scene streaming, MP4 transcode route |
+| `splat_studio/server.py` | FastAPI endpoints, job queue, scene/hybrid streaming, splat import, MP4 transcode route |
 | `splat_studio/gaussians.py` | `Gaussians3D`, quaternion/covariance math, unprojection, binary `.ply` export |
-| `splat_studio/viewer_pack.py` | Compact GPU-ready `SPV1` binary packer (metric XYZ, FP16 log-scales, smallest-3 quats, SH degrees `0..3`) |
+| `splat_studio/viewer_pack.py` | Compact GPU-ready `SPV1` binary packer (metric XYZ, FP16 log-scales, smallest-3 quats, SH degrees `0..3`) and `.ply`/`.splat`/`.spv1` importer |
 | `splat_studio/model.py` | EXIF-aware image loading, device selection, `.splat` packing, PLY export |
-| `splat_studio/layered/` | BiRefNet matting, LaMa inpainting/outpainting, pure-PyTorch MoGe-3/MoGe-2 lifting, depth alignment, packing, video |
-| `splat_studio/scene_objects/` | Mask2Former vehicle segmentation, stage-batched SAM 3D extraction, occlusion-aware alignment, versioned Objects Bundle CLI |
-| `frontend/` | React 19 + Tailwind CSS v4 + Vite UI source |
-| `web/` | WebGL 2 `.splat` viewer, mask editor, workflow timeline, MP4 exporter |
+| `splat_studio/layered/` | BiRefNet matting, LaMa inpainting/outpainting, pure-PyTorch MoGe-3/MoGe-2 lifting, depth alignment, LHM++, SAM 3D Body (MHR), SAM 3D Objects & FlexiCubes mesh decoding, `gs-refine` bridge, video transcode |
+| `splat_studio/scene_objects/` | Global + tiled Mask2Former segmentation, stage-batched SAM 3D extraction, occlusion-aware alignment, versioned Objects Bundle CLI, 20-view 3DGS renderer, `xatlas` UV PNG mesh baking, Hybrid viewer static server |
+| `frontend/` | React 19 + Tailwind CSS v4 + Vite 6 UI source (`src/main.jsx`) and Hybrid 3D viewer (`hybrid.html`, `src/hybrid.js`, Spark + Three.js) |
+| `web/` | Built frontend (`index.html`, `hybrid.html`, `ui/`), WebGL 2 viewer (`viewer.js`, `sort_worker.js`), mask editor, workflow timeline, MP4 exporter |
 | `desktop/` | Standalone Rust desktop workspace (`splat-core`, `splat-models`, `splat-infer`, `splat-render`, `splat-video`, `splat-app`), Windows NSIS installer, and macOS `.dmg` packager (`desktop/installer/`) |
+| `docs/kb/` | System knowledge base: architecture & tools (`tools.md`), standing decisions (`decisions.md`), verified runs (`run-history.md`), and per-feature "how it works" guides (`docs/kb/features/`) |
 | `docs/desktop-build-and-ship.md` | Windows & macOS desktop build, ONNX export, Hugging Face hosting, and installer shipping guide |
 | `tools/export_desktop_onnx.py` | Developer ONNX exporter and parity verifier for the standalone desktop app |
 | `tools/gs_refine/` | Standalone isolated Python 3.10 CLI (`gs-refine`) for full-SH 3DGS optimization |
@@ -127,7 +135,7 @@ For offline photorealistic, anti-aliased, degree-3 Spherical Harmonics `.ply` ge
 # Sync isolated Python 3.10 CUDA environment
 uv --directory tools/gs_refine sync --python 3.10
 
-# Full 5-stage pipeline (MoGe-2 + LaMa borders + gsplat + Difix + hole seeding -> SH-3 .ply + 30fps 1280px turntable.mp4)
+# Full 5-stage pipeline (default MoGe-3 + LaMa borders + gsplat + Difix + hole seeding -> SH-3 .ply + 30fps 1280px turntable.mp4; pass --moge-version 2 for MoGe-2 fallback)
 uv --directory tools/gs_refine run --no-sync gs-refine ../../web/assets/example.webp -o ../../out_3dgs.ply --preview-dir ../../preview
 
 # Fast local mode without diffusion refinement (defaults to SH degree 0)
@@ -157,7 +165,7 @@ uv run --no-sync ruff format --check splat_studio tests tools/export_desktop_onn
 uv run --no-sync ruff check splat_studio tests tools/export_desktop_onnx.py
 uv run --no-sync mypy splat_studio tests tools/export_desktop_onnx.py
 uv run --no-sync pytest -v
-node --test tests/viewer_zoom.test.mjs tests/viewer_360.test.mjs tests/mask_editor.test.mjs tests/video_export.test.mjs tests/workflow.test.mjs
+node --test tests/viewer_zoom.test.mjs tests/viewer_360.test.mjs tests/viewer_fidelity.test.mjs tests/mask_editor.test.mjs tests/video_export.test.mjs tests/workflow.test.mjs
 
 cargo fmt --manifest-path desktop/Cargo.toml --all --check
 cargo clippy --workspace --all-targets --manifest-path desktop/Cargo.toml -- -D warnings
@@ -177,20 +185,23 @@ Where `make` is installed, `make quality` runs formatting, lint, strict type che
 
 ## Licenses & Model Attribution
 
-Splat Studio's source code is licensed under the [MIT License](LICENSE). Third-party pretrained model weights downloaded at runtime and third-party libraries remain governed by their own upstream licenses (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)):
+Splat Studio's source code is licensed under the [MIT License](LICENSE). Third-party pretrained model weights downloaded at runtime and third-party libraries remain governed by their own upstream licenses, including **non-commercial**, **research-only**, and **gated-access** terms (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)):
 
 | Model / Library | Used In | Upstream Source | License | Notice / License File |
 | --- | --- | --- | --- | --- |
 | **BiRefNet** | Python Web UI, Desktop ONNX, `gs-refine` | [`ZhengPeng7/BiRefNet`](https://huggingface.co/ZhengPeng7/BiRefNet) | MIT | [`docs/licenses/MIT-BiRefNet.txt`](docs/licenses/MIT-BiRefNet.txt) |
 | **LaMa** | Python Web UI, Desktop ONNX, `gs-refine` | [`advimman/lama`](https://github.com/advimman/lama) / [`enesmsahin/simple-lama-inpainting`](https://github.com/enesmsahin/simple-lama-inpainting) | Apache-2.0 | [`docs/licenses/Apache-2.0-LaMa.txt`](docs/licenses/Apache-2.0-LaMa.txt) |
-| **MoGe-3** (+ `facebook/dinov2-large`) | Python Web UI (default) | [`microsoft/moge-3-vitl`](https://huggingface.co/microsoft/moge-3-vitl) / [`microsoft/MoGe`](https://github.com/microsoft/MoGe) | **CC BY-NC-SA 4.0 (weights, non-commercial)**; MIT (code); Apache-2.0 (DINOv2) | [`docs/licenses/CC-BY-NC-SA-4.0-MoGe2.txt`](docs/licenses/CC-BY-NC-SA-4.0-MoGe2.txt) |
-| **MoGe-2** (+ `facebook/dinov2-large`) | Desktop ONNX, `gs-refine`, Python fallback | [`microsoft/moge-2-vitl-normal`](https://huggingface.co/microsoft/moge-2-vitl-normal) / [`microsoft/MoGe`](https://github.com/microsoft/MoGe) | **CC BY-NC-SA 4.0 (weights, non-commercial)**; MIT (code); Apache-2.0 (DINOv2) | [`docs/licenses/CC-BY-NC-SA-4.0-MoGe2.txt`](docs/licenses/CC-BY-NC-SA-4.0-MoGe2.txt) |
-| **Mask2Former** | `splat_studio.scene_objects` / `gs-refine --auto-objects` | [`facebook/mask2former-swin-large-coco-instance`](https://huggingface.co/facebook/mask2former-swin-large-coco-instance) | Apache-2.0 | — |
+| **MoGe-3** (+ `facebook/dinov2-large`) | Python Web UI (default), `gs-refine` (default) | [`microsoft/moge-3-vitl`](https://huggingface.co/microsoft/moge-3-vitl) / [`microsoft/MoGe`](https://github.com/microsoft/MoGe) | **CC BY-NC-SA 4.0 (weights, non-commercial)**; MIT (code); Apache-2.0 (DINOv2) | [`docs/licenses/CC-BY-NC-SA-4.0-MoGe2.txt`](docs/licenses/CC-BY-NC-SA-4.0-MoGe2.txt) |
+| **MoGe-2** (+ `facebook/dinov2-large`) | Desktop ONNX, Python/`gs-refine` fallback | [`microsoft/moge-2-vitl-normal`](https://huggingface.co/microsoft/moge-2-vitl-normal) / [`microsoft/MoGe`](https://github.com/microsoft/MoGe) | **CC BY-NC-SA 4.0 (weights, non-commercial)**; MIT (code); Apache-2.0 (DINOv2) | [`docs/licenses/CC-BY-NC-SA-4.0-MoGe2.txt`](docs/licenses/CC-BY-NC-SA-4.0-MoGe2.txt) |
+| **LHM++** (`LHMPP-700M-PixelShuffle` + `LHMPP-Prior`) | Subject 360° (default human engine) | [`aigc3d/LHM-plusplus`](https://github.com/aigc3d/LHM-plusplus) / `Damo_XR_Lab/LHMPP-700M-PixelShuffle` (ModelScope) / [`3DAIGC/LHMPP-Prior`](https://huggingface.co/3DAIGC/LHMPP-Prior) | Apache-2.0 (LHM++ weights/code, with upstream `LICENSE_NVIDIA`); **bundled prior assets carry separate non-commercial terms:** **Multi-HMR** (NAVER Non-Commercial Research License) and **SMPL-X** (Max Planck Gesellschaft Non-Commercial Scientific Research License) | See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) |
+| **SAM 3D Body (MHR)** | Subject 360° (`Body (MHR)`) | [`facebook/sam-3d-body-dinov3`](https://huggingface.co/facebook/sam-3d-body-dinov3) / [`facebookresearch/MHR`](https://github.com/facebookresearch/MHR) | **SAM License (gated on Hugging Face)**; MHR repo Apache-2.0 | See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) |
+| **SAM 3D Objects** | Subject 360° (`General (Objects)`), `splat_studio.scene_objects`, `gs-refine --auto-objects` | [`facebook/sam-3d-objects`](https://huggingface.co/facebook/sam-3d-objects) | **SAM License (gated on Hugging Face)** | See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) |
+| **Mask2Former** | `splat_studio.scene_objects` / `gs-refine --auto-objects` | [`facebook/mask2former-swin-large-coco-instance`](https://huggingface.co/facebook/mask2former-swin-large-coco-instance) | **CC BY-NC 4.0 (Model Zoo weights, non-commercial)**; MIT (code) | See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) |
 | **Difix3D+** | `gs-refine` (optional Stage 4) | [`nvidia/difix_ref`](https://huggingface.co/nvidia/difix_ref) / [`nv-tlabs/Difix3D`](https://github.com/nv-tlabs/Difix3D) | **NVIDIA License (research / non-commercial)** + [`stabilityai/sd-turbo` terms](https://huggingface.co/stabilityai/sd-turbo/blob/main/LICENSE.md) | [`docs/licenses/NVIDIA-Difix3D.txt`](docs/licenses/NVIDIA-Difix3D.txt) |
 | **gsplat** | `gs-refine` | [`nerfstudio-project/gsplat`](https://github.com/nerfstudio-project/gsplat) | Apache-2.0 | — |
-| **shadcn/ui** | Web frontend (`frontend/`) | [`shadcn/ui`](https://ui.shadcn.com/) | MIT | [`docs/LICENSE-shadcn.md`](docs/LICENSE-shadcn.md) |
+| **Spark** (`@sparkjsdev/spark`), **Three.js**, **xatlas**, **fast-simplification**, **trimesh**, **mp4-muxer**, **shadcn/ui** | Web frontend (`frontend/`), mesh baking (`splat_studio/scene_objects/`) | [`@sparkjsdev/spark`](https://github.com/sparkjsdev/spark), [`mrdoob/three.js`](https://github.com/mrdoob/three.js), [`jpcy/xatlas`](https://github.com/jpcy/xatlas), [`pyvista/fast-simplification`](https://github.com/pyvista/fast-simplification), [`mikedh/trimesh`](https://github.com/mikedh/trimesh), [`Vanilagy/mp4-muxer`](https://github.com/Vanilagy/mp4-muxer), [`shadcn/ui`](https://ui.shadcn.com/) | MIT | [`docs/LICENSE-shadcn.md`](docs/LICENSE-shadcn.md) |
 
-**Waymo Open Dataset Attribution (MoGe-2):**
+**Waymo Open Dataset Attribution (MoGe-2 & MoGe-3):**
 
 > This model was made using the Waymo Open Dataset, provided by Waymo LLC under the Waymo Dataset License Agreement for Non-Commercial Use, available at https://waymo.com/open/terms, and your access and use of such work are governed by the terms and conditions therein.
 
@@ -233,6 +244,83 @@ If you use Splat Studio or the models and libraries it relies on, please cite th
   archivePrefix={arXiv},
   primaryClass={cs.CV},
   url={https://arxiv.org/abs/2507.02546}
+}
+```
+
+### MoGe-3
+
+```bibtex
+@misc{kong2026finedetailmonoculargeometryestimation,
+  title={Fine-Detail Monocular Geometry Estimation with Self-Guided Sparse Volumetric Refinement},
+  author={Lingyu Kong and Ruicheng Li and Ruicheng Wang and Sicheng Xu and Chengtang Yao and Jianfeng Xiang and Jiaolong Yang},
+  year={2026},
+  eprint={2607.17967},
+  archivePrefix={arXiv},
+  primaryClass={cs.CV},
+  url={https://arxiv.org/abs/2607.17967}
+}
+```
+
+### LHM++
+
+```bibtex
+@inproceedings{Qiu2025LHMAE,
+  title={LHM++: An Efficient Large Human Reconstruction Model for Pose-free Images to 3D},
+  author={Ling-Teng Qiu and Pei-Hao Li and He-Yuan Li and Qi Zuo and Xiaodong Gu and Yuan Dong and Wei-Hao Yuan and Rui Peng and Si-Yu Zhu and Xiaoguang Han and Guanying Chen and Zi-Long Dong},
+  year={2025},
+  booktitle={arXiv preprint arXiv:2506.13766},
+  url={https://arxiv.org/abs/2506.13766}
+}
+```
+
+### Multi-HMR
+
+```bibtex
+@inproceedings{baradel2024multihmr,
+  title={Multi-HMR: Multi-Person Whole-Body Human Mesh Recovery in a Single Shot},
+  author={Baradel, Fabien and Armando, Matthieu and Galaaoui, Salma and Br{\'e}gier, Romain and Weinzaepfel, Philippe and Rogez, Gr{\'e}gory and Lucas, Thomas},
+  booktitle={European Conference on Computer Vision (ECCV)},
+  year={2024}
+}
+```
+
+### SAM 3D Body
+
+```bibtex
+@article{yang2026sam3dbody,
+  title={SAM 3D Body: Robust Full-Body Human Mesh Recovery},
+  author={Xitong Yang and Devansh Kukreja and Don Pinkus and Anushka Sagar and Taosha Fan and Jinhyung Park and Soyong Shin and Jinkun Cao and Jiawei Liu and Nicolas Ugrinovic and Matt Feiszli and Jitendra Malik and Piotr Dollar and Kris Kitani},
+  year={2026},
+  eprint={2602.15989},
+  archivePrefix={arXiv},
+  primaryClass={cs.CV},
+  url={https://arxiv.org/abs/2602.15989}
+}
+```
+
+### SAM 3D Objects
+
+```bibtex
+@article{sam3dteam2025sam3d3dfyimages,
+  title={SAM 3D: 3Dfy Anything in Images},
+  author={SAM 3D Team and Xingyu Chen and Fu-Jen Chu and Pierre Gleize and Kevin J Liang and Alexander Sax and Hao Tang and Weiyao Wang and Michelle Guo and Thibaut Hardin and Xiang Li and Aohan Lin and Jiawei Liu and Ziqi Ma and Anushka Sagar and Bowen Song and Xiaodong Wang and Jianing Yang and Bowen Zhang and Piotr Doll{\'a}r and Georgia Gkioxari and Matt Feiszli and Jitendra Malik},
+  year={2025},
+  eprint={2511.16624},
+  archivePrefix={arXiv},
+  primaryClass={cs.CV},
+  url={https://arxiv.org/abs/2511.16624}
+}
+```
+
+### Mask2Former
+
+```bibtex
+@inproceedings{cheng2022masked,
+  title={Masked-attention Mask Transformer for Universal Image Segmentation},
+  author={Cheng, Bowen and Misra, Ishan and Schwing, Alexander G and Kirillov, Alexander and Girdhar, Rohit},
+  booktitle={Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)},
+  pages={1280--1289},
+  year={2022}
 }
 ```
 
