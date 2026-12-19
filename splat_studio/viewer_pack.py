@@ -62,7 +62,6 @@ class Spv1PackOptions:
     limit: int = 2_500_000
     ewa_filter: float = 0.3
     antialiased: bool = True
-    subject_splats: int | None = None
     allow_negative_z: bool = False
 
 
@@ -194,21 +193,11 @@ def _cap_indices(
     arrays: Spv1Arrays,
     valid: NDArray[np.bool_],
     options: Spv1PackOptions,
-) -> tuple[NDArray[np.intp], int]:
+) -> NDArray[np.intp]:
     all_idx = np.flatnonzero(valid)
     if len(all_idx) == 0:
         raise ValueError("Cannot pack an empty scene into SPV1.")
-    if options.subject_splats is None:
-        sel = _select_top_indices(arrays, all_idx, options.limit)
-        return sel, len(sel)
-
-    split = max(0, min(len(valid), int(options.subject_splats)))
-    sub_idx = all_idx[all_idx < split]
-    bg_idx = all_idx[all_idx >= split]
-    sel_sub = _select_top_indices(arrays, sub_idx, options.limit)
-    rem = max(0, options.limit - len(sel_sub))
-    sel_bg = _select_top_indices(arrays, bg_idx, rem)
-    return np.concatenate([sel_sub, sel_bg]), len(sel_sub)
+    return _select_top_indices(arrays, all_idx, options.limit)
 
 
 def _slice_arrays(arrays: Spv1Arrays, idx: NDArray[np.intp]) -> Spv1Arrays:
@@ -316,7 +305,7 @@ def pack_spv1_arrays(
     Args:
         arrays: Metric camera-space Gaussian attribute arrays.
         spv1_out: Destination ``.spv1`` file path.
-        options: Packing options (limit, EWA filter, AA flag, subject prefix).
+        options: Packing options (limit, EWA filter, AA flag).
 
     Returns:
         Metadata dictionary with splat counts, depth, ``sh_degree``,
@@ -325,7 +314,7 @@ def pack_spv1_arrays(
     opts = options or Spv1PackOptions()
     total = len(arrays.xyz)
     valid = _valid_mask(arrays, allow_negative_z=opts.allow_negative_z)
-    sel_idx, subject_kept = _cap_indices(arrays, valid, opts)
+    sel_idx = _cap_indices(arrays, valid, opts)
     sel = _slice_arrays(arrays, sel_idx)
     count = len(sel.xyz)
     sh_degree = _detect_sh_degree(sel.sh_rest)
@@ -347,7 +336,7 @@ def pack_spv1_arrays(
         count,
         sh_degree,
         flags,
-        subject_kept,
+        count,
         float(opts.ewa_filter),
         float(sh_scales[0]),
         float(sh_scales[1]),
@@ -365,7 +354,6 @@ def pack_spv1_arrays(
     _write_spv1_atomic(spv1_out, header, blocks)
     return {
         "splats": count,
-        "subject_splats": subject_kept,
         "predicted": total,
         "depth": float(np.median(sel.xyz[:, 2])),
         "sh_degree": sh_degree,
@@ -795,7 +783,7 @@ def inspect_spv1_file(spv1_path: Path) -> dict[str, object]:
     with spv1_path.open("rb") as handle:
         header_bytes = handle.read(SPV1_HEADER_BYTES)
         vals = struct.unpack(_HEADER_FMT, header_bytes)
-        magic, ver, count, sh_deg, flags, sub, ewa = vals[:7]
+        magic, ver, count, sh_deg, flags, _, ewa = vals[:7]
         tw, th = vals[10], vals[11]
         if magic != SPV1_MAGIC or ver != SPV1_VERSION:
             raise ValueError("File is not a valid SPV1 scene.")
@@ -823,7 +811,6 @@ def inspect_spv1_file(spv1_path: Path) -> dict[str, object]:
         cam_mode = "free"
     return {
         "splats": int(count),
-        "subject_splats": int(min(count, sub)),
         "predicted": int(count),
         "depth": depth,
         "width": 1280,
@@ -832,7 +819,7 @@ def inspect_spv1_file(spv1_path: Path) -> dict[str, object]:
         "focus_center": focus,
         "orbit_distance": depth,
         "default_camera_mode": cam_mode,
-        "orbit_mode": "360" if sub < count else "tilt",
+        "orbit_mode": "tilt",
         "sh_degree": int(sh_deg),
         "antialiased": bool(flags & SPV1_FLAG_ANTIALIASED),
         "ewa_filter": float(ewa),

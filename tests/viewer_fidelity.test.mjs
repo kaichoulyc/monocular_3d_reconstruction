@@ -6,6 +6,7 @@ import {
   SplatViewer,
   buildVertexShader,
   computeEwaMipCompensation,
+  countingSortSplats,
   decodeSmallestThreeQuat,
   encodeSmallestThreeQuat,
   evaluateShColor,
@@ -29,7 +30,7 @@ function makeSpv1Buffer(count, shDegree = 0, options = {}) {
   view.setUint32(8, count, true);
   view.setUint32(12, shDegree, true);
   view.setUint32(16, (options.antialiased === false ? 0 : 1) | 2, true);
-  view.setUint32(20, options.subjectSplats ?? count, true);
+  view.setUint32(20, count, true);
   view.setFloat32(24, options.ewaFilter ?? 0.3, true);
   view.setFloat32(28, options.shScales?.[0] ?? 0.2, true);
   view.setFloat32(32, options.shScales?.[1] ?? 0.1, true);
@@ -51,6 +52,7 @@ function createMockGl() {
   const uniforms = new Map();
   const uniformValues = new Map();
   const uploadedTextures = [];
+  const subDataUploads = [];
   let nextId = 1;
   const gl = {
     VERTEX_SHADER: 1,
@@ -104,7 +106,9 @@ function createMockGl() {
     createBuffer: () => ({ id: nextId++ }),
     bindBuffer: () => {},
     bufferData: () => {},
-    bufferSubData: () => {},
+    bufferSubData: (_target, _offset, data) => {
+      subDataUploads.push(Array.from(data));
+    },
     enableVertexAttribArray: () => {},
     vertexAttribPointer: () => {},
     vertexAttribIPointer: () => {},
@@ -131,18 +135,17 @@ function createMockGl() {
     uniformMatrix3fv: (loc, _t, v) => uniformValues.set(uniforms.get(loc), [...v]),
     drawArraysInstanced: () => {},
   };
-  return { gl, uniformValues, uploadedTextures };
+  return { gl, uniformValues, uploadedTextures, subDataUploads };
 }
 
 test("parseSpv1Header validates magic, payload size, and metadata", () => {
   assert.equal(parseSpv1Header(new ArrayBuffer(32)), null);
-  const valid = makeSpv1Buffer(5, 3, { ewaFilter: 0.3, subjectSplats: 4 });
+  const valid = makeSpv1Buffer(5, 3, { ewaFilter: 0.3 });
   const header = parseSpv1Header(valid);
   assert.equal(header.count, 5);
   assert.equal(header.shDegree, 3);
   assert.equal(header.antialiased, true);
   assert.equal(header.metric, true);
-  assert.equal(header.subjectSplats, 4);
   assert.ok(Math.abs(header.ewaFilter - 0.3) < 1e-6);
 
   assert.throws(() => parseSpv1Header(valid.slice(0, 128)));
@@ -361,5 +364,305 @@ test("buildVertexShader avoids duplicate local declarations across SH degrees 0.
     }
     assert.equal(braces, 0, `SH-${shDegree} has unbalanced braces`);
     assert.equal(/vec4\s+[ad]0\b/.test(mainBody), false);
+  }
+});
+
+test("countingSortSplats orders splats back-to-front along viewDir", () => {
+  const zPoints = new Float32Array([
+    0, 0, 1,
+    0, 0, 2,
+    0, 0, 3,
+    0, 0, 4,
+  ]);
+  assert.deepEqual(
+    Array.from(countingSortSplats(zPoints, 4, [0, 0, 1])),
+    [3, 2, 1, 0],
+  );
+  assert.deepEqual(
+    Array.from(countingSortSplats(zPoints, 4, [0, 0, -1])),
+    [0, 1, 2, 3],
+  );
+
+  const xPoints = new Float32Array([
+    2, 0, 0,
+    -1, 0, 0,
+    4, 0, 0,
+    0, 0, 0,
+  ]);
+  assert.deepEqual(
+    Array.from(countingSortSplats(xPoints, 4, [1, 0, 0])),
+    [2, 0, 3, 1],
+  );
+
+  const out = new Uint32Array(4);
+  countingSortSplats(xPoints, 2, [1, 0, 0], out);
+  assert.deepEqual(Array.from(out.subarray(0, 2)), [0, 1]);
+
+  const equalDepth = new Float32Array([1, 0, 5, 2, 0, 5, 3, 0, 5]);
+  assert.deepEqual(
+    Array.from(countingSortSplats(equalDepth, 3, [0, 0, 1])),
+    [0, 1, 2],
+  );
+});
+
+test("SplatViewer ignores stale worker replies across reset and setScene", () => {
+  const prevResize = globalThis.ResizeObserver;
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCancelRaf = globalThis.cancelAnimationFrame;
+  const prevWindow = globalThis.window;
+  const prevWorker = globalThis.Worker;
+
+  const workerMessages = [];
+  let activeWorker = null;
+
+  class FakeWorker {
+    constructor() {
+      this.onmessage = null;
+      this.onerror = null;
+      activeWorker = this;
+    }
+    postMessage(msg) {
+      workerMessages.push(msg);
+    }
+  }
+
+  globalThis.ResizeObserver = class {
+    observe() {}
+  };
+  globalThis.requestAnimationFrame = () => 1;
+  globalThis.cancelAnimationFrame = () => {};
+  globalThis.window = { devicePixelRatio: 1 };
+  globalThis.Worker = FakeWorker;
+
+  try {
+    const { gl, subDataUploads } = createMockGl();
+    const canvas = {
+      clientWidth: 400,
+      clientHeight: 400,
+      width: 400,
+      height: 400,
+      hidden: false,
+      parentElement: { style: { setProperty: () => {} } },
+      getContext: () => gl,
+      addEventListener: () => {},
+    };
+
+    const viewer = new SplatViewer(canvas, err => {
+      throw new Error(err);
+    });
+    const scene1 = {
+      splats: 4,
+      focus_center: [0, 0, 2.5],
+      width: 400,
+      height: 400,
+      focal: 400,
+      depth: 2.5,
+      default_camera_mode: "free",
+    };
+    const data1 = makeSpv1Buffer(4, 0, { ewaFilter: 0.15 });
+    const posView = new Float32Array(data1, SPV1_HEADER_BYTES, 16);
+    for (let i = 0; i < 4; i += 1) {
+      posView[i * 4 + 2] = i + 1;
+    }
+
+    viewer.setScene(scene1, data1);
+
+    // Trigger an in-flight worker sort, then reset synchronously.
+    viewer.angles = [Math.PI / 3, 0];
+    viewer.draw();
+    const preResetMsg = workerMessages.filter(m => m.type === "sort").at(-1);
+    assert.equal(viewer.sortInFlight, true);
+    viewer.reset();
+    assert.equal(viewer.sortedActiveCount, 4);
+    assert.deepEqual(viewer.sortedViewDir, [0, 0, 1]);
+    const uploadsAfterReset = subDataUploads.length;
+
+    activeWorker.onmessage({
+      data: {
+        type: "sorted",
+        generation: preResetMsg.generation,
+        epoch: preResetMsg.epoch,
+        activeCount: 4,
+        viewDir: preResetMsg.viewDir,
+        order: new Uint32Array([0, 1, 2, 3]),
+      },
+    });
+    assert.equal(subDataUploads.length, uploadsAfterReset);
+    assert.deepEqual(viewer.sortedViewDir, [0, 0, 1]);
+
+    // Stale reply from Scene 1 must NOT clear sortInFlight for Scene 2.
+    viewer.angles = [Math.PI / 4, 0];
+    viewer.draw();
+    const scene1InFlight = workerMessages.filter(m => m.type === "sort").at(-1);
+    assert.equal(viewer.sortInFlight, true);
+
+    const scene2 = { ...scene1, splats: 4 };
+    viewer.setScene(scene2, data1);
+    assert.equal(viewer.sortInFlight, false);
+
+    viewer.angles = [Math.PI / 2, 0];
+    viewer.draw();
+    const scene2InFlight = workerMessages.filter(m => m.type === "sort").at(-1);
+    assert.equal(viewer.sortInFlight, true);
+
+    activeWorker.onmessage({
+      data: {
+        type: "sorted",
+        generation: scene1InFlight.generation,
+        epoch: scene1InFlight.epoch,
+        activeCount: 4,
+        viewDir: scene1InFlight.viewDir,
+        order: new Uint32Array([3, 2, 1, 0]),
+      },
+    });
+    assert.equal(viewer.sortInFlight, true);
+
+    const sortCountBeforeDrag = workerMessages.filter(m => m.type === "sort").length;
+    viewer.angles = [Math.PI, 0];
+    viewer.draw();
+    assert.equal(workerMessages.filter(m => m.type === "sort").length, sortCountBeforeDrag);
+    assert.ok(viewer.pendingSort);
+
+    activeWorker.onmessage({
+      data: {
+        type: "sorted",
+        generation: scene2InFlight.generation,
+        epoch: scene2InFlight.epoch,
+        activeCount: 4,
+        viewDir: scene2InFlight.viewDir,
+        order: new Uint32Array([1, 2, 3, 0]),
+      },
+    });
+    assert.equal(workerMessages.filter(m => m.type === "sort").length, sortCountBeforeDrag + 1);
+    assert.equal(viewer.sortInFlight, true);
+  } finally {
+    globalThis.ResizeObserver = prevResize;
+    globalThis.requestAnimationFrame = prevRaf;
+    globalThis.cancelAnimationFrame = prevCancelRaf;
+    globalThis.window = prevWindow;
+    globalThis.Worker = prevWorker;
+  }
+});
+
+test("SplatViewer falls back to synchronous sort permanently after worker.onerror", () => {
+  const prevResize = globalThis.ResizeObserver;
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCancelRaf = globalThis.cancelAnimationFrame;
+  const prevWindow = globalThis.window;
+  const prevWorker = globalThis.Worker;
+
+  const workerMessages = [];
+  let workerInstantiations = 0;
+  let activeWorker = null;
+  let rafCallbacks = 0;
+  let nextRafCb = null;
+
+  class FakeWorker {
+    constructor() {
+      workerInstantiations += 1;
+      this.onmessage = null;
+      this.onerror = null;
+      this.terminated = false;
+      activeWorker = this;
+    }
+    postMessage(msg) {
+      workerMessages.push(msg);
+    }
+    terminate() {
+      this.terminated = true;
+    }
+  }
+
+  globalThis.ResizeObserver = class {
+    observe() {}
+  };
+  globalThis.requestAnimationFrame = cb => {
+    rafCallbacks += 1;
+    nextRafCb = cb;
+    return rafCallbacks;
+  };
+  globalThis.cancelAnimationFrame = () => {
+    nextRafCb = null;
+  };
+  globalThis.window = { devicePixelRatio: 1 };
+  globalThis.Worker = FakeWorker;
+
+  try {
+    const { gl, subDataUploads } = createMockGl();
+    const canvas = {
+      clientWidth: 400,
+      clientHeight: 400,
+      width: 400,
+      height: 400,
+      hidden: false,
+      parentElement: { style: { setProperty: () => {} } },
+      getContext: () => gl,
+      addEventListener: () => {},
+    };
+
+    const viewer = new SplatViewer(canvas, err => {
+      throw new Error(err);
+    });
+    const scene = {
+      splats: 4,
+      focus_center: [0, 0, 2.5],
+      width: 400,
+      height: 400,
+      focal: 400,
+      depth: 2.5,
+      default_camera_mode: "free",
+    };
+    const data = makeSpv1Buffer(4, 0, { ewaFilter: 0.15 });
+    const posView = new Float32Array(data, SPV1_HEADER_BYTES, 16);
+    for (let i = 0; i < 4; i += 1) {
+      posView[i * 4 + 2] = i + 1;
+    }
+
+    viewer.setScene(scene, data);
+    assert.equal(workerInstantiations, 1);
+    if (nextRafCb) {
+      const cb = nextRafCb;
+      nextRafCb = null;
+      cb();
+    }
+
+    viewer.angles = [Math.PI / 4, 0];
+    viewer.draw();
+    assert.equal(viewer.sortInFlight, true);
+
+    viewer.angles = [Math.PI / 2, 0];
+    viewer.draw();
+    assert.ok(viewer.pendingSort);
+
+    const uploadsBeforeError = subDataUploads.length;
+    const rafBeforeError = rafCallbacks;
+
+    activeWorker.onerror(new Error("worker crashed"));
+
+    assert.equal(activeWorker.terminated, true);
+    assert.equal(viewer.sortWorkerFailed, true);
+    assert.equal(viewer.sortWorker, null);
+    assert.equal(viewer.sortInFlight, false);
+    assert.equal(viewer.inFlightEpoch, 0);
+    assert.equal(viewer.pendingSort, null);
+    assert.equal(subDataUploads.length, uploadsBeforeError + 1);
+    assert.ok(rafCallbacks > rafBeforeError);
+
+    const msgCountAfterError = workerMessages.length;
+    viewer.angles = [Math.PI, 0];
+    viewer.draw();
+    assert.equal(workerInstantiations, 1);
+    assert.equal(workerMessages.length, msgCountAfterError);
+    assert.equal(viewer.sortInFlight, false);
+    assert.equal(viewer.sortedActiveCount, 4);
+
+    viewer.setScene(scene, data);
+    assert.equal(workerInstantiations, 1);
+  } finally {
+    globalThis.ResizeObserver = prevResize;
+    globalThis.requestAnimationFrame = prevRaf;
+    globalThis.cancelAnimationFrame = prevCancelRaf;
+    globalThis.window = prevWindow;
+    globalThis.Worker = prevWorker;
   }
 });

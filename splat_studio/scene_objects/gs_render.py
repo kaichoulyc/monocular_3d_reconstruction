@@ -14,12 +14,38 @@ from splat_studio.gaussians import (
     Gaussians3D,
     rotation_matrices_from_quaternions,
 )
-from splat_studio.layered.lhmpp_distill import _compute_cov_inverse
 
 _MIN_DEPTH = 0.05
 _MIN_OPACITY = 0.006
+_SIGMA_CUTOFF = 2.8
+_MAX_BOX_PX = 64.0
 _TRANS_STOP = 0.01
 _DEFAULT_EPS2D = 0.15
+
+
+def _compute_cov_inverse(
+    pt: torch.Tensor,
+    sc: torch.Tensor,
+    rmat: torch.Tensor,
+    f_px: float,
+    eps2d: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute inverse 2D covariance terms and 2.8-sigma bounding box size."""
+    proj = f_px / pt[:, 2]
+    zeros = torch.zeros_like(proj)
+    dx = torch.stack([proj, zeros, -proj * pt[:, 0] / pt[:, 2]], dim=-1)
+    dy = torch.stack([zeros, proj, -proj * pt[:, 1] / pt[:, 2]], dim=-1)
+    px = torch.einsum("ni,nij->nj", dx, rmat) * sc
+    py = torch.einsum("ni,nij->nj", dy, rmat) * sc
+    a = (px * px).sum(-1) + eps2d
+    b = (px * py).sum(-1)
+    d = (py * py).sum(-1) + eps2d
+    det = (a * d - b * b).clamp(min=1e-6)
+    half_t = 0.5 * (a + d)
+    rad_e = torch.sqrt(((0.5 * (a - d)) ** 2 + b * b).clamp(min=0.0))
+    major_px = torch.sqrt((half_t + rad_e).clamp(min=0.1))
+    rad_box = (_SIGMA_CUTOFF * major_px).clamp(max=_MAX_BOX_PX)
+    return d / det, -b / det, a / det, rad_box
 
 
 @dataclass(frozen=True)

@@ -44,7 +44,7 @@ _HEADER_FMT = "<4sIIIIIf3fII4I"
 def _parse_spv1(data: bytes) -> dict[str, Any]:
     assert len(data) >= SPV1_HEADER_BYTES
     vals = struct.unpack(_HEADER_FMT, data[:SPV1_HEADER_BYTES])
-    magic, ver, count, sh_deg, flags, sub, ewa, s1, s2, s3, tw, th = vals[:12]
+    magic, ver, count, sh_deg, flags, _, ewa, s1, s2, s3, tw, th = vals[:12]
     assert magic == SPV1_MAGIC
     assert ver == SPV1_VERSION
     assert tw == SPV1_TEX_WIDTH
@@ -69,7 +69,6 @@ def _parse_spv1(data: bytes) -> dict[str, Any]:
         "count": count,
         "sh_degree": sh_deg,
         "flags": flags,
-        "subject_splats": sub,
         "ewa_filter": ewa,
         "sh_scales": (s1, s2, s3),
         "tex_height": th,
@@ -205,10 +204,10 @@ def test_pack_full_sh_ply_importance_capping(tmp_path: Path) -> None:
     assert kept_z == {2.0, 3.0}
 
 
-def test_pack_gaussians_to_spv1_metric_and_subject_prefix(
+def test_pack_gaussians_to_spv1_metric_unprojection(
     tmp_path: Path,
 ) -> None:
-    """Verify NDC->metric unprojection and contiguous subject prefix."""
+    """Verify NDC->metric unprojection and SPV1 limit capping."""
     focal = 400.0
     height, width = 200, 400
     means = torch.tensor(
@@ -239,23 +238,29 @@ def test_pack_gaussians_to_spv1_metric_and_subject_prefix(
         .numpy()
     )
 
-    out = tmp_path / "subj.spv1"
+    out = tmp_path / "full.spv1"
     meta = pack_gaussians_to_spv1(
         g,
         out,
         (focal, (height, width)),
-        options=Spv1PackOptions(
-            limit=2, ewa_filter=0.15, antialiased=True, subject_splats=2
-        ),
+        options=Spv1PackOptions(limit=3, ewa_filter=0.15, antialiased=True),
     )
-    assert meta["splats"] == 2
-    assert meta["subject_splats"] == 2
+    assert meta["splats"] == 3
     parsed = _parse_spv1(out.read_bytes())
-    assert parsed["subject_splats"] == 2
+    assert parsed["count"] == 3
     assert abs(float(parsed["ewa_filter"]) - 0.15) < 1e-6
-    np.testing.assert_allclose(
-        parsed["pos"][:2, :3], expected_xyz[:2], atol=1e-5
+    np.testing.assert_allclose(parsed["pos"][:3, :3], expected_xyz, atol=1e-5)
+
+    out_cap = tmp_path / "capped.spv1"
+    meta_cap = pack_gaussians_to_spv1(
+        g,
+        out_cap,
+        (focal, (height, width)),
+        options=Spv1PackOptions(limit=2, ewa_filter=0.15, antialiased=True),
     )
+    assert meta_cap["splats"] == 2
+    parsed_cap = _parse_spv1(out_cap.read_bytes())
+    assert parsed_cap["count"] == 2
 
 
 def test_server_viewer_endpoint_and_cleanup(

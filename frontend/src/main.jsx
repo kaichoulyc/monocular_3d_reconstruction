@@ -29,17 +29,13 @@ function Dashboard() {
     sceneReady: false,
     hasPhoto: true,
     hybridUrl: null,
-    orbitMode: "tilt",
     cameraMode: "framed",
-    hasBackground: false,
-    showBackground: true,
   });
   const [progress, setProgress] = useState(undefined);
   const [sources, setSources] = useState({ selected: "example", photos: [], exampleAvailable: false });
   const [reconMode, setReconMode] = useState({
     mode: "layered",
     locked: false,
-    awaitingMask: false,
     fullQuality: "high",
     fullAutoObjects: false,
     fullExportMeshes: false,
@@ -55,7 +51,6 @@ function Dashboard() {
     edgeGrow: 0,
     edgeFeather: 1,
     inpaintBg: true,
-    subject360Engine: "body",
     canUndo: false,
     dirty: false,
     noSubjectDetected: false,
@@ -187,12 +182,8 @@ function Dashboard() {
                   }}
                 >
                   <ToggleGroupItem id="mode-layered" value="layered" className="min-w-0 flex-1 whitespace-nowrap px-1.5 text-[11px]"
-                    disabled={reconMode.locked && !reconMode.awaitingMask}>
+                    disabled={reconMode.locked}>
                     Focus
-                  </ToggleGroupItem>
-                  <ToggleGroupItem id="mode-subject360" value="subject360" className="min-w-0 flex-1 whitespace-nowrap px-1.5 text-[11px]"
-                    disabled={reconMode.locked && !reconMode.awaitingMask}>
-                    360°
                   </ToggleGroupItem>
                   <ToggleGroupItem id="mode-full" value="full" className="min-w-0 flex-1 whitespace-nowrap px-1.5 text-[11px]"
                     disabled={reconMode.locked}>
@@ -396,37 +387,6 @@ function Dashboard() {
                       </label>
                     </div>
                     <div className="mask-actions">
-                      <ToggleGroup
-                        id="mask-recon-mode"
-                        type="single"
-                        value={reconMode.mode === "subject360" ? "subject360" : "layered"}
-                        aria-label="Reconstruction mode"
-                        variant="outline"
-                        size="sm"
-                        onValueChange={(value) => {
-                          if (value) {
-                            document.dispatchEvent(new CustomEvent("splat:mode-select", { detail: { mode: value } }));
-                          }
-                        }}
-                      >
-                        <ToggleGroupItem id="mask-mode-layered" value="layered">Subject Focus</ToggleGroupItem>
-                        <ToggleGroupItem id="mask-mode-subject360" value="subject360">Subject 360°</ToggleGroupItem>
-                      </ToggleGroup>
-                      {reconMode.mode === "subject360" && (
-                        <ToggleGroup
-                          id="mask-360-engine"
-                          type="single"
-                          value={maskState.subject360Engine || "lhmpp"}
-                          aria-label="Subject 360 engine"
-                          variant="outline"
-                          size="sm"
-                          onValueChange={(value) => value && maskAction("subject360Engine", value)}
-                        >
-                          <ToggleGroupItem id="mask-engine-lhmpp" value="lhmpp">LHM++ (Human)</ToggleGroupItem>
-                          <ToggleGroupItem id="mask-engine-body" value="body">Body (MHR)</ToggleGroupItem>
-                          <ToggleGroupItem id="mask-engine-objects" value="objects">General (Objects)</ToggleGroupItem>
-                        </ToggleGroup>
-                      )}
                       <Button id="mask-switch-full" variant="outline" size="sm" type="button"
                         onClick={() => maskAction("switchFull")}>
                         Switch to Full Scene
@@ -461,26 +421,6 @@ function Dashboard() {
                   >
                     <ToggleGroupItem id="camera-mode-framed" value="framed">Framed</ToggleGroupItem>
                     <ToggleGroupItem id="camera-mode-free" value="free">Free 3D</ToggleGroupItem>
-                  </ToggleGroup>
-                )}
-                {view.mode === "scene" && view.orbitMode === "360" && view.hasBackground && (
-                  <ToggleGroup
-                    id="layer-toggle"
-                    type="single"
-                    value={view.showBackground ? "scene" : "subject"}
-                    aria-label="Visible 360 layers"
-                    variant="outline"
-                    size="sm"
-                    onValueChange={(value) => {
-                      if (value) {
-                        document.dispatchEvent(new CustomEvent("splat:layer-change", {
-                          detail: { showBackground: value === "scene" },
-                        }));
-                      }
-                    }}
-                  >
-                    <ToggleGroupItem id="layer-scene" value="scene">Scene</ToggleGroupItem>
-                    <ToggleGroupItem id="layer-subject" value="subject">Subject only</ToggleGroupItem>
                   </ToggleGroup>
                 )}
                 <div id="zoom-controls" className="zoom-controls" role="group" aria-label="Zoom controls" hidden>

@@ -25,14 +25,14 @@ from splat_studio.layered.sam3d import (
     Sam3DObjectsModel,
     Sam3DPrediction,
 )
-from splat_studio.layered.subject360_adapt import (
-    _apply_aniso_se3,
+from splat_studio.model import device_for, read_image
+from splat_studio.scene_objects.align import (
+    apply_aniso_se3,
     compute_silhouette_alignment_pose,
     densify_and_retexture_front_gaussians,
     subsample_gaussians_by_importance,
+    transform_sam3d_to_opencv,
 )
-from splat_studio.layered.subject360_fuse import transform_sam3d_to_opencv
-from splat_studio.model import device_for, read_image
 from splat_studio.scene_objects.bundle import (
     BUNDLE_SCHEMA_VERSION,
     ObjectBundleEntry,
@@ -500,7 +500,7 @@ def _save_reconstructed_object(
     pose = compute_silhouette_alignment_pose(
         sam3d_cam, points_3d, alpha, focal_px, occluder_mask=occ_mask
     )
-    aligned = sam3d_cam if pose is None else _apply_aniso_se3(sam3d_cam, *pose)
+    aligned = sam3d_cam if pose is None else apply_aniso_se3(sam3d_cam, *pose)
     stretch = (
         compute_front_anchored_stretch(
             aligned.mean_vectors[0].detach().cpu().numpy().astype(np.float32),

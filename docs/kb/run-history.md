@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `b06eb85`
+Verified against: `2914367`
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -285,135 +285,10 @@ Verified against: `b06eb85`
   - **CUDA vs. CPU (`v3`, `refine_steps=3`)**: median relative depth diff `0.00101`, mean normal cosine `1.000000`.
   - **Live E2E (`SPLAT_RUN_E2E=1 uv run --no-sync pytest tests/test_layered_e2e.py -v -s`)**: **1/1 passed in 29.02s**.
 
-## 2026-12-18 (`adea143`..HEAD) — Subject 360° (SAM 3D Objects + MoGe-3) & Live GPU E2E
-- **Spec & Plan**: `docs/superpowers/specs/2026-12-18-sam3d-subject-360-design.md`, `docs/superpowers/plans/2026-12-18-sam3d-subject-360.md`.
-- **Implementation**:
-  - `splat_studio/layered/sam3d_sparse.py`, `sam3d_models.py`, `sam3d.py`: Pure-PyTorch port of the 4-checkpoint 3DGS inference path of `facebook/sam-3d-objects` (`ss_generator`, `ss_decoder`, `slat_generator`, `slat_decoder_gs`), reusing `NeighborCache` packed-`int64` hashing, sequential `bf16`/`fp16` stage unloading, and `sam3d_status()` / `Sam3DAuthError` gated-access handling (`HF_TOKEN`, `hf auth login`, `SPLAT_SAM3D_DIR`).
-  - `splat_studio/layered/subject360_fuse.py`, `subject360.py`, `merge.py`, `pipeline.py`, `model.py`, `server.py`: Hole-only LaMa (`pad=0`), MoGe-3 front + SAM 3D back metric alignment polish (`polish_sam3d_alignment`), front-shell culling + rim color matching (`cull_front_sam3d`), contiguous `[subject_slice, bg_slice]` `.splat` packing (`pack_subject360_scene`), `GET /api/status` `sam3d_available`/`sam3d_detail`, `?mode=subject360`, and sequential `?layer=all|subject` `.ply` export preserving `.pt`.
-  - `web/viewer.js`, `web/sort_worker.js`, `web/video_export.js`, `web/workflow.js`, `web/app.js`, `frontend/src/main.jsx`: 360° orbit (`±75°` pitch), off-thread 16-bit counting depth sort (`sortEpoch`/`inFlightEpoch` + `pendingSort` coalescing), `75°..105°` background auto-fade (`bgFadeAlpha`), `Subject 360°` mode toggle, `Scene` / `Subject only` layer toggle + `-subject.ply` export, `subject360Stages` (10 stages), and 6-second 360° turntable H.264 MP4 export (`turntableOrbitAngles`).
-  - Added unit tests (`tests/test_sam3d_sparse.py`, `tests/test_sam3d.py`, `tests/test_subject360_fuse.py`, `tests/test_subject360_api.py`, `tests/viewer_360.test.mjs`, `tests/workflow.test.mjs`) and opt-in live GPU E2E (`tests/test_subject360_e2e.py`).
-- **Live GPU E2E (`$env:SPLAT_RUN_SAM3D_E2E="1"; uv run --no-sync pytest tests/test_subject360_e2e.py -v -s`, `NVIDIA GeForce RTX 4090 Laptop GPU`, `web/assets/example.webp` 512×512)**:
-  - **Result**: **1/1 passed in `101.75s`**, peak CUDA VRAM **`3.80 GiB`** (`< 14 GiB` limit).
-  - **Splat & PLY counts**: `splats=548,781`, `subject_splats=348,972` (`moge=141,760`, `sam3d=207,212`), `ply_all=548,781` vertices, `ply_subject=348,972` vertices (all finite).
-  - **Stage timings**: `inpaint=2.552s`, `predict_bg=6.568s`, `predict_fg=1.316s`, `complete_360=45.226s`, `fuse=4.860s`, `pack=0.268s`.
-- **Full Quality Gates**:
-  - `uv run --no-sync ruff format --check splat_studio tests tools/export_desktop_onnx.py` — passed (`36` files).
-  - `uv run --no-sync ruff check splat_studio tests tools/export_desktop_onnx.py` — passed.
-  - `uv run --no-sync mypy splat_studio tests tools/export_desktop_onnx.py` — passed (`Success: no issues found in 36 source files`).
-  - `uv run --no-sync pytest -v` — **`102` passed, `2` skipped** (`test_layered_e2e.py`, `test_subject360_e2e.py`).
-  - `node --test tests/viewer_zoom.test.mjs tests/viewer_360.test.mjs tests/mask_editor.test.mjs tests/video_export.test.mjs tests/workflow.test.mjs` — **`24/24` passed**.
-
-## 2026-12-18 (`21bffce`..HEAD) — Final Review Fix Wave (`Subject 360°` Branch)
-- **Fixes Applied**:
-  - `web/viewer.js` (`SplatViewer`): Added `sortWorkerFailed` guard in constructor and `ensureSortWorker()`; updated `worker.onerror` to set `sortWorkerFailed = true`, clear `sortWorker`/`sortInFlight`/`inFlightEpoch`/`pendingSort`, call `worker.terminate?.()`, and fall back synchronously via `sortSync()` + `invalidate()` in `360` mode without deadlocking. Added `FakeWorker` `onerror` fallback test in `tests/viewer_360.test.mjs`.
-  - `splat_studio/layered/subject360.py`: Guarded `_fuse_and_push_bg` via `_lift_optional_bg` so `not np.any(geom.bg_alpha >= 0.5)` (e.g., `inpaint_bg=False` + full-frame `255` mask) constructs an empty `Gaussians3D` directly on `fused.subject_ndc.mean_vectors.device` instead of invoking `_lift_moge_background`. Added `test_subject360_no_inpaint_full_frame_mask_produces_zero_bg_scene` in `tests/test_subject360_api.py`.
-  - `web/app.js`: Updated `dispatchMode()` to show `selected.mode ?? selectedMode` when `selected.result || selected.pending || selected.phase === "awaiting_mask"`.
-  - `pyproject.toml` + `uv.lock`: Declared `"pyyaml>=6,<7"` in `[project.dependencies]` and refreshed `uv.lock` via `uv lock --offline`.
-  - Rebuilt Vite bundle (`npm --prefix frontend run build`) and synced `web/index.html` + `web/ui/`.
-- **Quality Gates**:
-  - `uv run --no-sync ruff format --check splat_studio tests tools/export_desktop_onnx.py` — passed (`36` files).
-  - `uv run --no-sync ruff check splat_studio tests tools/export_desktop_onnx.py` — passed.
-  - `uv run --no-sync mypy splat_studio tests tools/export_desktop_onnx.py` — passed (`Success: no issues found in 36 source files`).
-  - `uv run --no-sync pytest -v` — **`103` passed, `2` skipped** (`test_layered_e2e.py`, `test_subject360_e2e.py`).
-  - `node --test tests/viewer_zoom.test.mjs tests/viewer_360.test.mjs tests/mask_editor.test.mjs tests/video_export.test.mjs tests/workflow.test.mjs` — **`25/25` passed**.
-
-## 2026-12-18 (`f2df74f`..HEAD) — Pure-PyTorch SAM 3D Body (`MHR`) + MoGe-3 Person 360° Reconstruction
-- **Implementation**:
-  - Added pure-PyTorch `facebook/sam-3d-body-dinov3` engine in `splat_studio/layered/sam3d_body_math.py`, `splat_studio/layered/sam3d_body_models.py`, and `splat_studio/layered/sam3d_body.py` (`timm` `vit_huge_plus_patch16_dinov3_qkvb` + SAM promptable decoder/camera heads + TorchScript `assets/mhr_model.pt`, loading all `1,127` checkpoint keys with `0` unexpected and `0` non-MHR missing keys, and matching `scipy.spatial.transform.Rotation` within `< 1e-5`).
-  - Added MoGe-3 front-preserving + Laplacian-sculpted fusion & Option A anatomical back texturing in `splat_studio/layered/person360_fuse.py` (`align_mhr_to_moge`, `_expand_silhouette_xy`, `_sculpt_depth_laplacian`, `sculpt_mhr_to_moge`, `color_back_mesh_anatomical`, `_gate_moge_outliers`, `fuse_moge_and_mhr`).
-  - Wired `engine="body"|"objects"` end-to-end across `splat_studio/layered/pipeline.py`, `splat_studio/layered/subject360.py`, `splat_studio/server.py` (`sam3d_body_available` / `sam3d_body_detail`, `resolve_subject360_engine`), `frontend/src/main.jsx` (`id="mask-360-engine"` `Body (MHR) | General (Objects)` `ToggleGroup` inside `.mask-actions`), `web/app.js`, and rebuilt Vite assets (`npm --prefix frontend run build`, `2.93s`).
-  - Added unit, API, and opt-in E2E tests in `tests/test_sam3d_body.py`, `tests/test_person360_fuse.py`, `tests/test_sam3d_body_e2e.py`, and `tests/test_subject360_api.py`.
-- **Gate 0 Verification (`DSC_1256-2.jpg` via `diag_cache.npz` on `NVIDIA GeForce RTX 4090 Laptop GPU`)**:
-  - `MHR inference: 14.12 s` (cold load + inference), peak VRAM **`6.62 GB`** (`< 16 GB`), `Fuse` timing `9.11 s` (covering both debug `sculpt_mhr_to_moge` + `fuse_moge_and_mhr`, ~`4.5 s` per call).
-  - `Raw vertex IoU (approx): 0.798` -> `Sculpted IoU (approx): 0.846`, front depth residual vs MoGe-3: **`median=1.00 mm`, `p90=5.87 mm`**.
-  - `Splats`: `front(MoGe-3)=410,004`, `back(MHR)=222,702`, `total=632,706`, `Gated outlier pixels=1046`.
-  - Visual inspection of `0°`, `0° face closeup`, `45°`, `90°`, and `180°` renders confirmed crisp native MoGe-3 front quality, eliminated waist horizontal streaking, natural crown hair on the back of the head (zero face mirroring), and clean outer-flank back jacket tones without chest medal/badge bleed.
-- **Live GPU E2E (`$env:SPLAT_RUN_SAM3D_BODY_E2E='1'; uv run --no-sync pytest tests/test_sam3d_body_e2e.py -v -s`)**:
-  - **Result**: **1/1 passed in `22.56s`** (`tests/test_sam3d_body_e2e.py::test_sam3d_body_live_gpu_e2e`).
-- **Full Quality Gates**:
-  - `uv run --no-sync ruff format --check splat_studio tests tools/export_desktop_onnx.py` — passed (`44` files).
-  - `uv run --no-sync ruff check splat_studio tests tools/export_desktop_onnx.py` — passed.
-  - `uv run --no-sync mypy splat_studio tests tools/export_desktop_onnx.py` — passed (`Success: no issues found in 44 source files`).
-  - `uv run --no-sync pytest -v` — **`114` passed, `3` skipped** (`test_layered_e2e.py`, `test_sam3d_body_e2e.py`, `test_subject360_e2e.py`).
-  - `node --test tests/viewer_zoom.test.mjs tests/viewer_360.test.mjs tests/mask_editor.test.mjs tests/video_export.test.mjs tests/workflow.test.mjs` — **`25/25` passed**.
-
-## 2026-12-19 (`782928c`..HEAD) — Pure-PyTorch LHM++ (`LHMPP-700M-PixelShuffle`) Subject 360° Integration
-- **Implementation**:
-  - Downloaded public `Damo_XR_Lab/LHMPP-700M-PixelShuffle` (`config.json`, `model.safetensors`, `5.23 GB`) from ModelScope and 9 selective `3DAIGC/LHMPP-Prior` files (incl. `multiHMR_896_L.pt`, `SMPLX_NEUTRAL.npz`, `1_160000.ply`, `cano_1_volume.npz`) from Hugging Face to `%LOCALAPPDATA%\splat-studio\lhmpp\`.
-  - Implemented pure-PyTorch LHM++ with zero compiled MSVC/CUDA extensions in `splat_studio/layered/lhmpp_sonata.py` (Z-order/Hilbert serialization, SDPA `SerializedAttention`, `SonataCPE` wrapping `sam3d_sparse.SparseSubmanifoldConv3d`, `SonataPTv3`), `lhmpp_skinning.py` (Rodrigues/Shepperd/LBS + FITE diffused voxel weights), `lhmpp_pose.py` (`MultiHMR` 53-joint SMPL-X pose estimator with neutral A-pose fallback), `lhmpp_models.py` (`LHMPPNet` with exact upstream double-add in `_SD3PMMBlock` and `(0, 4, 1, 2, 3)` spconv weight permute), and `lhmpp.py` (`resolve_lhmpp_checkpoints`, `SPLAT_LHMPP_DIR`, `lhmpp_status`, sequential `LhmppModel`).
-  - Implemented `splat_studio/layered/lhmpp_fuse.py` (`srgb_to_linear`, dust filtering `opacity >= 0.05`, MoGe-3 bbox seeding, 9-DoF `align_gaussians_to_silhouette` **without** `warp_gaussians_to_moge`, `trim_bottom_cropped_gaussians` when `alpha[-5:, :] >= 0.5`, and `densify_and_retexture_front_gaussians` with `0.90` front-child opacity floor).
-  - Wired `engine="lhmpp"|"body"|"objects"` (default priority `lhmpp -> body -> objects`) across `pipeline.py`, `subject360.py`, `server.py` (`lhmpp_available`/`lhmpp_detail` in `GET /api/status`), `frontend/src/main.jsx` (3-way `#mask-360-engine` `ToggleGroup`), `web/app.js`, and rebuilt Vite bundle (`frontend/dist/` -> `web/`).
-  - Added `tests/test_lhmpp.py`, `tests/test_lhmpp_fuse.py`, `tests/test_lhmpp_e2e.py`, and updated `tests/test_subject360_api.py`.
-- **Gate 0 Verification (`DSC_1256-2.jpg` on `NVIDIA GeForce RTX 4090 Laptop GPU`)**:
-  - `LHM++ predict: 12.14 s` (cold load + MultiHMR + 700M LHM++ + 160K skinning), peak VRAM **`5.35 GB`** (`< 16 GB`), `fallback_pose=False`, `N=160,000`, all finite, aligned silhouette **`IoU=0.907`**, `0` purple medal bleed on back torso.
-  - Final `fuse_moge_and_lhmpp`: `front=432,405`, `back=99,751`, **`total=532,156`** splats; visual inspection of `FINAL_{0deg,0deg_face,45deg,90deg,180deg}.png` confirmed pinhole-free crisp face/eyes/badge/jacket at `0°`, smooth natural 3D nose/chin/head profile at `90°` (fixing the minor kink from Z-warping), and clean back jacket with no medal bleed at `180°`.
-- **Live GPU E2E (`$env:SPLAT_RUN_LHMPP_E2E='1'; uv run --no-sync pytest tests/test_lhmpp_e2e.py -v -s`)**:
-  - **Result**: **1/1 passed in `50.61s`** (full BiRefNet -> LaMa -> MoGe-3 -> MultiHMR -> LHM++ -> fusion -> `.splat` + `.pt` export on CUDA, `< 16 GB` peak VRAM).
-- **Full Quality Gates**:
-  - `uv run --no-sync ruff format --check splat_studio tests tools/export_desktop_onnx.py` — passed (`53` files).
-  - `uv run --no-sync ruff check splat_studio tests tools/export_desktop_onnx.py` — passed.
-  - `uv run --no-sync mypy splat_studio tests tools/export_desktop_onnx.py` — passed (`Success: no issues found in 53 source files`).
-  - `uv run --no-sync pytest -v` — `122` passed, `4` skipped (`test_layered_e2e.py`, `test_lhmpp_e2e.py`, `test_sam3d_body_e2e.py`, `test_subject360_e2e.py`), plus `test_lhmpp_fuse.py` **`3/3` passed** after tightening float32 opacity assertion (`0.90 - 1e-6`) -> `123` passed total.
-  - `node --test tests/viewer_zoom.test.mjs tests/viewer_360.test.mjs tests/mask_editor.test.mjs tests/video_export.test.mjs tests/workflow.test.mjs` — **`25/25` passed**.
-
-## 2026-12-18 (`7013b26`..HEAD) — Unified Subject 360° Silhouette Alignment, Warp & Tangent-Plane Front Subdivision (`subject360_adapt.py`)
-- **Root-Cause Diagnosis (`DSC_1256-2.jpg`, 120 mm telephoto `1955×2932`, `focal=9773.85 px`, `Z≈11.5 m`)**:
-  - Same-bin `(bu, bv)` front pairing in the original `polish_sam3d_alignment` yielded zero lateral `(dx, dy)` gradient, leaving a `~40 px` horizontal offset (`IoU=0.749`), while hard-concatenating a nearly flat telephoto MoGe-3 front sheet (`0.11 m` span) onto volumetric SAM 3D (`0.39 m` span) caused double silhouettes and cheek/bun/calf seams at 45°/90°.
-- **Implementation**:
-  - Added reusable `splat_studio/layered/subject360_adapt.py` (`align_gaussians_to_silhouette`, `warp_gaussians_to_moge`, `retexture_front_gaussians`, `densify_and_retexture_front_gaussians`): bounded 9-DoF silhouette Chamfer + MoGe depth optimization (`scale ∈ [1/1.8, 1.8]`, anisotropy `<= 1.25`, `rot <= 25°`), bidirectional TPS contour warping + ray-aligned coarse MoGe depth anchoring, watertight coarse Z-buffer front-visibility gating without back-side bleed, exposure-calibrated back/side colors, and budget-aware `3×3` / `2×2` / `1×1` tangent-plane front Gaussian subdivision with per-child photo RGB re-projection.
-  - Updated `splat_studio/layered/subject360_fuse.py` (`polish_sam3d_alignment`, `fuse_moge_and_sam3d`) and expanded `tests/test_subject360_fuse.py` (`17` tests covering telephoto shift recovery, TPS silhouette expansion, front-only photo retexturing, and budget-aware tangent-plane subdivision).
-- **Verification on `DSC_1256-2.jpg` (`diag_cache.npz` -> production `fuse_moge_and_sam3d`)**:
-  - `IoU(dil3)`: `0.6882` (raw) -> `0.8862` (aligned) -> `0.9259` (warped) -> **`0.9697`** (final fused, `312,597` subdivided front splats + `96,931` back/side splats in `4.93 s`); visual inspection across `0°`, `45°`, `90°`, and `180°` confirmed single-object geometry and crisp photo front detail without double buns, leg sheets, or back-side bleed.
-- **Full Quality Gates**:
-  - `uv run --no-sync ruff format --check splat_studio tests tools/export_desktop_onnx.py` — passed (`37` files).
-  - `uv run --no-sync ruff check splat_studio tests tools/export_desktop_onnx.py` — passed.
-  - `uv run --no-sync mypy splat_studio tests tools/export_desktop_onnx.py` — passed (`Success: no issues found in 37 source files`).
-  - `uv run --no-sync pytest -v` — **`107` passed, `2` skipped** (`test_layered_e2e.py`, `test_subject360_e2e.py`).
-  - `node --test tests/viewer_zoom.test.mjs tests/viewer_360.test.mjs tests/mask_editor.test.mjs tests/video_export.test.mjs tests/workflow.test.mjs` — **`25/25` passed**.
-
-## 2026-12-18 (`f2df74f`..HEAD) — Pure-PyTorch SAM 3D Body (`MHR`) + MoGe-3 Person 360° Reconstruction
-- **Implementation**:
-  - Added pure-PyTorch `facebook/sam-3d-body-dinov3` engine in `splat_studio/layered/sam3d_body_math.py`, `splat_studio/layered/sam3d_body_models.py`, and `splat_studio/layered/sam3d_body.py` (`timm` `vit_huge_plus_patch16_dinov3_qkvb` + SAM promptable decoder/camera heads + TorchScript `assets/mhr_model.pt`, loading all `1,127` checkpoint keys with `0` unexpected and `0` non-MHR missing keys, and matching `scipy.spatial.transform.Rotation` within `< 1e-5`).
-  - Added MoGe-3 front-preserving + Laplacian-sculpted fusion & Option A anatomical back texturing in `splat_studio/layered/person360_fuse.py` (`align_mhr_to_moge`, `_expand_silhouette_xy`, `_sculpt_depth_laplacian`, `sculpt_mhr_to_moge`, `color_back_mesh_anatomical`, `_gate_moge_outliers`, `fuse_moge_and_mhr`).
-  - Wired `engine="body"|"objects"` end-to-end across `splat_studio/layered/pipeline.py`, `splat_studio/layered/subject360.py`, `splat_studio/server.py` (`sam3d_body_available` / `sam3d_body_detail`, `resolve_subject360_engine`), `frontend/src/main.jsx` (`id="mask-360-engine"` `Body (MHR) | General (Objects)` `ToggleGroup` inside `.mask-actions`), `web/app.js`, and rebuilt Vite assets (`npm --prefix frontend run build`, `2.93s`).
-  - Added unit, API, and opt-in E2E tests in `tests/test_sam3d_body.py`, `tests/test_person360_fuse.py`, `tests/test_sam3d_body_e2e.py`, and `tests/test_subject360_api.py`.
-- **Gate 0 Verification (`DSC_1256-2.jpg` via `diag_cache.npz` on `NVIDIA GeForce RTX 4090 Laptop GPU`)**:
-  - `MHR inference: 14.12 s` (cold load + inference), peak VRAM **`6.62 GB`** (`< 16 GB`), `Fuse` timing `9.11 s` (covering both debug `sculpt_mhr_to_moge` + `fuse_moge_and_mhr`, ~`4.5 s` per call).
-  - `Raw vertex IoU (approx): 0.798` -> `Sculpted IoU (approx): 0.846`, front depth residual vs MoGe-3: **`median=1.00 mm`, `p90=5.87 mm`**.
-  - `Splats`: `front(MoGe-3)=410,004`, `back(MHR)=222,702`, `total=632,706`, `Gated outlier pixels=1046`.
-  - Visual inspection of `0°`, `0° face closeup`, `45°`, `90°`, and `180°` renders confirmed crisp native MoGe-3 front quality, eliminated waist horizontal streaking, natural crown hair on the back of the head (zero face mirroring), and clean outer-flank back jacket tones without chest medal/badge bleed.
-- **Live GPU E2E (`$env:SPLAT_RUN_SAM3D_BODY_E2E='1'; uv run --no-sync pytest tests/test_sam3d_body_e2e.py -v -s`)**:
-  - **Result**: **1/1 passed in `22.56s`** (`tests/test_sam3d_body_e2e.py::test_sam3d_body_live_gpu_e2e`).
-- **Full Quality Gates**:
-  - `uv run --no-sync ruff format --check splat_studio tests tools/export_desktop_onnx.py` — passed (`44` files).
-  - `uv run --no-sync ruff check splat_studio tests tools/export_desktop_onnx.py` — passed.
-  - `uv run --no-sync mypy splat_studio tests tools/export_desktop_onnx.py` — passed (`Success: no issues found in 44 source files`).
-  - `uv run --no-sync pytest -v` — **`114` passed, `3` skipped** (`test_layered_e2e.py`, `test_sam3d_body_e2e.py`, `test_subject360_e2e.py`).
-  - `node --test tests/viewer_zoom.test.mjs tests/viewer_360.test.mjs tests/mask_editor.test.mjs tests/video_export.test.mjs tests/workflow.test.mjs` — **`25/25` passed**.
-
-## 2026-12-19 (`782928c`..HEAD) — Pure-PyTorch LHM++ (`LHMPP-700M-PixelShuffle`) Subject 360° Integration
-- **Implementation**:
-  - Downloaded public `Damo_XR_Lab/LHMPP-700M-PixelShuffle` (`config.json`, `model.safetensors`, `5.23 GB`) from ModelScope and 9 selective `3DAIGC/LHMPP-Prior` files (incl. `multiHMR_896_L.pt`, `SMPLX_NEUTRAL.npz`, `1_160000.ply`, `cano_1_volume.npz`) from Hugging Face to `%LOCALAPPDATA%\splat-studio\lhmpp\`.
-  - Implemented pure-PyTorch LHM++ with zero compiled MSVC/CUDA extensions in `splat_studio/layered/lhmpp_sonata.py` (Z-order/Hilbert serialization, SDPA `SerializedAttention`, `SonataCPE` wrapping `sam3d_sparse.SparseSubmanifoldConv3d`, `SonataPTv3`), `lhmpp_skinning.py` (Rodrigues/Shepperd/LBS + FITE diffused voxel weights), `lhmpp_pose.py` (`MultiHMR` 53-joint SMPL-X pose estimator with neutral A-pose fallback), `lhmpp_models.py` (`LHMPPNet` with exact upstream double-add in `_SD3PMMBlock` and `(0, 4, 1, 2, 3)` spconv weight permute), and `lhmpp.py` (`resolve_lhmpp_checkpoints`, `SPLAT_LHMPP_DIR`, `lhmpp_status`, sequential `LhmppModel`).
-  - Implemented `splat_studio/layered/lhmpp_fuse.py` (`srgb_to_linear`, dust filtering `opacity >= 0.05`, MoGe-3 bbox seeding, 9-DoF `align_gaussians_to_silhouette` **without** `warp_gaussians_to_moge`, `trim_bottom_cropped_gaussians` when `alpha[-5:, :] >= 0.5`, and `densify_and_retexture_front_gaussians` with `0.90` front-child opacity floor).
-  - Wired `engine="lhmpp"|"body"|"objects"` (default priority `lhmpp -> body -> objects`) across `pipeline.py`, `subject360.py`, `server.py` (`lhmpp_available`/`lhmpp_detail` in `GET /api/status`), `frontend/src/main.jsx` (3-way `#mask-360-engine` `ToggleGroup`), `web/app.js`, and rebuilt Vite bundle (`frontend/dist/` -> `web/`).
-  - Added `tests/test_lhmpp.py`, `tests/test_lhmpp_fuse.py`, `tests/test_lhmpp_e2e.py`, and updated `tests/test_subject360_api.py`.
-- **Gate 0 Verification (`DSC_1256-2.jpg` on `NVIDIA GeForce RTX 4090 Laptop GPU`)**:
-  - `LHM++ predict: 12.14 s` (cold load + MultiHMR + 700M LHM++ + 160K skinning), peak VRAM **`5.35 GB`** (`< 16 GB`), `fallback_pose=False`, `N=160,000`, all finite, aligned silhouette **`IoU=0.907`**, `0` purple medal bleed on back torso.
-  - Final `fuse_moge_and_lhmpp`: `front=432,405`, `back=99,751`, **`total=532,156`** splats; visual inspection of `FINAL_{0deg,0deg_face,45deg,90deg,180deg}.png` confirmed pinhole-free crisp face/eyes/badge/jacket at `0°`, smooth natural 3D nose/chin/head profile at `90°` (fixing the minor kink from Z-warping), and clean back jacket with no medal bleed at `180°`.
-- **Live GPU E2E (`$env:SPLAT_RUN_LHMPP_E2E='1'; uv run --no-sync pytest tests/test_lhmpp_e2e.py -v -s`)**:
-  - **Result**: **1/1 passed in `50.61s`** (full BiRefNet -> LaMa -> MoGe-3 -> MultiHMR -> LHM++ -> fusion -> `.splat` + `.pt` export on CUDA, `< 16 GB` peak VRAM).
-- **Full Quality Gates**:
-  - `uv run --no-sync ruff format --check splat_studio tests tools/export_desktop_onnx.py` — passed (`53` files).
-  - `uv run --no-sync ruff check splat_studio tests tools/export_desktop_onnx.py` — passed.
-  - `uv run --no-sync mypy splat_studio tests tools/export_desktop_onnx.py` — passed (`Success: no issues found in 53 source files`).
-  - `uv run --no-sync pytest -v` — `122` passed, `4` skipped (`test_layered_e2e.py`, `test_lhmpp_e2e.py`, `test_sam3d_body_e2e.py`, `test_subject360_e2e.py`), plus `test_lhmpp_fuse.py` **`3/3` passed** after tightening float32 opacity assertion (`0.90 - 1e-6`) -> `123` passed total.
-  - `node --test tests/viewer_zoom.test.mjs tests/viewer_360.test.mjs tests/mask_editor.test.mjs tests/video_export.test.mjs tests/workflow.test.mjs` — **`25/25` passed**.
-
 ## 2026-12-19 — Multi-Object SAM 3D Scene Recreation (`splat_studio.scene_objects` + `gs-refine --auto-objects` / `--objects-dir`)
 - **Implementation**:
   - `splat_studio/layered/sam3d.py`: Added `Sam3DObjectRequest` and stage-batched `Sam3DObjectsModel.predict_batch` (loads each of the 3 checkpoint stages once across all `K` objects).
-  - `splat_studio/layered/subject360_adapt.py`: Added occlusion-aware `occluder_mask` support to `align_gaussians_to_silhouette` and `densify_and_retexture_front_gaussians`, plus `subsample_gaussians_by_importance`.
+  - `splat_studio/scene_objects/align.py`: Added occlusion-aware `occluder_mask` support to `align_gaussians_to_silhouette` and `densify_and_retexture_front_gaussians`, plus `subsample_gaussians_by_importance`. *(Later decoupled from removed 360° modules.)*
   - `splat_studio/scene_objects/` (`__init__.py`, `segmenter.py`, `bundle.py`, `cli.py`, `__main__.py`): Mask2Former (`facebook/mask2former-swin-large-coco-instance`) vehicle instance segmentation, custom PNG mask loader, front-to-back depth ordering & overlap resolution, per-object `occluder_mask` unions, versioned Objects Bundle (`schema_version = 1`: `manifest.json`, `masks/*.png`, `objects/*.pt`, `preview_masks.png`).
   - `tools/gs_refine/` (`config.py`, `objects.py`, `geom.py`, `init.py`, `optimize.py`, `cli.py`, `pyproject.toml`): Added `--auto-objects` (spawns root Python 3.12 extractor with `VIRTUAL_ENV` stripped), `--objects-dir`, `--max-objects 8`, `--object-classes car,bus,truck,motorcycle,bicycle`, `--objects-compose-after`, auto-raised default `--max-splats 1_000_000`, `prepare_objects_bg_geometry` (LaMa car-free `bg_init_rgb` + original inner `rgb` supervision), `linear_to_srgb -> rgb_to_sh0`, MoGe-2 road depth scale re-anchoring, Stage 3 depth-anchor masking & held-aside `back_params`, Stage 4 `protected_mask` pruning bypass + `0.15x` geometry grad damping, and `explicit_package_bases = true` in `pyproject.toml`.
 - **Full Quality Gates**:
@@ -423,27 +298,6 @@ Verified against: `b06eb85`
   - **Stage 0 (`--auto-objects --max-objects 8`)**: Cleanly segmented & reconstructed 8 hero vehicles in front-to-back order (`obj_00_car 40.3m`, `obj_01_car 48.2m`, `obj_02_car 55.9m`, `obj_03_car 58.8m`, `obj_04_car 61.3m`, `obj_05_bus 65.5m`, `obj_06_car 70.6m`, `obj_07_truck 75.7m`; `480,000` object splats, `243.62s` cold incl. initial Mask2Former download). Metric object extents matched real vehicles (`2.2–2.5 m` wide, `3.5–5.4 m` long, `2.1–2.7 m` tall).
   - **Run 1 (`--max-tilt 25.0`, cold)**: `999,980` splats (`480,000` obj + `129,106` seeded), `source_psnr_db=35.922`, `source_ssim=0.98552`, `peak_vram_mb=5304.01`, `total_elapsed_s=414.088s`. (`25°` exceeded the `14.9°` telephoto FOV, swinging novel views outside the frustum.)
   - **Run 2 (`--objects-dir`, `--max-tilt 6.0`, warm bundle reuse)**: `999,968` splats (`480,000` obj + `129,060` seeded), `warm_psnr_db=32.126`, `source_psnr_db=35.87`, `source_ssim=0.98442`, `peak_vram_mb=5310.59`, `total_elapsed_s=125.33s` (`stage1_geometry=6.80s`, `stage2_init=0.84s`, `stage3_warm_fit=11.70s`, `stage4_round1=59.67s`, `stage4_round2=44.52s`, `stage5_export=1.69s`). Sharp source-view alignment with zero double shells or gamma darkening, solid 3D vehicle parallax at `±6°` (`novel_005.png`, `compare_005.png`). Observed artifacts: bottom-left frame-cropped taxi (`obj_00_car`) shows a flat-cut bottom edge; Stage 4 hole seeding still adds mild speckling along occluded street edges.
-
-## 2026-12-19 (`37e5471`..HEAD) — LHM++ Multi-View Sparse CG Distillation (Replacing `0.90` Opacity Floor)
-- **Root-Cause Audit (`DSC_1256-2.jpg` under exact `web/viewer.js` `2.8σ` anisotropic math)**:
-  - The prior Gate 0 preview used clamped isotropic `<= 4 px` dots, masking how `densify_and_retexture_front_gaussians` + `opacity.clamp(min=0.90)` hardened soft overlapping head splats (raw median opacity `~0.15` on head) into dark chin smears and red lip blotches at `45°–90°`.
-  - Gate 0A tested upstream `MLPPixelShuffleDPTHead` (`neural_renderer`, `0.014s–0.023s/view`); it rendered cleanly but was only marginally sharper than raw GS due to `840×504` single-view inputs (~`80 px` head), so it was omitted from production.
-- **Implementation**:
-  - Added `splat_studio/layered/lhmpp_distill.py`: `DistillCamera`, `DistillConfig`, `DistillInput`, `subdivide_front_energy_preserving` (`2×2` split with energy-preserving opacity `1 - (1 - α)^0.55` capped to `subject_budget`), and `distill_lhmpp_multiview` (1-pass tile-skipped sparse transmittance `W_v`, interior-only photo masking `(alpha >= 0.90) & (trans <= 0.15)`, auto-framed upper-body/head closeup camera, non-conflicting orbit views `(-135°, -90°, -55°, 55°, 90°, 135°, 180°)`, `lam=0.25`, `wt_full=3.0`, `wt_face=5.0`, `wt_orbit=1.0`, `35` Jacobi-preconditioned CG iterations in sRGB space returning linear RGB CPU `Gaussians3D`).
-  - Updated `splat_studio/layered/lhmpp_fuse.py` (lowered `_MIN_INIT_OPACITY = 0.02`, removed `_FRONT_OPACITY_FLOOR` and `densify_and_retexture_front_gaussians`, added `device: torch.device | None = None`, runs `distill_lhmpp_multiview` on CUDA and clean aligned raw LHM++ on CPU) and `splat_studio/layered/subject360.py` (passes `device=request.device`).
-  - Added `tests/test_lhmpp_distill.py` and updated `tests/test_lhmpp_fuse.py` for soft-opacity preservation and `0.02` dust threshold.
-- **Gate 0C-v2 Verification (`DSC_1256-2.jpg`, exact `web/viewer.js` `2.8σ` anisotropic math)**:
-  - Subdivided `53,496` front splats → `N=315,876` (`op med=0.313`).
-  - Core distill timing: `11.32s` (`vis_0` + 7 orbit refs) + `30.49s` (9 sparse `W_v`, `11.63M` nnz) + `2.33s` (35 CG iters, `clamped pct=1.26%`) = **`44.14s`**, peak VRAM **`0.91 GB`**.
-  - `0deg fg MSE: 0.01427 -> 0.00286` (**5.0× drop**); `Face fg MSE: 0.01917 -> 0.00361` (**5.3× drop**); visually confirmed zero shoulder/leg rim ghost, sharp face/badge/zipper/floral print, clean `45°`/`90°` sides, and clean `180°` back.
-- **Live GPU E2E (`$env:SPLAT_RUN_LHMPP_E2E='1'; uv run --no-sync pytest tests/test_lhmpp_e2e.py -v -s`)**:
-  - **Result**: **`1 passed in 80.78s`** (`< 90s` target, `< 16 GB` peak VRAM).
-- **Full Quality Gates**:
-  - `uv run --no-sync ruff format --check splat_studio tests tools/export_desktop_onnx.py` — passed (`61` files).
-  - `uv run --no-sync ruff check splat_studio tests tools/export_desktop_onnx.py` — passed.
-  - `uv run --no-sync mypy splat_studio tests tools/export_desktop_onnx.py` — passed (`Success: no issues found in 61 source files`).
-  - `uv run --no-sync pytest -v` — **`133 passed, 4 skipped`** (`27.43s`).
-  - `node --test tests/viewer_zoom.test.mjs tests/viewer_360.test.mjs tests/mask_editor.test.mjs tests/video_export.test.mjs tests/workflow.test.mjs` — **`25/25 passed`**.
 
 ## 2026-12-19 (`86a24a8`..HEAD, branch `tiled_highres_3dgs`) — Global-Anchored Tiled High-Res 3DGS (`tools/gs_refine/`)
 - **Branch Note**: Prior uncommitted FlexiCubes mesh + Hybrid Viewer work was preserved on branch `flexicubes` (`14a6069`) for future UV-mapped texture PNG baking; `tiled_highres_3dgs` branched cleanly from `main` (`86a24a8`).
@@ -510,10 +364,10 @@ Verified against: `b06eb85`
 ## 2026-12-19 — SuperSplat-Parity WebGL2 Splat Viewer & `SPV1` Streaming Format
 - **Implementation**:
   - `splat_studio/viewer_pack.py`: Added compact GPU-ready `SPV1` binary packer (`64`-byte header, `RGBA32F` metric positions/opacity, `RGBA32UI` FP16 log-scales/unbounded DC/smallest-3 `uint32` quaternions, optional per-band `uint8` SH1–3 textures with channel-major -> basis-major transpose, importance-weighted capping preserving contiguous `subject_splats` prefixes, and atomic writes).
-  - `splat_studio/layered/{gs_refine_bridge.py, pipeline.py, subject360.py}` & `splat_studio/server.py`: Wired `SPV1` emission across all workflows (`ewa_filter=0.3` for `gs-refine`, `0.15` for MoGe-3 lifted scenes), raised default `SPLAT_VIEW_SPLATS` to `2500000`, added `GET /api/jobs/{id}/viewer` + `scene["viewer_url"]`, and updated `delete_scene_files` to clean up `.spv1` while keeping legacy `.splat` / `.ply` endpoints intact.
-  - `web/sort_worker.js` & `web/viewer.js`: Unified texture-backed WebGL2 pipeline across all modes (`tilt`, `360`, `free`) with lazy SH degree `0..3` GLSL ES 3.00 compilation, smallest-3 quaternion decoding, EWA Jacobian tangent clamping (`±1.3 * halfFov`), Mip-Splatting EWA opacity compensation (`sqrt(detOrig / detBlur)`), tight per-splat `3.33σ` circular quads with `highp` fragment blending and frustum culling, unconditional IEEE-754 float32 log-depth counting sort + behind-camera near-plane culling in both `framed` and `free` modes, and zero-jump **`Framed` | `Free 3D`** navigation (preserving active framed zoom, unrestricted orbit, dolly, 3D pan, `WASD`, and export state save/restore).
+  - `splat_studio/layered/{gs_refine_bridge.py, pipeline.py}` & `splat_studio/server.py`: Wired `SPV1` emission across all workflows (`ewa_filter=0.3` for `gs-refine`, `0.15` for MoGe-3 lifted scenes), raised default `SPLAT_VIEW_SPLATS` to `2500000`, added `GET /api/jobs/{id}/viewer` + `scene["viewer_url"]`, and updated `delete_scene_files` to clean up `.spv1` while keeping legacy `.splat` / `.ply` endpoints intact.
+  - `web/sort_worker.js` & `web/viewer.js`: Unified texture-backed WebGL2 pipeline across all modes (`tilt`, `free`) with lazy SH degree `0..3` GLSL ES 3.00 compilation, smallest-3 quaternion decoding, EWA Jacobian tangent clamping (`±1.3 * halfFov`), Mip-Splatting EWA opacity compensation (`sqrt(detOrig / detBlur)`), tight per-splat `3.33σ` circular quads with `highp` fragment blending and frustum culling, unconditional IEEE-754 float32 log-depth counting sort + behind-camera near-plane culling in both `framed` and `free` modes, and zero-jump **`Framed` | `Free 3D`** navigation (preserving active framed zoom, unrestricted orbit, dolly, 3D pan, `WASD`, and export state save/restore).
   - `web/app.js`, `frontend/src/main.jsx` & rebuilt Vite bundle (`vite build` in `1.35s`, `viewer-B09r9t9q.js`, `index-DZgynyDj.js`): Added `SPV1` primary fetch with legacy `.splat` fallback, fidelity badge text (`Full SH-3 · Mip-AA`), and `#camera-mode-toggle` (`Framed` | `Free 3D`).
-  - Tests & Docs: Added `tests/test_viewer_pack.py` and `tests/viewer_fidelity.test.mjs`; updated `tests/viewer_360.test.mjs`, `docs/kb/{tools.md, decisions.md, run-history.md}`, and `README.md`.
+  - Tests & Docs: Added `tests/test_viewer_pack.py` and `tests/viewer_fidelity.test.mjs`; updated `docs/kb/{tools.md, decisions.md, run-history.md}` and `README.md`.
 - **Quality Gates**:
   - Root Python: `ruff format --check` (`65` files), `ruff check`, strict `mypy` (`65` source files), `pytest -v` — **`149 passed, 4 skipped`**.
   - Frontend & Node: `vite build` (`1.35s`, copied to `web/ui/` + `web/index.html`); `node --test` (all 6 suites) — **`31/31 passed`**.
@@ -534,7 +388,7 @@ Verified against: `b06eb85`
 ## 2026-12-19 (`c1a4fd2`..`5048649`, branch `flexicubes_uv_png`) — Full-Quality UV-Mapped Lossless PNG Texture Baking for FlexiCubes 3D Meshes
 - **Implementation**:
   - Added prebuilt Windows `cp312` wheels `xatlas==0.0.11`, `fast-simplification==0.2.0`, and explicit `trimesh>=4.4,<6` to root `pyproject.toml` (zero C++/CUDA compiler required; `tools/gs_refine/` remains isolated in Python 3.10).
-  - Ported `SLatMeshDecoder` (`splat_studio/layered/sam3d_mesh.py`, extended `Mesh3D` with `uvs`, `vertex_normals`, `albedo_png`), `include_mesh`/`decode_meshes`/`stage3_mesh` (`sam3d.py`), `apply_aniso_se3_points`/`compute_silhouette_alignment_pose` (`subject360_adapt.py`), `serve.py`, `--hybrid-dir` bundle export (`tools/gs_refine/`), and Spark + Three.js Hybrid Viewer (`frontend/hybrid.html`, `frontend/src/hybrid.js`) onto `main` (`c1a4fd2`).
+  - Ported `SLatMeshDecoder` (`splat_studio/layered/sam3d_mesh.py`, extended `Mesh3D` with `uvs`, `vertex_normals`, `albedo_png`), `include_mesh`/`decode_meshes`/`stage3_mesh` (`sam3d.py`), `apply_aniso_se3_points`/`compute_silhouette_alignment_pose` (now in `splat_studio/scene_objects/align.py`), `serve.py`, `--hybrid-dir` bundle export (`tools/gs_refine/`), and Spark + Three.js Hybrid Viewer (`frontend/hybrid.html`, `frontend/src/hybrid.js`) onto `main` (`c1a4fd2`).
   - Added pure-PyTorch multi-view 3DGS forward renderer (`splat_studio/scene_objects/gs_render.py`, 16 surrounding cameras at `384px`, de-premultiplied linear RGB), GPU UV PNG baker (`mesh_bake.py`: exact UV G-buffer + camera Z-buffer, `abs(cos_t)` shading check removing double-wall speckle dropouts, native full-resolution photo projection, linear exposure match, EDT gutter/hole dilation), and `mesh_export.py` (`simplify`-before-`fill_holes`, Taubin smoothing, outward-winding guard, 18-view `cull_interior_faces`, `xatlas` `2048×2048` unwrap, `KHR_materials_unlit` GLB + standalone `*_albedo.png`).
   - Upgraded `hybrid.html`/`hybrid.js` with an instant **Unlit (Photo) | Lit (PBR)** shading toggle, max anisotropic filtering on PNG textures, and unified Brightness slider; rebuilt Vite multi-entry bundle (`8.58s`, copied to `web/`).
   - Tests: Added `tests/test_mesh_uv_bake.py` (incl. `cull_interior_faces`, top/bottom UV row orientation, `KHR_materials_unlit`, embedded PNG byte parity), ported `tests/test_sam3d_mesh.py`, and extended `tools/gs_refine/tests/test_hybrid.py` (verifying `_scale_glb_positions_lossless` preserves embedded PNG bytes, `TEXCOORD_0`, `NORMAL`, and `KHR_materials_unlit`).
@@ -553,14 +407,14 @@ Verified against: `b06eb85`
   - **Mask holes, interior drivers, partial slivers, left-lane coverage & presets (`segmenter.py`, `cli.py`)**: Added `STREET_OBJECT_CLASSES`, `CLASS_PRESETS` (`vehicles|street|all`), `--class-preset`, `--max-occlusion-ratio 0.35`, `--keep-partial-objects`, `--no-class-length-priors`, default `--max-objects 12` when `--tiled`, `scipy.ndimage.binary_fill_holes` + `5×5` close, exterior `person` occluder pass skipping interior drivers (`>= 65%` enclosed inside a vehicle mask), straddling bottom/side partial-sliver rejection (marking skipped masks as `claimed` to prevent cascading slivers behind them), and occlusion checks prior to truncation.
   - **Front-anchored class aspect-ratio prior (`mesh_export.py`)**: Added `CLASS_ASPECT_PRIORS` (`bus (3.2, 3.9, 5.5, 10.8)`, `truck (2.3, 2.8, 3.2, 7.5)`, `car (1.9, 2.3, 2.2, 5.0)`), `LongitudinalStretch`, `compute_front_anchored_stretch`, `apply_stretch_to_mesh`, and `apply_stretch_to_gaussians`.
   - **Per-object fallback splats & Hybrid Viewer (`tools/gs_refine/gs_refine/{config,objects,cli}.py`, `frontend/hybrid.html`, `frontend/src/hybrid.js`)**: Tracked `obj_owner` across optimization, exported `objects/<id>_splat.ply` alongside `.glb`s (`bundle_idx`-matched), added `?embed=1` collapsible HUD, 3-state **`Mesh | Splat | Off`** toggle lazy-loading `_splat.ply`, and live front-anchored **Length** slider (`0.5×–2.5×`).
-  - **Inline Hybrid 3D Web UI (`gs_refine_bridge.py`, `pipeline.py`, `server.py`, `frontend/src/main.jsx`, `web/app.js`)**: Added `export_meshes` & `object_preset` query params, safe static route `GET /api/jobs/{id}/hybrid/{rel_path:path}`, `scene["hybrid_url"]`, `<stem>_hybrid/` cleanup, **Export 3D meshes (UV PNG)** + **Objects scope** (`Vehicles | Street | All`) controls, shortened `Focus | 360° | Full Scene` buttons, and inline **`Hybrid 3D`** iframe tab + **Open Fullscreen** link; rebuilt Vite bundle (`4.96s`) into `web/`.
+  - **Inline Hybrid 3D Web UI (`gs_refine_bridge.py`, `pipeline.py`, `server.py`, `frontend/src/main.jsx`, `web/app.js`)**: Added `export_meshes` & `object_preset` query params, safe static route `GET /api/jobs/{id}/hybrid/{rel_path:path}`, `scene["hybrid_url"]`, `<stem>_hybrid/` cleanup, **Export 3D meshes (UV PNG)** + **Objects scope** (`Vehicles | Street | All`) controls, shortened `Focus | Full Scene` buttons, and inline **`Hybrid 3D`** iframe tab + **Open Fullscreen** link; rebuilt Vite bundle (`4.96s`) into `web/`.
 - **Live GPU & Browser Verification (`DSC_2443.jpg`, `NVIDIA GeForce RTX 4090 Laptop GPU`)**:
   - **Street preset masks (`dsc2443_street_masks`, `--masks-only --tiled --class-preset street --max-objects 20`)**: `77.12s`, `20` objects (`11 car`, `6 person`, `1 traffic light`, `1 bus`, `1 truck`), `TOTAL_MASK_HOLE_PX: 0`.
   - **v4 vehicles masks gate (`dsc2443_v4_masks`, `--masks-only --tiled --class-preset vehicles --max-objects 12`)**: `50.49s`, `12` clean vehicles (zero partial slivers, `TOTAL_MASK_HOLE_PX: 0`, including `4` left-lane rear-facing cars `79.0m–115.2m`).
   - **Full Hybrid v4 E2E (`dsc2443_hybrid_v4`)**: `1,999,255` fused splats (`720,000` object splats), `warm_psnr_db=30.02`, `source_psnr_db=30.477`, `source_ssim=0.91779`, peak VRAM **`6,668.29 MB`**, total **`1,435.558s`** (`stage0_objects=921.81s`, `stage1_geometry=20.84s`, `stage2_init=4.54s`, `stage3_warm_fit=21.69s`, `stage4_round1=226.89s`, `stage4_round2=226.98s`, `stage5_export=3.33s`).
   - **GLB topology & dimensions (`v2 -> v4`)**: Boundary edges dropped from `4238 / 2444` (`v2`) to **`0` on `10/12` vehicles** (`0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 0`); connected components dropped from `457 / 888` to **`1–7` solid shells**; `TOTAL_MASK_HOLE_PX: 0` (fixed `obj_07_truck` `2208 px` interior driver hole); Kyoto bus `obj_04_bus` automatically stretched to **`3.36W × 2.56H × 8.66L m`** (vs. `5.11L m` in `v2`); `12/12` fallback `objects/<id>_splat.ply` exported (`59,506–60,000` splats each).
   - **Browser Hybrid v4 (`http://127.0.0.1:8770/hybrid.html?scene=/scene/scene.json`)**: `71–81 FPS`, `0` console/page errors, `0` failed requests (`GET /scene/objects/obj_01_car_splat.ply 200 OK`); confirmed watertight `obj_00_car`, clean right-lane cars & `obj_07_truck` cab, `4` solid left-lane cars, full-length `obj_04_bus` at default `1.00×`, and clean `Mesh -> Splat -> Off -> Mesh` toggle.
-  - **Browser Main Web UI (`http://127.0.0.1:8771/` at `1280×800`)**: `0` console/page errors, `7/7` HTTP `200`, non-overlapping `Focus | 360° | Full Scene`, `Export 3D meshes (UV PNG)`, and `Objects scope: Vehicles | Street | All`.
+  - **Browser Main Web UI (`http://127.0.0.1:8771/` at `1280×800`)**: `0` console/page errors, `7/7` HTTP `200`, non-overlapping `Focus | Full Scene`, `Export 3D meshes (UV PNG)`, and `Objects scope: Vehicles | Street | All`.
 - **Quality Gates**:
   - Root: `ruff format --check` (`70` files), `ruff check`, strict `mypy` (`70` source files), `pytest -q` — **`158 passed, 4 skipped`** (`28.06s`).
   - `tools/gs_refine/`: `ruff format --check` (`29` files), `ruff check`, strict `mypy` (`29` source files), `pytest -q` — **`122 passed, 2 skipped`** (`19.59s`).
@@ -571,8 +425,24 @@ Verified against: `b06eb85`
   - Expanded `AGENTS.md` Documentation Sync Policy to require updating `README.md` for main/user-facing features and documenting all added model/library licenses (incl. non-commercial/gated/bundled prior terms) in `README.md` and `THIRD_PARTY_NOTICES.md`, plus maintaining per-feature "how it works" guides in `docs/kb/features/*.md`.
   - Added `THIRD_PARTY_NOTICES.md` to `DOC_FILES` in `check_docs_sync.py`, updated deny/continue reminders, and expanded `tests/test_docs_sync_hook.py`.
 - **`README.md` & `THIRD_PARTY_NOTICES.md`**:
-  - Refreshed Overview, Features, Quick Start, env vars, Project Layout, CLI comments, and test commands to match `b06eb85` (`Focus | 360° | Full Scene`, `gs-refine` Full Scene bridge, tiled Mask2Former, watertight FlexiCubes UV PNG baking, inline Hybrid 3D viewer, `SPV1` viewer, splat import).
-  - Updated license tables & notices to cover all active models/libraries, correcting **Mask2Former** from `Apache-2.0` to `CC BY-NC 4.0 (Model Zoo weights, non-commercial); MIT (code)`, adding **MoGe-3**, **LHM++** (explicitly noting separate non-commercial licenses for bundled **Multi-HMR** and **SMPL-X**), **SAM 3D Body (MHR)**, **SAM 3D Objects**, and MIT libraries (**Spark**, **Three.js**, **xatlas**, **fast-simplification**, **trimesh**, **mp4-muxer**), plus BibTeX citations for MoGe-3, LHM++, Multi-HMR, SAM 3D Body, SAM 3D Objects, and Mask2Former.
+  - Refreshed Overview, Features, Quick Start, env vars, Project Layout, CLI comments, and test commands to match `b06eb85` (`gs-refine` Full Scene bridge, tiled Mask2Former, watertight FlexiCubes UV PNG baking, inline Hybrid 3D viewer, `SPV1` viewer, splat import).
+  - Updated license tables & notices to cover all active models/libraries, correcting **Mask2Former** from `Apache-2.0` to `CC BY-NC 4.0 (Model Zoo weights, non-commercial); MIT (code)`, adding **MoGe-3**, **SAM 3D Objects**, and MIT libraries (**Spark**, **Three.js**, **xatlas**, **fast-simplification**, **trimesh**, **mp4-muxer**), plus BibTeX citations.
 - **Knowledge Base (`docs/kb/`)**:
-  - Added 6 per-feature guides under `docs/kb/features/`: `subject-focus.md`, `subject-360.md`, `full-scene-and-gs-refine.md`, `multi-object-and-hybrid-meshes.md`, `viewer-import-and-video.md`, and `desktop-app.md`.
+  - Added per-feature guides under `docs/kb/features/`: `subject-focus.md`, `full-scene-and-gs-refine.md`, `multi-object-and-hybrid-meshes.md`, `viewer-import-and-video.md`, and `desktop-app.md`.
   - Refreshed `docs/kb/{README.md, tools.md, decisions.md, run-history.md}` against `b06eb85` (fixing stale MoGe-2 references in `tools.md`, indexing `docs/kb/features/`, listing missing test files, and adding cross-references in `decisions.md`).
+
+## 2026-12-19 — Removal of Subject 360° Mode & Exclusive Models from `main`
+- **Decoupled Shared Helpers**:
+  - Inlined `_compute_cov_inverse` into `splat_studio/scene_objects/gs_render.py`.
+  - Extracted only the SAM 3D pose conversion, occlusion-aware silhouette alignment, front retexturing, and importance subsampling helpers used by Full Scene multi-object extraction into `splat_studio/scene_objects/align.py`.
+  - Preserved `sam3d.py`, `sam3d_models.py`, `sam3d_sparse.py`, `sam3d_mesh.py`, and `GET /api/status` `sam3d_available`/`sam3d_detail` strictly for Full Scene `--auto-objects` and mesh export.
+- **Removed 360°-Only Code, UI, Tests & Docs**:
+  - Deleted 14 Python modules in `splat_studio/layered/` (`lhmpp*.py`, `sam3d_body*.py`, `person360_fuse.py`, `subject360*.py`) and 10 test files in `tests/` plus `tests/viewer_360.test.mjs` (migrating the 3 general sorting/worker tests into `tests/viewer_fidelity.test.mjs` and the 2 `transform_sam3d_to_opencv` tests into `tests/test_scene_objects.py`).
+  - Removed `mode="subject360"`, `?layer=subject`, `resolve_subject360_engine`, `resolve_ply_layer`, `lhmpp_*`/`sam3d_body_*` status fields, `pack_subject360_scene`, 360° UI toggles/engine selectors/layer toggle, 360° viewer orbit/auto-fade/layer-slicing paths, and the 6-second turntable video export branch.
+  - Deleted `docs/kb/features/subject-360.md` and the 2026-12-18 spec/plan; updated `README.md`, `THIRD_PARTY_NOTICES.md`, and `docs/kb/{README.md, tools.md, decisions.md, run-history.md, features/subject-focus.md, features/viewer-import-and-video.md}`.
+- **Quality Gates**:
+  - Root: `ruff format --check` (`49` files), `ruff check`, strict `mypy` (`49` source files) — passed (`0` issues).
+  - Root `pytest`: **`128 passed, 1 skipped`** (`test_layered_e2e.py`, `16.68s`).
+  - JS `node --test`: **`27/27 passed`** (`112.03ms`).
+  - Frontend `vite build`: built cleanly (`5.63s`, copied to `web/`).
+  - `tools/gs_refine/` `pytest`: **`122 passed, 2 skipped`** (`31.53s`).

@@ -21,7 +21,7 @@ from PIL import Image
 from splat_studio.gaussians import Gaussians3D
 from splat_studio.layered.sam3d import Sam3DPrediction
 from splat_studio.layered.sam3d_mesh import Mesh3D
-from splat_studio.layered.subject360_adapt import apply_aniso_se3_points
+from splat_studio.scene_objects.align import apply_aniso_se3_points
 from splat_studio.scene_objects.gs_render import (
     OrbitCamera,
     _look_at_opencv,

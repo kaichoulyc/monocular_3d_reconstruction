@@ -1,6 +1,6 @@
 # Subject Focus (`Focus` / Layered Mode)
 
-Verified against: `b06eb85`
+Verified against: `2914367`
 
 ## Purpose
 
@@ -14,7 +14,7 @@ Verified against: `b06eb85`
    - The job pauses at `phase="awaiting_mask"`, exposing `GET /api/jobs/{id}/mask`.
 2. **Interactive Mask Refinement (`web/mask_editor.js`):**
    - Users inspect the mask in `Overlay` or `Cutout` mode, paint with `Add` / `Erase` brushes (with `Undo` / `Reset`), tune morphological `Edge grow` (`-10..+10px`) and Gaussian `Edge softness` (`0..10px`), and choose `Inpaint` vs. `No inpaint`.
-   - Users can also switch the paused job to `Subject 360°` or `Full Scene` before resuming.
+   - Users can also switch the paused job to `Full Scene` before resuming.
 3. **Phase 2 — Sequential Reconstruction (`POST /api/jobs/{id}/reconstruct`):**
    - `LayeredRunner.reconstruct` (`splat_studio/layered/pipeline.py`) runs each heavy stage sequentially with explicit unloading and `torch.cuda.empty_cache()` between stages:
      1. **Mask post-processing (`matting.py`):** Applies `MaskSettings` (`edge_grow`, `edge_feather`, `inpaint_bg`) via `postprocess_mask` and creates the dilated `hole_mask` (`dilate_inpaint_mask`).

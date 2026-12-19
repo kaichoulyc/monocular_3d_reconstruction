@@ -315,3 +315,30 @@ def test_reconstruct_multipart_mask_and_invalid_json(
         done = _poll_until(client, bad_id, {"ready", "error"})
         assert done["phase"] == "ready"
         assert seen_masks == [custom_mask_bytes]
+
+
+def test_subject360_mode_rejected_and_status_omits_360_models(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify subject360 mode returns 400 and status omits removed models."""
+    _patch_layered_env(monkeypatch)
+    with TestClient(server.app) as client:
+        status_resp = client.get("/api/status")
+        assert status_resp.status_code == 200
+        status_body = status_resp.json()
+        for removed in (
+            "lhmpp_available",
+            "lhmpp_detail",
+            "sam3d_body_available",
+            "sam3d_body_detail",
+        ):
+            assert removed not in status_body
+        assert "gs_refine_available" in status_body
+        assert "sam3d_available" in status_body
+
+        bad_mode = client.post(
+            "/api/jobs?mode=subject360",
+            content=_png_bytes(),
+            headers={"content-type": "image/png"},
+        )
+        assert bad_mode.status_code == 400
