@@ -300,7 +300,21 @@ def run_auto_objects_extractor(
         config.object_classes,
         "--seed",
         str(config.seed),
+        "--moge-version",
+        str(config.moge_version),
     ]
+    if config.tiled:
+        cmd.extend(
+            [
+                "--tiled",
+                "--tile-size",
+                str(config.tile_size),
+                "--tile-overlap",
+                str(config.tile_overlap),
+                "--max-edge",
+                str(config.max_edge),
+            ]
+        )
     if config.focal_mm is not None:
         cmd.extend(["--focal-mm", str(config.focal_mm)])
     completed = subprocess.run(

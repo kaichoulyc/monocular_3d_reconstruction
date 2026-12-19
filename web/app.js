@@ -45,6 +45,8 @@ let currentScene;
 let activeGeneration;
 let motionSession;
 let selectedMode = "layered";
+let fullQuality = "high";
+let fullAutoObjects = false;
 
 function announce(text, error = false) {
   if (notice.textContent !== text) notice.textContent = text;
@@ -62,7 +64,17 @@ function predictSeconds(scene) {
   if (Number.isFinite(direct)) return direct;
   const t = scene?.timings;
   if (!t) return null;
-  const parts = [t.inpaint, t.predict_bg, t.predict_fg, t.complete_360, t.fuse];
+  const parts = [
+    t.objects,
+    t.geometry,
+    t.warm_fit,
+    t.refine,
+    t.inpaint,
+    t.predict_bg,
+    t.predict_fg,
+    t.complete_360,
+    t.fuse,
+  ];
   if (parts.some(Number.isFinite)) {
     return parts.reduce((sum, v) => sum + (Number.isFinite(v) ? v : 0), 0);
   }
@@ -93,7 +105,15 @@ function dispatchMode() {
     ? (selected.mode ?? selectedMode)
     : selectedMode;
   document.dispatchEvent(new CustomEvent("splat:mode", {
-    detail: { mode: activeMode, locked, awaitingMask },
+    detail: {
+      mode: activeMode,
+      locked,
+      awaitingMask,
+      fullQuality,
+      fullAutoObjects,
+      gsRefineAvailable: Boolean(server.gs_refine_available),
+      sam3dAvailable: Boolean(server.sam3d_available),
+    },
   }));
 }
 
@@ -452,7 +472,10 @@ const stages = {
   preparing: "Preparing image…",
   segmenting: "Segmenting subject…",
   inpainting: "Inpainting background…",
-  predicting: "Estimating depth and 3D geometry…",
+  predicting: "Estimating MoGe-3 depth and 3D geometry…",
+  reconstructing: "Reconstructing objects with SAM 3D…",
+  optimizing: "Running 3DGS warm fit…",
+  refining: "Running tiled Difix & full-SH refinement…",
   predicting_bg: "Reconstructing background 3D…",
   predicting_fg: "Reconstructing foreground 3D…",
   completing_360: "Completing 360° subject…",
@@ -522,7 +545,10 @@ async function run(entry) {
       const scene = await fetch("/assets/example.json", { cache: "no-cache" }).then(jsonResponse);
       await finalizeScene(entry, scene, true);
     } else {
-      const initialJob = await fetch(`/api/jobs?mode=${encodeURIComponent(runMode)}`, {
+      const query = runMode === "full"
+        ? `mode=full&quality=${encodeURIComponent(fullQuality)}&auto_objects=${fullAutoObjects}`
+        : `mode=${encodeURIComponent(runMode)}`;
+      const initialJob = await fetch(`/api/jobs?${query}`, {
         method: "POST",
         body: entry.file,
       }).then(jsonResponse);
@@ -583,7 +609,11 @@ async function reconstructEntry(entry, targetMode) {
       response = await fetch(`/api/jobs/${entry.jobId}/reconstruct`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ mode: "full" }),
+        body: JSON.stringify({
+          mode: "full",
+          quality: fullQuality,
+          auto_objects: fullAutoObjects,
+        }),
       });
     } else if (maskEditor && maskEditor.isDirty()) {
       const maskBlob = await maskEditor.exportMaskBlob();
@@ -747,6 +777,15 @@ document.addEventListener("splat:mode-select", ({ detail }) => {
   workflow.configure(selectedMode);
   dispatchMode();
   presentStatus();
+});
+document.addEventListener("splat:full-options", ({ detail }) => {
+  if (detail.quality && ["fast", "high", "full"].includes(detail.quality)) {
+    fullQuality = detail.quality;
+  }
+  if (detail.autoObjects !== undefined) {
+    fullAutoObjects = Boolean(detail.autoObjects);
+  }
+  dispatchMode();
 });
 document.addEventListener("splat:layer-change", ({ detail }) => {
   if (!currentScene || currentScene.orbit_mode !== "360") return;

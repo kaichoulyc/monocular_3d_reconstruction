@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -109,6 +110,8 @@ class FullSceneRequest:
     limit: int
     publish: Callable[[str, int], None]
     step: Callable[[str], None]
+    quality: str = "high"
+    auto_objects: bool = False
 
 
 @dataclass(frozen=True)
@@ -600,16 +603,35 @@ class LayeredRunner:
         return ext_rgb, ext_pts, ext_nrm, round(time.perf_counter() - t0, 3)
 
     def reconstruct_full(self, request: FullSceneRequest) -> dict[str, Any]:
-        """Run single-pass MoGe-2 full-scene reconstruction with border pad.
+        """Run ``gs-refine`` full-SH 3DGS on CUDA, else quick MoGe-3 fallback.
 
         Args:
             request: Parameter object containing source path, output path,
-                device, splat budget, and status callbacks.
+                device, splat budget, quality preset, and status callbacks.
 
         Returns:
             Scene metadata dictionary with splat counts, camera dimensions,
             backend, and per-stage timings.
         """
+        from splat_studio.layered.gs_refine_bridge import (
+            gs_refine_status,
+            run_gs_refine_full_scene,
+        )
+
+        backend_pref = (
+            os.environ.get("SPLAT_FULL_BACKEND", "auto").strip().lower()
+        )
+        if (
+            backend_pref != "legacy"
+            and request.device.type == "cuda"
+            and gs_refine_status()[0]
+        ):
+            return run_gs_refine_full_scene(request)
+        return self._reconstruct_full_legacy(request)
+
+    def _reconstruct_full_legacy(
+        self, request: FullSceneRequest
+    ) -> dict[str, Any]:
         request.step("prepare")
         request.publish("preparing", 20)
         rgb_raw, focal = read_image(request.source)

@@ -237,3 +237,87 @@ def test_bundle_roundtrip_and_preview(tmp_path: Path) -> None:
     parsed = json.loads(m_path.read_text(encoding="utf-8"))
     assert parsed["schema_version"] == 1
     assert parsed["objects"][0]["splat_count"] == 20
+
+
+def test_merge_tiled_detections_prefers_unclipped_and_global() -> None:
+    """Verify unclipped tiles beat global while global beats clipped tiles."""
+    from splat_studio.scene_objects.segmenter import (
+        Mask2FormerSegmenter,
+        _TiledCandidate,
+        merge_tiled_detections,
+    )
+
+    m_small = np.zeros((200, 200), dtype=np.uint8)
+    m_small[20:60, 20:60] = 255
+    cand_g_small = _TiledCandidate(
+        DetectedObject(
+            "g_small", "car", 0.99, (20, 20, 60, 60), m_small, 1600, 0.0
+        ),
+        from_tile=False,
+        clipped=False,
+    )
+    cand_t_small = _TiledCandidate(
+        DetectedObject(
+            "t_small", "car", 0.80, (20, 20, 60, 60), m_small, 1600, 0.0
+        ),
+        from_tile=True,
+        clipped=False,
+    )
+
+    m_big = np.zeros((200, 200), dtype=np.uint8)
+    m_big[80:180, 60:160] = 255
+    m_frag = np.zeros((200, 200), dtype=np.uint8)
+    m_frag[80:140, 60:160] = 255
+    cand_g_big = _TiledCandidate(
+        DetectedObject(
+            "g_big", "bus", 0.95, (60, 80, 160, 180), m_big, 10000, 0.0
+        ),
+        from_tile=False,
+        clipped=False,
+    )
+    cand_t_clip = _TiledCandidate(
+        DetectedObject(
+            "t_clip", "bus", 0.99, (60, 80, 160, 140), m_frag, 6000, 0.0
+        ),
+        from_tile=True,
+        clipped=True,
+    )
+    merged = merge_tiled_detections(
+        [cand_g_small, cand_t_small, cand_g_big, cand_t_clip]
+    )
+    ids = [d.object_id for d in merged]
+    assert ids == ["t_small", "g_big"]
+
+    # Smoke-test predict_tiled calls global + tile passes and merges cleanly.
+    seg = Mask2FormerSegmenter()
+    calls: list[tuple[int, int]] = []
+
+    def _fake_pred(
+        rgb: np.ndarray, _cfg: SegmentConfig, _dev: torch.device
+    ) -> list[DetectedObject]:
+        h, w = rgb.shape[:2]
+        calls.append((h, w))
+        mask = np.zeros((h, w), dtype=np.uint8)
+        mask[10 : min(h, 40), 10 : min(w, 40)] = 255
+        return [
+            DetectedObject(
+                "d",
+                "car",
+                0.9,
+                (10, 10, 40, 40),
+                mask,
+                int((mask > 0).sum()),
+                0.0,
+            )
+        ]
+
+    seg.predict = _fake_pred  # type: ignore[method-assign, assignment]
+    out = seg.predict_tiled(
+        np.zeros((1500, 1500, 3), dtype=np.uint8),
+        SegmentConfig(),
+        torch.device("cpu"),
+        tile_size=1024,
+        overlap=0.25,
+    )
+    assert len(calls) >= 5
+    assert len(out) >= 1

@@ -180,6 +180,16 @@ def resolve_subject360_engine(raw_engine: str | None) -> str:
     return raw_engine
 
 
+def resolve_full_quality(raw_quality: str | None) -> str:
+    """Resolve Full Scene quality preset ('fast', 'high', or 'full')."""
+    if raw_quality is None:
+        return "high"
+    key = raw_quality.strip().lower()
+    if key not in {"fast", "high", "full"}:
+        raise HTTPException(400, "Quality must be fast, high, or full.")
+    return key
+
+
 def resolve_ply_layer(raw_layer: str | None) -> str:
     """Resolve PLY export layer ('all' or 'subject')."""
     if raw_layer is None:
@@ -212,11 +222,12 @@ def _fail_job(job: dict, target: Path, detail: str) -> None:
     advance(job, None, job["finished"])
 
 
-def _run_full_scene(state, source: Path, target: Path, publish, step):
-    """Execute single-pass MoGe-2 full-scene reconstruction."""
+def _run_full_scene(state, source: Path, target: Path, publish, step, opts):
+    """Execute Full Scene reconstruction (gs-refine or MoGe-3 fallback)."""
     from splat_studio.layered.pipeline import FullSceneRequest
     from splat_studio.model import device_for
 
+    quality, auto_objects = opts
     req = FullSceneRequest(
         source=source,
         splat_out=target,
@@ -224,17 +235,29 @@ def _run_full_scene(state, source: Path, target: Path, publish, step):
         limit=LIMIT,
         publish=publish,
         step=step,
+        quality=quality,
+        auto_objects=auto_objects,
     )
     return state.layered_runner.reconstruct_full(req)
 
 
-async def process_full_job(state, job, source: Path) -> None:
+async def process_full_job(
+    state, job, source: Path, quality: str = "high", auto_objects: bool = False
+) -> None:
     """Run full-scene reconstruction in the executor thread."""
     loop, publish, step = _make_job_callbacks(job)
     target = state.storage / f"{job['id']}.splat"
+    opts = (quality, auto_objects)
     try:
         scene = await loop.run_in_executor(
-            state.pool, _run_full_scene, state, source, target, publish, step
+            state.pool,
+            _run_full_scene,
+            state,
+            source,
+            target,
+            publish,
+            step,
+            opts,
         )
         scene["url"] = f"/api/jobs/{job['id']}/scene"
         scene["ply_url"] = f"/api/jobs/{job['id']}/scene.ply"
@@ -371,10 +394,12 @@ def runtime_device() -> str:
 
 @app.get("/api/status")
 async def status():
+    from splat_studio.layered.gs_refine_bridge import gs_refine_status
     from splat_studio.layered.lhmpp import lhmpp_status
     from splat_studio.layered.sam3d import sam3d_status
     from splat_studio.layered.sam3d_body import sam3d_body_status
 
+    gs_refine_available, gs_refine_detail = gs_refine_status()
     lhmpp_available, lhmpp_detail = lhmpp_status()
     sam3d_available, sam3d_detail = sam3d_status()
     sam3d_body_available, sam3d_body_detail = sam3d_body_status()
@@ -385,6 +410,8 @@ async def status():
         "detail": None,
         "example": (WEB / "assets/example.json").is_file(),
         "max_bytes": MAX_UPLOAD,
+        "gs_refine_available": gs_refine_available,
+        "gs_refine_detail": gs_refine_detail,
         "lhmpp_available": lhmpp_available,
         "lhmpp_detail": lhmpp_detail,
         "sam3d_available": sam3d_available,
@@ -409,8 +436,14 @@ async def _stream_upload(request: Request, source: Path) -> None:
 
 
 @app.post("/api/jobs", status_code=202)
-async def create_job(request: Request, mode: str | None = None):
+async def create_job(
+    request: Request,
+    mode: str | None = None,
+    quality: str | None = None,
+    auto_objects: bool = False,
+):
     resolved_mode = resolve_mode(mode)
+    resolved_quality = resolve_full_quality(quality)
     state = request.app.state
     prune(state)
     if _active_count(state.jobs) >= MAX_ACTIVE:
@@ -450,7 +483,13 @@ async def create_job(request: Request, mode: str | None = None):
     coro = (
         segment_job(state, job, source)
         if resolved_mode in {"layered", "subject360"}
-        else process_full_job(state, job, source)
+        else process_full_job(
+            state,
+            job,
+            source,
+            quality=resolved_quality,
+            auto_objects=auto_objects,
+        )
     )
     task = asyncio.create_task(coro)
     state.tasks.add(task)
@@ -481,6 +520,8 @@ class _ReconstructPayload:
     edge_grow: int = 0
     edge_feather: int = 1
     inpaint_bg: bool = True
+    quality: str | None = None
+    auto_objects: bool = False
     mask_bytes: bytes | None = None
 
 
@@ -562,6 +603,8 @@ async def _parse_reconstruct_body(request: Request) -> _ReconstructPayload:
     req_mode = str(raw_mode) if raw_mode is not None else None
     raw_engine = payload.get("engine")
     req_engine = str(raw_engine) if raw_engine is not None else None
+    raw_quality = payload.get("quality")
+    req_quality = str(raw_quality) if raw_quality is not None else None
     return _ReconstructPayload(
         mode=req_mode,
         engine=req_engine,
@@ -571,6 +614,10 @@ async def _parse_reconstruct_body(request: Request) -> _ReconstructPayload:
         ),
         inpaint_bg=_parse_bool_field(
             payload.get("inpaint_bg"), "inpaint_bg", True
+        ),
+        quality=req_quality,
+        auto_objects=_parse_bool_field(
+            payload.get("auto_objects"), "auto_objects", False
         ),
     )
 
@@ -617,7 +664,13 @@ async def reconstruct_endpoint(identifier: str, request: Request):
     job.update(phase="queued", progress=12, mode=resolved_mode)
     if resolved_mode == "full":
         mask_path.unlink(missing_ok=True)
-        coro = process_full_job(state, job, source)
+        coro = process_full_job(
+            state,
+            job,
+            source,
+            quality=resolve_full_quality(parsed.quality),
+            auto_objects=parsed.auto_objects,
+        )
     else:
         settings = MaskSettings(
             edge_grow=parsed.edge_grow,

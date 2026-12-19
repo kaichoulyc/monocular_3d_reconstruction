@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -236,6 +237,130 @@ def _decode_mask2former_outputs(
     return detections
 
 
+@dataclass(frozen=True)
+class _TiledCandidate:
+    """Internal candidate pairing a full-frame mask with origin metadata."""
+
+    obj: DetectedObject
+    from_tile: bool
+    clipped: bool
+
+
+def _axis_tile_starts(length: int, win: int, overlap: float) -> list[int]:
+    if length <= win:
+        return [0]
+    stride = max(1, round(win * (1.0 - max(0.0, min(0.5, overlap)))))
+    max_start = length - win
+    count = math.ceil(max_start / stride) + 1
+    raw = np.linspace(0.0, float(max_start), num=count)
+    starts: list[int] = []
+    for val in raw:
+        pos = max(0, min(max_start, round(val)))
+        if not starts or pos != starts[-1]:
+            starts.append(pos)
+    return starts
+
+
+def _compute_tile_windows(
+    height: int,
+    width: int,
+    tile_size: int,
+    overlap: float,
+) -> list[tuple[int, int, int, int]]:
+    win_h = min(height, tile_size)
+    win_w = min(width, tile_size)
+    y_starts = _axis_tile_starts(height, win_h, overlap)
+    x_starts = _axis_tile_starts(width, win_w, overlap)
+    return [
+        (y0, x0, y0 + win_h, x0 + win_w) for y0 in y_starts for x0 in x_starts
+    ]
+
+
+def _masks_overlap(
+    first: DetectedObject,
+    second: DetectedObject,
+    iou_thresh: float,
+    contain_thresh: float,
+) -> bool:
+    ax0, ay0, ax1, ay1 = first.bbox_xyxy
+    bx0, by0, bx1, by1 = second.bbox_xyxy
+    ix0, iy0 = max(ax0, bx0), max(ay0, by0)
+    ix1, iy1 = min(ax1, bx1), min(ay1, by1)
+    if ix1 <= ix0 or iy1 <= iy0:
+        return False
+    m_a = first.mask[iy0:iy1, ix0:ix1] >= 128
+    m_b = second.mask[iy0:iy1, ix0:ix1] >= 128
+    inter = int(np.count_nonzero(m_a & m_b))
+    if inter == 0:
+        return False
+    min_area = max(1, min(first.area_px, second.area_px))
+    if inter / float(min_area) >= contain_thresh:
+        return True
+    union = max(1, first.area_px + second.area_px - inter)
+    return (inter / float(union)) >= iou_thresh
+
+
+def _compatible_labels(first: str, second: str) -> bool:
+    a, b = first.lower(), second.lower()
+    if a == b:
+        return True
+    vehicles = set(DEFAULT_VEHICLE_CLASSES)
+    return a in vehicles and b in vehicles
+
+
+def merge_tiled_detections(
+    candidates: Sequence[_TiledCandidate],
+    iou_thresh: float = 0.45,
+    contain_thresh: float = 0.65,
+) -> list[DetectedObject]:
+    """Deduplicate global + tiled candidates, preferring unclipped tiles.
+
+    Args:
+        candidates: Combined global and tile-projected detection candidates.
+        iou_thresh: Minimum mask IoU to treat two detections as duplicates.
+        contain_thresh: Minimum intersection/min-area ratio to deduplicate.
+
+    Returns:
+        Deduplicated list of ``DetectedObject`` masks in priority order.
+    """
+    ordered = sorted(
+        candidates,
+        key=lambda c: (not c.clipped, c.from_tile, c.obj.score),
+        reverse=True,
+    )
+    kept: list[DetectedObject] = []
+    for cand in ordered:
+        duplicate = any(
+            _compatible_labels(cand.obj.label, prev.label)
+            and _masks_overlap(cand.obj, prev, iou_thresh, contain_thresh)
+            for prev in kept
+        )
+        if not duplicate:
+            kept.append(cand.obj)
+    return kept
+
+
+def _project_tile_detection(
+    det: DetectedObject,
+    win: tuple[int, int, int, int],
+    full_hw: tuple[int, int],
+) -> _TiledCandidate | None:
+    y0, x0, y1, x1 = win
+    full_h, full_w = full_hw
+    tile_bin = det.mask >= 128
+    touches_top = y0 > 0 and bool(np.any(tile_bin[0, :]))
+    touches_bot = y1 < full_h and bool(np.any(tile_bin[-1, :]))
+    touches_left = x0 > 0 and bool(np.any(tile_bin[:, 0]))
+    touches_right = x1 < full_w and bool(np.any(tile_bin[:, -1]))
+    clipped = touches_top or touches_bot or touches_left or touches_right
+    full_mask = np.zeros((full_h, full_w), dtype=np.uint8)
+    full_mask[y0:y1, x0:x1] = det.mask
+    projected = _build_detected(det.object_id, det.label, det.score, full_mask)
+    if projected is None:
+        return None
+    return _TiledCandidate(obj=projected, from_tile=True, clipped=clipped)
+
+
 class Mask2FormerSegmenter:
     """Lazy-loading Mask2Former COCO instance segmentation wrapper."""
 
@@ -288,6 +413,63 @@ class Mask2FormerSegmenter:
         allowed = {name.strip().lower() for name in config.classes if name}
         return _decode_mask2former_outputs(processed, id2label, allowed)
 
+    def _predict_global_candidates(
+        self,
+        rgb: npt.NDArray[np.uint8],
+        config: SegmentConfig,
+        device: torch.device,
+    ) -> list[_TiledCandidate]:
+        height, width = rgb.shape[:2]
+        long_edge = max(height, width)
+        if long_edge <= 1600:
+            dets = self.predict(rgb, config, device)
+            return [_TiledCandidate(d, False, False) for d in dets]
+        scale = 1600.0 / float(long_edge)
+        gh = max(8, round(height * scale))
+        gw = max(8, round(width * scale))
+        small = np.asarray(
+            cv2.resize(rgb, (gw, gh), interpolation=cv2.INTER_AREA),
+            dtype=np.uint8,
+        )
+        dets = self.predict(small, config, device)
+        out: list[_TiledCandidate] = []
+        for det in dets:
+            up = np.asarray(
+                cv2.resize(
+                    det.mask, (width, height), interpolation=cv2.INTER_NEAREST
+                ),
+                dtype=np.uint8,
+            )
+            full_det = _build_detected(det.object_id, det.label, det.score, up)
+            if full_det is not None:
+                out.append(_TiledCandidate(full_det, False, False))
+        return out
+
+    def predict_tiled(
+        self,
+        rgb: npt.NDArray[np.uint8],
+        config: SegmentConfig,
+        device: torch.device,
+        *,
+        tile_size: int = 1024,
+        overlap: float = 0.25,
+    ) -> list[DetectedObject]:
+        """Run global + overlapping tiled segmentation with edge-aware NMS."""
+        height, width = rgb.shape[:2]
+        if max(height, width) <= tile_size:
+            return self.predict(rgb, config, device)
+        candidates = self._predict_global_candidates(rgb, config, device)
+        windows = _compute_tile_windows(height, width, tile_size, overlap)
+        for idx, win in enumerate(windows):
+            y0, x0, y1, x1 = win
+            crop = rgb[y0:y1, x0:x1]
+            for det in self.predict(crop, config, device):
+                renamed = replace(det, object_id=f"t{idx:02d}_{det.object_id}")
+                cand = _project_tile_detection(renamed, win, (height, width))
+                if cand is not None:
+                    candidates.append(cand)
+        return merge_tiled_detections(candidates)
+
     def unload(self) -> None:
         """Release model weights from memory and clear CUDA cache."""
         self._model = None
@@ -303,6 +485,8 @@ __all__ = [
     "DetectedObject",
     "Mask2FormerSegmenter",
     "SegmentConfig",
+    "_TiledCandidate",
     "filter_and_order_objects",
     "load_custom_masks",
+    "merge_tiled_detections",
 ]

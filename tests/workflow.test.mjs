@@ -78,9 +78,10 @@ test("stageNamesForMode returns exact stage keys for layered, subject360, and fu
   assert.deepEqual(stageNamesForMode("full"), [
     "upload",
     "queue",
-    "prepare",
-    "predict",
-    "inpaint",
+    "objects",
+    "geometry",
+    "warm_fit",
+    "refine",
     "pack",
     "preview",
   ]);

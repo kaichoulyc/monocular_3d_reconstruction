@@ -66,6 +66,9 @@ class ExtractorConfig:
     moge_version: int = 3
     max_edge: int = 1600
     seed: int = 42
+    tiled: bool = False
+    tile_size: int = 1024
+    tile_overlap: float = 0.25
 
 
 def _add_io_and_filter_args(parser: argparse.ArgumentParser) -> None:
@@ -125,8 +128,15 @@ def _add_model_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--slat-steps", type=int, default=None)
     parser.add_argument("--focal-mm", type=float, default=None)
     parser.add_argument("--moge-version", type=int, choices=(2, 3), default=3)
-    parser.add_argument("--max-edge", type=int, default=1600)
+    parser.add_argument("--max-edge", type=int, default=None)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--tiled",
+        action="store_true",
+        help="Run global + overlapping tiled Mask2Former instance detection.",
+    )
+    parser.add_argument("--tile-size", type=int, default=1024)
+    parser.add_argument("--tile-overlap", type=float, default=0.25)
 
 
 def _parse_classes(raw: str) -> tuple[str, ...]:
@@ -155,6 +165,12 @@ def _parse_args(argv: list[str] | None) -> tuple[Path, ExtractorConfig]:
         min_bbox_px=int(ns.min_bbox_px),
         max_objects=int(ns.max_objects),
     )
+    tiled = bool(ns.tiled)
+    max_edge = (
+        int(ns.max_edge)
+        if ns.max_edge is not None
+        else (2560 if tiled else 1600)
+    )
     cfg = ExtractorConfig(
         output_dir=ns.output_dir,
         masks_only=bool(ns.masks_only),
@@ -165,8 +181,11 @@ def _parse_args(argv: list[str] | None) -> tuple[Path, ExtractorConfig]:
         slat_steps=ns.slat_steps,
         focal_mm=ns.focal_mm,
         moge_version=int(ns.moge_version),
-        max_edge=int(ns.max_edge),
+        max_edge=max_edge,
         seed=int(ns.seed),
+        tiled=tiled,
+        tile_size=int(ns.tile_size),
+        tile_overlap=float(ns.tile_overlap),
     )
     return ns.input_image, cfg
 
@@ -214,6 +233,14 @@ def _detect_raw_objects(
         return load_custom_masks(cfg.masks_dir, rgb.shape[:2])
     seg = Mask2FormerSegmenter()
     try:
+        if cfg.tiled and max(rgb.shape[:2]) > cfg.tile_size:
+            return seg.predict_tiled(
+                rgb,
+                cfg.segment,
+                device,
+                tile_size=cfg.tile_size,
+                overlap=cfg.tile_overlap,
+            )
         return seg.predict(rgb, cfg.segment, device)
     finally:
         seg.unload()

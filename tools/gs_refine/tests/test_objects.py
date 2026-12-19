@@ -285,3 +285,21 @@ def test_cli_auto_objects_and_splat_budget() -> None:
     with patch.dict("os.environ", {"VIRTUAL_ENV": "/some/venv"}):
         child_env = _build_extractor_env()
     assert "VIRTUAL_ENV" not in child_env
+
+    _, _, cfg_tiled_auto = parse_args(
+        ["photo.jpg", "--tiled", "--auto-objects"]
+    )
+    assert cfg_tiled_auto.max_splats == 2_000_000
+    from gs_refine.objects import run_auto_objects_extractor
+
+    with patch("gs_refine.objects.subprocess.run") as mock_run:
+        mock_run.return_value.returncode = 0
+        run_auto_objects_extractor(
+            Path("photo.jpg"), Path("bundle"), cfg_tiled_auto
+        )
+    cmd = mock_run.call_args.args[0]
+    assert "--tiled" in cmd
+    assert "--tile-size" in cmd
+    assert "--tile-overlap" in cmd
+    assert "--max-edge" in cmd
+    assert "--moge-version" in cmd

@@ -307,9 +307,11 @@ def _build_parser() -> argparse.ArgumentParser:
 def _effective_max_splats(ns: argparse.Namespace) -> int:
     if ns.max_splats is not None:
         return int(ns.max_splats)
+    has_objects = ns.objects_dir is not None or bool(ns.auto_objects)
+    if bool(ns.tiled) and has_objects:
+        return 2_000_000
     if bool(ns.tiled):
         return 1_500_000
-    has_objects = ns.objects_dir is not None or bool(ns.auto_objects)
     return 1_000_000 if has_objects else 600_000
 
 
