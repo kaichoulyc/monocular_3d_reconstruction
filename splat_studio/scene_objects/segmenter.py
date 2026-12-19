@@ -14,6 +14,7 @@ import numpy as np
 import numpy.typing as npt
 import torch
 from PIL import Image
+from scipy.ndimage import binary_fill_holes
 
 MASK2FORMER_MODEL_ID = "facebook/mask2former-swin-large-coco-instance"
 DEFAULT_VEHICLE_CLASSES: tuple[str, ...] = (
@@ -23,8 +24,39 @@ DEFAULT_VEHICLE_CLASSES: tuple[str, ...] = (
     "motorcycle",
     "bicycle",
 )
+STREET_OBJECT_CLASSES: tuple[str, ...] = (
+    "car",
+    "bus",
+    "truck",
+    "motorcycle",
+    "bicycle",
+    "person",
+    "traffic light",
+    "stop sign",
+    "fire hydrant",
+    "bench",
+    "potted plant",
+    "umbrella",
+)
+CLASS_PRESETS: dict[str, tuple[str, ...]] = {
+    "vehicles": DEFAULT_VEHICLE_CLASSES,
+    "street": STREET_OBJECT_CLASSES,
+    "all": ("*",),
+}
+_VEHICLE_SLIVER_LABELS = frozenset({"car", "bus", "truck"})
 _MIN_DEPTH = 1e-4
 _MIN_DEPTH_PIXELS = 16
+
+
+def classes_for_preset(preset: str) -> tuple[str, ...]:
+    """Return COCO class names for ``'vehicles'``, ``'street'``, or ``'all'``."""
+    key = preset.strip().lower()
+    if key not in CLASS_PRESETS:
+        raise ValueError(
+            f"Unknown class preset {preset!r}; expected one of "
+            f"{tuple(CLASS_PRESETS.keys())}."
+        )
+    return CLASS_PRESETS[key]
 
 
 @dataclass(frozen=True)
@@ -32,11 +64,14 @@ class SegmentConfig:
     """Filtering and ranking configuration for instance selection.
 
     Attributes:
-        classes: Allowed COCO label names (lowercased for matching).
+        classes: Allowed COCO label names (lowercased for matching, or ``'*'``).
         min_score: Minimum detector confidence threshold in ``[0, 1]``.
         min_bbox_px: Minimum long-side bounding box dimension in pixels.
         max_objects: Maximum number of foreground objects to keep.
         min_area_ratio: Minimum mask area fraction relative to full image.
+        max_occlusion_ratio: Maximum hidden pixel fraction before skipping.
+        skip_partial_slivers: Drop heavily occluded partial vehicle slivers.
+        include_person_occluders: Use closer people as vehicle occluders.
     """
 
     classes: tuple[str, ...] = DEFAULT_VEHICLE_CLASSES
@@ -44,6 +79,9 @@ class SegmentConfig:
     min_bbox_px: int = 48
     max_objects: int = 8
     min_area_ratio: float = 0.0008
+    max_occlusion_ratio: float = 0.35
+    skip_partial_slivers: bool = True
+    include_person_occluders: bool = True
 
 
 @dataclass(frozen=True)
@@ -75,17 +113,27 @@ def _build_detected(
     mask_u8: npt.NDArray[np.uint8],
 ) -> DetectedObject | None:
     binary = mask_u8 >= 128
-    bbox = _mask_bbox(binary)
+    if not np.any(binary):
+        return None
+    # Seal interior windshield/driver holes so SAM 3D and baking stay solid.
+    filled = np.asarray(binary_fill_holes(binary), dtype=np.bool_)
+    if int(np.count_nonzero(filled)) >= 64:
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        closed = cv2.morphologyEx(
+            filled.astype(np.uint8) * 255, cv2.MORPH_CLOSE, kernel
+        )
+        filled = np.asarray(binary_fill_holes(closed >= 128), dtype=np.bool_)
+    bbox = _mask_bbox(filled)
     if bbox is None:
         return None
-    clean_u8 = (binary.astype(np.uint8) * 255).copy()
+    clean_u8 = (filled.astype(np.uint8) * 255).copy()
     return DetectedObject(
         object_id=object_id,
         label=label,
         score=float(score),
         bbox_xyxy=bbox,
         mask=clean_u8,
-        area_px=int(np.count_nonzero(binary)),
+        area_px=int(np.count_nonzero(filled)),
         median_depth_m=0.0,
     )
 
@@ -116,16 +164,125 @@ def _object_median_depth(
     return float(np.median(z[valid]))
 
 
+def _dilate_occ_mask(
+    mask: npt.NDArray[np.bool_], image_hw: tuple[int, int]
+) -> npt.NDArray[np.bool_]:
+    if not np.any(mask):
+        return mask
+    pad = max(4, round(12.0 * max(image_hw) / 2560.0))
+    kernel = cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE, (2 * pad + 1, 2 * pad + 1)
+    )
+    out = cv2.dilate(mask.astype(np.uint8), kernel, iterations=1)
+    return np.asarray(out > 0, dtype=np.bool_)
+
+
+def _strip_coverage(
+    dil: npt.NDArray[np.bool_],
+    y0: int,
+    y1: int,
+    x0: int,
+    x1: int,
+) -> float:
+    if y1 <= y0 or x1 <= x0:
+        return 0.0
+    return float(np.mean(dil[y0:y1, x0:x1]))
+
+
+def _is_bottom_occluded_sliver(
+    bbox: tuple[int, int, int, int],
+    dil: npt.NDArray[np.bool_],
+) -> bool:
+    height, width = dil.shape[:2]
+    x0, y0, x1, y1 = bbox
+    bw, bh = max(x1 - x0, 1), max(y1 - y0, 1)
+    if (bh / float(bw)) >= 0.62:
+        return False
+    # Straddle the visible bottom edge so subtracted pedestrians are detected.
+    by0 = max(y0, y1 - max(6, round(0.15 * bh)))
+    by1 = min(height, y1 + max(12, round(0.20 * bh)))
+    return _strip_coverage(dil, by0, by1, x0, min(width, x1)) >= 0.35
+
+
+def _is_side_occluded_sliver(
+    label: str,
+    bbox: tuple[int, int, int, int],
+    dil: npt.NDArray[np.bool_],
+) -> bool:
+    if label.lower() != "car":
+        return False
+    _, width = dil.shape[:2]
+    x0, y0, x1, y1 = bbox
+    bw, bh = max(x1 - x0, 1), max(y1 - y0, 1)
+    if (bh / float(bw)) <= 1.45:
+        return False
+    band = max(6, round(0.20 * bw))
+    pad = max(8, round(0.20 * bw))
+    left_cov = _strip_coverage(dil, y0, y1, max(0, x0 - pad), x0 + band)
+    right_cov = _strip_coverage(dil, y0, y1, x1 - band, min(width, x1 + pad))
+    return max(left_cov, right_cov) >= 0.35
+
+
+def _is_partial_sliver(
+    obj: DetectedObject,
+    own_bin: npt.NDArray[np.bool_],
+    occ_mask: npt.NDArray[np.bool_],
+    config: SegmentConfig,
+) -> bool:
+    if not config.skip_partial_slivers:
+        return False
+    raw_bin = obj.mask >= 128
+    raw_area = max(int(np.count_nonzero(raw_bin)), 1)
+    own_area = int(np.count_nonzero(own_bin))
+    if (1.0 - own_area / float(raw_area)) > config.max_occlusion_ratio:
+        return True
+    if obj.label.lower() not in _VEHICLE_SLIVER_LABELS:
+        return False
+    own_bbox = _mask_bbox(own_bin)
+    raw_bbox = _mask_bbox(raw_bin)
+    if own_bbox is None or raw_bbox is None or not np.any(occ_mask):
+        return False
+    dil = _dilate_occ_mask(occ_mask, own_bin.shape[:2])
+    if _is_bottom_occluded_sliver(own_bbox, dil):
+        return True
+    return _is_side_occluded_sliver(obj.label, own_bbox, dil)
+
+
+def _filter_exterior_occluders(
+    obj_mask: npt.NDArray[np.bool_],
+    obj_depth: float,
+    extra_occluders: Sequence[tuple[float, npt.NDArray[np.bool_]]],
+) -> npt.NDArray[np.bool_]:
+    """Union closer extra occluders while skipping interior drivers."""
+    occ = np.zeros(obj_mask.shape, dtype=np.bool_)
+    for ex_depth, ex_mask in extra_occluders:
+        if ex_depth >= obj_depth:
+            continue
+        ex_area = int(np.count_nonzero(ex_mask))
+        if ex_area == 0:
+            continue
+        overlap = int(np.count_nonzero(obj_mask & ex_mask))
+        if (overlap / float(ex_area)) >= 0.65:
+            continue
+        occ |= ex_mask
+    return occ
+
+
 def _resolve_overlaps_and_occluders(
     ordered: Sequence[DetectedObject],
     image_hw: tuple[int, int],
+    extra_occluders: Sequence[tuple[float, npt.NDArray[np.bool_]]] = (),
 ) -> tuple[list[DetectedObject], list[npt.NDArray[np.bool_]]]:
     claimed = np.zeros(image_hw, dtype=np.bool_)
     resolved: list[DetectedObject] = []
     occluders: list[npt.NDArray[np.bool_]] = []
     for idx, obj in enumerate(ordered):
-        occluders.append(claimed.copy())
-        own_bin = (obj.mask >= 128) & ~claimed
+        raw_bin = obj.mask >= 128
+        occ = claimed | _filter_exterior_occluders(
+            raw_bin, obj.median_depth_m, extra_occluders
+        )
+        occluders.append(occ)
+        own_bin = raw_bin & ~occ
         bbox = _mask_bbox(own_bin)
         if bbox is None:
             continue
@@ -147,17 +304,33 @@ def _resolve_overlaps_and_occluders(
     return resolved, occluders[: len(resolved)]
 
 
+def _prepare_extra_occluders(
+    extra_objects: Sequence[DetectedObject],
+    points_3d: npt.NDArray[np.float32],
+) -> list[tuple[float, npt.NDArray[np.bool_]]]:
+    extras: list[tuple[float, npt.NDArray[np.bool_]]] = []
+    for ex in extra_objects:
+        med_z = _object_median_depth(ex.mask, points_3d)
+        if med_z is not None:
+            extras.append((med_z, ex.mask >= 128))
+    return extras
+
+
 def filter_and_order_objects(
     raw_objects: Sequence[DetectedObject],
     points_3d: npt.NDArray[np.float32],
     config: SegmentConfig,
+    *,
+    extra_occluders: Sequence[DetectedObject] = (),
 ) -> tuple[list[DetectedObject], list[npt.NDArray[np.bool_]]]:
-    """Filter detections by size/depth, rank prominently, and sort near-to-far.
+    """Filter detections by size/depth/occlusion, rank, and sort near-to-far.
 
     Args:
         raw_objects: Candidate instance masks aligned to ``points_3d``.
         points_3d: Metric OpenCV ``(H, W, 3)`` pointmap.
-        config: Size, count, and area ratio filtering settings.
+        config: Size, count, occlusion, and area ratio filtering settings.
+        extra_occluders: Optional non-target detections (e.g. ``person``)
+            treated purely as closer occluders during sliver/mask filtering.
 
     Returns:
         Tuple ``(ordered_objects, occluder_masks)`` sorted front-to-back where
@@ -172,13 +345,28 @@ def filter_and_order_objects(
         if med_z is None:
             continue
         candidates.append(replace(obj, median_depth_m=med_z))
-    candidates.sort(
+    extras = _prepare_extra_occluders(extra_occluders, points_3d)
+    # Check occlusion near-to-far BEFORE truncating to max_objects.
+    candidates.sort(key=lambda item: item.median_depth_m)
+    claimed = np.zeros((height, width), dtype=np.bool_)
+    kept: list[DetectedObject] = []
+    for cand in candidates:
+        raw_bin = cand.mask >= 128
+        occ = claimed | _filter_exterior_occluders(
+            raw_bin, cand.median_depth_m, extras
+        )
+        own_bin = raw_bin & ~occ
+        claimed |= raw_bin
+        if _is_partial_sliver(cand, own_bin, occ, config):
+            continue
+        kept.append(cand)
+    kept.sort(
         key=lambda item: item.area_px / max(item.median_depth_m, 0.5),
         reverse=True,
     )
-    selected = candidates[: max(0, config.max_objects)]
+    selected = kept[: max(0, config.max_objects)]
     selected.sort(key=lambda item: item.median_depth_m)
-    return _resolve_overlaps_and_occluders(selected, (height, width))
+    return _resolve_overlaps_and_occluders(selected, (height, width), extras)
 
 
 def load_custom_masks(
@@ -222,7 +410,7 @@ def _decode_mask2former_outputs(
     for info in segments_info:
         label_id = int(info["label_id"])
         label = id2label.get(label_id, str(label_id)).lower()
-        if allowed and label not in allowed:
+        if allowed and "*" not in allowed and label not in allowed:
             continue
         seg_id = int(info["id"])
         mask_u8 = (seg_map == seg_id).astype(np.uint8) * 255
@@ -480,12 +668,15 @@ class Mask2FormerSegmenter:
 
 
 __all__ = [
+    "CLASS_PRESETS",
     "DEFAULT_VEHICLE_CLASSES",
     "MASK2FORMER_MODEL_ID",
+    "STREET_OBJECT_CLASSES",
     "DetectedObject",
     "Mask2FormerSegmenter",
     "SegmentConfig",
     "_TiledCandidate",
+    "classes_for_preset",
     "filter_and_order_objects",
     "load_custom_masks",
     "merge_tiled_detections",

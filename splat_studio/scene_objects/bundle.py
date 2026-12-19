@@ -46,6 +46,10 @@ class ObjectBundleEntry:
     splat_count: int
     front_splat_count: int
     occluder_ids: tuple[str, ...]
+    mesh_file: str | None = None
+    mesh_face_count: int = 0
+    texture_file: str | None = None
+    texture_size: int = 0
 
 
 @dataclass(frozen=True)
