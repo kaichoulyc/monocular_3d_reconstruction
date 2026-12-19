@@ -104,14 +104,15 @@ def test_trim_bottom_cropped_gaussians() -> None:
 
 
 def test_fuse_moge_and_lhmpp_end_to_end_synthetic() -> None:
-    """Verify fusion produces valid NDC splats with 0.90 front opacity floor."""
+    """Verify CPU fusion preserves soft opacity and filters opacity < 0.02."""
     rgb, alpha, pts = _synthetic_moge()
     pred = _synthetic_lhmpp_pred(240)
-    # Inject a few non-finite and dust splats that must be filtered out.
+    # Inject a non-finite splat and a near-transparent dust splat (< 0.02).
     xyz_bad = pred.xyz.copy()
     xyz_bad[0, 0] = np.nan
     op_bad = pred.opacity.copy()
     op_bad[1] = 0.01
+    op_bad[2] = 0.03
     pred_dirty = LhmppPrediction(
         xyz=xyz_bad,
         scaling=pred.scaling,
@@ -134,15 +135,15 @@ def test_fuse_moge_and_lhmpp_end_to_end_synthetic() -> None:
         )
     )
     total = int(res.subject_ndc.mean_vectors.shape[1])
-    assert total > 0
+    assert total == 238
     assert total <= budget
-    assert res.moge_count > 0
-    assert res.moge_count + res.sam3d_count == total
+    assert res.moge_count == 0
+    assert res.sam3d_count == total
     assert torch.isfinite(res.subject_ndc.mean_vectors).all()
     assert torch.isfinite(res.subject_ndc.colors).all()
-    assert (
-        float(res.subject_ndc.opacities[0, : res.moge_count].min())
-        >= 0.90 - 1e-6
-    )
+    # Soft opacities are preserved (no 0.90 opacity floor hardening).
+    assert float(res.subject_ndc.opacities.min()) >= 0.02 - 1e-6
+    assert float(res.subject_ndc.opacities.min()) < 0.05
+    assert float(res.subject_ndc.opacities.median()) < 0.50
     assert len(res.focus_center) == 3
     assert np.isfinite(res.focus_center).all()
