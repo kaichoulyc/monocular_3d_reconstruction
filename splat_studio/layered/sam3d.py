@@ -25,6 +25,11 @@ from huggingface_hub.errors import (
 from torch import nn
 
 from splat_studio.gaussians import Gaussians3D
+from splat_studio.layered.sam3d_mesh import (
+    Mesh3D,
+    SLatMeshDecoder,
+    build_slat_mesh_decoder_from_config,
+)
 from splat_studio.layered.sam3d_models import (
     MOTSparseStructureFlow,
     SLatFlowModel,
@@ -79,7 +84,7 @@ class Sam3DAuthError(ValueError):
 
 @dataclass(frozen=True)
 class Sam3DCheckpoints:
-    """Resolved local paths for the 4 3DGS SAM 3D checkpoints and configs."""
+    """Resolved local paths for the 4 3DGS (+ optional mesh) SAM 3D ckpts."""
 
     pipeline_yaml: Path
     ss_generator_yaml: Path
@@ -90,6 +95,8 @@ class Sam3DCheckpoints:
     slat_generator_ckpt: Path
     slat_decoder_gs_yaml: Path
     slat_decoder_gs_ckpt: Path
+    slat_decoder_mesh_yaml: Path | None = None
+    slat_decoder_mesh_ckpt: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -113,12 +120,13 @@ class Sam3DObjectRequest:
 
 @dataclass(frozen=True)
 class Sam3DPrediction:
-    """Canonical local 3DGS output plus PyTorch3D metric layout transform."""
+    """Canonical local 3DGS (+ optional mesh) output and layout transform."""
 
     gaussians_local: Gaussians3D
     rotation: npt.NDArray[np.float32]
     translation: npt.NDArray[np.float32]
     scale: npt.NDArray[np.float32]
+    mesh_local: Mesh3D | None = None
 
 
 @dataclass(frozen=True)
@@ -261,7 +269,9 @@ def _pick_gs_keys(pipe: dict[str, Any]) -> tuple[str, str]:
     )
 
 
-def _resolve_from_dir(root: Path) -> Sam3DCheckpoints:
+def _resolve_from_dir(
+    root: Path, *, include_mesh: bool = False
+) -> Sam3DCheckpoints:
     pipe_path = _find_local_pipeline(root)
     if pipe_path is None:
         raise Sam3DAuthError(f"pipeline.yaml not found in {root}. {_AUTH_HINT}")
@@ -278,6 +288,13 @@ def _resolve_from_dir(root: Path) -> Sam3DCheckpoints:
         "slat_decoder_gs_yaml": base / gs_cfg,
         "slat_decoder_gs_ckpt": base / gs_ckpt,
     }
+    if include_mesh and pipe.get("slat_decoder_mesh_config_path"):
+        paths["slat_decoder_mesh_yaml"] = base / str(
+            pipe["slat_decoder_mesh_config_path"]
+        )
+        paths["slat_decoder_mesh_ckpt"] = base / str(
+            pipe["slat_decoder_mesh_ckpt_path"]
+        )
     missing = [str(p) for p in paths.values() if not p.is_file()]
     if missing:
         raise Sam3DAuthError(f"Missing SAM 3D files: {', '.join(missing)}")
@@ -290,15 +307,24 @@ def _hf_rel(name: str) -> str:
 
 def resolve_sam3d_checkpoints(
     local_dir: Path | None = None,
+    *,
+    include_mesh: bool = False,
 ) -> Sam3DCheckpoints:
-    """Resolve SAM 3D 3DGS config and checkpoint paths without mesh/encoder."""
+    """Resolve SAM 3D 3DGS (and optional mesh) config and checkpoint paths."""
     env_dir = os.environ.get("SPLAT_SAM3D_DIR", "").strip()
     target_dir = local_dir or (Path(env_dir) if env_dir else None)
     if target_dir is not None:
-        return _resolve_from_dir(target_dir)
+        return _resolve_from_dir(target_dir, include_mesh=include_mesh)
     pipe_path = _hf_fetch("checkpoints/pipeline.yaml")
     pipe = _read_yaml(pipe_path)
     gs_cfg, gs_ckpt = _pick_gs_keys(pipe)
+    mesh_yaml: Path | None = None
+    mesh_ckpt: Path | None = None
+    if include_mesh and pipe.get("slat_decoder_mesh_config_path"):
+        mesh_yaml = _hf_fetch(
+            _hf_rel(str(pipe["slat_decoder_mesh_config_path"]))
+        )
+        mesh_ckpt = _hf_fetch(_hf_rel(str(pipe["slat_decoder_mesh_ckpt_path"])))
     return Sam3DCheckpoints(
         pipeline_yaml=pipe_path,
         ss_generator_yaml=_hf_fetch(
@@ -317,6 +343,8 @@ def resolve_sam3d_checkpoints(
         ),
         slat_decoder_gs_yaml=_hf_fetch(_hf_rel(gs_cfg)),
         slat_decoder_gs_ckpt=_hf_fetch(_hf_rel(gs_ckpt)),
+        slat_decoder_mesh_yaml=mesh_yaml,
+        slat_decoder_mesh_ckpt=mesh_ckpt,
     )
 
 
@@ -799,17 +827,26 @@ class Sam3DObjectsModel:
         local_dir: Path | None = None,
         ss_steps: int | None = None,
         slat_steps: int | None = None,
+        include_mesh: bool = False,
     ) -> None:
         """Configure lazy checkpoint paths and optional sampling overrides."""
         self._checkpoints = checkpoints
         self._local_dir = local_dir
         self._ss_steps = ss_steps
         self._slat_steps = slat_steps
+        self._include_mesh = include_mesh
         self._active_modules: list[nn.Module] = []
 
-    def _resolve(self) -> Sam3DCheckpoints:
-        if self._checkpoints is None:
-            self._checkpoints = resolve_sam3d_checkpoints(self._local_dir)
+    def _resolve(self, *, include_mesh: bool = False) -> Sam3DCheckpoints:
+        want_mesh = self._include_mesh or include_mesh
+        need_mesh = want_mesh and (
+            self._checkpoints is None
+            or self._checkpoints.slat_decoder_mesh_ckpt is None
+        )
+        if self._checkpoints is None or need_mesh:
+            self._checkpoints = resolve_sam3d_checkpoints(
+                self._local_dir, include_mesh=want_mesh
+            )
         return self._checkpoints
 
     def _unload_stage(self, stage_name: str) -> None:
@@ -1033,13 +1070,51 @@ class Sam3DObjectsModel:
                 torch.cuda.empty_cache()
         return results
 
+    def _load_stage3_mesh_module(self, ctx: _StageContext) -> SLatMeshDecoder:
+        yaml_path = ctx.ckpts.slat_decoder_mesh_yaml
+        ckpt_path = ctx.ckpts.slat_decoder_mesh_ckpt
+        if yaml_path is None or ckpt_path is None:
+            raise Sam3DAuthError(
+                "slat_decoder_mesh checkpoint paths are missing."
+            )
+        dec_m = build_slat_mesh_decoder_from_config(_read_yaml(yaml_path))
+        self._active_modules = [dec_m]
+        _load_strict(
+            dec_m,
+            _extract_state_dict(ckpt_path),
+            ctx.device,
+            ctx.dtype,
+        )
+        return dec_m
+
+    def _run_stage3_mesh_batch(
+        self,
+        ctx: _StageContext,
+        stage1_outputs: Sequence[_Stage1Output],
+        slat_list: Sequence[torch.Tensor],
+    ) -> list[Mesh3D]:
+        dec_m = self._load_stage3_mesh_module(ctx)
+        results: list[Mesh3D] = []
+        for st1, slat_feats in zip(stage1_outputs, slat_list, strict=True):
+            sp_lat = SparseTensor(
+                feats=slat_feats.to(device=ctx.device, dtype=ctx.dtype),
+                coords=st1.coords.to(device=ctx.device),
+                spatial_shape=(st1.spatial_res,) * 3,
+            )
+            results.append(cast(Mesh3D, dec_m(sp_lat)))
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        return results
+
     @torch.inference_mode()
     def predict_batch(
         self,
         requests: Sequence[Sam3DObjectRequest],
         device: torch.device,
+        *,
+        decode_meshes: bool = False,
     ) -> list[Sam3DPrediction]:
-        """Run stage-batched 3-stage SAM 3D 3DGS completion across objects.
+        """Run stage-batched 3-stage SAM 3D 3DGS (+ optional mesh) decoding.
 
         Each checkpoint stage is loaded exactly once for the full batch and
         unloaded before the next stage begins, keeping peak VRAM flat.
@@ -1047,13 +1122,16 @@ class Sam3DObjectsModel:
         Args:
             requests: Ordered sequence of masked object inputs.
             device: Target PyTorch device for inference.
+            decode_meshes: When ``True``, also decode FlexiCubes ``Mesh3D``
+                from the shared Stage 2 SLat features.
 
         Returns:
             List of ``Sam3DPrediction`` objects aligned with ``requests``.
         """
         if not requests:
             return []
-        ckpts = self._resolve()
+        want_mesh = self._include_mesh or decode_meshes
+        ckpts = self._resolve(include_mesh=want_mesh)
         pipe = _read_yaml(ckpts.pipeline_yaml)
         settings = _parse_pipeline_settings(
             pipe, self._ss_steps, self._slat_steps
@@ -1076,14 +1154,23 @@ class Sam3DObjectsModel:
             slat_list = self._run_stage2_batch(ctx, inputs_list, stage1_outputs)
         with self._stage_scope("stage3"):
             gs_list = self._run_stage3_batch(ctx, stage1_outputs, slat_list)
+        mesh_list: list[Mesh3D | None] = [None] * len(gs_list)
+        if want_mesh:
+            with self._stage_scope("stage3_mesh"):
+                mesh_list = list(
+                    self._run_stage3_mesh_batch(ctx, stage1_outputs, slat_list)
+                )
         return [
             Sam3DPrediction(
                 gaussians_local=gs_local,
                 rotation=st1.rotation,
                 translation=st1.translation,
                 scale=st1.scale,
+                mesh_local=mesh_local,
             )
-            for gs_local, st1 in zip(gs_list, stage1_outputs, strict=True)
+            for gs_local, st1, mesh_local in zip(
+                gs_list, stage1_outputs, mesh_list, strict=True
+            )
         ]
 
     @torch.inference_mode()

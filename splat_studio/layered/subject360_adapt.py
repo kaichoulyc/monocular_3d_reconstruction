@@ -358,15 +358,28 @@ def _build_align_context(
     )
 
 
-def align_gaussians_to_silhouette(
+def apply_aniso_se3_points(
+    points: npt.NDArray[np.float32],
+    params: npt.NDArray[np.float64],
+    pivot: npt.NDArray[np.float64],
+) -> npt.NDArray[np.float32]:
+    """Transform ``(N, 3)`` points by a bounded 9-DoF pose around pivot."""
+    trans, scale, rot, _, _ = _clamp_aniso_pose(params)
+    t_eff = pivot + trans - rot @ (scale * pivot)
+    pts64 = np.asarray(points, dtype=np.float64)
+    out = ((pts64 * scale) @ rot.T) + t_eff
+    return np.asarray(out, dtype=np.float32)
+
+
+def compute_silhouette_alignment_pose(
     gaussians: Gaussians3D,
     fg_pts: npt.NDArray[np.float32],
     alpha: npt.NDArray[np.float32],
     focal_px: float,
     *,
     occluder_mask: npt.NDArray[np.bool_] | None = None,
-) -> Gaussians3D:
-    """Align 3D Gaussians to silhouette and metric depth (9-DoF bounded)."""
+) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]] | None:
+    """Compute bounded 9-DoF silhouette/depth pose ``(params, pivot)``."""
     valid_sam = _valid_gaussian_mask(gaussians)
     fg_valid = _fg_valid_mask(fg_pts, alpha)
     n_sam = int(valid_sam.sum().item())
@@ -374,7 +387,7 @@ def align_gaussians_to_silhouette(
         n_sam < _MIN_VALID_COUNT
         or int(np.count_nonzero(fg_valid)) < _MIN_VALID_COUNT
     ):
-        return gaussians
+        return None
     grid = _build_working_grid(
         np.asarray(alpha >= 0.5, dtype=np.bool_), focal_px, occluder_mask
     )
@@ -384,14 +397,31 @@ def align_gaussians_to_silhouette(
         or sx.max() == sx.min()
         or sy.max() == sy.min()
     ):
-        return gaussians
+        return None
     pos_all = (
         gaussians.mean_vectors[0].detach().cpu().numpy().astype(np.float64)
     )
     ctx = _build_align_context(
         pos_all[valid_sam.cpu().numpy()], fg_pts, fg_valid, grid
     )
-    return _apply_aniso_se3(gaussians, _optimize_pose(ctx), ctx.pivot)
+    return _optimize_pose(ctx), ctx.pivot
+
+
+def align_gaussians_to_silhouette(
+    gaussians: Gaussians3D,
+    fg_pts: npt.NDArray[np.float32],
+    alpha: npt.NDArray[np.float32],
+    focal_px: float,
+    *,
+    occluder_mask: npt.NDArray[np.bool_] | None = None,
+) -> Gaussians3D:
+    """Align 3D Gaussians to silhouette and metric depth (9-DoF bounded)."""
+    pose = compute_silhouette_alignment_pose(
+        gaussians, fg_pts, alpha, focal_px, occluder_mask=occluder_mask
+    )
+    if pose is None:
+        return gaussians
+    return _apply_aniso_se3(gaussians, pose[0], pose[1])
 
 
 def _rasterize_closed_mask(
@@ -972,6 +1002,8 @@ def subsample_gaussians_by_importance(
 
 __all__ = [
     "align_gaussians_to_silhouette",
+    "apply_aniso_se3_points",
+    "compute_silhouette_alignment_pose",
     "densify_and_retexture_front_gaussians",
     "retexture_front_gaussians",
     "subsample_gaussians_by_importance",

@@ -1,6 +1,6 @@
 # Standing Decisions
 
-Verified against: `37e5471` (`main`)
+Verified against: `c1a4fd2` (`main`, branch `flexicubes_uv_png` adds decision 17)
 
 1. **Pure MoGe-2 + Self-Contained Gaussian Math (`Splat Studio`)**:
    - All Apple ML-SHARP checkpoints/sources (`third_party/ml-sharp/`), RK3588/RKNN NPU tooling (`tools/`, `rknn*.py`, `Dockerfile.compiler`, `run.sh`), and `push_bg_behind` ("move background to back") options were removed.
@@ -81,3 +81,8 @@ Verified against: `37e5471` (`main`)
     - Replaces the Web UI's `Full Scene` (no subject detection) path with `tools/gs_refine/` via a subprocess bridge (`gs_refine_bridge.py`, stripping `VIRTUAL_ENV`) whenever CUDA and `tools/gs_refine/.venv` are available, keeping the root Python 3.12 and `gs-refine` Python 3.10 environments strictly isolated and falling back to quick single-pass MoGe-3 on CPU-only machines.
     - Packs the retained lossless SH-3 `.ply` into `web/viewer.js`'s exact 32-byte `.splat` format using `diag(2*f/W, 2*f/H, 1)` NDC scaling and direct sRGB (no double gamma), while keeping the full `.ply` on disk for instant download.
     - Keeps SAM 3D object reconstruction intact and upgrades `Mask2FormerSegmenter` with `predict_tiled` (global + overlapping tile detection with edge-aware NMS preferring unclipped tiles for small/distant vehicles and global masks over clipped fragments for large foreground vehicles).
+
+17. **Full-Quality UV-Mapped Lossless PNG Texture Baking for FlexiCubes 3D Meshes (`splat_studio/scene_objects/{gs_render,mesh_bake,mesh_export,serve}.py`, `frontend/src/hybrid.js`)**:
+    - Replaces prototype vertex-color `COLOR_0` + partial front subdivision (which blurred license plates, caused T-junction cracks, averaged raw Gaussian centers blindly, and darkened night photo colors under PBR lights) with a full-quality UV PNG baking pipeline on top of `main` (`MoGe-3` + tiled Full-SH 3DGS + tiled Mask2Former).
+    - Adds prebuilt Windows `cp312` wheels `xatlas` and `fast-simplification` (plus explicit `trimesh`) to root `pyproject.toml` with zero local C++/CUDA compilation and keeping `tools/gs_refine/` isolated in Python 3.10.
+    - Cleans FlexiCubes dual meshes (largest/major components, `fill_holes`, `50k` quadric decimation, non-shrinking Taubin smoothing, outward-winding guard), UV-unwraps with `xatlas` (`2048×2048`, `padding=4`, `blockAlign=True`), bakes side/roof/back texels from 20 pure-PyTorch CUDA orbital 3DGS renders (de-premultiplied linear RGB + exact triangle Z-buffer + kNN fallback), projects front texels from the **unscaled native full-resolution photo** (eroded silhouette + occluder exclusion), matches linear exposure, blends smoothly across grazing angles, dilates UV gutters via EDT, embeds the lossless PNG into `.glb` with `KHR_materials_unlit` (plus optional standalone `*_albedo.png`), and renders it in `hybrid.html` with max anisotropic filtering and an instant `Unlit (Photo) | Lit (PBR)` shading toggle.

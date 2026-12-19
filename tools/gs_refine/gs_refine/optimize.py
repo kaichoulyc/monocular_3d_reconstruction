@@ -1135,6 +1135,8 @@ def run_warm_fit(
     geom: GeometryData,
     config: RefineConfig,
     rasterizer: RasterizerFn = gsplat_rasterize,
+    *,
+    preserve_indices: bool = False,
 ) -> tuple[GaussianParams, float]:
     """Run Stage 3 degree-0 photometric warm fit on source & border crops.
 
@@ -1143,6 +1145,8 @@ def run_warm_fit(
         geom: Stage 1 geometry (source RGB, metric depth, border mask).
         config: Pipeline configuration (``warm_steps``, ``max_splats``, etc.).
         rasterizer: Differentiable rasterizer callable.
+        preserve_indices: When ``True``, bypasses ``DefaultStrategy`` pruning
+            and splitting so splat indices remain 1:1 with the input order.
 
     Returns:
         Tuple ``(updated_params, source_psnr_db)`` with final inner-crop PSNR.
@@ -1156,6 +1160,15 @@ def run_warm_fit(
     state = _make_train_state(
         params, views, config, rasterizer, (config.warm_steps, False)
     )
+    if preserve_indices:
+        state = _TrainState(
+            param_dict=state.param_dict,
+            optimizers=state.optimizers,
+            means_scheduler=state.means_scheduler,
+            density=None,
+            rasterizer=state.rasterizer,
+            protected_mask=state.protected_mask,
+        )
     _run_warm_steps(state, views, config)
     updated = _detached_params(state.param_dict)
     eval_tile = config.tile_size if _should_tile(views.src_hw, config) else None

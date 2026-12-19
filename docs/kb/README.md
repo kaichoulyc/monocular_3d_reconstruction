@@ -1,6 +1,6 @@
 # System Knowledge Base
 
-Verified against: `37e5471` (`main`)
+Verified against: `c1a4fd2` (`main`, branch `flexicubes_uv_png` adds UV-mapped PNG FlexiCubes baking)
 
 This knowledge base documents the architecture, tooling, standing decisions, and verified run history for **Splat Studio**, tracked in [`kaichoulyc/monocular_gausian_splatting`](https://github.com/kaichoulyc/monocular_gausian_splatting).
 
@@ -43,6 +43,11 @@ uv --directory tools/gs_refine run --no-sync gs-refine ../../photo.jpg --tiled -
 
 # Tiled Mask2Former detection + SAM 3D object reconstruction
 uv run --no-sync python -m splat_studio.scene_objects ../../photo.jpg -o ../../out_objects_tiled --tiled --max-edge 2560 --max-objects 12 --masks-only
+
+# Decode FlexiCubes .glb meshes with 2048x2048 lossless UV-mapped PNG textures & view hybrid scene
+uv run --no-sync python -m splat_studio.scene_objects ../../photo.jpg -o ../../out_objects_uv --tiled --max-edge 2560 --max-objects 8 --export-meshes --mesh-tex-size 2048 --max-mesh-faces 50000
+uv --directory tools/gs_refine run --no-sync gs-refine ../../photo.jpg --tiled --max-edge 2560 --auto-objects --max-objects 8 --mesh-tex-size 2048 --hybrid-dir ../../out_hybrid -o ../../out_fused.ply
+uv run --no-sync python -m splat_studio.scene_objects.serve ../../out_hybrid --port 8769
 ```
 
 ## Quick Commands (macOS Apple Silicon)
