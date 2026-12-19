@@ -1,6 +1,6 @@
 # Standing Decisions
 
-Verified against: `4a38b60` + `dcabcce` (merging `flexicubes_uv_png` into `main`)
+Verified against: `b06eb85`
 
 1. **Pure MoGe-2 + Self-Contained Gaussian Math (`Splat Studio`)**:
    - All Apple ML-SHARP checkpoints/sources (`third_party/ml-sharp/`), RK3588/RKNN NPU tooling (`tools/`, `rknn*.py`, `Dockerfile.compiler`, `run.sh`), and `push_bg_behind` ("move background to back") options were removed.
@@ -23,11 +23,11 @@ Verified against: `4a38b60` + `dcabcce` (merging `flexicubes_uv_png` into `main`
    - Video export guarantees H.264 `.mp4` across browsers using WebCodecs + `mp4-muxer`, native `MediaRecorder` MP4, or server-side `ffmpeg` conversion (`/api/video/mp4`).
 
 6. **Documentation sync enforcement**:
-   - `AGENTS.md` requires updating `docs/kb/` (and `README.md` when user-facing) in the same commit as code/test changes, enforced automatically by `.agents/hooks.json` + `.agents/scripts/check_docs_sync.py` (covering `splat_studio/`, `web/`, `frontend/`, `tests/`, `desktop/`, and `tools/`, with `DOCS_SYNC_SKIP=1` for purely internal refactors).
+   - `AGENTS.md` requires updating `docs/kb/` (`tools.md`, `decisions.md`, `run-history.md`, `features/*.md`, `README.md`), `README.md` (main user-facing features and model licenses/citations), and `THIRD_PARTY_NOTICES.md` (when models/licenses change) in the same commit as code/test changes, including creating/updating per-feature "how it works" guides under `docs/kb/features/`. Enforced automatically by `.agents/hooks.json` + `.agents/scripts/check_docs_sync.py` (covering `splat_studio/`, `web/`, `frontend/`, `tests/`, `desktop/`, and `tools/`, with `DOCS_SYNC_SKIP=1` for purely internal refactors).
 
-7. **Layered & Full-Scene MoGe-2 Architecture**:
-   - **Subject Focus** (`mode="layered"`) pauses at `awaiting_mask` after BiRefNet matting, then runs sequential LaMa inpainting/outpainting, two-pass MoGe-2 geometry + inverse-depth alignment (`bg_align.py`), in-hole occlusion protection (`push_in_hole_bg_behind_fg`), native-budget FG lifting, and `.splat` / `.pt` packing with explicit CUDA cache clears between stages.
-   - **Full Scene** (`mode="full"`) runs single-pass MoGe-2 with optional tilt-aware LaMa border outpainting via `LayeredRunner.reconstruct_full`.
+7. **Layered & Full-Scene Architecture** *(later upgraded to MoGe-3 in #10 and CUDA `gs-refine` Full Scene bridge in #16)*:
+   - **Subject Focus** (`mode="layered"`) pauses at `awaiting_mask` after BiRefNet matting, then runs sequential LaMa inpainting/outpainting, two-pass MoGe geometry + inverse-depth alignment (`bg_align.py`), in-hole occlusion protection (`push_in_hole_bg_behind_fg`), native-budget FG lifting, and `.splat` / `.pt` packing with explicit CUDA cache clears between stages.
+   - **Full Scene** (`mode="full"`) runs isolated CUDA `gs-refine` when available (#16), falling back to single-pass MoGe-3 (or MoGe-2) with optional tilt-aware LaMa border outpainting via `LayeredRunner.reconstruct_full`.
 
 8. **Standalone Rust Desktop Architecture (`desktop/` — Windows x64 & macOS Apple Silicon)**:
    - Native desktop app (`eframe`/`egui` + `wgpu` + `ort` + Windows Media Foundation / macOS AVFoundation) runs with zero end-user prerequisites (no Python, Node.js, CUDA toolkit, VC++ Build Tools, Xcode Command Line Tools, or `ffmpeg`) and keeps the Python `splat_studio/` implementation intact as the numerical/visual parity oracle.
@@ -48,7 +48,7 @@ Verified against: `4a38b60` + `dcabcce` (merging `flexicubes_uv_png` into `main`
 
 10. **Pure-PyTorch MoGe-3 Sparse 3D Refiner in Python Web App (`splat_studio/layered/moge3.py`)**:
     - Upstream `microsoft/MoGe` v3 pulls `FlexGEMM` (Triton GPU kernels with no CPU fallback and no macOS wheels), which would break `uv sync --extra cpu` and CPU execution. `splat_studio/` keeps the pinned `moge` commit (`07444410f1e33f402353b99d6ccd26bd31e469e8`) for the shared 2D ViT-L backbone (`moge.model.v2.MoGeModel` with `remap_output="exp"`) and implements MoGe-3's 5-level `Sparse3DUNet` refiner (`[32, 64, 128, 256, 512]` channels, `refiner_depth_resolution=256.0`) in pure PyTorch (`NeighborCache` via packed `int64` sort + `torch.searchsorted`, active-edge `SubmanifoldConv3d` avoiding `[M, 27, C]` allocations, `PoolDown` via `torch.unique` + `index_add_`, cached-index `NearestUp`, and FP32 `voxelize` + head projections).
-    - `ForegroundGeometryModel` defaults to `microsoft/moge-3-vitl` with `SPLAT_MOGE_VERSION=3|2` and `SPLAT_MOGE_REFINE_STEPS=0..3` (default `3` on CUDA and CPU for parity), while preserving `MOGE_MODEL_ID = "microsoft/moge-2-vitl-normal"`, pinning `tools/export_desktop_onnx.py` parity/fixture oracles to `moge_version=2`, and leaving `desktop/` ONNX and `tools/gs_refine/` on MoGe-2.
+    - `ForegroundGeometryModel` defaults to `microsoft/moge-3-vitl` with `SPLAT_MOGE_VERSION=3|2` and `SPLAT_MOGE_REFINE_STEPS=0..3` (default `3` on CUDA and CPU for parity), while preserving `MOGE_MODEL_ID = "microsoft/moge-2-vitl-normal"`, pinning `tools/export_desktop_onnx.py` parity/fixture oracles to `moge_version=2`, and leaving `desktop/` ONNX on MoGe-2 (`tools/gs_refine/` later upgraded to default MoGe-3 in #15).
 
 11. **Subject 360° (Pure-PyTorch SAM 3D Objects + MoGe-3 Fusion, `splat_studio/` + `web/`)**:
     - Ports only the 4-checkpoint 3DGS inference path of `facebook/sam-3d-objects` (`pipeline.yaml`, `ss_generator`, `ss_decoder`, `slat_generator`, `slat_decoder_gs`/`slat_decoder_gs_4`) into pure PyTorch (`sam3d.py`, `sam3d_models.py`, `sam3d_sparse.py`) using `NeighborCache` packed-`int64` sparse 3D convs and sequential `bf16`/`fp16` stage unloading (`unload()` + `gc.collect()` + `torch.cuda.empty_cache()`), avoiding `spconv`, `pytorch3d`, `kaolin`, `nvdiffrast`, and `flash-attn` compilation on Windows.
@@ -74,7 +74,7 @@ Verified against: `4a38b60` + `dcabcce` (merging `flexicubes_uv_png` into `main`
     - Converts SAM 3D `colors_linear` via `linear_to_srgb -> rgb_to_sh0`, re-anchors each object's metric scale to `gs-refine`'s MoGe-2 road depth (clamped `[0.5, 2.0]`), LaMa-inpaints the union object mask into `bg_init_rgb` while retaining the original inner photo in `geom.rgb` for photometric supervision, auto-raises default `--max-splats` to `1_000_000`, excludes `object_union_mask` from source depth-anchor loss, holds `back_params` untouched during Stage 3 warm-fit, and in Stage 4 bypasses `DefaultStrategy` pruning while damping `back_params` geometry gradients (`0.15x`) so full-SH (`sh_degree=3`) lighting adapts without eroding unseen car sides/backs.
 
 15. **Full-Frame MoGe-3 Depth + Tiled High-Res 3DGS & Parallax-Matched Tiled Difix (`tools/gs_refine/gs_refine/{moge3.py,tiling.py}`)**:
-    - Preserves FlexiCubes mesh + Hybrid Viewer work on the dedicated `flexicubes` branch (`14a6069`) for future UV-mapped texture PNG baking, while unlocking native full-frame (`3664×4576`+) pure Full-SH 3DGS reconstruction without model resolution bottlenecks or crop-merge seams.
+    - Preserves FlexiCubes mesh + Hybrid Viewer work on the dedicated `flexicubes` branch (`14a6069`) for future UV-mapped texture PNG baking *(later completed and merged onto `main` in #18)*, while unlocking native full-frame (`3664×4576`+) pure Full-SH 3DGS reconstruction without model resolution bottlenecks or crop-merge seams.
     - Empirical verification on telephoto `DSC_2443.jpg` (`fov_x = 14.9°`) showed that running MoGe-2 on `1024×1024` sub-crops (`7.5°` FOV) pushed it outside its training FOV distribution and introduced `-34%` to `+155%` dome/shear depth distortion (curving straight poles and the street), whereas single-pass full-frame MoGe produces laser-straight geometry. Therefore `--tiled` always keeps full-frame MoGe depth (defaulting to pure-PyTorch `microsoft/moge-3-vitl` with `refine_steps=3` via a self-contained copy of `moge3.py`, keeping `tools/gs_refine/` isolated from `splat_studio/`, with `--moge-version 2` fallback), optimizes **one unified `.ply`** with exact shifted-principal-point `tile_size × tile_size` crop supervision (`gsplat`), and shifts each Difix source reference tile via `match_source_tile_window` (`ParallaxContext`) so novel-view refinement tracks foreground parallax without mismatches.
 
 16. **Web UI `Full Scene` Replacement via Isolated `gs_refine_bridge.py` & Tiled SAM 3D Detection (`splat_studio/scene_objects/`)**:

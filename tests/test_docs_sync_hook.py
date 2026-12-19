@@ -35,7 +35,9 @@ def test_path_classification() -> None:
     assert not hook.is_code_path("docs/kb/tools.md")
 
     assert hook.is_doc_path("docs/kb/tools.md")
+    assert hook.is_doc_path("docs/kb/features/subject-focus.md")
     assert hook.is_doc_path("README.md")
+    assert hook.is_doc_path("THIRD_PARTY_NOTICES.md")
     assert not hook.is_doc_path("web/viewer.js")
 
     assert hook.is_git_commit_command("git commit -m 'feat: x'")
@@ -59,6 +61,16 @@ def test_pre_tool_use_denies_unsynced_commit() -> None:
         payload, ["web/viewer.js", "docs/kb/tools.md"]
     )
     assert allowed == {}
+
+    allowed_feature = hook.evaluate_pre_tool_use(
+        payload, ["web/viewer.js", "docs/kb/features/subject-focus.md"]
+    )
+    assert allowed_feature == {}
+
+    allowed_notices = hook.evaluate_pre_tool_use(
+        payload, ["web/viewer.js", "THIRD_PARTY_NOTICES.md"]
+    )
+    assert allowed_notices == {}
 
 
 def test_pre_tool_use_allows_non_commit_and_skip() -> None:
@@ -95,6 +107,19 @@ def test_stop_hook_guards_uncommitted_code_only() -> None:
 
     assert (
         hook.evaluate_stop(dirty_payload, ["web/viewer.js", "docs/kb/tools.md"])
+        == {}
+    )
+    assert (
+        hook.evaluate_stop(
+            dirty_payload,
+            ["web/viewer.js", "docs/kb/features/subject-focus.md"],
+        )
+        == {}
+    )
+    assert (
+        hook.evaluate_stop(
+            dirty_payload, ["web/viewer.js", "THIRD_PARTY_NOTICES.md"]
+        )
         == {}
     )
     assert hook.evaluate_stop(dirty_payload, []) == {}

@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `4a38b60` + `dcabcce` (merging `flexicubes_uv_png` into `main`)
+Verified against: `b06eb85`
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -565,3 +565,14 @@ Verified against: `4a38b60` + `dcabcce` (merging `flexicubes_uv_png` into `main`
   - Root: `ruff format --check` (`70` files), `ruff check`, strict `mypy` (`70` source files), `pytest -q` — **`158 passed, 4 skipped`** (`28.06s`).
   - `tools/gs_refine/`: `ruff format --check` (`29` files), `ruff check`, strict `mypy` (`29` source files), `pytest -q` — **`122 passed, 2 skipped`** (`19.59s`).
   - JS: `node --test` — **`25/25 passed`** (`821ms`).
+
+## 2026-12-19 (`b06eb85`..HEAD) — Documentation Overhaul, Policy Expansion & Feature Guides
+- **Policy & Hook (`AGENTS.md`, `.agents/scripts/check_docs_sync.py`, `tests/test_docs_sync_hook.py`)**:
+  - Expanded `AGENTS.md` Documentation Sync Policy to require updating `README.md` for main/user-facing features and documenting all added model/library licenses (incl. non-commercial/gated/bundled prior terms) in `README.md` and `THIRD_PARTY_NOTICES.md`, plus maintaining per-feature "how it works" guides in `docs/kb/features/*.md`.
+  - Added `THIRD_PARTY_NOTICES.md` to `DOC_FILES` in `check_docs_sync.py`, updated deny/continue reminders, and expanded `tests/test_docs_sync_hook.py`.
+- **`README.md` & `THIRD_PARTY_NOTICES.md`**:
+  - Refreshed Overview, Features, Quick Start, env vars, Project Layout, CLI comments, and test commands to match `b06eb85` (`Focus | 360° | Full Scene`, `gs-refine` Full Scene bridge, tiled Mask2Former, watertight FlexiCubes UV PNG baking, inline Hybrid 3D viewer, `SPV1` viewer, splat import).
+  - Updated license tables & notices to cover all active models/libraries, correcting **Mask2Former** from `Apache-2.0` to `CC BY-NC 4.0 (Model Zoo weights, non-commercial); MIT (code)`, adding **MoGe-3**, **LHM++** (explicitly noting separate non-commercial licenses for bundled **Multi-HMR** and **SMPL-X**), **SAM 3D Body (MHR)**, **SAM 3D Objects**, and MIT libraries (**Spark**, **Three.js**, **xatlas**, **fast-simplification**, **trimesh**, **mp4-muxer**), plus BibTeX citations for MoGe-3, LHM++, Multi-HMR, SAM 3D Body, SAM 3D Objects, and Mask2Former.
+- **Knowledge Base (`docs/kb/`)**:
+  - Added 6 per-feature guides under `docs/kb/features/`: `subject-focus.md`, `subject-360.md`, `full-scene-and-gs-refine.md`, `multi-object-and-hybrid-meshes.md`, `viewer-import-and-video.md`, and `desktop-app.md`.
+  - Refreshed `docs/kb/{README.md, tools.md, decisions.md, run-history.md}` against `b06eb85` (fixing stale MoGe-2 references in `tools.md`, indexing `docs/kb/features/`, listing missing test files, and adding cross-references in `decisions.md`).

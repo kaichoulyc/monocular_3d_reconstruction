@@ -1,0 +1,54 @@
+# Subject Focus (`Focus` / Layered Mode)
+
+Verified against: `b06eb85`
+
+## Purpose
+
+**Subject Focus** (`mode="layered"`) turns a single photograph into a clean, tilt-explorable layered 3D Gaussian scene (`±9°` parallax in Framed mode, or unrestricted in Free 3D) by separating the foreground subject from the occluded background, reconstructing both layers in unified metric geometry, and keeping reconstructed behind-subject background splats from poking through the subject silhouette.
+
+## End-to-End Pipeline & Data Flow
+
+1. **Phase 1 — Upload & Matting (`POST /api/jobs?mode=layered`):**
+   - Validates and loads the image via `read_image` (EXIF transpose, focal length extraction from EXIF tags `41989`/`37386` with 30 mm fallback).
+   - `SubjectMattingModel` (`splat_studio/layered/matting.py`) runs **BiRefNet** (`ZhengPeng7/BiRefNet`) to generate an 8-bit grayscale subject alpha mask and computes `coverage` / `is_no_subject`.
+   - The job pauses at `phase="awaiting_mask"`, exposing `GET /api/jobs/{id}/mask`.
+2. **Interactive Mask Refinement (`web/mask_editor.js`):**
+   - Users inspect the mask in `Overlay` or `Cutout` mode, paint with `Add` / `Erase` brushes (with `Undo` / `Reset`), tune morphological `Edge grow` (`-10..+10px`) and Gaussian `Edge softness` (`0..10px`), and choose `Inpaint` vs. `No inpaint`.
+   - Users can also switch the paused job to `Subject 360°` or `Full Scene` before resuming.
+3. **Phase 2 — Sequential Reconstruction (`POST /api/jobs/{id}/reconstruct`):**
+   - `LayeredRunner.reconstruct` (`splat_studio/layered/pipeline.py`) runs each heavy stage sequentially with explicit unloading and `torch.cuda.empty_cache()` between stages:
+     1. **Mask post-processing (`matting.py`):** Applies `MaskSettings` (`edge_grow`, `edge_feather`, `inpaint_bg`) via `postprocess_mask` and creates the dilated `hole_mask` (`dilate_inpaint_mask`).
+     2. **Inpainting & border outpainting (`inpaint.py`):** Computes symmetric tilt-matched padding (`compute_tilt_border_pad`, matched to `9°` max tilt / `0.2` coverage) via `pad_for_outpaint`, and runs **LaMa** (`models/big-lama.pt`) to fill the occluded subject hole (when `inpaint_bg=True`) and outpaint the four outer borders.
+     3. **Two-pass geometry (`foreground.py`, `moge3.py`):** Runs **MoGe-3** (`microsoft/moge-3-vitl` by default, or **MoGe-2** when `SPLAT_MOGE_VERSION=2`) on the unpadded inpainted background (Pass 1) and the original photo (Pass 2).
+     4. **Inverse-depth alignment (`bg_align.py`):** `align_moge_background` aligns Pass 1 background geometry to Pass 2 on shared real background pixels, solves a damped Poisson `1/Z` system across the occluded `hole_mask`, extrapolates damped `1/Z` edge slopes across the four outpainted borders, and recomputes unit surface normals.
+     5. **Foreground & background lifting (`foreground.py`):** Cleans flying silhouette rim depth (`clean_foreground_edge_depth`), reduces edge color bleed (`decontaminate_edge_colors`), and lifts both layers into pixel-aligned, SVD-oriented `Gaussians3D` in NDC space.
+     6. **Occlusion guard, budget merge & packing (`merge.py`, `viewer_pack.py`):** `push_in_hole_bg_behind_fg` ensures in-hole background splats stay behind foreground depth `Z` and radial distance `R` without disturbing real outside background depth. `_resolve_fg_budget` reassigns unused BG splat slots to FG, `pack_budgeted_scene` serializes BG before FG on distance ties, and the server writes `.spv1` (`SPV1`), `.splat`, and retained `.pt` for on-demand metric `.ply` export.
+
+## Models, Algorithms & Coordinate Spaces
+
+- **BiRefNet** (`ZhengPeng7/BiRefNet`): High-resolution dichotomous image segmentation producing the initial `[0, 255]` alpha matte.
+- **LaMa** (`models/big-lama.pt`, TorchScript): Fourier-convolution inpainting for occluded behind-subject holes and symmetric tilt border outpainting.
+- **Pure-PyTorch MoGe-3 (`splat_studio/layered/moge3.py`):** Pairs the shared `moge.model.v2.MoGeModel` ViT-L backbone (`remap_output="exp"`) with a pure-PyTorch 5-level `Sparse3DUNet` refiner (`[32, 64, 128, 256, 512]` channels, `refiner_depth_resolution=256.0`, `NeighborCache` packed `int64` sort + `torch.searchsorted`, active-edge `SubmanifoldConv3d`, `PoolDown`/`NearestUp`, FP32 `voxelize`). Runs identically on CUDA and CPU with zero `FlexGEMM`/`Triton` dependencies.
+- **Uniform Pinhole Lifting:** Uses `_pinhole_points_from_depth` and `INTER_AREA` normal downsampling instead of `INTER_NEAREST` `(X, Y)` strides to prevent square waffle-grid artifacts at high foreground resolution.
+- **Anisotropic Grazing Stretching:** Tangentially stretches slanted-surface Gaussians (`max_grazing_stretch=3.0` FG, `12.0` BG) and applies overlap-compensated opacity (`opacity_overlap=2.5`, `radius_factor=1.25`, `alpha_threshold=0.08`) so floors and walls remain gap-free without bloating silhouettes.
+- **Coordinate Space:** Lifting occurs in metric/NDC camera space (`+X` right, `+Y` down, `+Z` forward); unprojection via `splat_studio/gaussians.py` emits metric OpenCV coordinates for `.ply` and `SPV1`.
+
+## Key Invariants & Edge Cases
+
+- Opacities are clamped before logit conversion so exported `.ply` files never contain `NaN`/`Inf`.
+- When `inpaint_bg=False`, the pipeline skips hole inpainting and filters background splats inside the cutout mask so no ghost subject texture remains behind the lifted foreground.
+- `_budget_fg_config` dynamically scales foreground resolution (`max_long_edge=4096`) to fill up to the viewer splat budget without exceeding `SPLAT_VIEW_SPLATS`.
+- `push_in_hole_bg_behind_fg` only modifies splats inside `hole_mask`, leaving unoccluded real background depth untouched.
+- BG splats are emitted before FG splats on equal-distance ties so subject edges win cleanly.
+
+## Controls, API & Environment Variables
+
+- **UI:** Mode toggle `Focus` (or `Subject Focus` in Mask Preview), Mask Editor controls (`Overlay`/`Cutout`, `Add`/`Erase`, `Brush`, `Edge grow`, `Edge softness`, `Inpaint`/`No inpaint`, `Undo`, `Reset`, `Switch to Full Scene`, `Reconstruct 3D`).
+- **API:** `POST /api/jobs?mode=layered`, `GET /api/jobs/{id}/mask`, `POST /api/jobs/{id}/reconstruct` (multipart edited `mask`, `edge_grow`, `edge_feather`, `inpaint_bg`), `DELETE /api/jobs/{id}`, `GET /api/jobs/{id}/viewer`, `GET /api/jobs/{id}/scene`, `POST`/`GET /api/jobs/{id}/scene.ply`.
+- **Env vars:** `SPLAT_MOGE_VERSION` (`3` default | `2`), `SPLAT_MOGE_REFINE_STEPS` (`0`–`3`, default `3`), `SPLAT_TORCH_DEVICE` (`auto` | `cuda` | `mps` | `cpu`), `SPLAT_VIEW_SPLATS` (default `2500000`).
+
+## Fallbacks & Failure Modes
+
+- Setting `SPLAT_MOGE_VERSION=2` falls back cleanly to `microsoft/moge-2-vitl-normal` (also used as the parity oracle for Desktop ONNX export).
+- If BiRefNet detects almost no foreground (`is_no_subject`), the Mask Preview shows a warning banner letting the user paint manually or switch to `Full Scene`.
+- In the standalone native Rust Desktop app (`desktop/`), `Subject Focus` mirrors this architecture using ONNX Runtime (`birefnet.onnx`, `lama.onnx`, `moge2.onnx`).
