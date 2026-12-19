@@ -477,3 +477,17 @@ Verified against: `37e5471` (`main`)
 - **Quality Gates**:
   - `tools/gs_refine/`: `ruff format --check` (`27` files), `ruff check`, strict `mypy` (`27` source files), `pytest -q` — **`117 passed, 2 skipped`**.
   - Root: `pytest -q` — **`133 passed, 4 skipped`**.
+
+## 2026-12-19 (`e6bf81f`..HEAD) — MoGe-3 Default in `tools/gs_refine/` & Full-Frame `3664×4576` Live GPU E2E
+- **Implementation**:
+  - Merged `tiled_highres_3dgs` (`e6bf81f`) into `main`.
+  - Ported pure-PyTorch `moge3.py` (`microsoft/moge-3-vitl`, zero new deps) into `tools/gs_refine/gs_refine/moge3.py` (fixed Python 3.10 `zip(..., strict=True)` and removed redundant `utils3d` `type: ignore`), added `"utils3d.*"` to `tools/gs_refine/pyproject.toml` mypy overrides.
+  - Added `moge_version: int = 3` and `moge_refine_steps: int = 3` to `RefineConfig`, updated `MogeGeometryModel` in `geom.py` to default to MoGe-3 (`MOGE3_MODEL_ID`) with `moge_version=2` fallback, added `--moge-version 3|2` and `--moge-refine-steps 0..3` CLI flags + `metrics.json` fields in `cli.py`, and updated `tests/test_geom.py`.
+- **Live GPU Full-Frame E2E (`DSC_2443.jpg`, `3664×4576`, 16.8 MP, `--tiled --max-edge 4580 --tile-size 1280 --max-tilt 6.0 --views-per-round 8 --rounds 2 --warm-steps 1200 --round-steps 1600 --init-splats 1200000 --max-splats 2000000 --preview-edge 1920`)**:
+  - `moge_version=3`, `moge_refine_steps=3`, `focal_px=13962.774`, `pad_px=1282`, `pivot_depth_m=93.5872`.
+  - Stage timings & VRAM: `stage1_geometry=24.162s` (`3,367.42 MB`), `stage2_init=8.856s` (`291.94 MB`), `stage3_warm_fit=39.597s` (`3,517.09 MB`), `stage4_round1=429.815s` (`7,928.13 MB`), `stage4_round2=446.199s` (`8,378.09 MB`), `stage5_export=3.415s` (`1,752.37 MB`).
+  - **Total**: **`952.193s`**, peak VRAM **`8,378.09 MB`**, **`1,995,745` splats**, `warm_psnr_db=30.675`, `source_psnr_db=30.555`, `source_ssim=0.8717`.
+  - **Visual inspection (`fullframe_detail_crops.png`, `fullframe_source_half.png`, `preview/novel_003.png`, `preview/compare_003.png`)**: Zero tile seams across all `20` tiles (`5×4`); laser-straight left lamppost, upright blue `P` sign, upright solid bus and vehicles, straight street, clean parallax-matched tiled Difix. 1:1 native `512×512` crop MAEs vs. original `3664×4576`: `taxi_plate 3.78` (driver mask/glasses/starburst headlights), `lanterns 7.39` (Kyoto crests/truck vent slats), `mpv_plate 4.40` (legible `京都 530 ろ 3 62`), `street_sign 7.77` (legible `四条通 烏丸通〜 河原町通 迂回にご協力を`).
+- **Quality Gates**:
+  - `tools/gs_refine/`: `ruff format --check` (`28` files), `ruff check`, strict `mypy` (`28` source files), `pytest -q` — **`118 passed, 2 skipped`**.
+  - Root: `pytest -q` — **`133 passed, 4 skipped`**.

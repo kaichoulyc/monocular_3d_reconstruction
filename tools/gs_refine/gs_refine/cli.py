@@ -193,6 +193,19 @@ def _add_pipeline_args(parser: argparse.ArgumentParser) -> None:
         help="Fractional overlap between adjacent tiles in [0.1, 0.5].",
     )
     parser.add_argument(
+        "--moge-version",
+        type=int,
+        choices=(2, 3),
+        default=3,
+        help="MoGe geometry model version (default: 3, or 2 fallback).",
+    )
+    parser.add_argument(
+        "--moge-refine-steps",
+        type=int,
+        default=3,
+        help="MoGe-3 sparse 3D refinement iterations in 0..3 (default: 3).",
+    )
+    parser.add_argument(
         "--max-edge",
         type=int,
         default=None,
@@ -318,6 +331,10 @@ def _validation_checks(ns: argparse.Namespace) -> list[tuple[bool, str]]:
             "--tile-overlap must be finite and in [0.1, 0.5].",
         ),
         (
+            ns.moge_refine_steps < 0 or ns.moge_refine_steps > 3,
+            "--moge-refine-steps must be in 0..3.",
+        ),
+        (
             not math.isfinite(ns.max_tilt) or ns.max_tilt < 0.0,
             "--max-tilt must be finite and >= 0.",
         ),
@@ -420,6 +437,8 @@ def _config_from_ns(ns: argparse.Namespace) -> RefineConfig:
         tiled=tiled,
         tile_size=int(ns.tile_size),
         tile_overlap=float(ns.tile_overlap),
+        moge_version=int(ns.moge_version),
+        moge_refine_steps=int(ns.moge_refine_steps),
     )
 
 
@@ -674,7 +693,10 @@ def _run_stage4_round(
             renders=fixed_renders,
             params=params,
             focal_px=ctx.geom.focal_px,
-            moge=MogeGeometryModel(),
+            moge=MogeGeometryModel(
+                moge_version=ctx.config.moge_version,
+                refine_steps=ctx.config.moge_refine_steps,
+            ),
             config=ctx.config,
             device=device,
         )
@@ -727,6 +749,8 @@ def _build_metrics_dict(bundle: _MetricsInput) -> dict[str, object]:
         "tiled": bundle.config.tiled,
         "tile_size": bundle.config.tile_size,
         "tile_overlap": bundle.config.tile_overlap,
+        "moge_version": bundle.config.moge_version,
+        "moge_refine_steps": bundle.config.moge_refine_steps,
         "image_hw": [inner_h, inner_w],
         "pad_px": bundle.geom.pad,
         "focal_px": round(float(bundle.geom.focal_px), 3),

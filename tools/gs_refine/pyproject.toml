@@ -1,7 +1,7 @@
 [project]
 name = "gs-refine"
 version = "0.1.0"
-description = "Standalone MoGe-2 to anti-aliased full-SH 3D Gaussian Splatting CLI"
+description = "Standalone MoGe-3/MoGe-2 to anti-aliased full-SH 3D Gaussian Splatting CLI"
 requires-python = ">=3.10,<3.11"
 dependencies = [
     "torch==2.4.1",
@@ -82,6 +82,7 @@ explicit_package_bases = true
 [[tool.mypy.overrides]]
 module = [
     "moge.*",
+    "utils3d.*",
     "cv2.*",
     "diffusers.*",
     "peft.*",

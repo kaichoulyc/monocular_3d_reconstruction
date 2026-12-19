@@ -38,8 +38,8 @@ uv --directory tools/gs_refine run --no-sync gs-refine ../../web/assets/example.
 uv run --no-sync python -m splat_studio.scene_objects ../../photo.jpg -o ../../out_objects --masks-only
 uv --directory tools/gs_refine run --no-sync gs-refine ../../photo.jpg --auto-objects --max-objects 8 -o ../../out_3dgs.ply
 
-# Full-frame MoGe-2 depth + tiled high-res full-SH 3DGS + parallax-matched tiled Difix
-uv --directory tools/gs_refine run --no-sync gs-refine ../../photo.jpg --tiled --max-edge 2560 --max-tilt 6.0 --preview-edge 1920 --preview-dir ../../preview_tiled -o ../../out_tiled.ply
+# Full-frame MoGe-3 depth + tiled high-res full-SH 3DGS + parallax-matched tiled Difix
+uv --directory tools/gs_refine run --no-sync gs-refine ../../photo.jpg --tiled --max-edge 4580 --tile-size 1280 --max-tilt 6.0 --views-per-round 8 --warm-steps 1200 --round-steps 1600 --init-splats 1200000 --max-splats 2000000 --preview-edge 1920 --preview-dir ../../preview_tiled -o ../../out_tiled.ply
 ```
 
 ## Quick Commands (macOS Apple Silicon)
