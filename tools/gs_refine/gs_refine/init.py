@@ -278,7 +278,8 @@ def _extract_valid_batch(
     )
     pts = geom.points_3d[mask].astype(np.float32, copy=False)
     nrm = geom.normals[mask].astype(np.float32, copy=False)
-    rgb = geom.rgb[mask]
+    rgb_src = geom.bg_init_rgb if geom.bg_init_rgb is not None else geom.rgb
+    rgb = rgb_src[mask]
     pts, nrm, rgb = _append_extra_layer(pts, nrm, rgb, geom)
     n_valid = pts.shape[0]
     radius_scale = 1.0
@@ -325,3 +326,35 @@ def initialize_gaussians(
     _validate_focal(geom.focal_px)
     batch = _extract_valid_batch(geom, config)
     return build_gaussians_from_points(batch, device)
+
+
+def concatenate_gaussians(
+    first: GaussianParams, second: GaussianParams
+) -> GaussianParams:
+    """Concatenate two compatible ``GaussianParams`` bundles along dim 0.
+
+    Args:
+        first: Leading Gaussian parameter bundle.
+        second: Trailing Gaussian parameter bundle on the same device and SH
+            band count.
+
+    Returns:
+        Combined ``GaussianParams``.
+
+    Raises:
+        ValueError: If SH band counts or devices do not match.
+    """
+    if first.sh_n.shape[1] != second.sh_n.shape[1]:
+        raise ValueError("Cannot concatenate Gaussians with different SH dims.")
+    if first.means.device != second.means.device:
+        raise ValueError("Cannot concatenate Gaussians on different devices.")
+    return GaussianParams(
+        means=torch.cat([first.means, second.means], dim=0),
+        quats=torch.cat([first.quats, second.quats], dim=0),
+        log_scales=torch.cat([first.log_scales, second.log_scales], dim=0),
+        opacity_logits=torch.cat(
+            [first.opacity_logits, second.opacity_logits], dim=0
+        ),
+        sh0=torch.cat([first.sh0, second.sh0], dim=0),
+        sh_n=torch.cat([first.sh_n, second.sh_n], dim=0),
+    )

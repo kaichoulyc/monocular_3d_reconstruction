@@ -105,6 +105,7 @@ BiRefNet (`ZhengPeng7/BiRefNet`) and MoGe-3 (`microsoft/moge-3-vitl`, with pure-
 | `splat_studio/gaussians.py` | `Gaussians3D`, quaternion/covariance math, unprojection, binary `.ply` export |
 | `splat_studio/model.py` | EXIF-aware image loading, device selection, `.splat` packing, PLY export |
 | `splat_studio/layered/` | BiRefNet matting, LaMa inpainting/outpainting, pure-PyTorch MoGe-3/MoGe-2 lifting, depth alignment, packing, video |
+| `splat_studio/scene_objects/` | Mask2Former vehicle segmentation, stage-batched SAM 3D extraction, occlusion-aware alignment, versioned Objects Bundle CLI |
 | `frontend/` | React 19 + Tailwind CSS v4 + Vite UI source |
 | `web/` | WebGL 2 `.splat` viewer, mask editor, workflow timeline, MP4 exporter |
 | `desktop/` | Standalone Rust desktop workspace (`splat-core`, `splat-models`, `splat-infer`, `splat-render`, `splat-video`, `splat-app`), Windows NSIS installer, and macOS `.dmg` packager (`desktop/installer/`) |
@@ -127,6 +128,13 @@ uv --directory tools/gs_refine run --no-sync gs-refine ../../web/assets/example.
 
 # Fast local mode without diffusion refinement (defaults to SH degree 0)
 uv --directory tools/gs_refine run --no-sync gs-refine ../../photo.jpg --no-difix
+
+# Multi-object street recreation (auto-runs splat_studio.scene_objects for vehicles + raises default --max-splats to 1000000)
+uv --directory tools/gs_refine run --no-sync gs-refine ../../photo.jpg --auto-objects --max-objects 8 -o ../../out_3dgs.ply --preview-dir ../../preview
+
+# Inspect/curate masks first, then reuse the bundle
+uv run --no-sync python -m splat_studio.scene_objects ../../photo.jpg -o ../../out_objects --masks-only
+uv --directory tools/gs_refine run --no-sync gs-refine ../../photo.jpg --objects-dir ../../out_objects -o ../../out_3dgs.ply
 ```
 
 Note that `uv --directory tools/gs_refine` runs with `tools/gs_refine/` as the working directory, so relative paths like `../../web/assets/example.webp` resolve relative to `tools/gs_refine/` (or pass absolute paths). Preview flags default to `--preview-edge 1280 --turntable-frames 120 --turntable-fps 30`. Requires a CUDA GPU and `models/big-lama.pt` (downloaded by `.\run.bat -SetupOnly`, or passed via `--lama-checkpoint`; falls back to bounded-frustum mode if omitted). Also invokable via `uv --directory tools/gs_refine run --no-sync python -m gs_refine`.
@@ -166,6 +174,7 @@ Splat Studio's source code is licensed under the [MIT License](LICENSE). Third-p
 | **LaMa** | Python Web UI, Desktop ONNX, `gs-refine` | [`advimman/lama`](https://github.com/advimman/lama) / [`enesmsahin/simple-lama-inpainting`](https://github.com/enesmsahin/simple-lama-inpainting) | Apache-2.0 | [`docs/licenses/Apache-2.0-LaMa.txt`](docs/licenses/Apache-2.0-LaMa.txt) |
 | **MoGe-3** (+ `facebook/dinov2-large`) | Python Web UI (default) | [`microsoft/moge-3-vitl`](https://huggingface.co/microsoft/moge-3-vitl) / [`microsoft/MoGe`](https://github.com/microsoft/MoGe) | **CC BY-NC-SA 4.0 (weights, non-commercial)**; MIT (code); Apache-2.0 (DINOv2) | [`docs/licenses/CC-BY-NC-SA-4.0-MoGe2.txt`](docs/licenses/CC-BY-NC-SA-4.0-MoGe2.txt) |
 | **MoGe-2** (+ `facebook/dinov2-large`) | Desktop ONNX, `gs-refine`, Python fallback | [`microsoft/moge-2-vitl-normal`](https://huggingface.co/microsoft/moge-2-vitl-normal) / [`microsoft/MoGe`](https://github.com/microsoft/MoGe) | **CC BY-NC-SA 4.0 (weights, non-commercial)**; MIT (code); Apache-2.0 (DINOv2) | [`docs/licenses/CC-BY-NC-SA-4.0-MoGe2.txt`](docs/licenses/CC-BY-NC-SA-4.0-MoGe2.txt) |
+| **Mask2Former** | `splat_studio.scene_objects` / `gs-refine --auto-objects` | [`facebook/mask2former-swin-large-coco-instance`](https://huggingface.co/facebook/mask2former-swin-large-coco-instance) | Apache-2.0 | — |
 | **Difix3D+** | `gs-refine` (optional Stage 4) | [`nvidia/difix_ref`](https://huggingface.co/nvidia/difix_ref) / [`nv-tlabs/Difix3D`](https://github.com/nv-tlabs/Difix3D) | **NVIDIA License (research / non-commercial)** + [`stabilityai/sd-turbo` terms](https://huggingface.co/stabilityai/sd-turbo/blob/main/LICENSE.md) | [`docs/licenses/NVIDIA-Difix3D.txt`](docs/licenses/NVIDIA-Difix3D.txt) |
 | **gsplat** | `gs-refine` | [`nerfstudio-project/gsplat`](https://github.com/nerfstudio-project/gsplat) | Apache-2.0 | — |
 | **shadcn/ui** | Web frontend (`frontend/`) | [`shadcn/ui`](https://ui.shadcn.com/) | MIT | [`docs/LICENSE-shadcn.md`](docs/LICENSE-shadcn.md) |

@@ -33,6 +33,10 @@ powershell -ExecutionPolicy Bypass -File .\desktop\installer\build_installer.ps1
 # Sync and run standalone full-SH 3DGS refinement CLI (CUDA required; paths resolve from tools/gs_refine/)
 uv --directory tools/gs_refine sync --python 3.10
 uv --directory tools/gs_refine run --no-sync gs-refine ../../web/assets/example.webp -o ../../out_3dgs.ply
+
+# Extract multi-object vehicle SAM 3D bundle (or use --auto-objects inside gs-refine)
+uv run --no-sync python -m splat_studio.scene_objects ../../photo.jpg -o ../../out_objects --masks-only
+uv --directory tools/gs_refine run --no-sync gs-refine ../../photo.jpg --auto-objects --max-objects 8 -o ../../out_3dgs.ply
 ```
 
 ## Quick Commands (macOS Apple Silicon)

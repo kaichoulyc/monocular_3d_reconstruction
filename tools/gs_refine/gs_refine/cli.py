@@ -31,10 +31,20 @@ from gs_refine.export import (
     export_preview_artifacts,
     save_full_sh_ply,
 )
-from gs_refine.geom import MogeGeometryModel, prepare_scene_geometry
+from gs_refine.geom import (
+    MogeGeometryModel,
+    prepare_objects_bg_geometry,
+    prepare_scene_geometry,
+)
 from gs_refine.image_io import load_and_prepare_image
-from gs_refine.init import initialize_gaussians
+from gs_refine.init import concatenate_gaussians, initialize_gaussians
 from gs_refine.losses import ssim_loss
+from gs_refine.objects import (
+    LoadedObjectsBundle,
+    load_objects_gaussians,
+    load_objects_masks,
+    run_auto_objects_extractor,
+)
 from gs_refine.optimize import (
     DistillRoundRequest,
     RasterizeRequest,
@@ -64,6 +74,20 @@ class _MetricsInput:
     seeded_total: int
     stage_metrics: list[StageMetrics]
     total_elapsed_s: float
+    objects_count: int = 0
+    object_splats: int = 0
+    objects_dir: Path | None = None
+
+
+@dataclass(frozen=True)
+class _Stage4Ctx:
+    """Bundled inputs for Stage 4 progressive Difix refinement."""
+
+    geom: GeometryData
+    pivot_depth: float
+    config: RefineConfig
+    stage_metrics: list[StageMetrics]
+    protected_mask: torch.Tensor | None = None
 
 
 def _add_io_args(parser: argparse.ArgumentParser) -> None:
@@ -114,6 +138,34 @@ def _add_pipeline_args(parser: argparse.ArgumentParser) -> None:
         help="Enable BiRefNet layered background inpainting in Stage 1.",
     )
     parser.add_argument(
+        "--objects-dir",
+        type=Path,
+        default=None,
+        help="Path to a splat_studio.scene_objects bundle directory.",
+    )
+    parser.add_argument(
+        "--auto-objects",
+        action="store_true",
+        help="Automatically run splat_studio.scene_objects before Stage 1.",
+    )
+    parser.add_argument(
+        "--max-objects",
+        type=int,
+        default=8,
+        help="Maximum objects extracted when --auto-objects is set.",
+    )
+    parser.add_argument(
+        "--object-classes",
+        type=str,
+        default="car,bus,truck,motorcycle,bicycle",
+        help="Comma-separated COCO classes for --auto-objects.",
+    )
+    parser.add_argument(
+        "--objects-compose-after",
+        action="store_true",
+        help="Composite SAM 3D objects right before export instead of jointly.",
+    )
+    parser.add_argument(
         "--max-edge", type=int, default=1024, help="Max working long edge (px)."
     )
     parser.add_argument(
@@ -157,7 +209,13 @@ def _add_opt_args(parser: argparse.ArgumentParser) -> None:
         help="Initial splats cap (default: min(300000, --max-splats)).",
     )
     parser.add_argument(
-        "--max-splats", type=int, default=600_000, help="Hard max splats cap."
+        "--max-splats",
+        type=int,
+        default=None,
+        help=(
+            "Hard max splats cap (default: 600000, or 1000000 with "
+            "--objects-dir / --auto-objects)."
+        ),
     )
 
 
@@ -197,7 +255,15 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _effective_max_splats(ns: argparse.Namespace) -> int:
+    if ns.max_splats is not None:
+        return int(ns.max_splats)
+    has_objects = ns.objects_dir is not None or bool(ns.auto_objects)
+    return 1_000_000 if has_objects else 600_000
+
+
 def _validation_checks(ns: argparse.Namespace) -> list[tuple[bool, str]]:
+    eff_max = _effective_max_splats(ns)
     return [
         (ns.max_edge < 8, "--max-edge must be at least 8."),
         (
@@ -212,11 +278,15 @@ def _validation_checks(ns: argparse.Namespace) -> list[tuple[bool, str]]:
             ns.init_splats is not None and ns.init_splats < 1,
             "--init-splats must be >= 1.",
         ),
-        (ns.max_splats < 1, "--max-splats must be >= 1."),
         (
-            ns.init_splats is not None and ns.init_splats > ns.max_splats,
+            ns.max_splats is not None and ns.max_splats < 1,
+            "--max-splats must be >= 1.",
+        ),
+        (
+            ns.init_splats is not None and ns.init_splats > eff_max,
             "--init-splats must be <= --max-splats.",
         ),
+        (ns.max_objects < 1, "--max-objects must be >= 1."),
         (
             ns.focal_mm is not None
             and (not math.isfinite(ns.focal_mm) or ns.focal_mm <= 0.0),
@@ -242,10 +312,15 @@ def _config_from_ns(ns: argparse.Namespace) -> RefineConfig:
         if ns.sh_degree is not None
         else (0 if ns.no_difix else 3)
     )
+    has_objects = ns.objects_dir is not None or bool(ns.auto_objects)
+    default_max = 1_000_000 if has_objects else 600_000
+    max_splats = (
+        int(ns.max_splats) if ns.max_splats is not None else default_max
+    )
     init_splats = (
         int(ns.init_splats)
         if ns.init_splats is not None
-        else min(RefineConfig().init_splats, int(ns.max_splats))
+        else min(RefineConfig().init_splats, max_splats)
     )
     return RefineConfig(
         max_edge=int(ns.max_edge),
@@ -256,7 +331,7 @@ def _config_from_ns(ns: argparse.Namespace) -> RefineConfig:
         round_steps=int(ns.round_steps),
         sh_degree=sh_degree,
         init_splats=init_splats,
-        max_splats=int(ns.max_splats),
+        max_splats=max_splats,
         use_difix=not bool(ns.no_difix),
         border_outpaint=not bool(ns.no_border_outpaint),
         layered=bool(ns.layered),
@@ -267,6 +342,11 @@ def _config_from_ns(ns: argparse.Namespace) -> RefineConfig:
         turntable_frames=int(ns.turntable_frames),
         preview_edge=int(ns.preview_edge),
         seed=int(ns.seed),
+        objects_dir=ns.objects_dir,
+        auto_objects=bool(ns.auto_objects),
+        max_objects=int(ns.max_objects),
+        object_classes=str(ns.object_classes),
+        objects_compose_after=bool(ns.objects_compose_after),
     )
 
 
@@ -447,37 +527,55 @@ def _render_and_refine_views(
 
 def _run_stage4_round(
     params: GaussianParams,
-    geom: GeometryData,
-    pivot_depth: float,
-    config: RefineConfig,
+    ctx: _Stage4Ctx,
     round_idx: int,
 ) -> tuple[GaussianParams, float, int, list[NovelRender]]:
     device = params.means.device
     fixed_renders = _render_and_refine_views(
-        params, geom, pivot_depth, config, round_idx
+        params, ctx.geom, ctx.pivot_depth, ctx.config, round_idx
     )
     seeded_params, seeded_count = seed_hole_gaussians(
         SeedHoleRequest(
             renders=fixed_renders,
             params=params,
-            focal_px=geom.focal_px,
+            focal_px=ctx.geom.focal_px,
             moge=MogeGeometryModel(),
-            config=config,
+            config=ctx.config,
             device=device,
         )
     )
     _release_cuda_cache()
+    round_mask = _extend_protected_mask(
+        ctx.protected_mask, int(seeded_params.means.shape[0]), device
+    )
     distilled_params, round_psnr = run_distillation_round(
         DistillRoundRequest(
             params=seeded_params,
-            geom=geom,
+            geom=ctx.geom,
             novel_views=fixed_renders,
-            config=config,
+            config=ctx.config,
             round_idx=round_idx,
+            protected_mask=round_mask,
         )
     )
     _release_cuda_cache()
     return distilled_params, round_psnr, seeded_count, fixed_renders
+
+
+def _extend_protected_mask(
+    mask: torch.Tensor | None,
+    total_len: int,
+    device: torch.device,
+) -> torch.Tensor | None:
+    if mask is None:
+        return None
+    if mask.shape[0] == total_len:
+        return mask
+    pad_n = max(0, total_len - int(mask.shape[0]))
+    if pad_n == 0:
+        return mask[:total_len]
+    extra = torch.zeros((pad_n,), dtype=torch.bool, device=device)
+    return torch.cat([mask.to(device), extra], dim=0)
 
 
 def _build_metrics_dict(bundle: _MetricsInput) -> dict[str, object]:
@@ -503,6 +601,11 @@ def _build_metrics_dict(bundle: _MetricsInput) -> dict[str, object]:
             else None
         ),
         "seeded_hole_splats": bundle.seeded_total,
+        "objects_count": bundle.objects_count,
+        "object_splats": bundle.object_splats,
+        "objects_dir": (
+            str(bundle.objects_dir) if bundle.objects_dir is not None else None
+        ),
         "peak_vram_mb": round(peak_mb, 2),
         "total_elapsed_s": round(bundle.total_elapsed_s, 3),
         "stages": [
@@ -518,25 +621,27 @@ def _build_metrics_dict(bundle: _MetricsInput) -> dict[str, object]:
 
 def _run_stage4_loop(
     params: GaussianParams,
-    geom: GeometryData,
-    pivot_depth: float,
-    config: RefineConfig,
-    stage_metrics: list[StageMetrics],
+    ctx: _Stage4Ctx,
 ) -> tuple[GaussianParams, float, int, list[NovelRender] | None]:
     device = params.means.device
     last_psnr = 0.0
     seeded_total = 0
     last_difix_renders: list[NovelRender] | None = None
-    if not (config.use_difix and config.rounds > 0):
+    if not (ctx.config.use_difix and ctx.config.rounds > 0):
         return params, last_psnr, seeded_total, last_difix_renders
-    for round_idx in range(1, config.rounds + 1):
+    cur_mask = ctx.protected_mask
+    for round_idx in range(1, ctx.config.rounds + 1):
         _reset_cuda_peak(device)
         t0 = time.perf_counter()
+        round_ctx = replace(ctx, protected_mask=cur_mask)
         params, last_psnr, added, last_difix_renders = _run_stage4_round(
-            params, geom, pivot_depth, config, round_idx
+            params, round_ctx, round_idx
+        )
+        cur_mask = _extend_protected_mask(
+            cur_mask, int(params.means.shape[0]), device
         )
         seeded_total += added
-        _record_stage(stage_metrics, f"stage4_round{round_idx}", t0, device)
+        _record_stage(ctx.stage_metrics, f"stage4_round{round_idx}", t0, device)
     return params, last_psnr, seeded_total, last_difix_renders
 
 
@@ -637,21 +742,130 @@ def _export_preview_if_requested(
     )
 
 
+def _resolve_bundle_dir(
+    output_ply: Path,
+    config: RefineConfig,
+) -> Path | None:
+    if config.objects_dir is not None:
+        return config.objects_dir
+    if not config.auto_objects:
+        return None
+    if config.preview_dir is not None:
+        return config.preview_dir / "objects_bundle"
+    return output_ply.parent / f"{output_ply.stem}_objects"
+
+
+def _run_stage0_objects(
+    input_path: Path,
+    output_ply: Path,
+    config: RefineConfig,
+    stage_metrics: list[StageMetrics],
+) -> Path | None:
+    bundle_dir = _resolve_bundle_dir(output_ply, config)
+    if bundle_dir is None:
+        return None
+    if not config.auto_objects:
+        return bundle_dir
+    t0 = time.perf_counter()
+    run_auto_objects_extractor(input_path, bundle_dir, config)
+    stage_metrics.append(
+        StageMetrics(
+            stage="stage0_objects",
+            elapsed_s=time.perf_counter() - t0,
+            peak_vram_mb=0.0,
+        )
+    )
+    return bundle_dir
+
+
 def _run_stage1_geometry(
     input_path: Path,
     config: RefineConfig,
     device: torch.device,
     stage_metrics: list[StageMetrics],
+    bundle_dir: Path | None = None,
 ) -> GeometryData:
     _reset_cuda_peak(device)
     t0 = time.perf_counter()
     prepared = load_and_prepare_image(
         input_path, max_edge=config.max_edge, focal_mm=config.focal_mm
     )
-    geom = prepare_scene_geometry(prepared, config, device)
+    if bundle_dir is not None:
+        h_in, w_in = prepared.rgb.shape[:2]
+        ext_mask = load_objects_masks(bundle_dir, (int(h_in), int(w_in)))
+        geom = prepare_objects_bg_geometry(prepared, config, device, ext_mask)
+    else:
+        geom = prepare_scene_geometry(prepared, config, device)
     _release_cuda_cache()
     _record_stage(stage_metrics, "stage1_geometry", t0, device)
     return geom
+
+
+def _trim_bg_for_budget(
+    bg_params: GaussianParams, max_bg: int
+) -> GaussianParams:
+    count = int(bg_params.means.shape[0])
+    if max_bg <= 0:
+        return GaussianParams(
+            means=bg_params.means[:0],
+            quats=bg_params.quats[:0],
+            log_scales=bg_params.log_scales[:0],
+            opacity_logits=bg_params.opacity_logits[:0],
+            sh0=bg_params.sh0[:0],
+            sh_n=bg_params.sh_n[:0],
+        )
+    if count <= max_bg:
+        return bg_params
+    opac = torch.sigmoid(bg_params.opacity_logits.detach().flatten())
+    keep = torch.topk(opac, max_bg, largest=True, sorted=False).indices
+    keep = torch.sort(keep).values
+    return GaussianParams(
+        means=bg_params.means[keep],
+        quats=bg_params.quats[keep],
+        log_scales=bg_params.log_scales[keep],
+        opacity_logits=bg_params.opacity_logits[keep],
+        sh0=bg_params.sh0[keep],
+        sh_n=bg_params.sh_n[keep],
+    )
+
+
+def _load_bundle_if_active(
+    bundle_dir: Path | None,
+    geom: GeometryData,
+    config: RefineConfig,
+    device: torch.device,
+) -> LoadedObjectsBundle | None:
+    if bundle_dir is None:
+        return None
+    _, inner_h, inner_w = _extract_inner_crop(geom)
+    return load_objects_gaussians(
+        bundle_dir, geom.object_depth_ref, (inner_h, inner_w), config, device
+    )
+
+
+def _attach_back_objects(
+    params: GaussianParams,
+    bundle: LoadedObjectsBundle | None,
+    config: RefineConfig,
+) -> tuple[GaussianParams, torch.Tensor | None]:
+    if bundle is None or config.objects_compose_after:
+        return params, None
+    n_back = int(bundle.back_params.means.shape[0])
+    if n_back == 0:
+        return params, None
+    max_existing = max(0, config.max_splats - n_back)
+    trimmed = _trim_bg_for_budget(params, max_existing)
+    combined = concatenate_gaussians(trimmed, bundle.back_params)
+    n_lead = int(trimmed.means.shape[0])
+    dev = combined.means.device
+    prot = torch.cat(
+        [
+            torch.zeros((n_lead,), dtype=torch.bool, device=dev),
+            torch.ones((n_back,), dtype=torch.bool, device=dev),
+        ],
+        dim=0,
+    )
+    return combined, prot
 
 
 def _run_stage2_init(
@@ -714,6 +928,33 @@ def _resolve_source_psnr(
     return round_psnr if config.use_difix and config.rounds > 0 else warm_psnr
 
 
+def _prepare_warm_params(
+    bg_params: GaussianParams,
+    bundle: LoadedObjectsBundle | None,
+    config: RefineConfig,
+) -> GaussianParams:
+    if bundle is None or config.objects_compose_after:
+        return bg_params
+    n_front = int(bundle.front_params.means.shape[0])
+    n_back = int(bundle.back_params.means.shape[0])
+    bg_cap = max(0, config.max_splats - n_front - n_back)
+    return concatenate_gaussians(
+        _trim_bg_for_budget(bg_params, bg_cap), bundle.front_params
+    )
+
+
+def _compose_after_if_requested(
+    params: GaussianParams,
+    bundle: LoadedObjectsBundle | None,
+    config: RefineConfig,
+) -> GaussianParams:
+    if bundle is None or not config.objects_compose_after:
+        return params
+    return concatenate_gaussians(
+        concatenate_gaussians(params, bundle.front_params), bundle.back_params
+    )
+
+
 def _run_stages_and_collect(
     input_path: Path,
     output_ply: Path,
@@ -724,17 +965,32 @@ def _run_stages_and_collect(
 ]:
     stage_metrics: list[StageMetrics] = []
     start_t = time.perf_counter()
-    geom = _run_stage1_geometry(input_path, config, device, stage_metrics)
-    params = _run_stage2_init(geom, config, device, stage_metrics)
-    params, warm_psnr = _run_stage3_warm(params, geom, config, stage_metrics)
-    pivot_depth = compute_pivot_depth(geom.points_3d, geom.valid_mask)
-    params, round_psnr, seeded, last_difix = _run_stage4_loop(
-        params, geom, pivot_depth, config, stage_metrics
+    bundle_dir = _run_stage0_objects(
+        input_path, output_ply, config, stage_metrics
     )
+    geom = _run_stage1_geometry(
+        input_path, config, device, stage_metrics, bundle_dir
+    )
+    bg_params = _run_stage2_init(geom, config, device, stage_metrics)
+    bundle = _load_bundle_if_active(bundle_dir, geom, config, device)
+    warm_in = _prepare_warm_params(bg_params, bundle, config)
+    params, warm_psnr = _run_stage3_warm(warm_in, geom, config, stage_metrics)
+    params, prot_mask = _attach_back_objects(params, bundle, config)
+    pivot_depth = compute_pivot_depth(geom.points_3d, geom.valid_mask)
+    s4_ctx = _Stage4Ctx(geom, pivot_depth, config, stage_metrics, prot_mask)
+    params, round_psnr, seeded, last_difix = _run_stage4_loop(params, s4_ctx)
+    params = _compose_after_if_requested(params, bundle, config)
     splats, eval_psnr, ssim = _run_stage5_export(
         params, geom, output_ply, config, stage_metrics
     )
     psnr = _resolve_source_psnr(eval_psnr, ssim, round_psnr, warm_psnr, config)
+    obj_count = 0 if bundle is None else bundle.object_count
+    obj_splats = (
+        0
+        if bundle is None
+        else int(bundle.front_params.means.shape[0])
+        + int(bundle.back_params.means.shape[0])
+    )
     summary = _MetricsInput(
         input_path,
         output_ply,
@@ -748,6 +1004,9 @@ def _run_stages_and_collect(
         seeded,
         stage_metrics,
         time.perf_counter() - start_t,
+        objects_count=obj_count,
+        object_splats=obj_splats,
+        objects_dir=bundle_dir,
     )
     return params, geom, pivot_depth, summary, last_difix
 
