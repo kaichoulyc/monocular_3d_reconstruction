@@ -7,7 +7,6 @@ import {
   pickVideoMimeType,
   pickWebCodecsConfig,
   recordLoopVideo,
-  turntableOrbitAngles,
 } from "../web/video_export.js";
 
 test("pickVideoMimeType prefers MP4 H.264 levels, falls back to WebM, and handles none", () => {
@@ -319,92 +318,4 @@ test("recordLoopVideo falls back to MediaRecorder + MP4 transcode when WebCodecs
   } finally {
     globalThis.requestAnimationFrame = prevRaf;
   }
-});
-
-test("turntableOrbitAngles sweeps full 360 yaw with subtle pitch wave", () => {
-  assert.deepEqual(turntableOrbitAngles(0), [0, 0]);
-
-  const [yawHalf, pitchHalf] = turntableOrbitAngles(0.5);
-  assert.ok(Math.abs(yawHalf - Math.PI) < 1e-12);
-  assert.ok(Math.abs(pitchHalf) < 1e-12);
-
-  const [yawEnd, pitchEnd] = turntableOrbitAngles(1);
-  assert.ok(Math.abs(yawEnd - Math.PI * 2) < 1e-12);
-  assert.ok(Math.abs(pitchEnd) < 1e-12);
-
-  const [yawQuarter, pitchQuarter] = turntableOrbitAngles(0.25, 0.08);
-  assert.ok(Math.abs(yawQuarter - Math.PI / 2) < 1e-12);
-  assert.ok(Math.abs(pitchQuarter + 0.08) < 1e-12);
-});
-
-test("recordLoopVideo defaults to 6s turntable loop when orbit_mode is 360", async () => {
-  const anglesLog = [];
-
-  class FakeVideoFrame {
-    constructor(_canvas, init) {
-      this.timestamp = init.timestamp;
-    }
-    close() {}
-  }
-
-  class FakeVideoEncoder {
-    static async isConfigSupported(cfg) {
-      return { supported: cfg.codec === "avc1.42E01F", config: cfg };
-    }
-    constructor({ output }) {
-      this.output = output;
-      this.state = "unconfigured";
-      this.encodeQueueSize = 0;
-    }
-    configure() {
-      this.state = "configured";
-    }
-    encode() {
-      const meta =
-        anglesLog.length === 1
-          ? { decoderConfig: { codec: "avc1.42E01F", description: new Uint8Array([1, 66, 0, 31]) } }
-          : {};
-      this.output({ byteLength: 4 }, meta);
-    }
-    async flush() {}
-    close() {
-      this.state = "closed";
-    }
-  }
-
-  class FakeMuxer {
-    constructor({ target }) {
-      this.target = target;
-    }
-    addVideoChunk() {}
-    finalize() {
-      this.target.buffer = new Uint8Array([0, 0, 0, 24]).buffer;
-    }
-  }
-
-  class FakeArrayBufferTarget {
-    constructor() {
-      this.buffer = new ArrayBuffer(0);
-    }
-  }
-
-  const viewer = {
-    scene: { width: 800, height: 600, orbit_mode: "360" },
-    canvas: {},
-    beginExport: () => {},
-    setExportAngles: angles => anglesLog.push(angles),
-    endExport: () => {},
-  };
-
-  const result = await recordLoopVideo(viewer, {
-    fps: 30,
-    VideoEncoderCtor: FakeVideoEncoder,
-    VideoFrameCtor: FakeVideoFrame,
-    loadMuxer: async () => ({ Muxer: FakeMuxer, ArrayBufferTarget: FakeArrayBufferTarget }),
-  });
-
-  assert.equal(anglesLog.length, 180);
-  assert.deepEqual(anglesLog[0], [0, 0]);
-  assert.ok(Math.abs(anglesLog[90][0] - Math.PI) < 1e-12);
-  assert.equal(result.ext, "mp4");
 });

@@ -76,8 +76,6 @@ function predictSeconds(scene) {
     t.inpaint,
     t.predict_bg,
     t.predict_fg,
-    t.complete_360,
-    t.fuse,
   ];
   if (parts.some(Number.isFinite)) {
     return parts.reduce((sum, v) => sum + (Number.isFinite(v) ? v : 0), 0);
@@ -113,7 +111,6 @@ async function jsonResponse(response) {
 }
 
 function dispatchMode() {
-  const awaitingMask = selected.phase === "awaiting_mask" && !selected.pending && !activeGeneration;
   const locked = Boolean(activeGeneration) || Boolean(selected.pending) ||
     selected.phase === "awaiting_mask" || Boolean(selected.result);
   const activeMode = (selected.result || selected.pending || selected.phase === "awaiting_mask")
@@ -123,7 +120,6 @@ function dispatchMode() {
     detail: {
       mode: activeMode,
       locked,
-      awaitingMask,
       fullQuality,
       fullAutoObjects,
       fullExportMeshes,
@@ -132,13 +128,6 @@ function dispatchMode() {
       sam3dAvailable: Boolean(server.sam3d_available),
     },
   }));
-}
-
-function default360Engine() {
-  if (server.lhmpp_available !== false) return "lhmpp";
-  if (server.sam3d_body_available !== false) return "body";
-  if (server.sam3d_available) return "objects";
-  return "lhmpp";
 }
 
 function dispatchMaskState() {
@@ -152,7 +141,6 @@ function dispatchMaskState() {
       edgeGrow: selected.edgeGrow ?? 0,
       edgeFeather: selected.edgeFeather ?? 1,
       inpaintBg: selected.inpaintBg ?? true,
-      subject360Engine: selected.subject360Engine ?? default360Engine(),
       canUndo: maskEditor?.canUndo() ?? false,
       dirty: maskEditor?.isDirty() ?? false,
       noSubjectDetected: Boolean(selected.maskMeta?.no_subject_detected),
@@ -205,25 +193,8 @@ function presentStatus() {
     : selected.phase === "awaiting_mask" ? "Review the subject mask, then click Reconstruct 3D."
     : selected.file ? "Generate a scene to measure each stage." : "Upload an image to measure each stage.";
   workflow.update(selected.workflow ?? emptyWorkflow, summary);
-  const activeMode = selected.phase === "awaiting_mask"
-    ? (selected.mode ?? selectedMode)
-    : selectedMode;
-  const activeEngine = selected.subject360Engine ?? default360Engine();
-  let sam3dHint = "";
-  if (server.ready && activeMode === "subject360" && !selected.result && !selected.pending) {
-    if (activeEngine === "lhmpp" && server.lhmpp_available === false) {
-      sam3dHint = server.lhmpp_detail || "LHM++ (Human) requires LHMPP-700M weights and prior files.";
-    } else if (activeEngine === "body" && server.sam3d_body_available === false) {
-      sam3dHint = server.sam3d_body_detail || "Body (MHR) requires SAM 3D Body weights or Hugging Face authentication.";
-    } else if (activeEngine === "objects" && server.sam3d_available === false) {
-      sam3dHint = server.sam3d_detail || "General (Objects) requires SAM 3D Objects weights or Hugging Face authentication.";
-    }
-  }
-  const subjectOnlyPly = selected.result?.scene?.orbit_mode === "360" &&
-    selected.showBackground === false;
-  const exportMsg = subjectOnlyPly ? "Preparing the subject-only PLY…" : "Preparing the full PLY scene…";
-  const noticeText = selected.exporting ? exportMsg
-    : selected.error || (!server.ready ? server.detail : "") || sam3dHint || selected.message || "";
+  const noticeText = selected.exporting ? "Preparing the full PLY scene…"
+    : selected.error || (!server.ready ? server.detail : "") || selected.message || "";
   const isError = Boolean(selected.error || (!server.ready && server.detail));
   announce(noticeText, isError);
   if (!currentScene) {
@@ -239,13 +210,6 @@ function sceneInstructions() {
   if (selected.cameraMode === "free") {
     if (!touchDevice) return "Drag to orbit 3D · scroll to dolly · Shift+drag to pan";
     return "Drag to orbit 3D · pinch to dolly · two-finger drag to pan";
-  }
-  if (currentScene?.orbit_mode === "360") {
-    if (!touchDevice) return "Drag to orbit 360° · scroll to zoom · Shift+drag to pan";
-    if (!isSecureContext) return "Drag to orbit 360° · pinch to zoom · phone motion needs HTTPS";
-    return motionAvailable
-      ? "Drag to orbit 360° or enable phone motion · pinch to zoom"
-      : "Drag to orbit 360° · pinch to zoom";
   }
   if (!touchDevice) return "Drag for depth · scroll to zoom · Shift+drag to pan";
   if (!isSecureContext) return "Drag for depth · pinch to zoom · phone motion needs HTTPS";
@@ -305,11 +269,6 @@ async function toggleMotion() {
 }
 
 function dispatchView(showing) {
-  const hasBackground = Boolean(
-    currentScene?.orbit_mode === "360" &&
-    Number.isFinite(currentScene?.subject_splats) &&
-    currentScene.subject_splats < currentScene.splats
-  );
   const effectiveMode = showing ? viewTab : "photo";
   document.dispatchEvent(new CustomEvent("splat:view", {
     detail: {
@@ -317,10 +276,7 @@ function dispatchView(showing) {
       sceneReady: Boolean(currentScene),
       hasPhoto: selected.kind !== "splat",
       hybridUrl: currentScene?.hybrid_url ?? null,
-      orbitMode: currentScene?.orbit_mode ?? "tilt",
       cameraMode: selected.cameraMode ?? "framed",
-      hasBackground,
-      showBackground: selected.showBackground ?? true,
     },
   }));
 }
@@ -429,7 +385,7 @@ function selectSource(entry, loadExample = true) {
   currentScene = undefined;
   setMetrics(entry.result?.scene);
   const activeMode = entry.mode ?? (entry === example ? "full" : selectedMode);
-  if (entry.phase === "awaiting_mask" && (entry.mode === "layered" || entry.mode === "subject360")) {
+  if (entry.phase === "awaiting_mask" && entry.mode === "layered") {
     selectedMode = entry.mode;
   }
   workflow.configure(activeMode);
@@ -541,9 +497,6 @@ async function showResult(entry) {
       }, updateZoomControls);
     }
     viewer.setScene(scene, data);
-    const showBg = entry.showBackground ?? true;
-    entry.showBackground = showBg;
-    viewer.setShowBackground(showBg);
     const cameraMode = entry.cameraMode === "free" ? "free" : "framed";
     entry.cameraMode = cameraMode;
     viewer.setCameraMode(cameraMode);
@@ -568,8 +521,6 @@ const stages = {
   refining: "Running tiled Difix & full-SH refinement…",
   predicting_bg: "Reconstructing background 3D…",
   predicting_fg: "Reconstructing foreground 3D…",
-  completing_360: "Completing 360° subject…",
-  fusing: "Fusing 360° geometry…",
   merging: "Merging foreground and background…",
   packing: "Preparing the interactive preview…",
 };
@@ -654,7 +605,6 @@ async function run(entry) {
         entry.edgeGrow = 0;
         entry.edgeFeather = 1;
         entry.inpaintBg = true;
-        entry.subject360Engine ??= default360Engine();
         entry.maskState = undefined;
         entry.progress = undefined;
         entry.message = "Review the subject mask, then click Reconstruct 3D.";
@@ -695,7 +645,6 @@ async function reconstructEntry(entry, targetMode) {
     presentStatus();
   }
 
-  const targetEngine = entry.subject360Engine ?? default360Engine();
   try {
     let response;
     if (targetMode === "full") {
@@ -712,7 +661,6 @@ async function reconstructEntry(entry, targetMode) {
       const maskBlob = await maskEditor.exportMaskBlob();
       const form = new FormData();
       form.append("mode", targetMode);
-      if (targetMode === "subject360") form.append("engine", targetEngine);
       form.append("edge_grow", String(entry.edgeGrow ?? 0));
       form.append("edge_feather", String(entry.edgeFeather ?? 1));
       form.append("inpaint_bg", String(entry.inpaintBg ?? true));
@@ -728,7 +676,6 @@ async function reconstructEntry(entry, targetMode) {
         edge_feather: entry.edgeFeather ?? 1,
         inpaint_bg: entry.inpaintBg ?? true,
       };
-      if (targetMode === "subject360") payload.engine = targetEngine;
       response = await fetch(`/api/jobs/${entry.jobId}/reconstruct`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -777,26 +724,20 @@ downloadPly.addEventListener("click", async () => {
   const entry = selected;
   const scene = entry.result?.scene;
   if (!scene?.ply_url || entry.exporting) return;
-  const subjectOnly = scene.orbit_mode === "360" && entry.showBackground === false;
-  const sep = scene.ply_url.includes("?") ? "&" : "?";
-  let url = subjectOnly ? `${scene.ply_url}${sep}layer=subject` : scene.ply_url;
+  let url = scene.ply_url;
   entry.exporting = true;
   updateControls();
-  announce(subjectOnly ? "Preparing the subject-only PLY…" : "Preparing the full PLY scene…");
+  announce("Preparing the full PLY scene…");
   let error;
   try {
     if (scene.prepare_ply_url) {
-      const prepSep = scene.prepare_ply_url.includes("?") ? "&" : "?";
-      const prepareUrl = subjectOnly
-        ? `${scene.prepare_ply_url}${prepSep}layer=subject`
-        : scene.prepare_ply_url;
-      const response = await fetch(prepareUrl, { method: "POST" }).then(jsonResponse);
+      const response = await fetch(scene.prepare_ply_url, { method: "POST" }).then(jsonResponse);
       url = response.url;
     }
     const link = document.createElement("a");
     link.href = url;
     const baseName = entry.name.replace(/\.[^.]+$/, "") || "scene";
-    link.download = `${baseName}${subjectOnly ? "-subject" : ""}.ply`;
+    link.download = `${baseName}.ply`;
     document.body.append(link);
     link.click();
     link.remove();
@@ -855,21 +796,8 @@ document.addEventListener("splat:source-action", ({ detail }) => {
   if (detail.action === "remove") removeSource(entry);
 });
 document.addEventListener("splat:mode-select", ({ detail }) => {
-  const next = detail.mode === "full" ? "full"
-    : detail.mode === "subject360" ? "subject360"
-    : "layered";
-  if (selected.phase === "awaiting_mask" && !selected.pending && !activeGeneration) {
-    if (next === "layered" || next === "subject360") {
-      selected.mode = next;
-      selectedMode = next;
-      workflow.configure(next);
-      dispatchMode();
-      dispatchMaskState();
-      presentStatus();
-    }
-    return;
-  }
-  if (selected.result || selected.pending || activeGeneration) return;
+  const next = detail.mode === "full" ? "full" : "layered";
+  if (selected.phase === "awaiting_mask" || selected.result || selected.pending || activeGeneration) return;
   selectedMode = next;
   workflow.configure(selectedMode);
   dispatchMode();
@@ -892,13 +820,6 @@ document.addEventListener("splat:full-options", ({ detail }) => {
 });
 document.addEventListener("click", (event) => {
   if (event.target.closest?.("#view-hybrid")) mode("hybrid");
-});
-document.addEventListener("splat:layer-change", ({ detail }) => {
-  if (!currentScene || currentScene.orbit_mode !== "360") return;
-  const show = Boolean(detail.showBackground);
-  selected.showBackground = show;
-  viewer?.setShowBackground(show);
-  dispatchView(!canvas.hidden);
 });
 document.addEventListener("splat:camera-mode", ({ detail }) => {
   if (!currentScene) return;
@@ -933,10 +854,6 @@ document.addEventListener("splat:mask-action", ({ detail }) => {
   } else if (action === "inpaintBg") {
     selected.inpaintBg = Boolean(value);
     dispatchMaskState();
-  } else if (action === "subject360Engine") {
-    selected.subject360Engine = value === "objects" ? "objects" : value === "body" ? "body" : "lhmpp";
-    dispatchMaskState();
-    presentStatus();
   } else if (action === "undo") {
     maskEditor?.undo();
   } else if (action === "reset") {
@@ -947,8 +864,7 @@ document.addEventListener("splat:mask-action", ({ detail }) => {
   } else if (action === "switchFull") {
     void reconstructEntry(selected, "full");
   } else if (action === "reconstruct") {
-    const targetMode = selected.mode === "subject360" ? "subject360" : "layered";
-    void reconstructEntry(selected, targetMode);
+    void reconstructEntry(selected, "layered");
   }
 });
 

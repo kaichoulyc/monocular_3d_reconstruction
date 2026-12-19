@@ -1,4 +1,4 @@
-"""Silhouette alignment, non-rigid dimension warp, and photo texture transfer."""
+"""SAM 3D pose conversion, silhouette alignment, and front photo transfer."""
 
 from __future__ import annotations
 
@@ -9,14 +9,7 @@ import cv2
 import numpy as np
 import numpy.typing as npt
 import torch
-from scipy.interpolate import RBFInterpolator
-from scipy.ndimage import (
-    binary_closing,
-    binary_fill_holes,
-    distance_transform_edt,
-    gaussian_filter,
-    minimum_filter,
-)
+from scipy.ndimage import distance_transform_edt, minimum_filter
 from scipy.optimize import minimize
 from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
@@ -25,6 +18,7 @@ from splat_studio.gaussians import (
     Gaussians3D,
     rotation_matrices_from_quaternions,
 )
+from splat_studio.layered.sam3d import Sam3DPrediction
 from splat_studio.layered.sam3d_sparse import transform_gaussians_se3
 
 _MIN_DEPTH = 1e-4
@@ -61,17 +55,8 @@ class _AlignObjectiveCtx:
 
 
 @dataclass(frozen=True)
-class _ContourAnchors:
-    """Bidirectional 2D silhouette boundary correspondences for TPS warping."""
-
-    src_xy: npt.NDArray[np.float64]
-    disp_xy: npt.NDArray[np.float64]
-    max_disp: float
-
-
-@dataclass(frozen=True)
 class _CoarseDepthGrid:
-    """Coarse pixel-cell grid geometry for depth buffering and anchoring."""
+    """Coarse pixel-cell grid geometry for depth buffering."""
 
     cell: float
     grid_w: int
@@ -124,6 +109,50 @@ def _valid_gaussian_mask(gaussians: Gaussians3D) -> torch.Tensor:
         & (scales > 0.0).all(dim=-1)
         & (opac >= _MIN_OPACITY)
     )
+
+
+def _mask_gaussians(gaussians: Gaussians3D, keep: torch.Tensor) -> Gaussians3D:
+    """Slice all ``Gaussians3D`` tensors by a 1D boolean mask."""
+    return Gaussians3D(
+        mean_vectors=gaussians.mean_vectors[:, keep],
+        singular_values=gaussians.singular_values[:, keep],
+        quaternions=gaussians.quaternions[:, keep],
+        colors=gaussians.colors[:, keep],
+        opacities=gaussians.opacities.reshape(1, -1)[:, keep],
+    )
+
+
+def transform_sam3d_to_opencv(sam3d: Sam3DPrediction) -> Gaussians3D:
+    """Transform canonical SAM 3D Gaussians into metric OpenCV camera space.
+
+    Args:
+        sam3d: SAM 3D local Gaussians and PyTorch3D row-vector layout pose.
+
+    Returns:
+        Filtered ``Gaussians3D`` in metric OpenCV ``(+X right, +Y down, +Z)``.
+
+    Raises:
+        ValueError: If zero valid finite, positive-depth splats remain.
+    """
+    dev = sam3d.gaussians_local.mean_vectors.device
+    dtype = sam3d.gaussians_local.mean_vectors.dtype
+    flip = torch.diag(torch.tensor([-1.0, -1.0, 1.0], device=dev, dtype=dtype))
+    rot_p3d = torch.as_tensor(
+        np.asarray(sam3d.rotation, dtype=np.float32), device=dev, dtype=dtype
+    ).reshape(3, 3)
+    trans_p3d = torch.as_tensor(
+        np.asarray(sam3d.translation, dtype=np.float32), device=dev, dtype=dtype
+    ).reshape(3)
+    scale_cv = torch.as_tensor(
+        np.asarray(sam3d.scale, dtype=np.float32), device=dev, dtype=dtype
+    ).reshape(-1)
+    transformed = transform_gaussians_se3(
+        sam3d.gaussians_local, flip @ rot_p3d.T, flip @ trans_p3d, scale_cv
+    )
+    keep = _valid_gaussian_mask(transformed)
+    if int(keep.sum().item()) == 0:
+        raise ValueError("No valid SAM 3D Gaussians remain after filtering.")
+    return _mask_gaussians(transformed, keep)
 
 
 def _fg_valid_mask(
@@ -304,7 +333,7 @@ def _initial_align_guess(
     )
 
 
-def _apply_aniso_se3(
+def apply_aniso_se3(
     gaussians: Gaussians3D,
     params: npt.NDArray[np.float64],
     pivot: npt.NDArray[np.float64],
@@ -421,146 +450,7 @@ def align_gaussians_to_silhouette(
     )
     if pose is None:
         return gaussians
-    return _apply_aniso_se3(gaussians, pose[0], pose[1])
-
-
-def _rasterize_closed_mask(
-    u: npt.NDArray[np.float64],
-    v: npt.NDArray[np.float64],
-    grid_w: int,
-    grid_h: int,
-) -> npt.NDArray[np.bool_]:
-    """Rasterize projected points into a hole-filled binary mask."""
-    ui = np.rint(u).astype(np.intp)
-    vi = np.rint(v).astype(np.intp)
-    ok = (ui >= 0) & (ui < grid_w) & (vi >= 0) & (vi < grid_h)
-    mask = np.zeros((grid_h, grid_w), dtype=np.bool_)
-    mask[vi[ok], ui[ok]] = True
-    if not np.any(mask):
-        return mask
-    closed = binary_closing(mask, iterations=2)
-    return np.asarray(binary_fill_holes(closed), dtype=np.bool_)
-
-
-def _mask_iou(a: npt.NDArray[np.bool_], b: npt.NDArray[np.bool_]) -> float:
-    """Compute IoU between two boolean masks of identical shape."""
-    union = int(np.count_nonzero(a | b))
-    if union == 0:
-        return 0.0
-    return float(np.count_nonzero(a & b)) / float(union)
-
-
-def _dedup_contour_anchors(
-    src_xy: npt.NDArray[np.float64],
-    disp_xy: npt.NDArray[np.float64],
-    max_disp: float,
-) -> _ContourAnchors | None:
-    """Average contour displacements onto 4px grid cells to avoid singular TPS."""
-    if len(src_xy) < 16:
-        return None
-    grid_key = np.floor(src_xy / 4.0).astype(np.int64)
-    uniq, inv = np.unique(grid_key, axis=0, return_inverse=True)
-    if len(uniq) < 16:
-        return None
-    counts = np.bincount(inv).astype(np.float64)[:, None]
-    avg_src = np.zeros((len(uniq), 2), dtype=np.float64)
-    avg_disp = np.zeros((len(uniq), 2), dtype=np.float64)
-    np.add.at(avg_src, inv, src_xy)
-    np.add.at(avg_disp, inv, disp_xy)
-    return _ContourAnchors(
-        src_xy=avg_src / counts,
-        disp_xy=avg_disp / counts,
-        max_disp=max_disp,
-    )
-
-
-def _extract_contour_anchors(
-    sam_mask_o: npt.NDArray[np.bool_], sil_o: npt.NDArray[np.bool_]
-) -> _ContourAnchors | None:
-    """Extract bidirectional contour anchor pairs between SAM and target masks."""
-    sy, sx = np.nonzero(sil_o)
-    if len(sx) == 0 or not np.any(sam_mask_o):
-        return None
-    sam_dt = np.asarray(distance_transform_edt(sam_mask_o), dtype=np.float64)
-    sil_dt = np.asarray(distance_transform_edt(sil_o), dtype=np.float64)
-    sey, sex = np.nonzero(sam_mask_o & (sam_dt <= 1.5))
-    mey, mex = np.nonzero(sil_o & (sil_dt <= 1.5))
-    if len(sex) < 16 or len(mex) < 16:
-        return None
-    sam_xy = np.stack([sex, sey], axis=1).astype(np.float64)
-    mask_xy = np.stack([mex, mey], axis=1).astype(np.float64)
-    bbox_short = min(float(sx.max() - sx.min()), float(sy.max() - sy.min()))
-    max_disp = max(2.0, 0.14 * bbox_short)
-
-    src_b = sam_xy[:: max(1, len(sam_xy) // 180)]
-    d_sm, i_sm = cKDTree(mask_xy).query(src_b)
-    v_sm = d_sm <= max_disp
-    src_list = [src_b[v_sm]]
-    disp_list = [mask_xy[i_sm[v_sm]] - src_b[v_sm]]
-
-    dst_b = mask_xy[:: max(1, len(mask_xy) // 180)]
-    d_ms, i_ms = cKDTree(sam_xy).query(dst_b)
-    v_ms = (d_ms <= max_disp) & (d_ms > 1.5)
-    if np.any(v_ms):
-        rev_src = sam_xy[i_ms[v_ms]]
-        src_list.append(rev_src)
-        disp_list.append(dst_b[v_ms] - rev_src)
-    return _dedup_contour_anchors(
-        np.concatenate(src_list, axis=0),
-        np.concatenate(disp_list, axis=0),
-        max_disp,
-    )
-
-
-def _fit_tps_displacements(
-    anchors: _ContourAnchors,
-    u_o: npt.NDArray[np.float64],
-    v_o: npt.NDArray[np.float64],
-) -> npt.NDArray[np.float64] | None:
-    """Fit bounded TPS 2D contour displacements on the working grid."""
-    try:
-        rbf = RBFInterpolator(
-            anchors.src_xy,
-            anchors.disp_xy,
-            kernel="thin_plate_spline",
-            smoothing=float(len(anchors.src_xy)) * 1.5,
-        )
-        duv = np.asarray(rbf(np.stack([u_o, v_o], axis=1)), dtype=np.float64)
-    except (np.linalg.LinAlgError, ValueError):
-        return None
-    if not np.isfinite(duv).all():
-        return None
-    norm = np.linalg.norm(duv, axis=1, keepdims=True)
-    cap = anchors.max_disp / np.maximum(norm, 1e-6)
-    return np.where(norm > anchors.max_disp, duv * cap, duv)
-
-
-def _apply_tps_xy_warp(
-    pos: npt.NDArray[np.float64],
-    alpha: npt.NDArray[np.float32],
-    focal_px: float,
-) -> npt.NDArray[np.float64]:
-    """Warp 3D positions smoothly in XY along camera rays to match silhouette."""
-    grid = _build_working_grid(
-        np.asarray(alpha >= 0.5, dtype=np.bool_), focal_px
-    )
-    u_o, v_o, _ = _project_points_xy(pos, grid.width, grid.height, grid.focal)
-    sam_mask_o = _rasterize_closed_mask(u_o, v_o, grid.width, grid.height)
-    anchors = _extract_contour_anchors(sam_mask_o, grid.sil)
-    if anchors is None:
-        return pos
-    duv = _fit_tps_displacements(anchors, u_o, v_o)
-    if duv is None:
-        return pos
-    warped_mask = _rasterize_closed_mask(
-        u_o + duv[:, 0], v_o + duv[:, 1], grid.width, grid.height
-    )
-    if _mask_iou(warped_mask, grid.sil) < _mask_iou(sam_mask_o, grid.sil):
-        return pos
-    out = pos.copy()
-    out[:, 0] += duv[:, 0] * out[:, 2] / grid.focal
-    out[:, 1] += duv[:, 1] * out[:, 2] / grid.focal
-    return out
+    return apply_aniso_se3(gaussians, pose[0], pose[1])
 
 
 def _coarse_grid_for_bbox(
@@ -585,105 +475,6 @@ def _coarse_grid_for_bbox(
         grid_h=max(2, math.ceil(height / cell)),
         focal=max(focal_px, 1e-3),
         shape_hw=(height, width),
-    )
-
-
-def _compute_smooth_dz(
-    pos: npt.NDArray[np.float64],
-    fg_pts: npt.NDArray[np.float32],
-    fg_valid: npt.NDArray[np.bool_],
-    cgrid: _CoarseDepthGrid,
-) -> npt.NDArray[np.float64] | None:
-    """Compute low-frequency MoGe-to-SAM front depth offset on coarse grid."""
-    height, width = cgrid.shape_hw
-    u, v, z = _project_points_xy(pos, width, height, cgrid.focal)
-    uz = np.clip((u / cgrid.cell).astype(np.intp), 0, cgrid.grid_w - 1)
-    vz = np.clip((v / cgrid.cell).astype(np.intp), 0, cgrid.grid_h - 1)
-    in_b = (u >= 0.0) & (u < width) & (v >= 0.0) & (v < height)
-    sam_zmin = np.full((cgrid.grid_h, cgrid.grid_w), np.inf, dtype=np.float64)
-    np.minimum.at(sam_zmin, (vz[in_b], uz[in_b]), z[in_b])
-
-    my, mx = np.nonzero(fg_valid)
-    muz = np.clip((mx / cgrid.cell).astype(np.intp), 0, cgrid.grid_w - 1)
-    mvz = np.clip((my / cgrid.cell).astype(np.intp), 0, cgrid.grid_h - 1)
-    m_sum = np.zeros((cgrid.grid_h, cgrid.grid_w), dtype=np.float64)
-    m_cnt = np.zeros((cgrid.grid_h, cgrid.grid_w), dtype=np.float64)
-    np.add.at(m_sum, (mvz, muz), fg_pts[my, mx, 2])
-    np.add.at(m_cnt, (mvz, muz), 1.0)
-    both = (m_cnt >= 4.0) & np.isfinite(sam_zmin)
-    if not np.any(both):
-        return None
-
-    dz_raw = np.where(both, m_sum / np.maximum(m_cnt, 1.0) - sam_zmin, 0.0)
-    vals = dz_raw[both]
-    med = float(np.median(vals))
-    mad = float(np.median(np.abs(vals - med))) * 1.4826
-    inlier = both & (np.abs(dz_raw - med) <= max(0.25, 3.0 * mad))
-    weight = (inlier if np.any(inlier) else both).astype(np.float64)
-    num_s = np.asarray(
-        gaussian_filter(dz_raw * weight, sigma=3.5), dtype=np.float64
-    )
-    den_s = np.asarray(gaussian_filter(weight, sigma=3.5), dtype=np.float64)
-    return np.where(den_s > 1e-4, num_s / np.maximum(den_s, 1e-4), med)
-
-
-def _apply_ray_depth_anchor(
-    pos_warped: npt.NDArray[np.float64],
-    scales_np: npt.NDArray[np.float64],
-    fg_pts: npt.NDArray[np.float32],
-    alpha: npt.NDArray[np.float32],
-    focal_px: float,
-) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
-    """Shift Gaussians along camera rays by smoothed coarse MoGe depth offset."""
-    sil = np.asarray(alpha >= 0.5, dtype=np.bool_)
-    fg_valid = _fg_valid_mask(fg_pts, alpha)
-    cgrid = _coarse_grid_for_bbox(sil, focal_px, divisor=48.0, min_cell=8.0)
-    if cgrid is None:
-        return pos_warped, scales_np
-    dz_grid = _compute_smooth_dz(pos_warped, fg_pts, fg_valid, cgrid)
-    if dz_grid is None:
-        return pos_warped, scales_np
-    height, width = cgrid.shape_hw
-    u, v, z = _project_points_xy(pos_warped, width, height, cgrid.focal)
-    uz = np.clip((u / cgrid.cell).astype(np.intp), 0, cgrid.grid_w - 1)
-    vz = np.clip((v / cgrid.cell).astype(np.intp), 0, cgrid.grid_h - 1)
-    z_new = np.maximum(pos_warped[:, 2] + dz_grid[vz, uz], 0.05)
-    ray_scale = (z_new / np.maximum(z, _MIN_DEPTH))[:, None]
-    return pos_warped * ray_scale, scales_np * ray_scale
-
-
-def warp_gaussians_to_moge(
-    gaussians: Gaussians3D,
-    fg_pts: npt.NDArray[np.float32],
-    alpha: npt.NDArray[np.float32],
-    focal_px: float,
-) -> Gaussians3D:
-    """Warp aligned Gaussians onto MoGe silhouette and smooth front depth."""
-    valid = _valid_gaussian_mask(gaussians)
-    fg_valid = _fg_valid_mask(fg_pts, alpha)
-    n_sam = int(valid.sum().item())
-    if (
-        n_sam < _MIN_VALID_COUNT
-        or int(np.count_nonzero(fg_valid)) < _MIN_VALID_COUNT
-    ):
-        return gaussians
-    dev = gaussians.mean_vectors.device
-    dtype = gaussians.mean_vectors.dtype
-    pos = gaussians.mean_vectors[0].detach().cpu().numpy().astype(np.float64)
-    scales_np = (
-        gaussians.singular_values[0].detach().cpu().numpy().astype(np.float64)
-    )
-    pos_warped, scales_warped = _apply_ray_depth_anchor(
-        _apply_tps_xy_warp(pos, alpha, focal_px),
-        scales_np,
-        fg_pts,
-        alpha,
-        focal_px,
-    )
-    pos_t = torch.from_numpy(pos_warped.astype(np.float32)).to(dev, dtype)
-    sc_t = torch.from_numpy(scales_warped.astype(np.float32)).to(dev, dtype)
-    return gaussians._replace(
-        mean_vectors=pos_t.unsqueeze(0), singular_values=sc_t.unsqueeze(0)
     )
 
 
@@ -747,34 +538,6 @@ def _exposure_ratio(
     return ratio
 
 
-def retexture_front_gaussians(
-    gaussians: Gaussians3D,
-    fg_rgb: npt.NDArray[np.uint8],
-    alpha: npt.NDArray[np.float32],
-    focal_px: float,
-) -> Gaussians3D:
-    """Project photo RGB onto front-visible Gaussians without back-side bleed."""
-    sil = np.asarray(alpha >= 0.5, dtype=np.bool_)
-    cgrid = _coarse_grid_for_bbox(sil, focal_px, divisor=140.0, min_cell=2.0)
-    if cgrid is None or gaussians.mean_vectors.shape[1] == 0:
-        return gaussians
-    pos = gaussians.mean_vectors[0].detach().cpu().numpy().astype(np.float64)
-    w_vis, ua, va = _front_visibility_weights(pos, sil, cgrid)
-    photo_lin = _srgb_to_linear(fg_rgb[va, ua])
-    sam_lin = gaussians.colors[0].detach().cpu().numpy().astype(np.float32)
-    ratio = _exposure_ratio(photo_lin, sam_lin, w_vis)
-    blended = np.clip(
-        (sam_lin * ratio[None, :]) * (1.0 - w_vis[:, None])
-        + photo_lin * w_vis[:, None],
-        0.0,
-        1.0,
-    ).astype(np.float32)
-    dev, dtype = gaussians.colors.device, gaussians.colors.dtype
-    return gaussians._replace(
-        colors=torch.from_numpy(blended).to(dev, dtype).unsqueeze(0)
-    )
-
-
 def _slice_gaussians(
     gaussians: Gaussians3D,
     idx: npt.NDArray[np.intp],
@@ -827,7 +590,7 @@ def _prepare_front_texture_state(
     sil: npt.NDArray[np.bool_],
     cgrid: _CoarseDepthGrid,
 ) -> _FrontTextureState:
-    """Compute front weights, photo RGB samples, and exposure-calibrated colors."""
+    """Compute front weights, photo RGB samples, and calibrated colors."""
     pos = gaussians.mean_vectors[0].detach().cpu().numpy().astype(np.float64)
     w_vis, ua, va = _front_visibility_weights(pos, sil, cgrid)
     photo_lin = _srgb_to_linear(fg_rgb[va, ua])
@@ -1002,10 +765,10 @@ def subsample_gaussians_by_importance(
 
 __all__ = [
     "align_gaussians_to_silhouette",
+    "apply_aniso_se3",
     "apply_aniso_se3_points",
     "compute_silhouette_alignment_pose",
     "densify_and_retexture_front_gaussians",
-    "retexture_front_gaussians",
     "subsample_gaussians_by_importance",
-    "warp_gaussians_to_moge",
+    "transform_sam3d_to_opencv",
 ]

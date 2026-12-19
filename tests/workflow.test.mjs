@@ -51,19 +51,7 @@ function createMockElement(tag) {
   };
 }
 
-test("stageNamesForMode returns exact stage keys for layered, subject360, and full", () => {
-  assert.deepEqual(stageNamesForMode("subject360"), [
-    "upload",
-    "queue",
-    "segment",
-    "inpaint",
-    "predict_bg",
-    "predict_fg",
-    "complete_360",
-    "fuse",
-    "pack",
-    "preview",
-  ]);
+test("stageNamesForMode returns exact stage keys for layered and full", () => {
   assert.deepEqual(stageNamesForMode("layered"), [
     "upload",
     "queue",
@@ -87,7 +75,7 @@ test("stageNamesForMode returns exact stage keys for layered, subject360, and fu
   ]);
 });
 
-test("Workflow.configure('subject360') renders all 10 stages and tracks timings", () => {
+test("Workflow.configure('layered') renders all 9 stages and tracks timings", () => {
   const prevDocument = globalThis.document;
   globalThis.document = { createElement: createMockElement };
 
@@ -97,8 +85,8 @@ test("Workflow.configure('subject360') renders all 10 stages and tracks timings"
     const summary = createMockElement("p");
     const workflow = new Workflow(list, total, summary);
 
-    workflow.configure("subject360");
-    assert.equal(list.children.length, 10);
+    workflow.configure("layered");
+    assert.equal(list.children.length, 9);
     assert.deepEqual([...workflow.rows.keys()], [
       "upload",
       "queue",
@@ -106,8 +94,7 @@ test("Workflow.configure('subject360') renders all 10 stages and tracks timings"
       "inpaint",
       "predict_bg",
       "predict_fg",
-      "complete_360",
-      "fuse",
+      "merge",
       "pack",
       "preview",
     ]);
@@ -120,16 +107,15 @@ test("Workflow.configure('subject360') renders all 10 stages and tracks timings"
         segment: 1.4,
         inpaint: 2.0,
         predict_bg: 3.1,
-        predict_fg: 2.9,
-        complete_360: 18.5,
-        fuse: 1.2,
+        predict_fg: 18.5,
+        merge: 0.8,
         pack: 0.5,
         preview: 0.3,
       },
     });
-    assert.equal(total.textContent, "30.2 s");
+    assert.equal(total.textContent, "26.9 s");
     assert.match(summary.textContent, /18\.5 s/);
-    assert.equal(workflow.rows.get("complete_360").row.hasAttribute("data-slowest"), true);
+    assert.equal(workflow.rows.get("predict_fg").row.hasAttribute("data-slowest"), true);
   } finally {
     globalThis.document = prevDocument;
   }

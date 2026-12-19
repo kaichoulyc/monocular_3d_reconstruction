@@ -19,21 +19,7 @@ const layeredStages = [
   ["pack", "Pack preview"],
   ["preview", "Load 3D preview"],
 ];
-const subject360Stages = [
-  ["upload", "Upload photo"],
-  ["queue", "Wait for processor"],
-  ["segment", "Segment subject"],
-  ["inpaint", "Inpaint hole"],
-  ["predict_bg", "Background 3D"],
-  ["predict_fg", "Foreground 3D"],
-  ["complete_360", "Complete 360°"],
-  ["fuse", "Fuse 360°"],
-  ["pack", "Pack preview"],
-  ["preview", "Load 3D preview"],
-];
-
 function stagesForMode(mode) {
-  if (mode === "subject360") return subject360Stages;
   if (mode === "layered") return layeredStages;
   return fullStages;
 }

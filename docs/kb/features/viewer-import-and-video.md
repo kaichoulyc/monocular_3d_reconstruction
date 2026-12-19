@@ -1,21 +1,21 @@
 # WebGL 2 Viewer (`SPV1`), Splat Import & Looping MP4 Export
 
-Verified against: `b06eb85`
+Verified against: `2914367`
 
 ## Purpose
 
-The interactive **WebGL 2** viewer (`web/viewer.js`, `web/sort_worker.js`) delivers real-time SuperSplat-parity Gaussian Splatting playback across all reconstruction modes (`Focus`, `360°`, `Full Scene`, and imported files), preserving full metric precision and Spherical Harmonics degrees `0..3`. It pairs with the compact GPU-ready **`SPV1`** streaming format (`splat_studio/viewer_pack.py`), direct `.ply`/`.splat`/`.spv1` scene import (`POST /api/scenes/import`), and guaranteed **H.264 MP4** looping orbit video export (`web/video_export.js`, `splat_studio/layered/video.py`).
+The interactive **WebGL 2** viewer (`web/viewer.js`, `web/sort_worker.js`) delivers real-time SuperSplat-parity Gaussian Splatting playback across all reconstruction modes (`Focus`, `Full Scene`, and imported files), preserving full metric precision and Spherical Harmonics degrees `0..3`. It pairs with the compact GPU-ready **`SPV1`** streaming format (`splat_studio/viewer_pack.py`), direct `.ply`/`.splat`/`.spv1` scene import (`POST /api/scenes/import`), and guaranteed **H.264 MP4** looping orbit video export (`web/video_export.js`, `splat_studio/layered/video.py`).
 
 ## End-to-End Architecture & Data Flow
 
 ### 1. `SPV1` Streaming Format (`splat_studio/viewer_pack.py`)
 
-- **Header:** 64-byte binary header encoding splat count, SH degree (`0..3`), `ewa_filter`, `tex_width=2048`, optional `subject_splats` prefix count, and camera/framing metadata.
+- **Header:** 64-byte binary header encoding splat count, SH degree (`0..3`), `ewa_filter`, `tex_width=2048`, and camera/framing metadata.
 - **Texture Payload:**
   - `posTex` (`RGBA32F`): metric XYZ position and opacity.
   - `geomTex` (`RGBA32UI`): FP16 log-scales, unbounded DC color, and smallest-3 `uint32` quaternion encoding.
   - `shTex0..2` (optional, `uint8` quantized): per-band SH degrees `1..3` transposed from channel-major `.ply` (`f_rest_0..44`) to basis-major GPU order.
-- **Budget & Layer Preservation:** Importance-weighted capping above `SPLAT_VIEW_SPLATS` (default `2,500,000`) while keeping contiguous `[subject_slice, bg_slice]` prefixes intact for `Subject 360°`.
+- **Budget:** Importance-weighted capping above `SPLAT_VIEW_SPLATS` (default `2,500,000`).
 - **Compatibility:** Legacy 32-byte `.splat` (`GET /api/jobs/{id}/scene`) remains available as a download and automatic viewer fallback when `SPV1` is unavailable.
 
 ### 2. Unified WebGL 2 Renderer & Off-Thread Sorter (`web/viewer.js`, `web/sort_worker.js`)
@@ -23,12 +23,12 @@ The interactive **WebGL 2** viewer (`web/viewer.js`, `web/sort_worker.js`) deliv
 - **Lazy SH Shaders:** Compiles GLSL ES 3.00 shaders for the scene's actual SH degree `0..3` on demand. SH helper locals are scoped inside `{ ... }` with `sh*` prefixes to prevent collisions with `main()` covariance variables (`a0`, `d0`).
 - **EWA Anti-Aliasing & Rasterization:** Smallest-3 quaternion decoding, EWA Jacobian tangent clamping (`±1.3 * halfFov`), Mip-Splatting EWA opacity compensation (`sqrt(detOrig / detBlur)` with `ewa_filter=0.3` for `gs-refine` and `0.15` for MoGe-3 lifted scenes), tight per-splat `3.33σ` circular quads with `highp` fragment blending, screen-space frustum culling, and DPR cap `2`.
 - **Off-Thread Counting Sort (`web/sort_worker.js`):**
-  - Runs 16-bit counting sort in a Web Worker across **all modes** (`tilt`, `360`, `free`).
+  - Runs 16-bit counting sort in a Web Worker across **all modes** (`tilt` and `free`).
   - Switches to camera-relative IEEE-754 float32 log-depth sorting with behind-camera near-plane culling in `Free 3D` mode.
   - Guards stale worker replies with monotonic `sortEpoch` / `inFlightEpoch` + `pendingSort` coalescing, falls back permanently to synchronous `sortSync()` after `worker.onerror`, and sorts synchronously during MP4 export for deterministic frames.
 - **Navigation Modes (`#camera-mode-toggle`):**
-  - **`Framed`:** Bounded tilt (`9°` default, or `scene.max_tilt_deg`) with cursor-anchored lens zoom (`0.5×–4.0×`) and 2D pan (`Shift`+drag, right/middle-drag, pinch), or 360° turntable orbit (`±75°` pitch) with smooth background auto-fade across `|yaw| ∈ [75°, 105°]` and `Scene | Subject only` slicing.
-  - **`Free 3D`:** Zero-jump transition preserving the active framed pose, unlocking unrestricted `360° / ±89°` orbit, true 3D dolly, 3D pan, and `WASD`/arrow navigation.
+  - **`Framed`:** Bounded tilt (`9°` default, or `scene.max_tilt_deg`) with cursor-anchored lens zoom (`0.5×–4.0×`) and 2D pan (`Shift`+drag, right/middle-drag, pinch).
+  - **`Free 3D`:** Zero-jump transition preserving the active framed pose, unlocking unrestricted 360° / `±89°` orbit, true 3D dolly, 3D pan, and `WASD`/arrow navigation.
 
 ### 3. Splat Import (`POST /api/scenes/import`)
 
@@ -42,7 +42,7 @@ The interactive **WebGL 2** viewer (`web/viewer.js`, `web/sort_worker.js`) deliv
 
 ### 4. Guaranteed H.264 Looping MP4 Export (`web/video_export.js`, `splat_studio/layered/video.py`)
 
-- Generates a seamless 4-second elliptical parallax orbit (`loopOrbitAngles`) for tilt scenes, or a 6-second 360° turntable (`turntableOrbitAngles`) when `orbit_mode === "360"`.
+- Generates a seamless 4-second elliptical parallax orbit (`loopOrbitAngles`).
 - Always targets H.264 `.mp4` through a 3-tier fallback chain:
   1. **WebCodecs `VideoEncoder` + `mp4-muxer`** (primary; validates `chunksReceived > 0` and non-empty `meta.decoderConfig.description` before finalizing).
   2. **Native `MediaRecorder` MP4** (where supported by the browser).
@@ -57,7 +57,7 @@ The interactive **WebGL 2** viewer (`web/viewer.js`, `web/sort_worker.js`) deliv
 
 ## Controls, API & Environment Variables
 
-- **UI:** **Import splat**, **Framed | Free 3D**, **Scene | Subject only**, zoom controls (`- / 100% / +`), **Phone motion**, **Reset view**, **Expand preview**, **Download preview (.splat)**, **Download PLY**, **Download loop video**.
+- **UI:** **Import splat**, **Framed | Free 3D**, zoom controls (`- / 100% / +`), **Phone motion**, **Reset view**, **Expand preview**, **Download preview (.splat)**, **Download PLY**, **Download loop video**.
 - **API:** `GET /api/jobs/{id}/viewer`, `GET /api/jobs/{id}/scene`, `POST /api/scenes/import?filename=...`, `POST /api/video/mp4`.
 - **Env vars:** `SPLAT_VIEW_SPLATS` (default `2500000`).
 

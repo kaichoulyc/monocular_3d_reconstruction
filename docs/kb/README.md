@@ -1,6 +1,6 @@
 # System Knowledge Base
 
-Verified against: `b06eb85`
+Verified against: `2914367`
 
 This knowledge base documents the architecture, tooling, standing decisions, and verified run history for **Splat Studio**, tracked in [`kaichoulyc/monocular_gausian_splatting`](https://github.com/kaichoulyc/monocular_gausian_splatting).
 
@@ -10,7 +10,7 @@ Check each file's **Verified against** commit against `HEAD` before relying on i
 
 | Document | Contents |
 | --- | --- |
-| [tools.md](tools.md) | Launchers, FastAPI server, Python pipeline (incl. pure-PyTorch LHM++), native Rust desktop app, NSIS/`.dmg` packagers, standalone `gs-refine` CLI, and quality tools |
+| [tools.md](tools.md) | Launchers, FastAPI server, Python pipeline, native Rust desktop app, NSIS/`.dmg` packagers, standalone `gs-refine` CLI, and quality tools |
 | [decisions.md](decisions.md) | Standing architectural, packaging, Windows, and macOS Apple Silicon compatibility decisions |
 | [run-history.md](run-history.md) | Chronological log of verified builds, tests, and GPU/CoreML inference runs |
 | [desktop-build-and-ship.md](../desktop-build-and-ship.md) | Windows & macOS desktop build, ONNX export, Hugging Face hosting, and installer shipping guide |
@@ -20,7 +20,6 @@ Check each file's **Verified against** commit against `HEAD` before relying on i
 | Guide | How It Works |
 | --- | --- |
 | [features/subject-focus.md](features/subject-focus.md) | Subject Focus (`mode="layered"`): BiRefNet matting, Mask Editor, LaMa inpainting/outpainting, MoGe-3, Poisson `1/Z` alignment, native pinhole FG lifting |
-| [features/subject-360.md](features/subject-360.md) | Subject 360° (`mode="subject360"`): hole-only LaMa, LHM++ (Human) + multi-view CG distillation, SAM 3D Body (MHR) + anatomical back texturing, SAM 3D Objects |
 | [features/full-scene-and-gs-refine.md](features/full-scene-and-gs-refine.md) | Full Scene (`mode="full"`) & `tools/gs_refine/`: isolated CUDA subprocess bridge, full-frame MoGe-3, tiled Full-SH 3DGS, parallax-matched tiled Difix3D+, preview turntable |
 | [features/multi-object-and-hybrid-meshes.md](features/multi-object-and-hybrid-meshes.md) | Multi-object extraction (`splat_studio/scene_objects/`), tiled Mask2Former, watertight FlexiCubes `.glb` meshes, `2048×2048` UV PNG baking, Spark + Three.js Hybrid 3D viewer |
 | [features/viewer-import-and-video.md](features/viewer-import-and-video.md) | SuperSplat-parity WebGL 2 viewer, `SPV1` binary format, off-thread depth sorting, `Framed \| Free 3D` navigation, `.ply`/`.splat`/`.spv1` import, H.264 looping MP4 export |
@@ -86,7 +85,7 @@ uv run --no-sync ruff format --check splat_studio tests tools/export_desktop_onn
 uv run --no-sync ruff check splat_studio tests tools/export_desktop_onnx.py
 uv run --no-sync mypy splat_studio tests tools/export_desktop_onnx.py
 uv run --no-sync pytest -v
-node --test tests/viewer_zoom.test.mjs tests/viewer_360.test.mjs tests/viewer_fidelity.test.mjs tests/mask_editor.test.mjs tests/video_export.test.mjs tests/workflow.test.mjs
+node --test tests/viewer_zoom.test.mjs tests/viewer_fidelity.test.mjs tests/mask_editor.test.mjs tests/video_export.test.mjs tests/workflow.test.mjs
 
 cargo fmt --manifest-path desktop/Cargo.toml --all --check
 cargo clippy --workspace --all-targets --manifest-path desktop/Cargo.toml -- -D warnings

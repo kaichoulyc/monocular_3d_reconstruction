@@ -7,16 +7,23 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+import pytest
 import torch
+from scipy.spatial.transform import Rotation
 from test_sam3d import _write_tiny_sam3d_bundle
 
-from splat_studio.gaussians import Gaussians3D
-from splat_studio.layered.sam3d import Sam3DObjectRequest, Sam3DObjectsModel
-from splat_studio.layered.subject360_adapt import (
+from splat_studio.gaussians import Gaussians3D, compose_covariance_matrices
+from splat_studio.layered.sam3d import (
+    Sam3DObjectRequest,
+    Sam3DObjectsModel,
+    Sam3DPrediction,
+)
+from splat_studio.scene_objects.align import (
     _build_working_grid,
     align_gaussians_to_silhouette,
     densify_and_retexture_front_gaussians,
     subsample_gaussians_by_importance,
+    transform_sam3d_to_opencv,
 )
 from splat_studio.scene_objects.bundle import (
     BUNDLE_SCHEMA_VERSION,
@@ -437,3 +444,85 @@ def test_interior_driver_kept_and_side_sliver_rejected() -> None:
     assert labels == ["car", "car", "truck"]
     truck = ordered[2]
     assert int(truck.mask[85, 155]) == 255
+
+
+def test_transform_sam3d_to_opencv_converts_p3d_layout_and_filters() -> None:
+    """Verify PyTorch3D->OpenCV SE(3) conversion and invalid splat filter."""
+    local_pts = torch.tensor(
+        [
+            [0.2, -0.1, 0.3],
+            [0.0, 0.0, -5.0],
+            [0.1, 0.1, 0.1],
+            [0.1, 0.1, 0.1],
+            [float("nan"), 0.0, 0.0],
+        ],
+        dtype=torch.float32,
+    ).unsqueeze(0)
+    scales = torch.tensor(
+        [
+            [0.02, 0.04, 0.06],
+            [0.02, 0.02, 0.02],
+            [0.0, 0.02, 0.02],
+            [0.02, 0.02, 0.02],
+            [0.02, 0.02, 0.02],
+        ],
+        dtype=torch.float32,
+    ).unsqueeze(0)
+    q0 = Rotation.from_euler("x", 30.0, degrees=True).as_quat()
+    q_wxyz = torch.tensor([q0[3], q0[0], q0[1], q0[2]], dtype=torch.float32)
+    quats = q_wxyz.view(1, 1, 4).repeat(1, 5, 1)
+    colors = torch.full((1, 5, 3), 0.5, dtype=torch.float32)
+    opacs = torch.tensor([[0.9, 0.9, 0.9, 0.001, 0.9]], dtype=torch.float32)
+
+    r_p3d = (
+        Rotation.from_euler("y", 40.0, degrees=True)
+        .as_matrix()
+        .astype(np.float32)
+    )
+    t_p3d = np.array([0.3, -0.2, 2.0], dtype=np.float32)
+    s_p3d = np.array([1.5, 1.5, 1.5], dtype=np.float32)
+    pred = Sam3DPrediction(
+        gaussians_local=Gaussians3D(local_pts, scales, quats, colors, opacs),
+        rotation=r_p3d,
+        translation=t_p3d,
+        scale=s_p3d,
+    )
+
+    out = transform_sam3d_to_opencv(pred)
+    assert out.mean_vectors.shape == (1, 1, 3)
+
+    flip = np.diag([-1.0, -1.0, 1.0]).astype(np.float32)
+    p_p3d = (local_pts[0, 0].numpy() * s_p3d) @ r_p3d + t_p3d
+    expected_pos = flip @ p_p3d
+    np.testing.assert_allclose(
+        out.mean_vectors[0, 0].numpy(), expected_pos, atol=1e-5
+    )
+
+    r_cv = torch.from_numpy(flip @ r_p3d.T)
+    cov_local = compose_covariance_matrices(quats[:, :1], scales[:, :1])[0, 0]
+    expected_cov = (r_cv * 1.5) @ cov_local @ (r_cv * 1.5).T
+    actual_cov = compose_covariance_matrices(
+        out.quaternions, out.singular_values
+    )[0, 0]
+    torch.testing.assert_close(actual_cov, expected_cov, atol=1e-5, rtol=1e-5)
+
+
+def test_transform_sam3d_to_opencv_raises_when_empty() -> None:
+    """Verify ValueError when all SAM 3D splats fail depth/opacity filters."""
+    empty_g = Gaussians3D(
+        mean_vectors=torch.tensor([[[0.0, 0.0, -2.0]]], dtype=torch.float32),
+        singular_values=torch.tensor(
+            [[[0.01, 0.01, 0.01]]], dtype=torch.float32
+        ),
+        quaternions=torch.tensor([[[1.0, 0.0, 0.0, 0.0]]], dtype=torch.float32),
+        colors=torch.tensor([[[0.5, 0.5, 0.5]]], dtype=torch.float32),
+        opacities=torch.tensor([[0.9]], dtype=torch.float32),
+    )
+    pred = Sam3DPrediction(
+        gaussians_local=empty_g,
+        rotation=np.eye(3, dtype=np.float32),
+        translation=np.zeros(3, dtype=np.float32),
+        scale=np.ones(3, dtype=np.float32),
+    )
+    with pytest.raises(ValueError):
+        transform_sam3d_to_opencv(pred)

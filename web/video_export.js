@@ -76,12 +76,6 @@ export function loopOrbitAngles(progress, maxAngle, verticalRatio = 0.5) {
   return [rx * Math.sin(theta), -ry * Math.cos(theta)];
 }
 
-export function turntableOrbitAngles(progress, pitchAmplitude = 0.06) {
-  const theta = progress * Math.PI * 2;
-  const pitch = -pitchAmplitude * Math.sin(theta);
-  return [theta, pitch === 0 ? 0 : pitch];
-}
-
 export async function transcodeToMp4(blob, fetchImpl = globalThis.fetch) {
   if (typeof fetchImpl !== "function") {
     throw new Error("MP4 conversion is unavailable in this environment.");
@@ -305,12 +299,9 @@ export async function recordLoopVideo(
     viewer.scene.height,
     maxEdge,
   );
-  const is360 = viewer.scene.orbit_mode === "360";
-  const effectiveDurationMs = durationMs ?? (is360 ? 6000 : 4000);
-  const maxAngle = is360 ? 0 : viewer.maxTiltForSize(width, height);
-  const angleForProgress = is360
-    ? progress => turntableOrbitAngles(progress)
-    : progress => loopOrbitAngles(progress, maxAngle);
+  const effectiveDurationMs = durationMs ?? 4000;
+  const maxAngle = viewer.maxTiltForSize(width, height);
+  const angleForProgress = progress => loopOrbitAngles(progress, maxAngle);
 
   if (
     VideoEncoderCtor &&

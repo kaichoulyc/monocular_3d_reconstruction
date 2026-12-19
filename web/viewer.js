@@ -1,14 +1,11 @@
 export const SPV1_HEADER_BYTES = 64;
 export const MAX_TILT = Math.PI / 20;
-export const MAX_ORBIT_PITCH = (75 * Math.PI) / 180;
 export const MAX_FREE_PITCH = (89 * Math.PI) / 180;
 export const TILT_COVERAGE = 0.2;
 export const MIN_ZOOM = 0.5;
 export const MAX_ZOOM = 4;
 
 const MAX_TILT_CAP = Math.PI / 6;
-const BG_FADE_START = (75 * Math.PI) / 180;
-const BG_FADE_END = (105 * Math.PI) / 180;
 const SORT_BUCKETS = 65536;
 const NEAR_CULL_Z = 0.01;
 const SPLAT_TEX_WIDTH = 2048;
@@ -127,14 +124,12 @@ uniform highp sampler2D posTex;
 uniform highp usampler2D geomTex;${shUniforms}
 uniform uint texWidthMask;
 uniform uint texWidthShift;
-uniform uint subjectSplats;
 uniform vec2 frame;
 uniform vec2 pan;
 uniform vec3 ndcToCamera;
 uniform mat3 worldToCamera;
 uniform vec3 cameraPos;
 uniform float focal;
-uniform float bgAlpha;
 uniform float ewaFilter;
 uniform float useMipComp;
 uniform float nearPlane;
@@ -205,8 +200,7 @@ void main() {
   float detBlur = max(a * d - b * b, 1e-6);
   float comp = useMipComp > 0.5 ? sqrt(clamp(detOrig / detBlur, 0.0, 1.0)) : 1.0;
 
-  float isBackground = sortIndex >= subjectSplats ? 1.0 : 0.0;
-  float effAlpha = posAlpha.w * (isBackground > 0.5 ? bgAlpha : 1.0) * comp;
+  float effAlpha = posAlpha.w * comp;
   if (effAlpha < (1.0 / 255.0)) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     return;
@@ -297,7 +291,6 @@ export function parseSpv1Header(buffer) {
   const count = view.getUint32(8, true);
   const shDegree = view.getUint32(12, true);
   const flags = view.getUint32(16, true);
-  const subjectSplats = view.getUint32(20, true);
   const ewaFilter = view.getFloat32(24, true);
   const shScales = [
     view.getFloat32(28, true),
@@ -319,7 +312,6 @@ export function parseSpv1Header(buffer) {
     shDegree,
     antialiased: Boolean(flags & SPV1_FLAG_ANTIALIASED),
     metric: Boolean(flags & SPV1_FLAG_METRIC),
-    subjectSplats: Math.min(count, subjectSplats),
     ewaFilter: Number.isFinite(ewaFilter) && ewaFilter >= 0 ? ewaFilter : 0.15,
     shScales,
     texWidth,
@@ -529,15 +521,6 @@ export function clampTilt(yaw, pitch, width, height, focal) {
   return [yaw * ratio, pitch * ratio];
 }
 
-export function clampOrbitAngles(yaw, pitch, orbitMode, width, height, focal) {
-  if (orbitMode === "360") {
-    const safeYaw = Number.isFinite(yaw) ? yaw : 0;
-    const safePitch = Number.isFinite(pitch) ? pitch : 0;
-    return [safeYaw, Math.min(MAX_ORBIT_PITCH, Math.max(-MAX_ORBIT_PITCH, safePitch))];
-  }
-  return clampTilt(yaw, pitch, width, height, focal);
-}
-
 function clampSceneTilt(yaw, pitch, scene, width, height, focal) {
   if (Number.isFinite(scene?.max_tilt_deg) && scene.max_tilt_deg > 0) {
     const trainedMax = Math.min((scene.max_tilt_deg * Math.PI) / 180, MAX_TILT_CAP);
@@ -546,26 +529,6 @@ function clampSceneTilt(yaw, pitch, scene, width, height, focal) {
     return [yaw * ratio, pitch * ratio];
   }
   return clampTilt(yaw, pitch, width, height, focal);
-}
-
-export function bgFadeAlpha(yaw) {
-  if (!Number.isFinite(yaw)) return 1;
-  const twoPi = Math.PI * 2;
-  const wrapped = (((yaw + Math.PI) % twoPi) + twoPi) % twoPi - Math.PI;
-  const absYaw = Math.abs(wrapped);
-  if (absYaw <= BG_FADE_START) return 1;
-  if (absYaw >= BG_FADE_END) return 0;
-  const t = (absYaw - BG_FADE_START) / (BG_FADE_END - BG_FADE_START);
-  return 1 - t * t * (3 - 2 * t);
-}
-
-export function activeSplatCount(scene, showBackground, yaw) {
-  if (!scene || !Number.isFinite(scene.splats) || scene.splats <= 0) return 0;
-  const total = Math.floor(scene.splats);
-  if (scene.orbit_mode !== "360") return total;
-  if (showBackground && bgFadeAlpha(yaw) > 0) return total;
-  if (!Number.isFinite(scene.subject_splats)) return total;
-  return Math.min(total, Math.max(1, Math.floor(scene.subject_splats)));
 }
 
 function viewDirection(yaw, pitch) {
@@ -791,7 +754,6 @@ export class SplatViewer {
     this.angles = [0, 0];
     this.zoom = 1;
     this.pan = [0, 0];
-    this.orbitMode = "tilt";
     this.cameraMode = "framed";
     this.focusCenter = [0, 0, 1];
     this.orbitTarget = [0, 0, 1];
@@ -802,11 +764,9 @@ export class SplatViewer {
     this.shScales = [0, 0, 0];
     this.ewaFilter = 0.15;
     this.useMipComp = 1;
-    this.subjectSplats = 0;
     this.texWidth = SPLAT_TEX_WIDTH;
     this.texWidthShift = SPLAT_TEX_SHIFT;
     this.texWidthMask = SPLAT_TEX_MASK;
-    this.showBackground = true;
     this.sceneGeneration = 0;
     this.sortEpoch = 0;
     this.inFlightEpoch = 0;
@@ -944,9 +904,9 @@ export class SplatViewer {
       this.applyView();
       return;
     }
-    if (this.cameraMode === "free" || this.orbitMode === "360") {
-      const yawScale = (Math.PI * 2) / Math.max(240, canvas.clientWidth * (this.cameraMode === "free" ? 1 : this.zoom));
-      const pitchScale = Math.PI / Math.max(240, canvas.clientHeight * (this.cameraMode === "free" ? 1 : this.zoom));
+    if (this.cameraMode === "free") {
+      const yawScale = (Math.PI * 2) / Math.max(240, canvas.clientWidth);
+      const pitchScale = Math.PI / Math.max(240, canvas.clientHeight);
       this.look(
         drag.angles[0] - (event.clientX - drag.x) * yawScale,
         drag.angles[1] - (event.clientY - drag.y) * pitchScale,
@@ -986,9 +946,9 @@ export class SplatViewer {
     const key = Math.min(3, Math.max(0, shDegree | 0));
     if (this.pipelines.has(key)) return this.pipelines.get(key);
     const uniforms = [
-      "posTex", "geomTex", "texWidthMask", "texWidthShift", "subjectSplats",
+      "posTex", "geomTex", "texWidthMask", "texWidthShift",
       "frame", "pan", "ndcToCamera", "worldToCamera", "cameraPos", "focal",
-      "bgAlpha", "ewaFilter", "useMipComp", "nearPlane",
+      "ewaFilter", "useMipComp", "nearPlane",
     ];
     if (key >= 1) uniforms.push("shTex0", "shScales");
     if (key >= 2) uniforms.push("shTex1");
@@ -1114,11 +1074,7 @@ export class SplatViewer {
     const pose = this.currentPose();
     const viewDir = viewDirOverride ?? pose.viewDir;
     const cameraPos = cameraPosOverride ?? pose.cameraPos;
-    const activeCount = activeCountOverride ?? activeSplatCount(
-      this.scene,
-      this.showBackground,
-      this.angles[0],
-    );
+    const activeCount = activeCountOverride ?? Math.max(0, Math.floor(this.scene.splats));
     const result = sortSplatsDepth(this.positions, activeCount, viewDir, cameraPos, this.sortOrder);
     this.uploadSortOrder(result.order.subarray(0, result.count), result.count, activeCount, viewDir, cameraPos);
   }
@@ -1162,7 +1118,6 @@ export class SplatViewer {
     this.shScales = [...header.shScales];
     this.ewaFilter = header.ewaFilter;
     this.useMipComp = header.antialiased ? 1 : 0;
-    this.subjectSplats = header.subjectSplats;
     this.focusDepth = centerDepthMetric(posTex, header.count, scene.depth);
     this.ensurePipeline(header.shDegree);
     return positions;
@@ -1228,9 +1183,6 @@ export class SplatViewer {
     this.shScales = [0, 0, 0];
     this.ewaFilter = Number.isFinite(scene.ewa_filter) ? scene.ewa_filter : 0.1;
     this.useMipComp = scene.antialiased ? 1 : 0;
-    this.subjectSplats = Number.isFinite(scene.subject_splats)
-      ? Math.min(count, Math.max(1, Math.floor(scene.subject_splats)))
-      : count;
     this.focusDepth = centerDepth(scene, data);
     this.ensurePipeline(0);
     return positions;
@@ -1256,9 +1208,7 @@ export class SplatViewer {
     this.sortInFlight = false;
     this.pendingSort = null;
     this.scene = scene;
-    this.orbitMode = scene.orbit_mode === "360" ? "360" : "tilt";
     this.cameraMode = scene.default_camera_mode === "free" ? "free" : "framed";
-    this.showBackground = true;
     this.frame.style.setProperty("--scene-aspect", String(scene.width / scene.height));
 
     this.positions = header
@@ -1312,23 +1262,13 @@ export class SplatViewer {
       this.cameraMode = "framed";
       const { clientWidth: width, clientHeight: height } = this.canvas;
       const focal = this.scene.focal * fitScale(this.scene, width || this.scene.width, height || this.scene.height);
-      this.angles = this.orbitMode === "360"
-        ? clampOrbitAngles(this.angles[0], this.angles[1], "360", width, height, focal)
-        : clampSceneTilt(this.angles[0], this.angles[1], this.scene, width, height, focal);
+      this.angles = clampSceneTilt(this.angles[0], this.angles[1], this.scene, width, height, focal);
       this.zoom = clampZoom(this.baseOrbitDistance / Math.max(1e-3, this.orbitDistance));
       this.pan = [0, 0];
     }
     this.pendingSort = null;
     this.sortSync();
     this.applyView();
-  }
-
-  setShowBackground(show) {
-    this.showBackground = Boolean(show);
-    if (!this.scene) return;
-    this.pendingSort = null;
-    this.sortSync();
-    this.invalidate();
   }
 
   look(yaw, pitch) {
@@ -1341,9 +1281,7 @@ export class SplatViewer {
     }
     const { clientWidth: width, clientHeight: height } = this.canvas;
     const focal = this.scene.focal * fitScale(this.scene, width, height);
-    this.angles = this.orbitMode === "360"
-      ? clampOrbitAngles(yaw, pitch, "360", width, height, focal)
-      : clampSceneTilt(yaw, pitch, this.scene, width, height, focal);
+    this.angles = clampSceneTilt(yaw, pitch, this.scene, width, height, focal);
     this.invalidate();
   }
 
@@ -1443,7 +1381,7 @@ export class SplatViewer {
     this.orbitDistance = this.baseOrbitDistance;
     this.pendingSort = null;
     const pose = this.currentPose();
-    this.sortSync(pose.viewDir, activeSplatCount(this.scene, this.showBackground, 0), pose.cameraPos);
+    this.sortSync(pose.viewDir, Math.max(0, Math.floor(this.scene.splats)), pose.cameraPos);
     this.applyView();
   }
 
@@ -1524,7 +1462,7 @@ export class SplatViewer {
     const pipeline = this.ensurePipeline(this.shDegree);
     const u = pipeline.uniforms;
     const pose = this.currentPose();
-    const desiredCount = activeSplatCount(scene, this.showBackground, this.angles[0]);
+    const desiredCount = Math.max(0, Math.floor(scene.splats));
     if (!exportState && this.needsResort(desiredCount, pose.viewDir, pose.cameraPos)) {
       this.requestSort(pose.viewDir, desiredCount, pose.cameraPos);
     }
@@ -1544,8 +1482,6 @@ export class SplatViewer {
     gl.uniform1f(u.focal, scene.focal * fit * (this.cameraMode === "free" ? 1 : this.zoom));
     gl.uniform1ui(u.texWidthMask, this.texWidthMask);
     gl.uniform1ui(u.texWidthShift, this.texWidthShift);
-    gl.uniform1ui(u.subjectSplats, this.subjectSplats);
-    gl.uniform1f(u.bgAlpha, this.orbitMode === "360" ? (this.showBackground ? bgFadeAlpha(this.angles[0]) : 0) : 1.0);
     gl.uniform1f(u.ewaFilter, this.ewaFilter);
     gl.uniform1f(u.useMipComp, this.useMipComp);
     gl.uniform1f(u.nearPlane, NEAR_CULL_Z);
