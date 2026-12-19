@@ -9,8 +9,15 @@ import cv2
 import numpy as np
 import numpy.typing as npt
 import torch
-from scipy.ndimage import distance_transform_edt, minimum_filter
+from scipy.interpolate import RBFInterpolator
+from scipy.ndimage import (
+    binary_closing,
+    binary_fill_holes,
+    distance_transform_edt,
+)
 from scipy.optimize import minimize
+from scipy.sparse import coo_matrix, csr_matrix, diags
+from scipy.sparse.linalg import LinearOperator, cg
 from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 
@@ -23,6 +30,7 @@ from splat_studio.layered.hunyuan3d_raster import (
     PaintCamera,
     get_paint_view_matrix,
     project_points_visibility,
+    rasterize_depth_zbuffer,
     rasterize_mesh_buffers,
 )
 from splat_studio.layered.lhmpp_fuse import srgb_to_linear
@@ -84,6 +92,15 @@ class IsotropicSimilarity:
         return np.where(
             lens > 1e-8, rot_n / np.maximum(lens, 1e-8), rot_n
         ).astype(np.float32)
+
+
+@dataclass(frozen=True)
+class SculptedMesh:
+    """Metric OpenCV mesh vertices/normals after silhouette & depth sculpt."""
+
+    verts_cv: npt.NDArray[np.float32]
+    vnrm_cv: npt.NDArray[np.float32]
+    scale: float
 
 
 @dataclass(frozen=True)
@@ -250,6 +267,278 @@ def align_mesh_to_silhouette_isotropic(
     )
 
 
+def _compute_outward_normals_cv(
+    verts: npt.NDArray[np.float32], faces: npt.NDArray[np.int32]
+) -> npt.NDArray[np.float32]:
+    """Compute area-weighted unit vertex normals oriented strictly outward."""
+    v0, v1, v2 = verts[faces[:, 0]], verts[faces[:, 1]], verts[faces[:, 2]]
+    fn = np.cross(v1 - v0, v2 - v0).astype(np.float32)
+    acc = np.zeros_like(verts, dtype=np.float32)
+    np.add.at(acc, faces[:, 0], fn)
+    np.add.at(acc, faces[:, 1], fn)
+    np.add.at(acc, faces[:, 2], fn)
+    norms = np.linalg.norm(acc, axis=1, keepdims=True)
+    nrm = np.where(norms > 1e-8, acc / np.maximum(norms, 1e-8), 0.0)
+    center = np.mean(verts.astype(np.float64), axis=0)
+    c0, c1, c2 = (
+        v0.astype(np.float64) - center,
+        v1.astype(np.float64) - center,
+        v2.astype(np.float64) - center,
+    )
+    vol = float(np.sum(np.einsum("ij,ij->i", c0, np.cross(c1, c2))) / 6.0)
+    return (-nrm if vol < 0.0 else nrm).astype(np.float32)
+
+
+def _sample_tps_correspondences(
+    mesh_sil: npt.NDArray[np.bool_], tgt_sil: npt.NDArray[np.bool_]
+) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64], float]:
+    dt_m = np.asarray(distance_transform_edt(mesh_sil), dtype=np.float64)
+    dt_t = np.asarray(distance_transform_edt(tgt_sil), dtype=np.float64)
+    my, mx = np.nonzero(mesh_sil & (dt_m <= 1.5))
+    ty, tx = np.nonzero(tgt_sil & (dt_t <= 1.5))
+    if len(mx) < 8 or len(tx) < 8:
+        empty = np.zeros((0, 2), dtype=np.float64)
+        return empty, empty, 0.0
+    m_xy = np.stack((mx, my), axis=1).astype(np.float64)
+    t_xy = np.stack((tx, ty), axis=1).astype(np.float64)
+    _, nn_mt = cKDTree(t_xy).query(m_xy)
+    disp = t_xy[nn_mt] - m_xy
+    _, xs = np.nonzero(tgt_sil)
+    subj_w = float(max(int(xs.max() - xs.min()) + 1, 1))
+    max_shift = max(4.0, min(18.0, 0.045 * subj_w))
+    d_mag = np.linalg.norm(disp, axis=1, keepdims=True)
+    disp = disp * np.minimum(1.0, max_shift / np.maximum(d_mag, 1e-6))
+    step = max(1, len(m_xy) // 180)
+    src_xy, dst_disp = m_xy[::step], disp[::step]
+    iy, ix = np.nonzero(mesh_sil & (dt_m >= max(4.0, 0.14 * subj_w)))
+    if len(ix) >= 8:
+        istep = max(1, len(ix) // 60)
+        pin_xy = np.stack((ix[::istep], iy[::istep]), axis=1).astype(np.float64)
+        src_xy = np.concatenate((src_xy, pin_xy), axis=0)
+        dst_disp = np.concatenate((dst_disp, np.zeros_like(pin_xy)), axis=0)
+    return src_xy, dst_disp, max_shift
+
+
+def _apply_tps_xy(
+    verts_cv: npt.NDArray[np.float32],
+    src_dst: tuple[npt.NDArray[np.float64], npt.NDArray[np.float64], float],
+    grid_hw: tuple[int, int],
+    focal_s: tuple[float, float],
+) -> npt.NDArray[np.float32]:
+    src_xy, dst_disp, max_shift = src_dst
+    hg, wg = grid_hw
+    focal_px, s = focal_s
+    rbf = RBFInterpolator(
+        src_xy,
+        dst_disp,
+        kernel="thin_plate_spline",
+        smoothing=3.0 * len(src_xy),
+    )
+    fg = max(focal_px, 1e-3) * s
+    z = np.maximum(verts_cv[:, 2].astype(np.float64), _MIN_DEPTH)
+    uv = np.stack(
+        (
+            fg * verts_cv[:, 0] / z + wg * 0.5,
+            fg * verts_cv[:, 1] / z + hg * 0.5,
+        ),
+        axis=1,
+    )
+    lim = max_shift / max(s, 1e-6)
+    v_disp = np.clip(rbf(uv) / max(s, 1e-6), -lim, lim)
+    out = verts_cv.copy()
+    ray = verts_cv[:, 2] / max(focal_px, 1e-3)
+    out[:, 0] += (v_disp[:, 0] * ray).astype(np.float32)
+    out[:, 1] += (v_disp[:, 1] * ray).astype(np.float32)
+    return out
+
+
+def _snap_silhouette_xy(
+    verts_cv: npt.NDArray[np.float32],
+    faces: npt.NDArray[np.int32],
+    alpha: npt.NDArray[np.float32],
+    focal_px: float,
+) -> npt.NDArray[np.float32]:
+    """Gently warp outer contour along rays to match BiRefNet silhouette."""
+    sil_full = alpha >= 0.5
+    if not np.any(sil_full):
+        return verts_cv
+    z_buf, s = _rasterize_opencv_depth(
+        verts_cv, faces, alpha.shape[:2], focal_px, max_edge=320.0
+    )
+    mesh_sil = binary_fill_holes(
+        binary_closing(np.isfinite(z_buf), structure=np.ones((3, 3), bool))
+    )
+    hg, wg = mesh_sil.shape
+    tgt_sil = (
+        cv2.resize(
+            sil_full.astype(np.uint8), (wg, hg), interpolation=cv2.INTER_NEAREST
+        )
+        > 0
+    )
+    if not (np.any(mesh_sil) and np.any(tgt_sil)):
+        return verts_cv
+    src_dst = _sample_tps_correspondences(mesh_sil, tgt_sil)
+    if len(src_dst[0]) < 8:
+        return verts_cv
+    return _apply_tps_xy(verts_cv, src_dst, (hg, wg), (focal_px, s))
+
+
+def _build_mesh_laplacian(
+    num_verts: int, faces: npt.NDArray[np.int32]
+) -> csr_matrix:
+    """Build sparse symmetric positive-semidefinite combinatorial Laplacian."""
+    e01, e12, e20 = faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]
+    edges = np.concatenate(
+        (e01, e12, e20, e01[:, [1, 0]], e12[:, [1, 0]], e20[:, [1, 0]]), axis=0
+    )
+    adj = coo_matrix(
+        (np.ones(len(edges), dtype=np.float64), (edges[:, 0], edges[:, 1])),
+        shape=(num_verts, num_verts),
+    ).tocsr()
+    adj.data.fill(1.0)
+    adj.setdiag(0.0)
+    adj.eliminate_zeros()
+    deg = np.asarray(adj.sum(axis=1)).ravel()
+    return (diags(deg) - adj).tocsr()
+
+
+def _solve_laplacian_dz(
+    faces: npt.NDArray[np.int32],
+    w_front: npt.NDArray[np.float64],
+    w_back: npt.NDArray[np.float64],
+    dz_target: npt.NDArray[np.float64],
+    lam: float = 0.65,
+) -> npt.NDArray[np.float32] | None:
+    """Solve SPD screened Laplacian system via Jacobi-preconditioned CG."""
+    lap = _build_mesh_laplacian(len(dz_target), faces)
+    mat = (lam * lap + diags(w_front + w_back + 1e-4)).tocsr()
+    diag_inv = 1.0 / np.maximum(mat.diagonal(), 1e-8)
+    precond = LinearOperator(mat.shape, matvec=lambda x: x * diag_inv)
+    sol, _ = cg(mat, w_front * dz_target, rtol=1e-4, maxiter=300, M=precond)
+    if not np.isfinite(sol).all():
+        return None
+    return np.asarray(sol, dtype=np.float32)
+
+
+def _fit_affine_relief_target(
+    verts_cv: npt.NDArray[np.float32],
+    z_moge: npt.NDArray[np.float32],
+    anchor: npt.NDArray[np.bool_],
+    z_span: float,
+) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.bool_]] | None:
+    """Restrict sculpting to high-correlation head region with affine fit."""
+    y_min = float(np.percentile(verts_cv[:, 1], 1))
+    y_max = float(np.percentile(verts_cv[:, 1], 99))
+    y_cut = y_min + 0.18 * max(y_max - y_min, 1e-3)
+    head_anc = anchor & (verts_cv[:, 1] <= y_cut)
+    # Fall back to full anchor only on non-standing/compact shapes (e.g. unit).
+    use_anc = head_anc if int(np.count_nonzero(head_anc)) >= 32 else anchor
+    if int(np.count_nonzero(use_anc)) < 16:
+        return None
+    zm = z_moge[use_anc].astype(np.float64)
+    zv = verts_cv[use_anc, 2].astype(np.float64)
+    if float(np.std(zm)) < 1e-5 or float(np.std(zv)) < 1e-5:
+        return None
+    corr = float(np.corrcoef(zv, zm)[0, 1])
+    if not np.isfinite(corr) or corr < 0.60:
+        return None
+    zm_med, zv_med = float(np.median(zm)), float(np.median(zv))
+    scale_z = float(np.dot(zv - zv_med, zm - zm_med)) / max(
+        float(np.dot(zm - zm_med, zm - zm_med)), 1e-8
+    )
+    scale_z = float(np.clip(scale_z, 0.8, 2.5))
+    dz_fit = (zv_med + scale_z * (zm - zm_med)) - zv
+    tol = min(0.035, max(0.015, 0.08 * max(z_span, 0.1)))
+    dz_target = np.zeros(len(verts_cv), dtype=np.float64)
+    dz_target[use_anc] = np.clip(dz_fit, -tol, tol)
+    return dz_target, use_anc
+
+
+def _front_anchor_mask(
+    verts_cv: npt.NDArray[np.float32],
+    vnrm_cv: npt.NDArray[np.float32],
+    zbuf_scale: tuple[npt.NDArray[np.float32], float],
+    inputs: Hunyuan3DFuseInput,
+) -> tuple[npt.NDArray[np.bool_], npt.NDArray[np.float32], float]:
+    h, w = inputs.alpha.shape[:2]
+    zbuf, scale = zbuf_scale
+    gh, gw = zbuf.shape
+    z = np.maximum(verts_cv[:, 2], _MIN_DEPTH)
+    u = (inputs.focal_px * verts_cv[:, 0] / z + w * 0.5).astype(np.float32)
+    v = (inputs.focal_px * verts_cv[:, 1] / z + h * 0.5).astype(np.float32)
+    in_b = (u >= 0.0) & (u <= w - 1) & (v >= 0.0) & (v <= h - 1)
+    ub = np.clip(np.rint(u * scale).astype(np.intp), 0, gw - 1)
+    vb = np.clip(np.rint(v * scale).astype(np.intp), 0, gh - 1)
+    z_span = float(
+        np.percentile(verts_cv[:, 2], 95) - np.percentile(verts_cv[:, 2], 5)
+    )
+    eps_z = max(0.008, 0.018 * max(z_span, 0.1))
+    dt_in = np.asarray(distance_transform_edt(inputs.alpha >= 0.5), np.float32)
+    a_v = _bilinear_sample_rgb(inputs.alpha[..., None], u, v)[:, 0]
+    dt_v = _bilinear_sample_rgb(dt_in[..., None], u, v)[:, 0]
+    z_moge = _bilinear_sample_rgb(inputs.clean_pts[..., 2:3], u, v)[:, 0]
+    anc = (
+        in_b
+        & np.isfinite(zbuf[vb, ub])
+        & (z <= zbuf[vb, ub] + eps_z)
+        & (vnrm_cv[:, 2] < -0.25)
+        & (dt_v >= 2.0)
+        & (a_v >= 0.85)
+        & np.isfinite(z_moge)
+        & (z_moge > _MIN_DEPTH)
+    )
+    return anc, z_moge, z_span
+
+
+def _sculpt_front_depth_laplacian(
+    verts_cv: npt.NDArray[np.float32],
+    faces: npt.NDArray[np.int32],
+    vnrm_cv: npt.NDArray[np.float32],
+    inputs: Hunyuan3DFuseInput,
+) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32]]:
+    """Anchor visible front relief via affine-matched MoGe-3 head sculpting."""
+    zbuf_scale = _rasterize_opencv_depth(
+        verts_cv, faces, inputs.alpha.shape[:2], inputs.focal_px, max_edge=512.0
+    )
+    anchor, z_moge, z_span = _front_anchor_mask(
+        verts_cv, vnrm_cv, zbuf_scale, inputs
+    )
+    fit = _fit_affine_relief_target(verts_cv, z_moge, anchor, z_span)
+    if fit is None:
+        return verts_cv, vnrm_cv
+    dz_target, use_anc = fit
+    w_front = np.where(
+        use_anc, 1.4 * _smoothstep(0.25, 0.65, -vnrm_cv[:, 2]), 0.0
+    ).astype(np.float64)
+    w_back = (0.35 * _smoothstep(0.05, 0.35, vnrm_cv[:, 2])).astype(np.float64)
+    dz = _solve_laplacian_dz(faces, w_front, w_back, dz_target, lam=0.80)
+    if dz is None:
+        return verts_cv, vnrm_cv
+    sculpted = verts_cv.copy()
+    s_ray = (sculpted[:, 2] + dz) / np.maximum(sculpted[:, 2], _MIN_DEPTH)
+    sculpted[:, 0] *= s_ray
+    sculpted[:, 1] *= s_ray
+    sculpted[:, 2] += dz
+    return sculpted, _compute_outward_normals_cv(sculpted, faces)
+
+
+def sculpt_mesh_front_to_moge(
+    cano_mesh: CanonicalPaintMesh,
+    sim: IsotropicSimilarity,
+    inputs: Hunyuan3DFuseInput,
+) -> SculptedMesh:
+    """Snap outer silhouette and sculpt visible front relief to MoGe-3."""
+    verts_cv = sim.apply_points(cano_mesh.vertices)
+    verts_snapped = _snap_silhouette_xy(
+        verts_cv, cano_mesh.faces, inputs.alpha, inputs.focal_px
+    )
+    vnrm_cv = _compute_outward_normals_cv(verts_snapped, cano_mesh.faces)
+    sculpted_v, sculpted_n = _sculpt_front_depth_laplacian(
+        verts_snapped, cano_mesh.faces, vnrm_cv, inputs
+    )
+    return SculptedMesh(sculpted_v, sculpted_n, sim.scale)
+
+
 def _triangle_sample_counts(
     areas: npt.NDArray[np.float64],
     front_mask: npt.NDArray[np.bool_],
@@ -277,60 +566,92 @@ def _triangle_sample_counts(
     return counts
 
 
-def _bary_sample_triangles(
-    cano_mesh: CanonicalPaintMesh, f_ids: npt.NDArray[np.int64]
+def _bary_interp(
+    verts: npt.NDArray[np.float32],
+    normals: npt.NDArray[np.float32],
+    tri: npt.NDArray[np.int32],
+    weights: tuple[
+        npt.NDArray[np.float32],
+        npt.NDArray[np.float32],
+        npt.NDArray[np.float32],
+    ],
 ) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32]]:
-    rng = np.random.default_rng(7)
-    r1 = np.sqrt(rng.random(len(f_ids), dtype=np.float32))
-    r2 = rng.random(len(f_ids), dtype=np.float32)
-    b0, b1, b2 = (
-        (1.0 - r1)[:, None],
-        (r1 * (1.0 - r2))[:, None],
-        (r1 * r2)[:, None],
+    b0, b1, b2 = weights
+    pts = (
+        b0 * verts[tri[:, 0]] + b1 * verts[tri[:, 1]] + b2 * verts[tri[:, 2]]
+    ).astype(np.float32)
+    n_raw = (
+        b0 * normals[tri[:, 0]]
+        + b1 * normals[tri[:, 1]]
+        + b2 * normals[tri[:, 2]]
     )
-    tri = cano_mesh.faces[f_ids]
-    v, n = cano_mesh.vertices, cano_mesh.outward_normals
-    pts_c = (b0 * v[tri[:, 0]] + b1 * v[tri[:, 1]] + b2 * v[tri[:, 2]]).astype(
-        np.float32
-    )
-    n_raw = b0 * n[tri[:, 0]] + b1 * n[tri[:, 1]] + b2 * n[tri[:, 2]]
     n_len = np.linalg.norm(n_raw, axis=1, keepdims=True)
-    return pts_c, (n_raw / np.maximum(n_len, 1e-8)).astype(np.float32)
+    return pts, (n_raw / np.maximum(n_len, 1e-8)).astype(np.float32)
+
+
+def _sample_radii(
+    areas_m: npt.NDArray[np.float64],
+    counts: npt.NDArray[np.int64],
+    f_ids: npt.NDArray[np.int64],
+) -> npt.NDArray[np.float32]:
+    per_a = areas_m[f_ids] / np.maximum(counts[f_ids].astype(np.float64), 1.0)
+    radii = (_RADIUS_FACTOR * np.sqrt(per_a / math.pi)).astype(np.float32)
+    lo, hi = (
+        float(np.percentile(radii, 2)) * 0.5,
+        float(np.percentile(radii, 98)) * 2.5,
+    )
+    return np.clip(radii, max(lo, 1e-5), max(hi, 1e-4))
+
+
+def _stratified_face_ids(
+    v_cv: npt.NDArray[np.float32],
+    n_cv: npt.NDArray[np.float32],
+    faces: npt.NDArray[np.int32],
+    budget: int,
+) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.float32]]:
+    v0, v1, v2 = v_cv[faces[:, 0]], v_cv[faces[:, 1]], v_cv[faces[:, 2]]
+    areas_m = 0.5 * np.linalg.norm(np.cross(v1 - v0, v2 - v0), axis=1).astype(
+        np.float64
+    )
+    fn_cv = n_cv[faces[:, 0]] + n_cv[faces[:, 1]] + n_cv[faces[:, 2]]
+    fn_z = fn_cv[:, 2] / np.maximum(np.linalg.norm(fn_cv, axis=1), 1e-8)
+    counts = _triangle_sample_counts(areas_m, fn_z < -0.15, budget)
+    f_ids = np.repeat(np.arange(len(faces), dtype=np.int64), counts)
+    return f_ids, _sample_radii(areas_m, counts, f_ids)
 
 
 def sample_surface_gaussians(
     cano_mesh: CanonicalPaintMesh,
     sim: IsotropicSimilarity,
     budget: int,
+    sculpted: SculptedMesh | None = None,
 ) -> _SampledSurface:
     """Sample stratified barycentric surface-tangent Gaussians on mesh."""
     total_budget = max(64, min(budget, _MAX_SURFACE_SPLATS))
-    v, faces = cano_mesh.vertices, cano_mesh.faces
-    v0, v1, v2 = v[faces[:, 0]], v[faces[:, 1]], v[faces[:, 2]]
-    areas_c = 0.5 * np.linalg.norm(np.cross(v1 - v0, v2 - v0), axis=1).astype(
-        np.float64
+    v_cv = (
+        sculpted.verts_cv
+        if sculpted is not None
+        else sim.apply_points(cano_mesh.vertices)
     )
-    areas_m = areas_c * (sim.scale * sim.scale)
-    vn_cv = sim.apply_normals(cano_mesh.outward_normals)
-    fn_cv = vn_cv[faces[:, 0]] + vn_cv[faces[:, 1]] + vn_cv[faces[:, 2]]
-    fn_cv = fn_cv / np.maximum(
-        np.linalg.norm(fn_cv, axis=1, keepdims=True), 1e-8
+    n_cv = (
+        sculpted.vnrm_cv
+        if sculpted is not None
+        else sim.apply_normals(cano_mesh.outward_normals)
     )
-    counts = _triangle_sample_counts(areas_m, fn_cv[:, 2] < -0.15, total_budget)
-    f_ids = np.repeat(np.arange(len(faces), dtype=np.int64), counts)
-    pts_c, n_c = _bary_sample_triangles(cano_mesh, f_ids)
-    per_tri_a = areas_m[f_ids] / np.maximum(
-        counts[f_ids].astype(np.float64), 1.0
+    f_ids, radii = _stratified_face_ids(
+        v_cv, n_cv, cano_mesh.faces, total_budget
     )
-    radii = (_RADIUS_FACTOR * np.sqrt(per_tri_a / math.pi)).astype(np.float32)
-    lo, hi = (
-        float(np.percentile(radii, 2)) * 0.5,
-        float(np.percentile(radii, 98)) * 2.5,
+    rng = np.random.default_rng(7)
+    r1 = np.sqrt(rng.random(len(f_ids), dtype=np.float32))
+    r2 = rng.random(len(f_ids), dtype=np.float32)
+    one = np.float32(1.0)
+    b_w = ((one - r1)[:, None], (r1 * (one - r2))[:, None], (r1 * r2)[:, None])
+    tri = cano_mesh.faces[f_ids]
+    pts_c, n_c = _bary_interp(
+        cano_mesh.vertices, cano_mesh.outward_normals, tri, b_w
     )
-    radii = np.clip(radii, max(lo, 1e-5), max(hi, 1e-4))
-    return _SampledSurface(
-        pts_c, n_c, sim.apply_points(pts_c), sim.apply_normals(n_c), radii
-    )
+    pts_cv, nrm_cv = _bary_interp(v_cv, n_cv, tri, b_w)
+    return _SampledSurface(pts_c, n_c, pts_cv, nrm_cv, radii)
 
 
 def _bilinear_sample_rgb(
@@ -352,6 +673,16 @@ def _bilinear_sample_rgb(
     return np.asarray(top * (1.0 - fy) + bot * fy, dtype=np.float32)
 
 
+def _dilate_view_fg(
+    view: npt.NDArray[np.uint8], valid_mask: npt.NDArray[np.bool_]
+) -> npt.NDArray[np.float32]:
+    view_f = view.astype(np.float32) / 255.0
+    if not np.any(valid_mask):
+        return view_f
+    _, nn_idx = distance_transform_edt(~valid_mask, return_indices=True)
+    return np.asarray(view_f[nn_idx[0], nn_idx[1]], dtype=np.float32)
+
+
 def _bake_paint_colors(
     surf: _SampledSurface,
     cano_mesh: CanonicalPaintMesh,
@@ -368,22 +699,16 @@ def _bake_paint_colors(
         u, v, vis, w = project_points_visibility(
             surf.pts_cano, surf.nrm_cano, buf.depth, cam, eps_z=0.02
         )
+        if not np.any(vis):
+            continue
         v_wt = float(
             DEFAULT_PAINT_WEIGHTS[idx]
             if idx < len(DEFAULT_PAINT_WEIGHTS)
             else 0.3
         )
-        if not np.any(vis):
-            continue
-        view_f = view.astype(np.float32) / 255.0
-        if np.any(buf.valid_mask):
-            _, nn_idx = distance_transform_edt(
-                ~buf.valid_mask, return_indices=True
-            )
-            view_clean = view_f[nn_idx[0], nn_idx[1]]
-        else:
-            view_clean = view_f
-        rgb_s = _bilinear_sample_rgb(view_clean, u[vis], v[vis])
+        rgb_s = _bilinear_sample_rgb(
+            _dilate_view_fg(view, buf.valid_mask), u[vis], v[vis]
+        )
         ww = (w[vis] * v_wt).astype(np.float32)
         acc[vis] += rgb_s * ww[:, None]
         w_sum[vis] += ww
@@ -392,8 +717,9 @@ def _bake_paint_colors(
     if np.any(colored):
         out[colored] = acc[colored] / w_sum[colored, None]
     if np.any(~colored) and np.any(colored):
-        tree = cKDTree(surf.pts_cano[colored])
-        _, nn = tree.query(surf.pts_cano[~colored], k=1)
+        _, nn = cKDTree(surf.pts_cano[colored]).query(
+            surf.pts_cano[~colored], k=1
+        )
         out[~colored] = out[colored][nn]
     return np.clip(out, 0.0, 1.0), colored
 
@@ -403,50 +729,17 @@ def _rasterize_opencv_depth(
     faces: npt.NDArray[np.int32],
     shape_hw: tuple[int, int],
     focal_px: float,
-) -> npt.NDArray[np.float32]:
-    """Compute coarse Z-buffer depth map in the real 0-degree photo camera."""
+    max_edge: float = 512.0,
+) -> tuple[npt.NDArray[np.float32], float]:
+    """Rasterize exact perspective triangle depth buffer in photo camera."""
     h, w = shape_hw
-    scale = min(1.0, 512.0 / float(max(h, w)))
+    scale = min(1.0, max_edge / float(max(h, w)))
     gw, gh = max(16, round(w * scale)), max(16, round(h * scale))
     f_g = focal_px * scale
-    z = np.maximum(verts_cv[:, 2], _MIN_DEPTH)
-    u = f_g * verts_cv[:, 0] / z + gw * 0.5
-    v = f_g * verts_cv[:, 1] / z + gh * 0.5
-    # Splat vertices, edge midpoints, and centroids into coarse Z-buffer.
-    zbuf = np.full((gh, gw), np.inf, dtype=np.float32)
-    f0, f1, f2 = faces[:, 0], faces[:, 1], faces[:, 2]
-    all_u = np.concatenate(
-        [
-            u,
-            (u[f0] + u[f1] + u[f2]) / 3.0,
-            (u[f0] + u[f1]) * 0.5,
-            (u[f1] + u[f2]) * 0.5,
-            (u[f2] + u[f0]) * 0.5,
-        ]
-    )
-    all_v = np.concatenate(
-        [
-            v,
-            (v[f0] + v[f1] + v[f2]) / 3.0,
-            (v[f0] + v[f1]) * 0.5,
-            (v[f1] + v[f2]) * 0.5,
-            (v[f2] + v[f0]) * 0.5,
-        ]
-    )
-    all_z = np.concatenate(
-        [
-            z,
-            (z[f0] + z[f1] + z[f2]) / 3.0,
-            (z[f0] + z[f1]) * 0.5,
-            (z[f1] + z[f2]) * 0.5,
-            (z[f2] + z[f0]) * 0.5,
-        ]
-    )
-    ui = np.rint(all_u).astype(np.intp)
-    vi = np.rint(all_v).astype(np.intp)
-    ok = (ui >= 0) & (ui < gw) & (vi >= 0) & (vi < gh)
-    np.minimum.at(zbuf, (vi[ok], ui[ok]), all_z[ok])
-    return np.asarray(minimum_filter(zbuf, size=3), dtype=np.float32)
+    z = np.maximum(verts_cv[:, 2], _MIN_DEPTH).astype(np.float32)
+    u = (f_g * verts_cv[:, 0] / z + gw * 0.5).astype(np.float32)
+    v = (f_g * verts_cv[:, 1] / z + gh * 0.5).astype(np.float32)
+    return rasterize_depth_zbuffer(faces, u, v, z, (gh, gw)), scale
 
 
 def _smoothstep(
@@ -456,46 +749,86 @@ def _smoothstep(
     return np.asarray(t * t * (3.0 - 2.0 * t), dtype=np.float32)
 
 
-def _blend_real_photo_front(
-    surf: _SampledSurface,
-    paint_srgb: npt.NDArray[np.float32],
-    inputs: Hunyuan3DFuseInput,
-    sim: IsotropicSimilarity,
-) -> npt.NDArray[np.float32]:
-    h, w = inputs.fg_rgb.shape[:2]
-    z = np.maximum(surf.pts_cv[:, 2], _MIN_DEPTH)
-    u = (inputs.focal_px * surf.pts_cv[:, 0] / z + w * 0.5).astype(np.float32)
-    v = (inputs.focal_px * surf.pts_cv[:, 1] / z + h * 0.5).astype(np.float32)
-    in_b = (u >= 0.0) & (u <= w - 1) & (v >= 0.0) & (v <= h - 1)
-    verts_cv = sim.apply_points(inputs.pred.cano_mesh.vertices)
-    zbuf = _rasterize_opencv_depth(
-        verts_cv, inputs.pred.cano_mesh.faces, (h, w), inputs.focal_px
+def _rim_erosion_factor(
+    alpha: npt.NDArray[np.float32],
+    u: npt.NDArray[np.float32],
+    v: npt.NDArray[np.float32],
+) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32]]:
+    sil = alpha >= 0.5
+    dt_in = np.asarray(distance_transform_edt(sil), dtype=np.float32)
+    ys, xs = np.nonzero(sil)
+    subj_span = float(
+        max(
+            int(ys.max() - ys.min()) if ys.size else 1,
+            int(xs.max() - xs.min()) if xs.size else 1,
+        )
     )
+    rim_hi = max(3.5, min(8.0, 0.003 * subj_span))
+    a_s = _bilinear_sample_rgb(alpha[..., None], u, v)[:, 0]
+    dt_s = _bilinear_sample_rgb(dt_in[..., None], u, v)[:, 0]
+    return a_s, _smoothstep(1.5, rim_hi, dt_s)
+
+
+def _compute_front_blend_weights(
+    surf: _SampledSurface,
+    alpha: npt.NDArray[np.float32],
+    zbuf: npt.NDArray[np.float32],
+    focal_px: float,
+) -> tuple[
+    npt.NDArray[np.float32],
+    npt.NDArray[np.float32],
+    npt.NDArray[np.bool_],
+    npt.NDArray[np.float32],
+    npt.NDArray[np.float32],
+]:
+    h, w = alpha.shape[:2]
+    z = np.maximum(surf.pts_cv[:, 2], _MIN_DEPTH)
+    u = (focal_px * surf.pts_cv[:, 0] / z + w * 0.5).astype(np.float32)
+    v = (focal_px * surf.pts_cv[:, 1] / z + h * 0.5).astype(np.float32)
+    in_b = (u >= 0.0) & (u <= w - 1) & (v >= 0.0) & (v <= h - 1)
     gh, gw = zbuf.shape
-    ub = np.clip(np.rint(u * (gw / w)).astype(np.intp), 0, gw - 1)
-    vb = np.clip(np.rint(v * (gh / h)).astype(np.intp), 0, gh - 1)
+    zb = zbuf[
+        np.clip(np.rint(v * (gh / h)).astype(np.intp), 0, gh - 1),
+        np.clip(np.rint(u * (gw / w)).astype(np.intp), 0, gw - 1),
+    ]
     z_span = float(
         np.percentile(surf.pts_cv[:, 2], 95)
         - np.percentile(surf.pts_cv[:, 2], 5)
     )
-    eps_z = max(0.03, 0.08 * max(z_span, 0.1))
-    front_vis = in_b & (z <= zbuf[vb, ub] + eps_z) & (surf.nrm_cv[:, 2] < -0.10)
-    a_s = _bilinear_sample_rgb(inputs.alpha[..., None], u, v)[:, 0]
-    front_vis &= a_s >= 0.50
+    eps_z = max(0.008, 0.018 * max(z_span, 0.1))
+    a_s, rim_w = _rim_erosion_factor(alpha, u, v)
+    vis = in_b & np.isfinite(zb) & (z <= zb + eps_z)
+    vis &= (surf.nrm_cv[:, 2] < -0.30) & (a_s >= 0.50)
+    w_f = (
+        _smoothstep(0.35, 0.65, -surf.nrm_cv[:, 2])
+        * _smoothstep(0.50, 0.90, a_s)
+        * rim_w
+    )
+    return u, v, vis, a_s, np.where(vis, w_f, 0.0).astype(np.float32)
+
+
+def _blend_real_photo_front(
+    surf: _SampledSurface,
+    paint_srgb: npt.NDArray[np.float32],
+    inputs: Hunyuan3DFuseInput,
+    verts_cv: npt.NDArray[np.float32],
+) -> npt.NDArray[np.float32]:
+    h, w = inputs.fg_rgb.shape[:2]
+    zbuf, _ = _rasterize_opencv_depth(
+        verts_cv, inputs.pred.cano_mesh.faces, (h, w), inputs.focal_px
+    )
+    u, v, front_vis, a_s, w_front = _compute_front_blend_weights(
+        surf, inputs.alpha, zbuf, inputs.focal_px
+    )
     photo_f = inputs.fg_rgb.astype(np.float32) / 255.0
     photo_s = _bilinear_sample_rgb(photo_f, u, v)
-    # Exposure-match synthesized paint views to real photo on clear front.
-    calib_mask = front_vis & (surf.nrm_cv[:, 2] < -0.50) & (a_s >= 0.90)
+    calib_mask = front_vis & (surf.nrm_cv[:, 2] < -0.55) & (a_s >= 0.90)
     if int(np.count_nonzero(calib_mask)) >= 32:
         med_p = np.median(photo_s[calib_mask], axis=0)
         med_m = np.median(paint_srgb[calib_mask], axis=0)
         if np.all(med_m > 0.04) and np.all(med_p > 0.04):
             gain = np.clip(med_p / med_m, 0.80, 1.25).astype(np.float32)
             paint_srgb = np.clip(paint_srgb * gain[None, :], 0.0, 1.0)
-    w_front = _smoothstep(0.15, 0.42, -surf.nrm_cv[:, 2]) * _smoothstep(
-        0.50, 0.90, a_s
-    )
-    w_front = np.where(front_vis, w_front, 0.0).astype(np.float32)
     blended = photo_s * w_front[:, None] + paint_srgb * (1.0 - w_front[:, None])
     return np.asarray(np.clip(blended, 0.0, 1.0), dtype=np.float32)
 
@@ -528,11 +861,16 @@ def fuse_moge_and_hunyuan3d(
     sim = align_mesh_to_silhouette_isotropic(
         cano, inputs.clean_pts, inputs.alpha, inputs.focal_px
     )
-    surf = sample_surface_gaussians(cano, sim, inputs.subject_budget)
+    sculpted = sculpt_mesh_front_to_moge(cano, sim, inputs)
+    surf = sample_surface_gaussians(
+        cano, sim, inputs.subject_budget, sculpted=sculpted
+    )
     paint_srgb, _ = _bake_paint_colors(
         surf, cano, inputs.pred.paint_views, inputs.pred.paint_cameras
     )
-    final_srgb = _blend_real_photo_front(surf, paint_srgb, inputs, sim)
+    final_srgb = _blend_real_photo_front(
+        surf, paint_srgb, inputs, sculpted.verts_cv
+    )
     subject_metric = _build_surface_gaussians(surf, final_srgb)
     total = int(subject_metric.mean_vectors.shape[1])
     if total == 0:

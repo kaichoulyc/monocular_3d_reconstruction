@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `4a38b60` (`improve_back_geometry_reconstruction`)
+Verified against: `b6cf9af` (`improve_back_geometry_reconstruction`)
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -550,3 +550,18 @@ Verified against: `4a38b60` (`improve_back_geometry_reconstruction`)
   - `mypy` (strict): **`Success: no issues found in 73 source files`**.
   - `pytest -v`: **`160 passed, 5 skipped`** (`39.54s`), plus live E2E **`1 passed`** (`125.14s`).
   - `node --test`: **`33/33 passed`** (`0.82s`).
+
+## 2026-12-19 — Hunyuan3D Face Geometry & Right-Side Fusion Fix (`b6cf9af`+)
+- **Root causes diagnosed (`DSC_1256-2.jpg`):**
+  - Coarse point-splatted front Z-buffer + loose `eps_z` (~5 cm) bled occluded collar/purple ribbon onto the neck; wide front-photo blend cone (`cos ∈ [0.15, 0.42]`) smeared grazing right-cheek edge pixels; global 7-DoF alignment left ~12 px chin/jaw overhang producing dark chin gashes.
+  - Full-body `Hunyuan3D-2.1` encodes the head in only ~`3×4` DINOv2 tokens, creating stylized wax-doll cheek trenches. Whole-body raw MoGe-3 sculpting (`P2`) dropped `Z/X` from `0.828` to `0.682` because telephoto MoGe-3 depth at `11.56 m` is foreshortened (`Head z_moge span = 0.093 m` vs `z_mesh = 0.190 m`, `Body corr = 0.315` vs **`Head corr = 0.952`**, affine fit `z_mesh ≈ 1.754 * z_moge - 8.713`).
+- **Fixes:**
+  - `hunyuan3d_raster.py`: Added arbitrary-depth rectangular `rasterize_depth_zbuffer` (40-bit normalized CUDA scatter-min + CPU fallback).
+  - `hunyuan3d_fuse.py`: Replaced point-splatted `_rasterize_opencv_depth` with exact triangle Z-buffer (`eps_z = max(0.008, 0.018 * z_span)`), narrowed blend cone (`_smoothstep(0.35, 0.65, -nrm_z)`, `front_vis < -0.30`), added `dt_in` rim erosion, added `sculpt_mesh_front_to_moge` (interior-pinned TPS XY silhouette snap + head-only top 18% affine-matched SPD screened Laplacian CG sculpting keeping body/back volume locked), and added dual-topology `sample_surface_gaussians`. All functions `<= 40` lines and `<= 5` params (`0` over-limit).
+  - `hunyuan3d_shape.py`: Lowered `_octree_levels` default `min_res` to `40` and bumped `HunyuanShapeConfig` defaults to `octree_resolution=320`, `num_inference_steps=40` (`60.98s`, **`6.42 GB`**, `V=82,770`, `F=165,540`).
+  - `tests/test_hunyuan3d_fuse.py`: Added `test_rasterize_depth_zbuffer_metric_and_nonsquare` and `test_sculpt_mesh_front_pulls_relief_and_locks_back`.
+- **Verification & Metrics (`DSC_1256-2.jpg`, RTX 4090 Laptop 16 GB):**
+  - `P2b` diagnostic (`256³` cached + head-affine sculpting): `metric_span=[0.734, 2.619, 0.625]`, **`Z/X=0.851`**; right-cheek smear, ribbon bleed, and chin gash eliminated while keeping round bun and projecting nose.
+  - `Shape 320/40` benchmark: `60.98s`, **`peak=6.42 GB`**, `V=82,770`, `F=165,540` (+57% mesh density at identical peak VRAM).
+  - Live E2E (`SPLAT_RUN_HUNYUAN3D_E2E=1 pytest tests/test_hunyuan3d_e2e.py -v -s`): **1/1 PASSED in `136.61s`**, **`peak=6.42 GB`**, `splats=569,784` (`subject=420,000`), `timings={'inpaint': 2.975, 'predict_bg': 7.155, 'predict_fg': 1.435, 'complete_360': 92.639, 'fuse': 10.29, 'pack': 2.862}`, `metric_span=[0.727, 2.629, 0.627]`, **`Z/X=0.861`**.
+  - Quality gates: `ruff format --check` (`73` files), `ruff check`, strict `mypy` (`73` source files), `pytest -v` (**`162 passed, 5 skipped`** in `27.96s`), `node --test` (**`33/33 passed`**).

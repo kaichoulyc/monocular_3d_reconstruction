@@ -129,3 +129,64 @@ def test_canonical_to_opencv_keeps_head_above_feet() -> None:
     assert float(head_cv[1]) < float(feet_cv[1])
     assert np.allclose(rot @ rot.T, np.eye(3), atol=1e-5)
     assert np.isclose(np.linalg.det(rot), -1.0, atol=1e-4)
+
+
+def test_rasterize_depth_zbuffer_metric_and_nonsquare() -> None:
+    """Verify exact triangle Z-buffer supports metric ~12 m and non-square."""
+    from splat_studio.layered.hunyuan3d_raster import rasterize_depth_zbuffer
+
+    verts = np.array(
+        [[10.0, 10.0], [50.0, 10.0], [30.0, 40.0]], dtype=np.float32
+    )
+    px = np.concatenate([verts[:, 0], verts[:, 0]])
+    py = np.concatenate([verts[:, 1], verts[:, 1]])
+    depth = np.array([12.0, 12.0, 12.0, 12.5, 12.5, 12.5], dtype=np.float32)
+    faces = np.array([[0, 1, 2], [3, 4, 5]], dtype=np.int32)
+    zbuf = rasterize_depth_zbuffer(faces, px, py, depth, (48, 64))
+    assert zbuf.shape == (48, 64)
+    assert np.isclose(float(zbuf[20, 30]), 12.0, atol=1e-3)
+    assert np.isinf(float(zbuf[0, 0]))
+
+
+def test_sculpt_mesh_front_pulls_relief_and_locks_back() -> None:
+    """Verify MoGe-3 sculpting pulls front relief while locking the back."""
+    from splat_studio.layered.hunyuan3d_fuse import sculpt_mesh_front_to_moge
+
+    shape = _make_sphere_mesh(n_lat=20, n_lon=28)
+    cano = canonicalize_mesh_for_paint(shape)
+    cams = default_paint_cameras(resolution=64)
+    paint_views = tuple(
+        np.full((64, 64, 3), 180, dtype=np.uint8) for _ in range(6)
+    )
+    pred = Hunyuan3DPrediction(shape, cano, paint_views, cams)
+    h, w = 128, 128
+    focal = 180.0
+    fg_rgb = np.full((h, w, 3), 180, dtype=np.uint8)
+    alpha = np.zeros((h, w), dtype=np.float32)
+    yy, xx = np.mgrid[0:h, 0:w]
+    ell = ((xx - 64.0) / 28.0) ** 2 + ((yy - 64.0) / 44.0) ** 2 <= 1.0
+    alpha[ell] = 1.0
+    pts = np.zeros((h, w, 3), dtype=np.float32)
+    # Add a central nose-like bump closer to the camera (-0.08 m).
+    bump = np.exp(-((xx - 64.0) ** 2 + (yy - 64.0) ** 2) / (2.0 * 10.0**2))
+    pts[..., 2] = 3.0 - 0.08 * bump
+    pts[..., 0] = (xx - w * 0.5) * pts[..., 2] / focal
+    pts[..., 1] = (yy - h * 0.5) * pts[..., 2] / focal
+
+    sim = align_mesh_to_silhouette_isotropic(cano, pts, alpha, focal)
+    raw_v = sim.apply_points(cano.vertices)
+    raw_n = sim.apply_normals(cano.outward_normals)
+    inp = Hunyuan3DFuseInput(fg_rgb, alpha, pts, focal, pred, 2000)
+    sculpted = sculpt_mesh_front_to_moge(cano, sim, inp)
+
+    front = raw_n[:, 2] < -0.5
+    back = raw_n[:, 2] > 0.5
+    dz = sculpted.verts_cv[:, 2] - raw_v[:, 2]
+    # Back vertices stay tightly locked around their rigid shift median.
+    back_spread = float(np.std(dz[back]))
+    assert back_spread < 0.015
+    assert float(np.ptp(dz[front])) > 0.02
+    span_before = np.ptp(raw_v, axis=0)
+    span_after = np.ptp(sculpted.verts_cv, axis=0)
+    zx_ratio = float(span_after[2] / max(span_after[0], 1e-6))
+    assert zx_ratio > 0.7 * float(span_before[2] / max(span_before[0], 1e-6))

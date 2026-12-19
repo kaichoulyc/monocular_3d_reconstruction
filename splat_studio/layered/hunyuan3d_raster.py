@@ -340,25 +340,9 @@ def _rasterize_cuda_fast(
     return _scatter_min_depth_cuda(batch, f_ok)
 
 
-def _scatter_chunk_cuda(
-    packed: torch.Tensor, batch: _CudaRasterBatch, ids: torch.Tensor
-) -> None:
-    dev = batch.t_xy.device
-    mw = int(batch.bw[ids].max().item())
-    mh = int(batch.bh[ids].max().item())
-    ox = torch.arange(mw, device=dev, dtype=torch.long)
-    oy = torch.arange(mh, device=dev, dtype=torch.long)
-    gy, gx = torch.meshgrid(oy, ox, indexing="ij")
-    xs, ys = (
-        batch.x0[ids, None, None] + gx[None],
-        batch.y0[ids, None, None] + gy[None],
-    )
-    in_b = (gx[None] < batch.bw[ids, None, None]) & (
-        gy[None] < batch.bh[ids, None, None]
-    )
-    xy = batch.t_xy[ids]
-    inv_a = 1.0 / batch.area[ids, None, None]
-    xf, yf = xs.float(), ys.float()
+def _bary_grid_cuda(
+    xy: torch.Tensor, xf: torch.Tensor, yf: torch.Tensor, inv_a: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     w0 = (
         (xy[:, 1:2, 0:1] - xf) * (xy[:, 2:3, 1:2] - yf)
         - (xy[:, 2:3, 0:1] - xf) * (xy[:, 1:2, 1:2] - yf)
@@ -367,7 +351,30 @@ def _scatter_chunk_cuda(
         (xy[:, 2:3, 0:1] - xf) * (xy[:, 0:1, 1:2] - yf)
         - (xy[:, 0:1, 0:1] - xf) * (xy[:, 2:3, 1:2] - yf)
     ) * inv_a
-    w2 = 1.0 - w0 - w1
+    return w0, w1, 1.0 - w0 - w1
+
+
+def _scatter_chunk_cuda(
+    packed: torch.Tensor, batch: _CudaRasterBatch, ids: torch.Tensor
+) -> None:
+    dev = batch.t_xy.device
+    mw, mh = int(batch.bw[ids].max().item()), int(batch.bh[ids].max().item())
+    gy, gx = torch.meshgrid(
+        torch.arange(mh, device=dev, dtype=torch.long),
+        torch.arange(mw, device=dev, dtype=torch.long),
+        indexing="ij",
+    )
+    xs = batch.x0[ids, None, None] + gx[None]
+    ys = batch.y0[ids, None, None] + gy[None]
+    in_b = (gx[None] < batch.bw[ids, None, None]) & (
+        gy[None] < batch.bh[ids, None, None]
+    )
+    w0, w1, w2 = _bary_grid_cuda(
+        batch.t_xy[ids],
+        xs.float(),
+        ys.float(),
+        1.0 / batch.area[ids, None, None],
+    )
     hit = in_b & (w0 >= -1e-5) & (w1 >= -1e-5) & (w2 >= -1e-5)
     if not bool(hit.any()):
         return
@@ -436,6 +443,186 @@ def _decode_packed_zbuf(
         b1,
         b2,
     )
+
+
+@dataclass(frozen=True)
+class _DepthRasterBatch:
+    t_xy: torch.Tensor
+    t_z: torch.Tensor
+    area: torch.Tensor
+    x0: torch.Tensor
+    y0: torch.Tensor
+    bw: torch.Tensor
+    bh: torch.Tensor
+    size_hw: tuple[int, int]
+    z_range: tuple[float, float]
+
+
+def _scatter_depth_chunk_cuda(
+    packed: torch.Tensor, batch: _DepthRasterBatch, ids: torch.Tensor
+) -> None:
+    dev = batch.t_xy.device
+    mw, mh = int(batch.bw[ids].max().item()), int(batch.bh[ids].max().item())
+    ox = torch.arange(mw, device=dev, dtype=torch.long)
+    oy = torch.arange(mh, device=dev, dtype=torch.long)
+    gy, gx = torch.meshgrid(oy, ox, indexing="ij")
+    xs = batch.x0[ids, None, None] + gx[None]
+    ys = batch.y0[ids, None, None] + gy[None]
+    in_b = (gx[None] < batch.bw[ids, None, None]) & (
+        gy[None] < batch.bh[ids, None, None]
+    )
+    xy, inv_a = batch.t_xy[ids], 1.0 / batch.area[ids, None, None]
+    xf, yf = xs.float(), ys.float()
+    w0 = (
+        (xy[:, 1:2, 0:1] - xf) * (xy[:, 2:3, 1:2] - yf)
+        - (xy[:, 2:3, 0:1] - xf) * (xy[:, 1:2, 1:2] - yf)
+    ) * inv_a
+    w1 = (
+        (xy[:, 2:3, 0:1] - xf) * (xy[:, 0:1, 1:2] - yf)
+        - (xy[:, 0:1, 0:1] - xf) * (xy[:, 2:3, 1:2] - yf)
+    ) * inv_a
+    w2 = 1.0 - w0 - w1
+    hit = in_b & (w0 >= -1e-4) & (w1 >= -1e-4) & (w2 >= -1e-4)
+    if not bool(hit.any()):
+        return
+    z_v = (
+        w0 * batch.t_z[ids, 0:1, None]
+        + w1 * batch.t_z[ids, 1:2, None]
+        + w2 * batch.t_z[ids, 2:3, None]
+    )
+    z_lo, z_span = batch.z_range
+    hit = hit & (z_v > 1e-4)
+    if not bool(hit.any()):
+        return
+    pidx = (ys[hit] * batch.size_hw[1] + xs[hit]).long()
+    z_norm = ((z_v[hit] - z_lo) / max(z_span, 1e-6)).clamp(0.0, 1.0)
+    z_int = (z_norm * float((1 << 40) - 1)).long()
+    packed.scatter_reduce_(0, pidx, z_int, reduce="amin", include_self=True)
+
+
+def _raster_tri_depth_cpu(
+    z_buf: npt.NDArray[np.float32],
+    xy: npt.NDArray[np.float32],
+    tz: npt.NDArray[np.float32],
+) -> None:
+    gh, gw = z_buf.shape
+    area = float(
+        (xy[1, 0] - xy[0, 0]) * (xy[2, 1] - xy[0, 1])
+        - (xy[2, 0] - xy[0, 0]) * (xy[1, 1] - xy[0, 1])
+    )
+    if abs(area) <= 1e-6 or float(tz.min()) <= 1e-4:
+        return
+    x0, x1 = (
+        max(0, math.floor(float(xy[:, 0].min()))),
+        min(gw - 1, math.ceil(float(xy[:, 0].max()))),
+    )
+    y0, y1 = (
+        max(0, math.floor(float(xy[:, 1].min()))),
+        min(gh - 1, math.ceil(float(xy[:, 1].max()))),
+    )
+    if x1 < x0 or y1 < y0:
+        return
+    xs = np.arange(x0, x1 + 1, dtype=np.float32)[None, :]
+    ys = np.arange(y0, y1 + 1, dtype=np.float32)[:, None]
+    inv_a = 1.0 / area
+    w0 = (
+        (xy[1, 0] - xs) * (xy[2, 1] - ys) - (xy[2, 0] - xs) * (xy[1, 1] - ys)
+    ) * inv_a
+    w1 = (
+        (xy[2, 0] - xs) * (xy[0, 1] - ys) - (xy[0, 0] - xs) * (xy[2, 1] - ys)
+    ) * inv_a
+    w2 = 1.0 - w0 - w1
+    z_s = w0 * tz[0] + w1 * tz[1] + w2 * tz[2]
+    view = z_buf[y0 : y1 + 1, x0 : x1 + 1]
+    hit = (w0 >= -1e-4) & (w1 >= -1e-4) & (w2 >= -1e-4) & (z_s > 1e-4)
+    view[hit] = np.minimum(view[hit], z_s[hit])
+
+
+def _rasterize_depth_cpu(
+    faces: npt.NDArray[np.int32],
+    px: npt.NDArray[np.float32],
+    py: npt.NDArray[np.float32],
+    depth: npt.NDArray[np.float32],
+    size_hw: tuple[int, int],
+) -> npt.NDArray[np.float32]:
+    z_buf = np.full(size_hw, np.inf, dtype=np.float32)
+    tri_xy = np.stack([px, py], axis=-1)[faces]
+    tri_z = depth[faces]
+    for i in range(len(faces)):
+        _raster_tri_depth_cpu(z_buf, tri_xy[i], tri_z[i])
+    return z_buf
+
+
+def _prep_depth_batch_cuda(
+    faces: npt.NDArray[np.int32],
+    px: npt.NDArray[np.float32],
+    py: npt.NDArray[np.float32],
+    depth: npt.NDArray[np.float32],
+    size_hw: tuple[int, int],
+) -> tuple[_DepthRasterBatch, torch.Tensor] | None:
+    gh, gw = size_hw
+    dev = torch.device("cuda")
+    faces_t = torch.from_numpy(faces).to(dev, torch.long)
+    xy_t = torch.stack([torch.from_numpy(px), torch.from_numpy(py)], dim=-1).to(
+        dev, torch.float32
+    )
+    t_xy = xy_t[faces_t]
+    t_z = torch.from_numpy(depth).to(dev, torch.float32)[faces_t]
+    x0 = t_xy[:, :, 0].min(dim=1).values.floor().clamp(0, gw - 1).long()
+    x1 = t_xy[:, :, 0].max(dim=1).values.ceil().clamp(0, gw - 1).long()
+    y0 = t_xy[:, :, 1].min(dim=1).values.floor().clamp(0, gh - 1).long()
+    y1 = t_xy[:, :, 1].max(dim=1).values.ceil().clamp(0, gh - 1).long()
+    bw, bh = x1 - x0 + 1, y1 - y0 + 1
+    area = (t_xy[:, 1, 0] - t_xy[:, 0, 0]) * (t_xy[:, 2, 1] - t_xy[:, 0, 1]) - (
+        t_xy[:, 2, 0] - t_xy[:, 0, 0]
+    ) * (t_xy[:, 1, 1] - t_xy[:, 0, 1])
+    ok = (
+        (area.abs() > 1e-6)
+        & (t_z.min(dim=1).values > 1e-4)
+        & torch.isfinite(t_z).all(dim=1)
+        & torch.isfinite(t_xy).all(dim=(1, 2))
+    )
+    f_ok = torch.nonzero(ok, as_tuple=False).squeeze(-1)
+    if f_ok.numel() == 0:
+        return None
+    z_lo = float(t_z[f_ok].min().item())
+    z_span = max(float(t_z[f_ok].max().item()) - z_lo, 1e-4)
+    batch = _DepthRasterBatch(
+        t_xy, t_z, area, x0, y0, bw, bh, size_hw, (z_lo, z_span)
+    )
+    return batch, f_ok
+
+
+def rasterize_depth_zbuffer(
+    faces: npt.NDArray[np.int32],
+    px: npt.NDArray[np.float32],
+    py: npt.NDArray[np.float32],
+    depth: npt.NDArray[np.float32],
+    size_hw: tuple[int, int],
+) -> npt.NDArray[np.float32]:
+    """Rasterize exact perspective triangle depth buffer at ``size_hw``."""
+    gh, gw = size_hw
+    if len(faces) == 0 or not torch.cuda.is_available():
+        return _rasterize_depth_cpu(faces, px, py, depth, size_hw)
+    prepped = _prep_depth_batch_cuda(faces, px, py, depth, size_hw)
+    if prepped is None:
+        return np.full((gh, gw), np.inf, dtype=np.float32)
+    batch, f_ok = prepped
+    max_b = max(
+        int(batch.bw[f_ok].max().item()), int(batch.bh[f_ok].max().item())
+    )
+    if max_b > 96:
+        return _rasterize_depth_cpu(faces, px, py, depth, size_hw)
+    sentinel = (1 << 41) - 1
+    packed = torch.full(
+        (gh * gw,), sentinel, dtype=torch.int64, device=batch.t_xy.device
+    )
+    for s in range(0, int(f_ok.numel()), 8192):
+        _scatter_depth_chunk_cuda(packed, batch, f_ok[s : s + 8192])
+    z_lo, z_span = batch.z_range
+    z_dec = z_lo + (packed.double() / float((1 << 40) - 1)) * z_span
+    z_out = torch.where(packed == sentinel, float("inf"), z_dec.float())
+    return np.asarray(z_out.view(gh, gw).cpu().numpy(), dtype=np.float32)
 
 
 def rasterize_mesh_buffers(

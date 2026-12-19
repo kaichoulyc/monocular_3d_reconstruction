@@ -38,9 +38,9 @@ class HunyuanShapeConfig:
     vae_decoder_layers: int = 16
     vae_num_freqs: int = 8
     vae_scale_factor: float = 1.0039506158752403
-    num_inference_steps: int = 30
+    num_inference_steps: int = 40
     guidance_scale: float = 5.0
-    octree_resolution: int = 256
+    octree_resolution: int = 320
     box_bounds: float = 1.01
     chunk_size: int = 8192
     image_size: int = 512
@@ -645,7 +645,7 @@ class ShapeDecoderVAE(nn.Module):
         return torch.cat(chunks, dim=0)
 
 
-def _octree_levels(target_res: int, min_res: int = 63) -> list[int]:
+def _octree_levels(target_res: int, min_res: int = 40) -> list[int]:
     levels: list[int] = []
     cur = target_res
     if cur < min_res:
