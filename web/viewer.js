@@ -45,74 +45,75 @@ let sortVisBits = new Uint32Array(0);
 function buildShBlock(shDegree) {
   if (shDegree <= 0) return "";
   let code = `
-  vec3 dir = normalize(worldPos - cameraPos);
-  float x = dir.x, y = dir.y, z = dir.z;
-  uvec4 s0 = texelFetch(shTex0, uv, 0);
-  vec4 a0 = unpackSnorm4x8u(s0.x);
-  vec4 a1 = unpackSnorm4x8u(s0.y);
-  vec4 a2 = unpackSnorm4x8u(s0.z);
-  vec4 a3 = unpackSnorm4x8u(s0.w);
-  vec3 c0 = vec3(a0.x, a0.y, a0.z);
-  vec3 c1 = vec3(a0.w, a1.x, a1.y);
-  vec3 c2 = vec3(a1.z, a1.w, a2.x);
+  {
+  vec3 shDir = normalize(worldPos - cameraPos);
+  float shX = shDir.x, shY = shDir.y, shZ = shDir.z;
+  uvec4 shS0 = texelFetch(shTex0, uv, 0);
+  vec4 shA0 = unpackSnorm4x8u(shS0.x);
+  vec4 shA1 = unpackSnorm4x8u(shS0.y);
+  vec4 shA2 = unpackSnorm4x8u(shS0.z);
+  vec4 shA3 = unpackSnorm4x8u(shS0.w);
+  vec3 shC0 = vec3(shA0.x, shA0.y, shA0.z);
+  vec3 shC1 = vec3(shA0.w, shA1.x, shA1.y);
+  vec3 shC2 = vec3(shA1.z, shA1.w, shA2.x);
   rgb += shScales.x * (
-    ${-SH_C1} * y * c0 +
-    ${SH_C1} * z * c1 +
-    ${-SH_C1} * x * c2
+    ${-SH_C1} * shY * shC0 +
+    ${SH_C1} * shZ * shC1 +
+    ${-SH_C1} * shX * shC2
   );`;
 
   if (shDegree >= 2) {
     code += `
-  uvec4 s1 = texelFetch(shTex1, uv, 0);
-  vec4 b0 = unpackSnorm4x8u(s1.x);
-  vec4 b1 = unpackSnorm4x8u(s1.y);
-  vec3 c3 = vec3(a2.y, a2.z, a2.w);
-  vec3 c4 = vec3(a3.x, a3.y, a3.z);
-  vec3 c5 = vec3(a3.w, b0.x, b0.y);
-  vec3 c6 = vec3(b0.z, b0.w, b1.x);
-  vec3 c7 = vec3(b1.y, b1.z, b1.w);
-  float xx = x * x, yy = y * y, zz = z * z;
-  float xy = x * y, yz = y * z, xz = x * z;
+  uvec4 shS1 = texelFetch(shTex1, uv, 0);
+  vec4 shB0 = unpackSnorm4x8u(shS1.x);
+  vec4 shB1 = unpackSnorm4x8u(shS1.y);
+  vec3 shC3 = vec3(shA2.y, shA2.z, shA2.w);
+  vec3 shC4 = vec3(shA3.x, shA3.y, shA3.z);
+  vec3 shC5 = vec3(shA3.w, shB0.x, shB0.y);
+  vec3 shC6 = vec3(shB0.z, shB0.w, shB1.x);
+  vec3 shC7 = vec3(shB1.y, shB1.z, shB1.w);
+  float shXX = shX * shX, shYY = shY * shY, shZZ = shZ * shZ;
+  float shXY = shX * shY, shYZ = shY * shZ, shXZ = shX * shZ;
   rgb += shScales.y * (
-    ${SH_C2_0} * xy * c3 +
-    ${SH_C2_1} * yz * c4 +
-    ${SH_C2_2} * (2.0 * zz - xx - yy) * c5 +
-    ${SH_C2_3} * xz * c6 +
-    ${SH_C2_4} * (xx - yy) * c7
+    ${SH_C2_0} * shXY * shC3 +
+    ${SH_C2_1} * shYZ * shC4 +
+    ${SH_C2_2} * (2.0 * shZZ - shXX - shYY) * shC5 +
+    ${SH_C2_3} * shXZ * shC6 +
+    ${SH_C2_4} * (shXX - shYY) * shC7
   );`;
   }
 
   if (shDegree >= 3) {
     code += `
-  uvec4 s2 = texelFetch(shTex2, uv, 0);
-  vec4 b2 = unpackSnorm4x8u(s1.z);
-  vec4 b3 = unpackSnorm4x8u(s1.w);
-  vec4 d0 = unpackSnorm4x8u(s2.x);
-  vec4 d1 = unpackSnorm4x8u(s2.y);
-  vec4 d2 = unpackSnorm4x8u(s2.z);
-  vec4 d3 = unpackSnorm4x8u(s2.w);
-  vec3 c8 = vec3(b2.x, b2.y, b2.z);
-  vec3 c9 = vec3(b2.w, b3.x, b3.y);
-  vec3 c10 = vec3(b3.z, b3.w, d0.x);
-  vec3 c11 = vec3(d0.y, d0.z, d0.w);
-  vec3 c12 = vec3(d1.x, d1.y, d1.z);
-  vec3 c13 = vec3(d1.w, d2.x, d2.y);
-  vec3 c14 = vec3(d2.z, d2.w, d3.x);
+  uvec4 shS2 = texelFetch(shTex2, uv, 0);
+  vec4 shB2 = unpackSnorm4x8u(shS1.z);
+  vec4 shB3 = unpackSnorm4x8u(shS1.w);
+  vec4 shD0 = unpackSnorm4x8u(shS2.x);
+  vec4 shD1 = unpackSnorm4x8u(shS2.y);
+  vec4 shD2 = unpackSnorm4x8u(shS2.z);
+  vec4 shD3 = unpackSnorm4x8u(shS2.w);
+  vec3 shC8 = vec3(shB2.x, shB2.y, shB2.z);
+  vec3 shC9 = vec3(shB2.w, shB3.x, shB3.y);
+  vec3 shC10 = vec3(shB3.z, shB3.w, shD0.x);
+  vec3 shC11 = vec3(shD0.y, shD0.z, shD0.w);
+  vec3 shC12 = vec3(shD1.x, shD1.y, shD1.z);
+  vec3 shC13 = vec3(shD1.w, shD2.x, shD2.y);
+  vec3 shC14 = vec3(shD2.z, shD2.w, shD3.x);
   rgb += shScales.z * (
-    ${SH_C3_0} * y * (3.0 * xx - yy) * c8 +
-    ${SH_C3_1} * xy * z * c9 +
-    ${SH_C3_2} * y * (4.0 * zz - xx - yy) * c10 +
-    ${SH_C3_3} * z * (2.0 * zz - 3.0 * xx - 3.0 * yy) * c11 +
-    ${SH_C3_4} * x * (4.0 * zz - xx - yy) * c12 +
-    ${SH_C3_5} * z * (xx - yy) * c13 +
-    ${SH_C3_6} * x * (xx - 3.0 * yy) * c14
+    ${SH_C3_0} * shY * (3.0 * shXX - shYY) * shC8 +
+    ${SH_C3_1} * shXY * shZ * shC9 +
+    ${SH_C3_2} * shY * (4.0 * shZZ - shXX - shYY) * shC10 +
+    ${SH_C3_3} * shZ * (2.0 * shZZ - 3.0 * shXX - 3.0 * shYY) * shC11 +
+    ${SH_C3_4} * shX * (4.0 * shZZ - shXX - shYY) * shC12 +
+    ${SH_C3_5} * shZ * (shXX - shYY) * shC13 +
+    ${SH_C3_6} * shX * (shXX - 3.0 * shYY) * shC14
   );`;
   }
 
-  return code;
+  return `${code}\n  }`;
 }
 
-function buildVertexShader(shDegree) {
+export function buildVertexShader(shDegree) {
   let shUniforms = "";
   if (shDegree >= 1) shUniforms += "\nuniform highp usampler2D shTex0;\nuniform vec3 shScales;";
   if (shDegree >= 2) shUniforms += "\nuniform highp usampler2D shTex1;";

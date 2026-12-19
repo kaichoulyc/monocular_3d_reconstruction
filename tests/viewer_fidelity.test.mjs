@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   SPV1_HEADER_BYTES,
   SplatViewer,
+  buildVertexShader,
   computeEwaMipCompensation,
   decodeSmallestThreeQuat,
   encodeSmallestThreeQuat,
@@ -334,5 +335,31 @@ test("SplatViewer honors default_camera_mode free and orbit_distance on world-ce
     globalThis.cancelAnimationFrame = prevCancelRaf;
     globalThis.window = prevWindow;
     globalThis.Worker = prevWorker;
+  }
+});
+
+test("buildVertexShader avoids duplicate local declarations across SH degrees 0..3", () => {
+  const declRe = /^\s*(?:float|int|uint|vec[234]|ivec[234]|uvec[234]|mat[234])\s+([^;=]+?)\s*=/;
+  for (const shDegree of [0, 1, 2, 3]) {
+    const src = buildVertexShader(shDegree);
+    const mainBody = src.slice(src.indexOf("void main()"));
+    const seen = new Set();
+    let braces = 0;
+    for (const line of mainBody.split("\n")) {
+      const m = line.match(declRe);
+      if (m) {
+        for (const part of m[1].split(",")) {
+          const name = part.trim().split(/\s+/)[0];
+          assert.equal(seen.has(name), false, `SH-${shDegree} redeclares '${name}'`);
+          seen.add(name);
+        }
+      }
+      for (const ch of line) {
+        if (ch === "{") braces += 1;
+        else if (ch === "}") braces -= 1;
+      }
+    }
+    assert.equal(braces, 0, `SH-${shDegree} has unbalanced braces`);
+    assert.equal(/vec4\s+[ad]0\b/.test(mainBody), false);
   }
 });

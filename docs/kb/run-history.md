@@ -527,3 +527,6 @@ Verified against: `c1a4fd2` (`main`)
 - **Quality Gates**:
   - Root Python: `ruff format --check` (`65` files), `ruff check`, strict `mypy` (`65` source files), `pytest -v` — **`151 passed, 4 skipped`** (`150` passed in full run + `10/10` passed in `tests/test_viewer_pack.py` after fixing a Windows temp-file overwrite lock in the test fixture).
   - Frontend & Node: `vite build` (`3.01s`, synced to `web/ui/` + `web/index.html`); `node --test` (all 6 suites) — **`32/32 passed`**.
+
+## 2026-12-19 — Fix GLSL `a0`/`d0` Redefinition in SH Vertex Shader (`web/viewer.js`)
+- Scoped `buildShBlock` inside `{ ... }` and prefixed SH locals (`shDir`, `shX/Y/Z`, `shS0..2`, `shA0..3`, `shB0..3`, `shD0..3`, `shC0..14`) to eliminate WebGL2 redefinition errors against `main()`'s `float a0` / `float d0` covariance variables on SH-1/2/3 `.ply` imports. Added a shader declaration regression test across SH degrees `0..3` in `tests/viewer_fidelity.test.mjs`.
