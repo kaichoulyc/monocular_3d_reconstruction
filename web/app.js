@@ -47,6 +47,9 @@ let motionSession;
 let selectedMode = "layered";
 let fullQuality = "high";
 let fullAutoObjects = false;
+let fullExportMeshes = false;
+let fullObjectPreset = "vehicles";
+let viewTab = "photo";
 
 function announce(text, error = false) {
   if (notice.textContent !== text) notice.textContent = text;
@@ -111,6 +114,8 @@ function dispatchMode() {
       awaitingMask,
       fullQuality,
       fullAutoObjects,
+      fullExportMeshes,
+      fullObjectPreset,
       gsRefineAvailable: Boolean(server.gs_refine_available),
       sam3dAvailable: Boolean(server.sam3d_available),
     },
@@ -287,10 +292,12 @@ function dispatchView(showing) {
     Number.isFinite(currentScene?.subject_splats) &&
     currentScene.subject_splats < currentScene.splats
   );
+  const effectiveMode = showing ? viewTab : "photo";
   document.dispatchEvent(new CustomEvent("splat:view", {
     detail: {
-      mode: showing ? "scene" : "photo",
+      mode: effectiveMode,
       sceneReady: Boolean(currentScene),
+      hybridUrl: currentScene?.hybrid_url ?? null,
       orbitMode: currentScene?.orbit_mode ?? "tilt",
       hasBackground,
       showBackground: selected.showBackground ?? true,
@@ -298,24 +305,33 @@ function dispatchView(showing) {
   }));
 }
 
-function mode(scene) {
-  const showing = Boolean(scene && currentScene);
+function mode(target) {
+  const nextTab = target === true ? "scene" : target === false ? "photo" : String(target);
+  const wantsHybrid = nextTab === "hybrid" && Boolean(currentScene?.hybrid_url);
+  const wantsScene = nextTab === "scene" && Boolean(currentScene);
+  const showing = wantsHybrid || wantsScene;
+  viewTab = wantsHybrid ? "hybrid" : wantsScene ? "scene" : "photo";
   const masking = selected.phase === "awaiting_mask" && !selected.pending && !showing;
   photo.hidden = showing;
-  canvas.hidden = !showing;
+  canvas.hidden = !wantsScene;
   stage.toggleAttribute("data-scene", showing);
   if (showing || masking) photo.setAttribute("aria-hidden", "true");
   else photo.removeAttribute("aria-hidden");
-  reset.hidden = !showing;
-  zoomControls.hidden = !showing;
-  motionButton.hidden = !showing || !motionAvailable;
-  if (!showing) stopMotion();
-  if (currentScene) sceneHelp.textContent = showing ? sceneInstructions() : "Switch to 3D to explore depth";
+  reset.hidden = !wantsScene;
+  zoomControls.hidden = !wantsScene;
+  motionButton.hidden = !wantsScene || !motionAvailable;
+  if (!wantsScene) stopMotion();
+  if (currentScene) {
+    sceneHelp.textContent = wantsHybrid ? "Interactive Hybrid Mesh + 3DGS viewer (Unlit / Lit, Mesh | Splat | Off)."
+      : wantsScene ? sceneInstructions()
+      : "Switch to 3D to explore depth";
+  }
   dispatchView(showing);
-  element("view-tag").textContent = showing ? "Live 3D scene"
+  element("view-tag").textContent = wantsHybrid ? "Hybrid 3D"
+    : wantsScene ? "Live 3D scene"
     : masking ? "Mask preview"
     : selected.file ? "Source photo" : "Example photo";
-  if (showing) viewer.invalidate();
+  if (wantsScene) viewer.invalidate();
 }
 
 function fitPhoto() {
@@ -546,7 +562,7 @@ async function run(entry) {
       await finalizeScene(entry, scene, true);
     } else {
       const query = runMode === "full"
-        ? `mode=full&quality=${encodeURIComponent(fullQuality)}&auto_objects=${fullAutoObjects}`
+        ? `mode=full&quality=${encodeURIComponent(fullQuality)}&auto_objects=${fullAutoObjects}&export_meshes=${fullExportMeshes}&object_preset=${encodeURIComponent(fullObjectPreset)}`
         : `mode=${encodeURIComponent(runMode)}`;
       const initialJob = await fetch(`/api/jobs?${query}`, {
         method: "POST",
@@ -785,7 +801,16 @@ document.addEventListener("splat:full-options", ({ detail }) => {
   if (detail.autoObjects !== undefined) {
     fullAutoObjects = Boolean(detail.autoObjects);
   }
+  if (detail.exportMeshes !== undefined) {
+    fullExportMeshes = Boolean(detail.exportMeshes);
+  }
+  if (detail.objectPreset && ["vehicles", "street", "all"].includes(detail.objectPreset)) {
+    fullObjectPreset = detail.objectPreset;
+  }
   dispatchMode();
+});
+document.addEventListener("click", (event) => {
+  if (event.target.closest?.("#view-hybrid")) mode("hybrid");
 });
 document.addEventListener("splat:layer-change", ({ detail }) => {
   if (!currentScene || currentScene.orbit_mode !== "360") return;

@@ -7,6 +7,11 @@ const statusEl = document.getElementById("status");
 const objListEl = document.getElementById("object-list");
 const wireframeEl = document.getElementById("wireframe-toggle");
 const brightnessEl = document.getElementById("brightness-slider");
+const hudEl = document.getElementById("hud");
+const hudToggleBtn = document.getElementById("hud-toggle");
+const lengthRowEl = document.getElementById("length-row");
+const lengthLabelEl = document.getElementById("length-label");
+const lengthSliderEl = document.getElementById("length-slider");
 const resetBtn = document.getElementById("reset-camera");
 const modeButtons = Array.from(
   document.querySelectorAll("#mode-buttons button"),
@@ -17,7 +22,18 @@ const shadingButtons = Array.from(
 
 const params = new URLSearchParams(window.location.search);
 const sceneUrl = params.get("scene") || "/scene/scene.json";
+const isEmbed = params.get("embed") === "1";
 const baseUrl = sceneUrl.slice(0, sceneUrl.lastIndexOf("/") + 1);
+
+if (isEmbed) {
+  document.body.classList.add("embed");
+  hudEl.classList.add("collapsed");
+}
+if (hudToggleBtn) {
+  hudToggleBtn.addEventListener("click", () => {
+    hudEl.classList.toggle("collapsed");
+  });
+}
 
 const renderer = new THREE.WebGLRenderer({ antialias: false });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
@@ -55,6 +71,7 @@ const state = {
   shading: "unlit",
   brightness: 1.0,
   wireframe: false,
+  selectedId: null,
   streetMesh: null,
   fusedMesh: null,
   fusedPly: null,
@@ -71,11 +88,14 @@ function setStatus(msg) {
 function applyMode() {
   const showStreet = state.mode === "hybrid" || state.mode === "street";
   const showFused = state.mode === "fused";
-  const showMeshes = state.mode === "hybrid" || state.mode === "meshes";
+  const showObjects = state.mode === "hybrid" || state.mode === "meshes";
   if (state.streetMesh) state.streetMesh.visible = showStreet;
   if (state.fusedMesh) state.fusedMesh.visible = showFused;
   for (const item of state.objects) {
-    item.root.visible = showMeshes && item.enabled;
+    item.root.visible = showObjects && item.display === "mesh";
+    if (item.splatMesh) {
+      item.splatMesh.visible = showObjects && item.display === "splat";
+    }
   }
   for (const btn of modeButtons) {
     btn.classList.toggle("active", btn.dataset.mode === state.mode);
@@ -149,21 +169,95 @@ function resetCamera() {
   controls.update();
 }
 
+async function ensureObjectSplatLoaded(item) {
+  if (item.splatMesh || !item.splat_file) return;
+  if (!item.splatPromise) {
+    setStatus(`Loading ${item.id} splats…`);
+    item.splatPromise = loadSplat(item.splat_file)
+      .then((mesh) => {
+        item.splatMesh = mesh;
+        applyMode();
+        setStatus(
+          `Ready — ${state.objects.length} GLB mesh(es) + Full-SH 3DGS street`,
+        );
+      })
+      .catch((err) => {
+        item.splatPromise = null;
+        console.error(`Failed loading ${item.splat_file}:`, err);
+        setStatus(`Error: ${err.message}`);
+      });
+  }
+  await item.splatPromise;
+}
+
+function selectObject(item) {
+  state.selectedId = item.id;
+  for (const obj of state.objects) {
+    if (obj.rowEl) {
+      obj.rowEl.classList.toggle("selected", obj.id === item.id);
+    }
+  }
+  if (lengthRowEl && lengthSliderEl && lengthLabelEl) {
+    lengthRowEl.style.display = "flex";
+    lengthSliderEl.value = String(item.lengthFactor);
+    lengthLabelEl.textContent = `${item.id} len: ${item.lengthFactor.toFixed(2)}×`;
+  }
+}
+
+function applyObjectLength(item, factor) {
+  item.lengthFactor = factor;
+  // Front bumper is maxZ in glTF Y-up space; stretch backward along -Z.
+  item.root.scale.z = factor;
+  item.root.position.z = item.frontMaxZ * (1.0 - factor);
+  if (lengthLabelEl && state.selectedId === item.id) {
+    lengthLabelEl.textContent = `${item.id} len: ${factor.toFixed(2)}×`;
+  }
+}
+
 function renderObjectToggle(item) {
-  const label = document.createElement("label");
-  label.className = "obj-item";
-  const cb = document.createElement("input");
-  cb.type = "checkbox";
-  cb.checked = item.enabled;
-  cb.addEventListener("change", () => {
-    item.enabled = cb.checked;
-    applyMode();
-  });
-  const text = document.createElement("span");
-  text.textContent = `${item.id} (${item.label}, ${item.depth_m.toFixed(1)}m)`;
-  label.appendChild(cb);
-  label.appendChild(text);
-  objListEl.appendChild(label);
+  const row = document.createElement("div");
+  row.className = "obj-item";
+  row.addEventListener("click", () => selectObject(item));
+  const head = document.createElement("div");
+  head.className = "obj-head";
+  const nameEl = document.createElement("span");
+  nameEl.textContent = `${item.id} (${item.label})`;
+  const depthEl = document.createElement("span");
+  depthEl.style.color = "var(--muted)";
+  depthEl.textContent = `${item.depth_m.toFixed(1)}m`;
+  head.appendChild(nameEl);
+  head.appendChild(depthEl);
+  const modes = document.createElement("div");
+  modes.className = "obj-modes";
+  const buttons = [];
+  for (const mode of ["mesh", "splat", "off"]) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.textContent = mode === "mesh" ? "Mesh" : mode === "splat" ? "Splat" : "Off";
+    btn.classList.toggle("active", item.display === mode);
+    if (mode === "splat" && !item.splat_file) {
+      btn.disabled = true;
+      btn.title = "Per-object splat file not exported";
+    }
+    btn.addEventListener("click", (evt) => {
+      evt.stopPropagation();
+      selectObject(item);
+      item.display = mode;
+      for (const b of buttons) {
+        b.btn.classList.toggle("active", b.mode === mode);
+      }
+      applyMode();
+      if (mode === "splat") {
+        ensureObjectSplatLoaded(item);
+      }
+    });
+    buttons.push({ mode, btn });
+    modes.appendChild(btn);
+  }
+  row.appendChild(head);
+  row.appendChild(modes);
+  item.rowEl = row;
+  objListEl.appendChild(row);
 }
 
 async function loadSplat(relPath) {
@@ -225,12 +319,20 @@ async function loadScene() {
       const gltf = await loader.loadAsync(baseUrl + entry.glb_file);
       const root = gltf.scene;
       prepareMeshMaterials(root);
+      const box = new THREE.Box3().setFromObject(root);
+      const frontMaxZ = Number.isFinite(box.max.z) ? box.max.z : 0;
       scene.add(root);
       const item = {
         id: entry.id,
         label: entry.label || "object",
         depth_m: Number(entry.depth_m) || 0,
-        enabled: entry.visible !== false,
+        display: entry.visible === false ? "off" : "mesh",
+        splat_file: entry.splat_file || null,
+        splatMesh: null,
+        splatPromise: null,
+        frontMaxZ,
+        lengthFactor: 1.0,
+        rowEl: null,
         root,
       };
       state.objects.push(item);
@@ -269,6 +371,12 @@ brightnessEl.addEventListener("input", () => {
   state.brightness = Number(brightnessEl.value);
   applyShading();
 });
+if (lengthSliderEl) {
+  lengthSliderEl.addEventListener("input", () => {
+    const sel = state.objects.find((o) => o.id === state.selectedId);
+    if (sel) applyObjectLength(sel, Number(lengthSliderEl.value));
+  });
+}
 resetBtn.addEventListener("click", resetCamera);
 
 window.addEventListener("resize", () => {

@@ -213,11 +213,14 @@ def test_export_hybrid_scene_bundle_scales_glb_and_writes_scene_json(
             geom=geom,
             config=cfg,
             pivot_depth_m=10.0,
+            obj_params_by_id={"obj_00_car": street_params},
         )
     )
     data = json.loads(scene_json.read_text(encoding="utf-8"))
     assert data["street_ply"] == "street_3dgs.ply"
     assert data["fused_ply"] == "fused_3dgs.ply"
+    assert data["objects"][0]["splat_file"] == "objects/obj_00_car_splat.ply"
+    assert (tmp_path / "hybrid" / "objects" / "obj_00_car_splat.ply").is_file()
     assert (tmp_path / "hybrid" / "street_3dgs.ply").is_file()
     assert (tmp_path / "hybrid" / "fused_3dgs.ply").is_file()
     scaled_glb = tmp_path / "hybrid" / "objects" / "obj_00_car.glb"

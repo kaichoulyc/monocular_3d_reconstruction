@@ -42,6 +42,7 @@ class ObjectMeshEntry:
     median_depth_m: float
     src_png_path: Path | None = None
     texture_size: int = 0
+    bundle_idx: int = 0
 
 
 @dataclass(frozen=True)
@@ -53,6 +54,8 @@ class LoadedObjectsBundle:
     back_params: GaussianParams
     object_count: int
     object_mesh_entries: tuple[ObjectMeshEntry, ...] = ()
+    front_obj_ids: torch.Tensor | None = None
+    back_obj_ids: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -239,6 +242,8 @@ def load_objects_gaussians(
     union = np.zeros(target_hw, dtype=np.uint8)
     fronts: list[GaussianParams] = []
     backs: list[GaussianParams] = []
+    front_ids: list[torch.Tensor] = []
+    back_ids: list[torch.Tensor] = []
     mesh_entries: list[ObjectMeshEntry] = []
     count = 0
     for entry in manifest.get("objects", []):
@@ -261,6 +266,22 @@ def load_objects_gaussians(
         front_p, back_p = _convert_object_payload(payload, d_scale, ctx)
         fronts.append(front_p)
         backs.append(back_p)
+        front_ids.append(
+            torch.full(
+                (int(front_p.means.shape[0]),),
+                count,
+                dtype=torch.int16,
+                device=device,
+            )
+        )
+        back_ids.append(
+            torch.full(
+                (int(back_p.means.shape[0]),),
+                count,
+                dtype=torch.int16,
+                device=device,
+            )
+        )
         mesh_rel = entry.get("mesh_file")
         if mesh_rel and (objects_dir / str(mesh_rel)).is_file():
             tex_rel = entry.get("texture_file")
@@ -279,15 +300,19 @@ def load_objects_gaussians(
                     median_depth_m=entry_depth * d_scale,
                     src_png_path=png_path,
                     texture_size=int(entry.get("texture_size", 0)),
+                    bundle_idx=count,
                 )
             )
         count += 1
+    empty_ids = torch.zeros((0,), dtype=torch.int16, device=device)
     return LoadedObjectsBundle(
         union_mask_inner=union,
         front_params=_cat_params(fronts, ctx),
         back_params=_cat_params(backs, ctx),
         object_count=count,
         object_mesh_entries=tuple(mesh_entries),
+        front_obj_ids=torch.cat(front_ids, dim=0) if front_ids else empty_ids,
+        back_obj_ids=torch.cat(back_ids, dim=0) if back_ids else empty_ids,
     )
 
 
@@ -335,13 +360,15 @@ def run_auto_objects_extractor(
         str(out_bundle_dir),
         "--max-objects",
         str(config.max_objects),
-        "--classes",
-        config.object_classes,
         "--seed",
         str(config.seed),
         "--moge-version",
         str(config.moge_version),
     ]
+    if config.object_preset:
+        cmd.extend(["--class-preset", config.object_preset])
+    else:
+        cmd.extend(["--classes", config.object_classes])
     if config.tiled:
         cmd.extend(
             [
@@ -447,10 +474,14 @@ class HybridExportRequest:
     geom: GeometryData
     config: RefineConfig
     pivot_depth_m: float
+    obj_params_by_id: dict[str, GaussianParams] | None = None
 
 
 def _export_single_hybrid_obj(
-    entry: ObjectMeshEntry, out: Path
+    entry: ObjectMeshEntry,
+    out: Path,
+    obj_params_by_id: dict[str, GaussianParams] | None,
+    sh_degree: int,
 ) -> dict[str, object]:
     rel_glb = f"objects/{entry.id}.glb"
     _write_scaled_glb(entry.src_glb_path, out / rel_glb, entry.depth_scale)
@@ -460,11 +491,20 @@ def _export_single_hybrid_obj(
         dst_png = out / rel_png
         dst_png.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(entry.src_png_path, dst_png)
+    rel_splat: str | None = None
+    splat_count = 0
+    if obj_params_by_id is not None and entry.id in obj_params_by_id:
+        op = obj_params_by_id[entry.id]
+        if int(op.means.shape[0]) > 0:
+            rel_splat = f"objects/{entry.id}_splat.ply"
+            splat_count = save_full_sh_ply(op, out / rel_splat, sh_degree)
     return {
         "id": entry.id,
         "label": entry.label,
         "score": round(entry.score, 4),
         "glb_file": rel_glb,
+        "splat_file": rel_splat,
+        "splat_count": splat_count,
         "texture_file": rel_png,
         "texture_size": entry.texture_size,
         "depth_m": round(entry.median_depth_m, 3),
@@ -487,7 +527,9 @@ def export_hybrid_scene_bundle(req: HybridExportRequest) -> Path:
     ):
         shutil.copy2(req.fused_ply, fused_copy)
     obj_records = [
-        _export_single_hybrid_obj(entry, out)
+        _export_single_hybrid_obj(
+            entry, out, req.obj_params_by_id, req.config.sh_degree
+        )
         for entry in req.bundle.object_mesh_entries
     ]
     ext_h, ext_w = req.geom.rgb.shape[:2]

@@ -180,7 +180,13 @@ def test_filter_and_order_objects_and_occluders() -> None:
         ),
         DetectedObject("c", "car", 0.99, (5, 5, 12, 12), m_tiny, 49, 0.0),
     ]
-    cfg = SegmentConfig(max_objects=5, min_bbox_px=32, min_area_ratio=0.001)
+    cfg = SegmentConfig(
+        max_objects=5,
+        min_bbox_px=32,
+        min_area_ratio=0.001,
+        max_occlusion_ratio=1.0,
+        skip_partial_slivers=False,
+    )
     ordered, occluders = filter_and_order_objects(raw, points, cfg)
     assert len(ordered) == 2
     assert ordered[0].object_id == "obj_00_truck"
@@ -321,3 +327,113 @@ def test_merge_tiled_detections_prefers_unclipped_and_global() -> None:
     )
     assert len(calls) >= 5
     assert len(out) >= 1
+
+
+def test_mask_hole_filling_and_class_presets() -> None:
+    """Verify windshield hole filling seals interior gaps and presets work."""
+    from splat_studio.scene_objects.segmenter import (
+        _build_detected,
+        classes_for_preset,
+    )
+
+    assert "bus" in classes_for_preset("vehicles")
+    assert "person" in classes_for_preset("street")
+    assert "traffic light" in classes_for_preset("street")
+    assert classes_for_preset("all") == ("*",)
+
+    mask = np.zeros((100, 100), dtype=np.uint8)
+    mask[10:90, 10:90] = 255
+    mask[35:55, 35:55] = 0
+    det = _build_detected("car_0", "car", 0.95, mask)
+    assert det is not None
+    assert int(det.mask[45, 45]) == 255
+    assert det.area_px == 80 * 80
+
+
+def test_partial_sliver_rejected_and_person_occluder_attached() -> None:
+    """Bottom-occluded roof slivers are skipped while unoccluded cars stay."""
+    pts = np.zeros((200, 200, 3), dtype=np.float32)
+    pts[..., 2] = 60.0
+    m_front = np.zeros((200, 200), dtype=np.uint8)
+    m_front[110:190, 40:140] = 255
+    pts[110:190, 40:140, 2] = 40.0
+    m_sliver = np.zeros((200, 200), dtype=np.uint8)
+    m_sliver[72:112, 40:140] = 255
+    pts[72:112, 40:140, 2] = 55.0
+    m_left = np.zeros((200, 200), dtype=np.uint8)
+    m_left[60:115, 0:38] = 255
+    pts[60:115, 0:38, 2] = 75.0
+    m_ped = np.zeros((200, 200), dtype=np.uint8)
+    m_ped[80:130, 150:175] = 255
+    pts[80:130, 150:175, 2] = 35.0
+    raw = [
+        DetectedObject(
+            "f", "car", 0.95, (40, 110, 140, 190), m_front, 8000, 0.0
+        ),
+        DetectedObject(
+            "s", "car", 0.92, (40, 72, 140, 112), m_sliver, 4000, 0.0
+        ),
+        DetectedObject("l", "car", 0.96, (0, 60, 38, 115), m_left, 2090, 0.0),
+    ]
+    ped = DetectedObject(
+        "p", "person", 0.9, (150, 80, 175, 130), m_ped, 1250, 0.0
+    )
+    cfg = SegmentConfig(
+        min_bbox_px=24,
+        min_area_ratio=0.001,
+        max_objects=2,
+        skip_partial_slivers=True,
+    )
+    ordered, occs = filter_and_order_objects(
+        raw, pts, cfg, extra_occluders=[ped]
+    )
+    assert len(ordered) == 2
+    assert ordered[0].median_depth_m < ordered[1].median_depth_m
+    assert bool(occs[0][100, 160]) is True
+
+
+def test_interior_driver_kept_and_side_sliver_rejected() -> None:
+    """Interior drivers do not punch holes; side slivers drop cleanly."""
+    pts = np.zeros((240, 240, 3), dtype=np.float32)
+    pts[..., 2] = 60.0
+    m_truck = np.zeros((240, 240), dtype=np.uint8)
+    m_truck[40:140, 130:210] = 255
+    pts[40:140, 130:210, 2] = 70.0
+    m_driver = np.zeros((240, 240), dtype=np.uint8)
+    m_driver[70:100, 145:170] = 255
+    pts[70:100, 145:170, 2] = 68.0
+    m_front = np.zeros((240, 240), dtype=np.uint8)
+    m_front[90:170, 30:100] = 255
+    pts[90:170, 30:100, 2] = 45.0
+    m_side = np.zeros((240, 240), dtype=np.uint8)
+    m_side[90:160, 95:122] = 255
+    pts[90:160, 95:122, 2] = 58.0
+    m_edge = np.zeros((240, 240), dtype=np.uint8)
+    m_edge[195:240, 0:120] = 255
+    pts[195:240, 0:120, 2] = 40.0
+    raw = [
+        DetectedObject(
+            "t", "truck", 0.92, (130, 40, 210, 140), m_truck, 8000, 0.0
+        ),
+        DetectedObject(
+            "f", "car", 0.96, (30, 90, 100, 170), m_front, 5600, 0.0
+        ),
+        DetectedObject("s", "car", 0.89, (95, 90, 122, 160), m_side, 1890, 0.0),
+        DetectedObject("e", "car", 0.95, (0, 195, 120, 240), m_edge, 5400, 0.0),
+    ]
+    driver = DetectedObject(
+        "d", "person", 0.9, (145, 70, 170, 100), m_driver, 750, 0.0
+    )
+    cfg = SegmentConfig(
+        min_bbox_px=24,
+        min_area_ratio=0.001,
+        max_objects=5,
+        skip_partial_slivers=True,
+    )
+    ordered, _ = filter_and_order_objects(
+        raw, pts, cfg, extra_occluders=[driver]
+    )
+    labels = [o.label for o in ordered]
+    assert labels == ["car", "car", "truck"]
+    truck = ordered[2]
+    assert int(truck.mask[85, 155]) == 255
