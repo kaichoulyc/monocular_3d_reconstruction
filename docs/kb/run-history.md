@@ -444,3 +444,19 @@ Verified against: `37e5471` (`main`)
   - `uv run --no-sync mypy splat_studio tests tools/export_desktop_onnx.py` — passed (`Success: no issues found in 61 source files`).
   - `uv run --no-sync pytest -v` — **`133 passed, 4 skipped`** (`27.43s`).
   - `node --test tests/viewer_zoom.test.mjs tests/viewer_360.test.mjs tests/mask_editor.test.mjs tests/video_export.test.mjs tests/workflow.test.mjs` — **`25/25 passed`**.
+
+## 2026-12-19 (`86a24a8`..HEAD, branch `tiled_highres_3dgs`) — Global-Anchored Tiled High-Res 3DGS (`tools/gs_refine/`)
+- **Branch Note**: Prior uncommitted FlexiCubes mesh + Hybrid Viewer work was preserved on branch `flexicubes` (`14a6069`) for future UV-mapped texture PNG baking; `tiled_highres_3dgs` branched cleanly from `main` (`86a24a8`).
+- **Implementation**:
+  - Added `tools/gs_refine/gs_refine/tiling.py` (`TileWindow`, `TiledMogeRequest`, `compute_tile_grid`, `tile_intrinsics`, `tile_blend_weights`, `align_tile_inv_depth_to_global`, `predict_tiled_moge_geometry`, `refine_tiled_with_difix`, `select_border_tile_windows`).
+  - Added `tiled`, `tile_size`, `tile_overlap` in `config.py` and CLI flags (`--tiled`, `--tile-size 1024`, `--tile-overlap 0.25`) with smart `--tiled` defaults (`max_edge=2560`, `warm_steps=900`, `round_steps=1200`, `init_splats=800_000`, `max_splats=1_500_000`) and metrics logging in `cli.py`.
+  - Wired tiled MoGe depth into `geom.py`, exact non-overlapping `render_tiled_frame` + shifted-intrinsics tiled source/border/novel crop optimization + CPU-resident uint8 novel target slicing into `optimize.py`, and tiled rendering/Difix/SSIM evaluation into `cli.py`.
+  - Added `tools/gs_refine/tests/test_tiling.py` covering grid coverage, exact shifted intrinsics, outer-border blend weights, Huber affine + low-pass residual depth alignment, feathered Difix blending, CLI defaults/overrides, and bounded tiled Stage 3/4 rasterization crops.
+- **Live GPU E2E (`DSC_2443.jpg`, `NVIDIA GeForce RTX 4090 Laptop GPU`, `--tiled --max-edge 2560 --max-tilt 6.0 --preview-edge 1920`)**:
+  - Working resolution: **`2048×2560`** (`focal_px=7804.52`, `pad_px=717`, `pivot_depth_m=87.8731`).
+  - Stage timings & VRAM: `stage1_geometry=20.208s` (`2,941.1 MB`), `stage2_init=4.416s` (`198.0 MB`), `stage3_warm_fit=22.145s` (`2,214.94 MB`), `stage4_round1=189.552s` (`5,794.21 MB`), `stage4_round2=195.32s` (`6,134.45 MB`), `stage5_export=2.414s` (`1,101.33 MB`).
+  - **Total**: **`434.135s`**, peak VRAM **`6,134.45 MB`**, **`1,499,825` splats**, `warm_psnr_db=32.303`, `source_psnr_db=31.568`, `source_ssim=0.92832`, `seeded_hole_splats=0`.
+  - **Visual inspection (`tiled_detail_crops.png`, `tiled_source_2560.png`, `preview/novel_005.png`, `preview/compare_005.png`)**: Zero tile seams across both full-res source and tilted novel views; feathered tiled Difix cleanly removed dark disocclusion halos between vehicles and sky/borders. Zoomed `512×512` crop MAEs vs. original `2048×2560`: taxi **`3.64`** (legible `29-64` plate, headlights, driver), lanterns **`6.10`**, MPV/pedestrians **`4.76`** (legible `3 62` plate, orange heart sign, bus window passengers), distant traffic **`5.98`**. Minor expected vertical stretching on dark right-hand building side walls at extreme tilt.
+- **Quality Gates**:
+  - `tools/gs_refine/`: `ruff format --check` (`27` files), `ruff check`, strict `mypy` (`27` source files), `pytest -q` — **`117 passed, 2 skipped`**.
+  - Root: `pytest -q` — **`133 passed, 4 skipped`**.

@@ -34,14 +34,22 @@ from gs_refine.losses import (
     scale_anisotropy_loss,
     sh_regularization_loss,
 )
+from gs_refine.tiling import (
+    TileWindow,
+    compute_tile_grid,
+    select_border_tile_windows,
+    tile_intrinsics,
+)
 
 __all__ = [
     "DistillRoundRequest",
     "RasterizeRequest",
     "RasterizerFn",
     "RenderViewsRequest",
+    "TiledRenderRequest",
     "gsplat_rasterize",
     "render_novel_views",
+    "render_tiled_frame",
     "run_distillation_round",
     "run_warm_fit",
 ]
@@ -104,6 +112,7 @@ class RenderViewsRequest:
         focal_px: Isotropic pinhole focal length in pixels.
         image_hw: Target ``(height, width)`` in pixels.
         sh_degree: Active spherical harmonics degree in ``0..3``.
+        tile_size: Optional tile edge for exact stitched tiled rendering.
     """
 
     params: GaussianParams
@@ -111,6 +120,18 @@ class RenderViewsRequest:
     focal_px: float
     image_hw: tuple[int, int]
     sh_degree: int
+    tile_size: int | None = None
+
+
+@dataclass(frozen=True)
+class TiledRenderRequest:
+    """Inputs for exact non-overlapping tiled frame rasterization."""
+
+    params: GaussianParams
+    world_to_cam: torch.Tensor
+    focal_px: float
+    image_hw: tuple[int, int]
+    spec: tuple[int, int]
 
 
 @dataclass(frozen=True)
@@ -367,6 +388,61 @@ def _to_f32_hw(tensor: torch.Tensor) -> NDArray[np.float32]:
     )
 
 
+def render_tiled_frame(
+    request: TiledRenderRequest,
+    rasterizer: RasterizerFn = gsplat_rasterize,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Rasterize a high-res frame in exact non-overlapping shifted tiles.
+
+    Args:
+        request: Params, pose, focal length, ``image_hw``, and
+            ``spec=(sh_degree, tile_size)``.
+        rasterizer: Differentiable rasterizer callable.
+
+    Returns:
+        Stitched ``(rgb_hw3, depth_hw, alpha_hw)`` on the Gaussian device.
+    """
+    sh_degree, tile_size = request.spec
+    height, width = request.image_hw
+    device = request.params.means.device
+    if max(height, width) <= tile_size:
+        k_full = _build_intrinsics(width, height, request.focal_px, device)
+        return rasterizer(
+            RasterizeRequest(
+                params=request.params,
+                world_to_cam=request.world_to_cam,
+                intrinsics=k_full,
+                width=width,
+                height=height,
+                sh_degree=sh_degree,
+            )
+        )
+    rgb_out = torch.empty(
+        (height, width, 3), dtype=torch.float32, device=device
+    )
+    depth_out = torch.empty((height, width), dtype=torch.float32, device=device)
+    alpha_out = torch.empty((height, width), dtype=torch.float32, device=device)
+    with torch.no_grad():
+        for win in compute_tile_grid(height, width, tile_size, 0.0):
+            k_tile = tile_intrinsics(
+                width, height, request.focal_px, win, device
+            )
+            rgb_t, dep_t, alp_t = rasterizer(
+                RasterizeRequest(
+                    params=request.params,
+                    world_to_cam=request.world_to_cam,
+                    intrinsics=k_tile,
+                    width=win.width,
+                    height=win.height,
+                    sh_degree=sh_degree,
+                )
+            )
+            rgb_out[win.y0 : win.y1, win.x0 : win.x1] = rgb_t
+            depth_out[win.y0 : win.y1, win.x0 : win.x1] = dep_t
+            alpha_out[win.y0 : win.y1, win.x0 : win.x1] = alp_t
+    return rgb_out, depth_out, alpha_out
+
+
 def _render_single_novel(
     request: RenderViewsRequest,
     pose: CameraPose,
@@ -379,16 +455,32 @@ def _render_single_novel(
     w2c = torch.from_numpy(pose.world_to_cam).to(
         device=request.params.means.device, dtype=torch.float32
     )
-    rgb_hw3, depth_hw, alpha_hw = rasterizer(
-        RasterizeRequest(
-            params=request.params,
-            world_to_cam=w2c,
-            intrinsics=intrinsics,
-            width=width,
-            height=height,
-            sh_degree=request.sh_degree,
-        )
+    use_tiled = (
+        request.tile_size is not None and max(height, width) > request.tile_size
     )
+    if use_tiled:
+        assert request.tile_size is not None
+        rgb_hw3, depth_hw, alpha_hw = render_tiled_frame(
+            TiledRenderRequest(
+                params=request.params,
+                world_to_cam=w2c,
+                focal_px=request.focal_px,
+                image_hw=(height, width),
+                spec=(request.sh_degree, request.tile_size),
+            ),
+            rasterizer=rasterizer,
+        )
+    else:
+        rgb_hw3, depth_hw, alpha_hw = rasterizer(
+            RasterizeRequest(
+                params=request.params,
+                world_to_cam=w2c,
+                intrinsics=intrinsics,
+                width=width,
+                height=height,
+                sh_degree=request.sh_degree,
+            )
+        )
     return NovelRender(
         pose=pose,
         rgb=_to_uint8_hwc(rgb_hw3),
@@ -871,24 +963,115 @@ def _novel_render_target(
     )
 
 
+@dataclass(frozen=True)
+class _NovelCpuTarget:
+    """CPU-resident uint8 novel target sliced per tile during tiled distill."""
+
+    world_to_cam: torch.Tensor
+    fixed_rgb_u8: NDArray[np.uint8]
+    height: int
+    width: int
+
+
+def _should_tile(hw: tuple[int, int], config: RefineConfig) -> bool:
+    return config.tiled and max(hw) > config.tile_size
+
+
+def _slice_source_tile(
+    views: _SupervisionViews, win: TileWindow
+) -> _RenderTarget:
+    src_h, src_w = views.src_hw
+    device = views.src_intrinsics.device
+    return _RenderTarget(
+        world_to_cam=views.eye_w2c,
+        intrinsics=tile_intrinsics(src_w, src_h, views.focal_px, win, device),
+        width=win.width,
+        height=win.height,
+        target_bchw=views.src_bchw[:, :, win.y0 : win.y1, win.x0 : win.x1],
+        mask_hw=None,
+        target_depth_hw=views.src_depth_hw[win.y0 : win.y1, win.x0 : win.x1],
+        depth_valid_hw=views.src_valid_hw[win.y0 : win.y1, win.x0 : win.x1],
+        photo_weight=1.0,
+        depth_weight=_DEPTH_WEIGHT,
+    )
+
+
+def _slice_border_tile(
+    views: _SupervisionViews, win: TileWindow
+) -> _RenderTarget:
+    assert views.border is not None
+    border = views.border
+    ext_h, ext_w = border.ext_hw
+    device = border.ext_intrinsics.device
+    return _RenderTarget(
+        world_to_cam=views.eye_w2c,
+        intrinsics=tile_intrinsics(ext_w, ext_h, views.focal_px, win, device),
+        width=win.width,
+        height=win.height,
+        target_bchw=border.ext_bchw[:, :, win.y0 : win.y1, win.x0 : win.x1],
+        mask_hw=border.border_mask_hw[win.y0 : win.y1, win.x0 : win.x1],
+        target_depth_hw=border.ext_depth_hw[win.y0 : win.y1, win.x0 : win.x1],
+        depth_valid_hw=border.ext_valid_hw[win.y0 : win.y1, win.x0 : win.x1],
+        photo_weight=_BORDER_LOSS_WEIGHT,
+        depth_weight=_BORDER_LOSS_WEIGHT * _DEPTH_WEIGHT,
+    )
+
+
+def _slice_novel_tile(
+    target: _NovelCpuTarget,
+    focal_px: float,
+    win: TileWindow,
+    device: torch.device,
+) -> _RenderTarget:
+    crop_u8 = target.fixed_rgb_u8[win.y0 : win.y1, win.x0 : win.x1]
+    _, crop_bchw = _rgb_to_bchw_tensor(crop_u8, device)
+    return _RenderTarget(
+        world_to_cam=target.world_to_cam,
+        intrinsics=tile_intrinsics(
+            target.width, target.height, focal_px, win, device
+        ),
+        width=win.width,
+        height=win.height,
+        target_bchw=crop_bchw,
+        mask_hw=None,
+        target_depth_hw=None,
+        depth_valid_hw=None,
+        photo_weight=_NOVEL_LOSS_WEIGHT,
+        depth_weight=0.0,
+    )
+
+
 def _evaluate_source_psnr(
     params: GaussianParams,
     views: _SupervisionViews,
-    sh_degree: int,
+    eval_cfg: tuple[int, int | None],
     rasterizer: RasterizerFn,
 ) -> float:
+    sh_degree, tile_size = eval_cfg
     src_h, src_w = views.src_hw
     with torch.no_grad():
-        rgb_hw3, _, _ = rasterizer(
-            RasterizeRequest(
-                params=params,
-                world_to_cam=views.eye_w2c,
-                intrinsics=views.src_intrinsics,
-                width=src_w,
-                height=src_h,
-                sh_degree=sh_degree,
+        if tile_size is not None and max(src_h, src_w) > tile_size:
+            rgb_hw3, _, _ = render_tiled_frame(
+                TiledRenderRequest(
+                    params=params,
+                    world_to_cam=views.eye_w2c,
+                    focal_px=views.focal_px,
+                    image_hw=(src_h, src_w),
+                    spec=(sh_degree, tile_size),
+                ),
+                rasterizer=rasterizer,
             )
-        )
+        else:
+            rgb_hw3, _, _ = rasterizer(
+                RasterizeRequest(
+                    params=params,
+                    world_to_cam=views.eye_w2c,
+                    intrinsics=views.src_intrinsics,
+                    width=src_w,
+                    height=src_h,
+                    sh_degree=sh_degree,
+                )
+            )
         mse = float(
             torch.mean(
                 (rgb_hw3.clamp(0.0, 1.0) - views.src_rgb_hw3) ** 2
@@ -897,18 +1080,50 @@ def _evaluate_source_psnr(
     return 10.0 * math.log10(1.0 / max(mse, 1e-10))
 
 
+def _tile_lists_for_views(
+    views: _SupervisionViews, config: RefineConfig
+) -> tuple[list[TileWindow], list[TileWindow]]:
+    src_h, src_w = views.src_hw
+    src_tiles = compute_tile_grid(
+        src_h, src_w, config.tile_size, config.tile_overlap
+    )
+    if views.border is None:
+        return src_tiles, []
+    ext_h, ext_w = views.border.ext_hw
+    pad = max(0, (ext_h - src_h) // 2)
+    b_tiles = select_border_tile_windows((ext_h, ext_w), pad, config.tile_size)
+    return src_tiles, b_tiles
+
+
 def _run_warm_steps(
     state: _TrainState, views: _SupervisionViews, config: RefineConfig
 ) -> None:
     max_scale = max(0.5, 0.25 * views.scene_scale)
     has_border = views.border is not None
+    use_tiled = _should_tile(views.src_hw, config)
+    src_tiles, border_tiles = (
+        _tile_lists_for_views(views, config) if use_tiled else ([], [])
+    )
+    s_idx = 0
+    b_idx = 0
     for step in range(config.warm_steps):
         use_border = (
             has_border
             and config.warm_steps >= 2
             and step % _BORDER_INTERVAL == 1
         )
-        target = _source_render_target(views, use_border=use_border)
+        if use_tiled and use_border:
+            target = _slice_border_tile(
+                views, border_tiles[b_idx % len(border_tiles)]
+            )
+            b_idx += 1
+        elif use_tiled:
+            target = _slice_source_tile(
+                views, src_tiles[s_idx % len(src_tiles)]
+            )
+            s_idx += 1
+        else:
+            target = _source_render_target(views, use_border=use_border)
         step_cfg = _StepConfig(
             step=step, active_sh=0, max_scale=max_scale, sh_reg_weight=0.0
         )
@@ -943,8 +1158,9 @@ def run_warm_fit(
     )
     _run_warm_steps(state, views, config)
     updated = _detached_params(state.param_dict)
+    eval_tile = config.tile_size if _should_tile(views.src_hw, config) else None
     psnr = _evaluate_source_psnr(
-        updated, views, sh_degree=0, rasterizer=rasterizer
+        updated, views, (0, eval_tile), rasterizer=rasterizer
     )
     return updated, psnr
 
@@ -963,6 +1179,25 @@ def _prepare_novel_targets(
         if view.fixed_rgb.ndim != 3 or view.fixed_rgb.shape[2] != 3:
             raise ValueError("view.fixed_rgb must have shape (H, W, 3).")
         targets.append(_novel_render_target(view, focal_px, device))
+    return targets
+
+
+def _prepare_novel_cpu_targets(
+    novel_views: list[NovelRender], device: torch.device
+) -> list[_NovelCpuTarget]:
+    targets: list[_NovelCpuTarget] = []
+    for view in novel_views:
+        if view.pose.world_to_cam.shape != (4, 4):
+            raise ValueError("pose.world_to_cam must have shape (4, 4).")
+        if view.fixed_rgb is None:
+            continue
+        if view.fixed_rgb.ndim != 3 or view.fixed_rgb.shape[2] != 3:
+            raise ValueError("view.fixed_rgb must have shape (H, W, 3).")
+        h, w = view.fixed_rgb.shape[:2]
+        w2c = torch.from_numpy(view.pose.world_to_cam).to(
+            device=device, dtype=torch.float32
+        )
+        targets.append(_NovelCpuTarget(w2c, view.fixed_rgb, int(h), int(w)))
     return targets
 
 
@@ -1039,6 +1274,55 @@ def _run_distill_steps(
         _run_opt_step(state, target, step_cfg)
 
 
+def _run_tiled_distill_steps(
+    state: _TrainState,
+    views: _SupervisionViews,
+    novel_cpu: list[_NovelCpuTarget],
+    request: DistillRoundRequest,
+) -> None:
+    config = request.config
+    device = state.param_dict["means"].device
+    src_tiles, border_tiles = _tile_lists_for_views(views, config)
+    novel_order = _shuffled_novel_indices(
+        len(novel_cpu), config.round_steps, config.seed + request.round_idx
+    )
+    max_scale = max(0.5, 0.25 * views.scene_scale)
+    s_idx, b_idx, n_idx = 0, 0, 0
+    for step in range(config.round_steps):
+        if not novel_cpu or step % 2 == 0:
+            use_border = (
+                bool(border_tiles) and (s_idx + b_idx) % _BORDER_INTERVAL == 1
+            )
+            if use_border:
+                target = _slice_border_tile(
+                    views, border_tiles[b_idx % len(border_tiles)]
+                )
+                b_idx += 1
+            else:
+                target = _slice_source_tile(
+                    views, src_tiles[s_idx % len(src_tiles)]
+                )
+                s_idx += 1
+        else:
+            nt = novel_cpu[novel_order[n_idx]]
+            n_tiles = compute_tile_grid(
+                nt.height, nt.width, config.tile_size, config.tile_overlap
+            )
+            win = n_tiles[(n_idx // max(1, len(novel_cpu))) % len(n_tiles)]
+            target = _slice_novel_tile(nt, views.focal_px, win, device)
+            n_idx += 1
+        active_sh = _active_sh_degree(
+            step, config.round_steps, config.sh_degree, request.round_idx
+        )
+        step_cfg = _StepConfig(
+            step=step,
+            active_sh=active_sh,
+            max_scale=max_scale,
+            sh_reg_weight=_SH_REG_WEIGHT,
+        )
+        _run_opt_step(state, target, step_cfg)
+
+
 def run_distillation_round(
     request: DistillRoundRequest,
     rasterizer: RasterizerFn = gsplat_rasterize,
@@ -1062,9 +1346,6 @@ def run_distillation_round(
         raise ValueError("round_idx must be non-negative.")
     device = request.params.means.device
     views = _build_supervision_views(request.geom, device)
-    novel_targets = _prepare_novel_targets(
-        request.novel_views, views.focal_px, device
-    )
     state = _attach_protected_mask(
         _make_train_state(
             request.params,
@@ -1075,9 +1356,18 @@ def run_distillation_round(
         ),
         request.protected_mask,
     )
-    _run_distill_steps(state, views, novel_targets, request)
+    use_tiled = _should_tile(views.src_hw, config)
+    if use_tiled:
+        novel_cpu = _prepare_novel_cpu_targets(request.novel_views, device)
+        _run_tiled_distill_steps(state, views, novel_cpu, request)
+    else:
+        novel_targets = _prepare_novel_targets(
+            request.novel_views, views.focal_px, device
+        )
+        _run_distill_steps(state, views, novel_targets, request)
     updated = _detached_params(state.param_dict)
+    eval_tile = config.tile_size if use_tiled else None
     psnr = _evaluate_source_psnr(
-        updated, views, sh_degree=config.sh_degree, rasterizer=rasterizer
+        updated, views, (config.sh_degree, eval_tile), rasterizer=rasterizer
     )
     return updated, psnr
