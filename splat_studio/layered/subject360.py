@@ -20,6 +20,11 @@ from splat_studio.layered.foreground import (
     clean_foreground_edge_depth,
     decontaminate_edge_colors,
 )
+from splat_studio.layered.lhmpp import LhmppPrediction
+from splat_studio.layered.lhmpp_fuse import (
+    LhmppFuseInput,
+    fuse_moge_and_lhmpp,
+)
 from splat_studio.layered.matting import dilate_inpaint_mask, postprocess_mask
 from splat_studio.layered.merge import (
     merge_gaussians,
@@ -236,6 +241,25 @@ def _run_sam3d_body_completion(
     return prediction, round(time.perf_counter() - start, 3)
 
 
+def _run_lhmpp_completion(
+    runner: LayeredRunner,
+    scene: _SceneInputs,
+    request: ReconstructRequest,
+) -> tuple[LhmppPrediction, float]:
+    """Run sequential pure-PyTorch LHM++ prediction and unload weights."""
+    request.step("complete_360")
+    request.publish("completing_360", 60)
+    binary_mask = ((scene.alpha >= 0.5).astype(np.uint8) * 255).astype(np.uint8)
+    start = time.perf_counter()
+    try:
+        prediction = runner.lhmpp.predict(
+            scene.rgb, binary_mask, scene.focal, request.device
+        )
+    finally:
+        runner.lhmpp.unload()
+    return prediction, round(time.perf_counter() - start, 3)
+
+
 def _empty_gaussians(device: torch.device) -> Gaussians3D:
     """Return an empty ``Gaussians3D`` container on ``device``."""
     return Gaussians3D(
@@ -275,7 +299,7 @@ def _fuse_and_push_bg(
     runner: LayeredRunner,
     scene: _SceneInputs,
     geom: _MogeGeometry,
-    completion: Sam3DPrediction | Sam3DBodyPrediction,
+    completion: Sam3DPrediction | Sam3DBodyPrediction | LhmppPrediction,
     request: ReconstructRequest,
 ) -> tuple[Subject360FuseResult, Gaussians3D, float]:
     """Align/fuse MoGe-3 front + 360° back and push in-hole BG behind 360°."""
@@ -287,7 +311,18 @@ def _fuse_and_push_bg(
     raw_bg_g = _lift_optional_bg(runner, scene, geom, bg_budget)
     bg_count = 0 if raw_bg_g is None else int(raw_bg_g.mean_vectors.shape[1])
     subject_budget = max(1, request.limit - min(bg_budget, bg_count))
-    if isinstance(completion, Sam3DBodyPrediction):
+    if isinstance(completion, LhmppPrediction):
+        fused = fuse_moge_and_lhmpp(
+            LhmppFuseInput(
+                fg_rgb=geom.fg_rgb,
+                alpha=scene.alpha,
+                clean_pts=geom.clean_pts,
+                focal_px=scene.focal,
+                lhmpp_pred=completion,
+                subject_budget=subject_budget,
+            )
+        )
+    elif isinstance(completion, Sam3DBodyPrediction):
         fused = fuse_moge_and_mhr(
             Person360FuseInput(
                 fg_rgb=geom.fg_rgb,
@@ -377,8 +412,10 @@ def reconstruct_subject360(
     bg_rgb, t_inpaint = _run_hole_inpaint(runner, scene, hole_mask, request)
     geom = _predict_moge_geometry(runner, scene, bg_rgb, hole_mask, request)
     engine = request.subject360_engine
-    if engine == "body":
-        completion: Sam3DPrediction | Sam3DBodyPrediction
+    completion: Sam3DPrediction | Sam3DBodyPrediction | LhmppPrediction
+    if engine == "lhmpp":
+        completion, t_complete = _run_lhmpp_completion(runner, scene, request)
+    elif engine == "body":
         completion, t_complete = _run_sam3d_body_completion(
             runner, scene, request
         )
@@ -388,7 +425,8 @@ def reconstruct_subject360(
         )
     else:
         raise ValueError(
-            f"Unknown subject360_engine: {engine!r} (expected 'body' or 'objects')."
+            f"Unknown subject360_engine: {engine!r} "
+            "(expected 'lhmpp', 'body', or 'objects')."
         )
     fused, bg_g, t_fuse = _fuse_and_push_bg(
         runner, scene, geom, completion, request

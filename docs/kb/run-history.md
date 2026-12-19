@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `f2df74f` (`main`)
+Verified against: `782928c` (`main`)
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -337,6 +337,25 @@ Verified against: `f2df74f` (`main`)
   - `uv run --no-sync pytest -v` — **`114` passed, `3` skipped** (`test_layered_e2e.py`, `test_sam3d_body_e2e.py`, `test_subject360_e2e.py`).
   - `node --test tests/viewer_zoom.test.mjs tests/viewer_360.test.mjs tests/mask_editor.test.mjs tests/video_export.test.mjs tests/workflow.test.mjs` — **`25/25` passed**.
 
+## 2026-12-19 (`782928c`..HEAD) — Pure-PyTorch LHM++ (`LHMPP-700M-PixelShuffle`) Subject 360° Integration
+- **Implementation**:
+  - Downloaded public `Damo_XR_Lab/LHMPP-700M-PixelShuffle` (`config.json`, `model.safetensors`, `5.23 GB`) from ModelScope and 9 selective `3DAIGC/LHMPP-Prior` files (incl. `multiHMR_896_L.pt`, `SMPLX_NEUTRAL.npz`, `1_160000.ply`, `cano_1_volume.npz`) from Hugging Face to `%LOCALAPPDATA%\splat-studio\lhmpp\`.
+  - Implemented pure-PyTorch LHM++ with zero compiled MSVC/CUDA extensions in `splat_studio/layered/lhmpp_sonata.py` (Z-order/Hilbert serialization, SDPA `SerializedAttention`, `SonataCPE` wrapping `sam3d_sparse.SparseSubmanifoldConv3d`, `SonataPTv3`), `lhmpp_skinning.py` (Rodrigues/Shepperd/LBS + FITE diffused voxel weights), `lhmpp_pose.py` (`MultiHMR` 53-joint SMPL-X pose estimator with neutral A-pose fallback), `lhmpp_models.py` (`LHMPPNet` with exact upstream double-add in `_SD3PMMBlock` and `(0, 4, 1, 2, 3)` spconv weight permute), and `lhmpp.py` (`resolve_lhmpp_checkpoints`, `SPLAT_LHMPP_DIR`, `lhmpp_status`, sequential `LhmppModel`).
+  - Implemented `splat_studio/layered/lhmpp_fuse.py` (`srgb_to_linear`, dust filtering `opacity >= 0.05`, MoGe-3 bbox seeding, 9-DoF `align_gaussians_to_silhouette` **without** `warp_gaussians_to_moge`, `trim_bottom_cropped_gaussians` when `alpha[-5:, :] >= 0.5`, and `densify_and_retexture_front_gaussians` with `0.90` front-child opacity floor).
+  - Wired `engine="lhmpp"|"body"|"objects"` (default priority `lhmpp -> body -> objects`) across `pipeline.py`, `subject360.py`, `server.py` (`lhmpp_available`/`lhmpp_detail` in `GET /api/status`), `frontend/src/main.jsx` (3-way `#mask-360-engine` `ToggleGroup`), `web/app.js`, and rebuilt Vite bundle (`frontend/dist/` -> `web/`).
+  - Added `tests/test_lhmpp.py`, `tests/test_lhmpp_fuse.py`, `tests/test_lhmpp_e2e.py`, and updated `tests/test_subject360_api.py`.
+- **Gate 0 Verification (`DSC_1256-2.jpg` on `NVIDIA GeForce RTX 4090 Laptop GPU`)**:
+  - `LHM++ predict: 12.14 s` (cold load + MultiHMR + 700M LHM++ + 160K skinning), peak VRAM **`5.35 GB`** (`< 16 GB`), `fallback_pose=False`, `N=160,000`, all finite, aligned silhouette **`IoU=0.907`**, `0` purple medal bleed on back torso.
+  - Final `fuse_moge_and_lhmpp`: `front=432,405`, `back=99,751`, **`total=532,156`** splats; visual inspection of `FINAL_{0deg,0deg_face,45deg,90deg,180deg}.png` confirmed pinhole-free crisp face/eyes/badge/jacket at `0°`, smooth natural 3D nose/chin/head profile at `90°` (fixing the minor kink from Z-warping), and clean back jacket with no medal bleed at `180°`.
+- **Live GPU E2E (`$env:SPLAT_RUN_LHMPP_E2E='1'; uv run --no-sync pytest tests/test_lhmpp_e2e.py -v -s`)**:
+  - **Result**: **1/1 passed in `50.61s`** (full BiRefNet -> LaMa -> MoGe-3 -> MultiHMR -> LHM++ -> fusion -> `.splat` + `.pt` export on CUDA, `< 16 GB` peak VRAM).
+- **Full Quality Gates**:
+  - `uv run --no-sync ruff format --check splat_studio tests tools/export_desktop_onnx.py` — passed (`53` files).
+  - `uv run --no-sync ruff check splat_studio tests tools/export_desktop_onnx.py` — passed.
+  - `uv run --no-sync mypy splat_studio tests tools/export_desktop_onnx.py` — passed (`Success: no issues found in 53 source files`).
+  - `uv run --no-sync pytest -v` — `122` passed, `4` skipped (`test_layered_e2e.py`, `test_lhmpp_e2e.py`, `test_sam3d_body_e2e.py`, `test_subject360_e2e.py`), plus `test_lhmpp_fuse.py` **`3/3` passed** after tightening float32 opacity assertion (`0.90 - 1e-6`) -> `123` passed total.
+  - `node --test tests/viewer_zoom.test.mjs tests/viewer_360.test.mjs tests/mask_editor.test.mjs tests/video_export.test.mjs tests/workflow.test.mjs` — **`25/25` passed**.
+
 ## 2026-12-18 (`7013b26`..HEAD) — Unified Subject 360° Silhouette Alignment, Warp & Tangent-Plane Front Subdivision (`subject360_adapt.py`)
 - **Root-Cause Diagnosis (`DSC_1256-2.jpg`, 120 mm telephoto `1955×2932`, `focal=9773.85 px`, `Z≈11.5 m`)**:
   - Same-bin `(bu, bv)` front pairing in the original `polish_sam3d_alignment` yielded zero lateral `(dx, dy)` gradient, leaving a `~40 px` horizontal offset (`IoU=0.749`), while hard-concatenating a nearly flat telephoto MoGe-3 front sheet (`0.11 m` span) onto volumetric SAM 3D (`0.39 m` span) caused double silhouettes and cheek/bun/calf seams at 45°/90°.
@@ -370,4 +389,23 @@ Verified against: `f2df74f` (`main`)
   - `uv run --no-sync ruff check splat_studio tests tools/export_desktop_onnx.py` — passed.
   - `uv run --no-sync mypy splat_studio tests tools/export_desktop_onnx.py` — passed (`Success: no issues found in 44 source files`).
   - `uv run --no-sync pytest -v` — **`114` passed, `3` skipped** (`test_layered_e2e.py`, `test_sam3d_body_e2e.py`, `test_subject360_e2e.py`).
+  - `node --test tests/viewer_zoom.test.mjs tests/viewer_360.test.mjs tests/mask_editor.test.mjs tests/video_export.test.mjs tests/workflow.test.mjs` — **`25/25` passed**.
+
+## 2026-12-19 (`782928c`..HEAD) — Pure-PyTorch LHM++ (`LHMPP-700M-PixelShuffle`) Subject 360° Integration
+- **Implementation**:
+  - Downloaded public `Damo_XR_Lab/LHMPP-700M-PixelShuffle` (`config.json`, `model.safetensors`, `5.23 GB`) from ModelScope and 9 selective `3DAIGC/LHMPP-Prior` files (incl. `multiHMR_896_L.pt`, `SMPLX_NEUTRAL.npz`, `1_160000.ply`, `cano_1_volume.npz`) from Hugging Face to `%LOCALAPPDATA%\splat-studio\lhmpp\`.
+  - Implemented pure-PyTorch LHM++ with zero compiled MSVC/CUDA extensions in `splat_studio/layered/lhmpp_sonata.py` (Z-order/Hilbert serialization, SDPA `SerializedAttention`, `SonataCPE` wrapping `sam3d_sparse.SparseSubmanifoldConv3d`, `SonataPTv3`), `lhmpp_skinning.py` (Rodrigues/Shepperd/LBS + FITE diffused voxel weights), `lhmpp_pose.py` (`MultiHMR` 53-joint SMPL-X pose estimator with neutral A-pose fallback), `lhmpp_models.py` (`LHMPPNet` with exact upstream double-add in `_SD3PMMBlock` and `(0, 4, 1, 2, 3)` spconv weight permute), and `lhmpp.py` (`resolve_lhmpp_checkpoints`, `SPLAT_LHMPP_DIR`, `lhmpp_status`, sequential `LhmppModel`).
+  - Implemented `splat_studio/layered/lhmpp_fuse.py` (`srgb_to_linear`, dust filtering `opacity >= 0.05`, MoGe-3 bbox seeding, 9-DoF `align_gaussians_to_silhouette` **without** `warp_gaussians_to_moge`, `trim_bottom_cropped_gaussians` when `alpha[-5:, :] >= 0.5`, and `densify_and_retexture_front_gaussians` with `0.90` front-child opacity floor).
+  - Wired `engine="lhmpp"|"body"|"objects"` (default priority `lhmpp -> body -> objects`) across `pipeline.py`, `subject360.py`, `server.py` (`lhmpp_available`/`lhmpp_detail` in `GET /api/status`), `frontend/src/main.jsx` (3-way `#mask-360-engine` `ToggleGroup`), `web/app.js`, and rebuilt Vite bundle (`frontend/dist/` -> `web/`).
+  - Added `tests/test_lhmpp.py`, `tests/test_lhmpp_fuse.py`, `tests/test_lhmpp_e2e.py`, and updated `tests/test_subject360_api.py`.
+- **Gate 0 Verification (`DSC_1256-2.jpg` on `NVIDIA GeForce RTX 4090 Laptop GPU`)**:
+  - `LHM++ predict: 12.14 s` (cold load + MultiHMR + 700M LHM++ + 160K skinning), peak VRAM **`5.35 GB`** (`< 16 GB`), `fallback_pose=False`, `N=160,000`, all finite, aligned silhouette **`IoU=0.907`**, `0` purple medal bleed on back torso.
+  - Final `fuse_moge_and_lhmpp`: `front=432,405`, `back=99,751`, **`total=532,156`** splats; visual inspection of `FINAL_{0deg,0deg_face,45deg,90deg,180deg}.png` confirmed pinhole-free crisp face/eyes/badge/jacket at `0°`, smooth natural 3D nose/chin/head profile at `90°` (fixing the minor kink from Z-warping), and clean back jacket with no medal bleed at `180°`.
+- **Live GPU E2E (`$env:SPLAT_RUN_LHMPP_E2E='1'; uv run --no-sync pytest tests/test_lhmpp_e2e.py -v -s`)**:
+  - **Result**: **1/1 passed in `50.61s`** (full BiRefNet -> LaMa -> MoGe-3 -> MultiHMR -> LHM++ -> fusion -> `.splat` + `.pt` export on CUDA, `< 16 GB` peak VRAM).
+- **Full Quality Gates**:
+  - `uv run --no-sync ruff format --check splat_studio tests tools/export_desktop_onnx.py` — passed (`53` files).
+  - `uv run --no-sync ruff check splat_studio tests tools/export_desktop_onnx.py` — passed.
+  - `uv run --no-sync mypy splat_studio tests tools/export_desktop_onnx.py` — passed (`Success: no issues found in 53 source files`).
+  - `uv run --no-sync pytest -v` — `122` passed, `4` skipped (`test_layered_e2e.py`, `test_lhmpp_e2e.py`, `test_sam3d_body_e2e.py`, `test_subject360_e2e.py`), plus `test_lhmpp_fuse.py` **`3/3` passed** after tightening float32 opacity assertion (`0.90 - 1e-6`) -> `123` passed total.
   - `node --test tests/viewer_zoom.test.mjs tests/viewer_360.test.mjs tests/mask_editor.test.mjs tests/video_export.test.mjs tests/workflow.test.mjs` — **`25/25` passed**.
