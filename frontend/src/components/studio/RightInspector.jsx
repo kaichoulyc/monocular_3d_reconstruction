@@ -337,11 +337,8 @@ function SplatInspector({ studio }) {
     currentSource,
     cameraMode,
     setCameraMode,
-    compareOpacity,
-    setCompareOpacity,
   } = studio;
   const scene = currentSource?.scene;
-  const hasPhoto = Boolean(currentSource?.url && currentSource?.kind !== "splat");
   const inference = predictInferenceSeconds(scene);
 
   return (
@@ -372,25 +369,6 @@ function SplatInspector({ studio }) {
             : "Drag for bounded parallax depth · scroll to zoom · Shift+drag to pan."}
         </p>
       </div>
-
-      {hasPhoto && (
-        <div className="flex flex-col gap-1.5 border-t border-[var(--studio-border)] pt-3">
-          <div className="flex items-center justify-between text-[11px]">
-            <span className="text-[var(--studio-muted)]">Photo Overlay</span>
-            <span className="font-mono-num text-[var(--studio-text)]">
-              {Math.round(compareOpacity * 100)}%
-            </span>
-          </div>
-          <Slider
-            min={0}
-            max={100}
-            step={1}
-            value={[Math.round(compareOpacity * 100)]}
-            onValueChange={([v]) => setCompareOpacity(v / 100)}
-            aria-label="Photo compare overlay"
-          />
-        </div>
-      )}
 
       <div className="flex flex-col gap-2 border-t border-[var(--studio-border)] pt-3">
         <span className="dock-label">Scene Details</span>
