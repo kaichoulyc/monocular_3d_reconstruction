@@ -6,6 +6,7 @@
 /web/assets/*.splat
 /web/assets/*.ply
 /logs/
+/autosave/
 __pycache__/
 *.py[cod]
 *.log

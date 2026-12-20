@@ -239,6 +239,45 @@ def _run_full_scene(state, source: Path, target: Path, publish, step, opts):
     return state.layered_runner.reconstruct_full(req)
 
 
+async def _maybe_autosave(
+    state,
+    job: dict,
+    target: Path,
+    source: Path | None,
+    mask_path: Path | None,
+    scene: dict,
+) -> None:
+    """Autosave finished generation assets without failing the job."""
+    from splat_studio.autosave import (
+        AutosaveRequest,
+        autosave_generation_assets,
+        resolve_autosave_dir,
+    )
+
+    autosave_root = resolve_autosave_dir(ROOT)
+    if autosave_root is None:
+        return
+    req = AutosaveRequest(
+        job_id=job["id"],
+        mode=job["mode"],
+        storage_base=target,
+        source_path=source,
+        mask_path=mask_path,
+        filename=job.get("_filename"),
+        scene=dict(scene),
+        autosave_root=autosave_root,
+    )
+    try:
+        saved_dir = await asyncio.get_running_loop().run_in_executor(
+            state.pool, autosave_generation_assets, req
+        )
+    except Exception:
+        LOG.exception("Autosave failed for job %s", job["id"])
+        return
+    scene["autosave_dir"] = str(saved_dir)
+    LOG.info("Autosaved job %s assets to %s", job["id"], saved_dir)
+
+
 async def process_full_job(
     state,
     job,
@@ -272,6 +311,7 @@ async def process_full_job(
             scene["hybrid_url"] = (
                 f"/hybrid.html?scene=/api/jobs/{job['id']}/hybrid/scene.json"
             )
+        await _maybe_autosave(state, job, target, source, None, scene)
         job.update(phase="ready", progress=100, scene=scene)
     except ValueError as exc:
         _fail_job(job, target, str(exc))
@@ -371,6 +411,9 @@ async def reconstruct_job(task: _ReconstructTask) -> None:
             scene["viewer_url"] = f"/api/jobs/{task.job['id']}/viewer"
         scene["ply_url"] = f"/api/jobs/{task.job['id']}/scene.ply"
         scene["prepare_ply_url"] = scene["ply_url"]
+        await _maybe_autosave(
+            task.state, task.job, target, task.source, task.mask_path, scene
+        )
         task.job.update(phase="ready", progress=100, scene=scene)
     except ValueError as exc:
         _fail_job(target=target, job=task.job, detail=str(exc))
@@ -440,6 +483,7 @@ async def create_job(
     auto_objects: bool = False,
     export_meshes: bool = False,
     object_preset: str = "vehicles",
+    filename: str | None = None,
 ):
     resolved_mode = resolve_mode(mode)
     resolved_quality = resolve_full_quality(quality)
@@ -466,6 +510,7 @@ async def create_job(
         "phase": "uploading",
         "progress": 0,
         "mode": resolved_mode,
+        "_filename": filename,
         "_step": "upload",
         "_since": time.monotonic(),
         "_seconds": {},

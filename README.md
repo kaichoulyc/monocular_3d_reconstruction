@@ -23,6 +23,7 @@ In both modes, the interactive **WebGL 2** preview lets you explore 3D parallax 
   - Legacy `.splat` preview download (32 bytes per splat)
   - Binary `.ply` export unprojected to metric 3D coordinates (`ply_url`, and lossless SH-3 `.ply` in `gs-refine` Full Scene)
   - Looping 4-second H.264 `.mp4` parallax orbit export via WebCodecs + `mp4-muxer`, native `MediaRecorder` MP4, or server-side `ffmpeg` fallback (`/api/video/mp4`)
+  - Automatic post-generation autosave into the gitignored `autosave/<image-name>-<short-uuid>/` directory (source image, mask if layered, `.splat`, `.spv1`, `.ply`, `hybrid/` bundle when present, and `metadata.json`; configurable via `SPLAT_AUTOSAVE_DIR` / `SPLAT_AUTOSAVE`)
 - **Standalone Native Desktop App (`desktop/`):** Zero-prerequisite Rust app for Windows x64 (ONNX Runtime **DirectML**, `wgpu` DX12/Vulkan/WARP, Media Foundation H.264) and macOS Apple Silicon `arm64` (ONNX Runtime **Apple Silicon CPU MLAS/NEON**, `wgpu` Metal, AVFoundation/VideoToolbox H.264), with resumable Hugging Face ONNX downloads (`Kaichoulyc/splat-studio-onnx`), local folder import, manual **Auto (GPU → CPU) / CPU Only** toggle, native 2D mask editor, and broad image format decoding (including macOS `ImageIO` HEIC/HEIF/AVIF/JP2 support).
 
 ## Quick Start
@@ -101,6 +102,8 @@ Pretrained weights downloaded on demand:
   - `SPLAT_FULL_BACKEND` — Web UI **Full Scene** backend (`auto` default uses isolated CUDA `gs-refine` with MoGe-3 + tiled Full-SH 3DGS + Difix + optional tiled SAM 3D objects; `legacy` forces quick single-pass MoGe-3)
   - `SPLAT_VIEW_SPLATS` — maximum splats in viewer preview (default `2500000`)
   - `SPLAT_JOB_TTL` — finished job sliding retention TTL in seconds (default `86400`, refreshed on scene/hybrid/PLY access)
+  - `SPLAT_AUTOSAVE` — set to `0`, `false`, `no`, or `off` to disable automatic post-generation asset saving (default enabled)
+  - `SPLAT_AUTOSAVE_DIR` — root directory for autosaved generation folders (default `<repo>/autosave`, empty string disables)
   - `SPLAT_CPU_THREADS` — PyTorch CPU worker thread count
 
 ## Project Layout
@@ -108,6 +111,7 @@ Pretrained weights downloaded on demand:
 | Path | Purpose |
 | --- | --- |
 | `splat_studio/server.py` | FastAPI endpoints, job queue, scene/hybrid streaming, splat import, MP4 transcode route |
+| `splat_studio/autosave.py` | Post-generation asset autosaving to `autosave/<image-name>-<short-uuid>/` |
 | `splat_studio/gaussians.py` | `Gaussians3D`, quaternion/covariance math, unprojection, binary `.ply` export |
 | `splat_studio/viewer_pack.py` | Compact GPU-ready `SPV1` binary packer (metric XYZ, FP16 log-scales, smallest-3 quats, SH degrees `0..3`) and `.ply`/`.splat`/`.spv1` importer |
 | `splat_studio/model.py` | EXIF-aware image loading, device selection, `.splat` packing, PLY export |
