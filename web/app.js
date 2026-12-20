@@ -655,6 +655,8 @@ async function reconstructEntry(entry, targetMode) {
           mode: "full",
           quality: fullQuality,
           auto_objects: fullAutoObjects,
+          export_meshes: fullExportMeshes,
+          object_preset: fullObjectPreset,
         }),
       });
     } else if (maskEditor && maskEditor.isDirty()) {

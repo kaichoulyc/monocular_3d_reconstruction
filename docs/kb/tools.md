@@ -1,6 +1,6 @@
 # Tools & Architecture
 
-Verified against: `2914367`
+Verified against: `94efcbe`
 
 ## Windows Launcher (`run.ps1`, `run.bat`)
 
@@ -35,8 +35,8 @@ Verified against: `2914367`
   - `POST /api/jobs/{identifier}/scene.ply`: Generates the metric `.ply` scene from retained `.pt` Gaussians on demand.
   - `GET /api/jobs/{identifier}/scene.ply`: Downloads the generated `.ply` file.
   - `POST /api/video/mp4`: Server-side `ffmpeg` fallback transcoding uploaded WebM recordings (`<= 64 MB`) into faststart H.264 `video/mp4` (`splat_studio/layered/video.py`).
-- **Limits**: `MAX_UPLOAD = 20 * 1024 * 1024`, `MAX_ACTIVE = 3`, `MAX_PAUSED = 8`, `MAX_FINISHED = 8`, `TTL = 3600` seconds, `PAUSED_TTL = 1800` seconds.
-- **Environment variables**: `SPLAT_TORCH_DEVICE` (`auto` | `cuda` | `cpu` | `mps`), `SPLAT_MOGE_VERSION` (`3` default | `2`), `SPLAT_MOGE_REFINE_STEPS` (`0`–`3`, default `3`), `SPLAT_SAM3D_DIR` (optional local directory containing SAM 3D `pipeline.yaml` + checkpoints for Full Scene multi-object reconstruction), `HF_TOKEN` / `HUGGING_FACE_HUB_TOKEN` (gated Hugging Face token for `facebook/sam-3d-objects`), `SPLAT_VIEW_SPLATS` (default `2500000`), `SPLAT_CPU_THREADS`, `SPLAT_HOST`, `SPLAT_PORT`.
+- **Limits**: `MAX_UPLOAD = 20 * 1024 * 1024`, `MAX_ACTIVE = 3`, `MAX_PAUSED = 8`, `MAX_FINISHED = 8`, `TTL = 86400` seconds (configurable via `SPLAT_JOB_TTL`, refreshed on hybrid/scene/viewer/PLY access), `PAUSED_TTL = 1800` seconds.
+- **Environment variables**: `SPLAT_TORCH_DEVICE` (`auto` | `cuda` | `cpu` | `mps`), `SPLAT_MOGE_VERSION` (`3` default | `2`), `SPLAT_MOGE_REFINE_STEPS` (`0`–`3`, default `3`), `SPLAT_SAM3D_DIR` (optional local directory containing SAM 3D `pipeline.yaml` + checkpoints for Full Scene multi-object reconstruction), `HF_TOKEN` / `HUGGING_FACE_HUB_TOKEN` (gated Hugging Face token for `facebook/sam-3d-objects`), `SPLAT_VIEW_SPLATS` (default `2500000`), `SPLAT_JOB_TTL` (default `86400` seconds), `SPLAT_CPU_THREADS`, `SPLAT_HOST`, `SPLAT_PORT`.
 
 ## Core Gaussian Math, `SPV1` Packing & Scene Export (`splat_studio/gaussians.py`, `splat_studio/model.py`, `splat_studio/viewer_pack.py`)
 
