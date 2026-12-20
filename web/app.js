@@ -589,9 +589,12 @@ async function run(entry) {
       const scene = await fetch("/assets/example.json", { cache: "no-cache" }).then(jsonResponse);
       await finalizeScene(entry, scene, true);
     } else {
-      const query = runMode === "full"
+      const baseQuery = runMode === "full"
         ? `mode=full&quality=${encodeURIComponent(fullQuality)}&auto_objects=${fullAutoObjects}&export_meshes=${fullExportMeshes}&object_preset=${encodeURIComponent(fullObjectPreset)}`
         : `mode=${encodeURIComponent(runMode)}`;
+      const query = entry.name
+        ? `${baseQuery}&filename=${encodeURIComponent(entry.name)}`
+        : baseQuery;
       const initialJob = await fetch(`/api/jobs?${query}`, {
         method: "POST",
         body: entry.file,

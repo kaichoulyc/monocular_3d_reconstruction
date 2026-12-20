@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `94efcbe`
+Verified against: `84dcba0`
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -459,3 +459,15 @@ Verified against: `94efcbe`
   - Root `pytest -q`: **`130 passed, 1 skipped`** (`19.66s`).
   - JS `node --test`: **`27/27 passed`** (`130.97ms`).
   - Frontend `vite build`: succeeded (`11.25s`, copied to `web/`).
+
+## 2026-12-20 — Automatic Post-Generation Asset Autosave (`autosave/`)
+- **Implementation**:
+  - `.gitignore`: Added `/autosave/`.
+  - `splat_studio/autosave.py`: Added `AutosaveRequest`, `resolve_autosave_dir()`, `sanitize_filename_stem()`, `build_autosave_folder_name()`, and `autosave_generation_assets()` saving `source.<ext>`, `mask.png`, `scene.splat`, `scene.spv1`, `scene.ply` (exporting from `.pt` via `export_retained_ply` when needed), `hybrid/` bundle tree, and atomic `metadata.json` into `<autosave_root>/<sanitized_stem>-<8-hex>/`. Controlled via `SPLAT_AUTOSAVE` and `SPLAT_AUTOSAVE_DIR`.
+  - `splat_studio/server.py`: Added optional `filename: str | None = None` query parameter to `POST /api/jobs` and `_maybe_autosave()` invoked in executor before `finally:` unlinks temporary uploads for both `process_full_job` and `reconstruct_job` (setting `scene["autosave_dir"]`; skipping `POST /api/scenes/import`).
+  - `web/app.js`: Appended `&filename=${encodeURIComponent(entry.name)}` to `POST /api/jobs` in `run(entry)`.
+  - `tests/conftest.py` & `tests/test_autosave.py`: Isolated all pytest runs to `tmp_path / "autosave"` and added unit + API integration coverage for sanitization, env controls, Full Scene + hybrid autosave, Subject Focus mask + `.pt`→`.ply` autosave, disable flag, and import exclusion.
+- **Quality Gates**:
+  - Root: `ruff format --check` (`52` files), `ruff check`, strict `mypy` (`52` source files) — passed (`0` issues).
+  - Root `pytest -q`: **`136 passed, 1 skipped`** (`13.52s`).
+  - JS `node --test`: **`27/27 passed`** (`99.88ms`).

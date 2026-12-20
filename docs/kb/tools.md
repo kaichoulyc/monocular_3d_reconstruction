@@ -1,6 +1,6 @@
 # Tools & Architecture
 
-Verified against: `94efcbe`
+Verified against: `84dcba0`
 
 ## Windows Launcher (`run.ps1`, `run.bat`)
 
@@ -23,7 +23,7 @@ Verified against: `94efcbe`
 - **MIME registration**: Registers `.js` and `.mjs` as `application/javascript` and `.css` as `text/css` at import time to prevent Windows registry `text/plain` mismatches.
 - **Endpoints**:
   - `GET /api/status`: Returns `ready`, `backend` (`"torch"`), `device` (`cuda` | `mps` | `cpu`), `detail`, `example`, `max_bytes`, `max_import_bytes`, `gs_refine_available`, `gs_refine_detail`, `sam3d_available`, and `sam3d_detail`.
-  - `POST /api/jobs`: Accepts JPEG/PNG/WebP upload up to `MAX_UPLOAD` (20 MB) with optional `?mode=layered|full` and queues Phase 1 segmentation (`layered`) or `reconstruct_full` inference (`full`) (`202 Accepted`).
+  - `POST /api/jobs`: Accepts JPEG/PNG/WebP upload up to `MAX_UPLOAD` (20 MB) with optional `?mode=layered|full` and `?filename=<original>` (stored internally for autosave folder naming) and queues Phase 1 segmentation (`layered`) or `reconstruct_full` inference (`full`) (`202 Accepted`).
   - `GET /api/jobs/{identifier}`: Returns job `phase` (`queued`, `segmenting`, `awaiting_mask`, `preparing`, `inpainting`, `predicting`, `reconstructing`, `optimizing`, `refining`, `predicting_bg`, `predicting_fg`, `merging`, `packing`, `ready`, `error`), `progress`, `workflow` stage timings, `mask_url` / `mask_meta` when paused, and `scene` metadata when ready.
   - `GET /api/jobs/{identifier}/mask`: Streams the 8-bit grayscale subject mask PNG (`Cache-Control: private, no-store`).
   - `GET /api/jobs/{identifier}/hybrid/{rel_path:path}`: Safely serves hybrid FlexiCubes mesh + 3DGS viewer assets (`.glb`, `.ply`, `.png`, `scene.json`) from the job's hybrid directory.
@@ -36,7 +36,8 @@ Verified against: `94efcbe`
   - `GET /api/jobs/{identifier}/scene.ply`: Downloads the generated `.ply` file.
   - `POST /api/video/mp4`: Server-side `ffmpeg` fallback transcoding uploaded WebM recordings (`<= 64 MB`) into faststart H.264 `video/mp4` (`splat_studio/layered/video.py`).
 - **Limits**: `MAX_UPLOAD = 20 * 1024 * 1024`, `MAX_ACTIVE = 3`, `MAX_PAUSED = 8`, `MAX_FINISHED = 8`, `TTL = 86400` seconds (configurable via `SPLAT_JOB_TTL`, refreshed on hybrid/scene/viewer/PLY access), `PAUSED_TTL = 1800` seconds.
-- **Environment variables**: `SPLAT_TORCH_DEVICE` (`auto` | `cuda` | `cpu` | `mps`), `SPLAT_MOGE_VERSION` (`3` default | `2`), `SPLAT_MOGE_REFINE_STEPS` (`0`–`3`, default `3`), `SPLAT_SAM3D_DIR` (optional local directory containing SAM 3D `pipeline.yaml` + checkpoints for Full Scene multi-object reconstruction), `HF_TOKEN` / `HUGGING_FACE_HUB_TOKEN` (gated Hugging Face token for `facebook/sam-3d-objects`), `SPLAT_VIEW_SPLATS` (default `2500000`), `SPLAT_JOB_TTL` (default `86400` seconds), `SPLAT_CPU_THREADS`, `SPLAT_HOST`, `SPLAT_PORT`.
+- **Environment variables**: `SPLAT_TORCH_DEVICE` (`auto` | `cuda` | `cpu` | `mps`), `SPLAT_MOGE_VERSION` (`3` default | `2`), `SPLAT_MOGE_REFINE_STEPS` (`0`–`3`, default `3`), `SPLAT_SAM3D_DIR` (optional local directory containing SAM 3D `pipeline.yaml` + checkpoints for Full Scene multi-object reconstruction), `HF_TOKEN` / `HUGGING_FACE_HUB_TOKEN` (gated Hugging Face token for `facebook/sam-3d-objects`), `SPLAT_VIEW_SPLATS` (default `2500000`), `SPLAT_JOB_TTL` (default `86400` seconds), `SPLAT_AUTOSAVE` (`0`/`false`/`no`/`off` disables post-generation autosaving), `SPLAT_AUTOSAVE_DIR` (override root folder, default `<repo>/autosave`, empty string disables), `SPLAT_CPU_THREADS`, `SPLAT_HOST`, `SPLAT_PORT`.
+- **Autosave (`splat_studio/autosave.py`)**: After a generation job (`process_full_job` or `reconstruct_job`) succeeds and before temporary `source`/`mask` uploads are deleted, `autosave_generation_assets()` persists `source.<ext>`, `mask.png` (when layered), `scene.splat`, `scene.spv1`, `scene.ply` (exporting from retained `.pt` via `export_retained_ply` if `.ply` does not exist yet), `hybrid/` (full `<id>_hybrid` directory tree when present), and atomic `metadata.json` into `<autosave_root>/<sanitized_stem>-<8-hex-uuid>/`. Sanitization strips directory prefixes, replaces unsafe characters, guards Windows reserved device names, and truncates stems to 64 chars (fallback `scene`). The server records `scene["autosave_dir"]` and logs warnings without failing generation on autosave I/O errors. `POST /api/scenes/import` is intentionally excluded.
 
 ## Core Gaussian Math, `SPV1` Packing & Scene Export (`splat_studio/gaussians.py`, `splat_studio/model.py`, `splat_studio/viewer_pack.py`)
 
@@ -70,7 +71,7 @@ Verified against: `94efcbe`
 - **Package & environment**: `pyproject.toml` configures `splat-studio` with `uv` (`>=3.11,<3.13`), `cu128` and `cpu` extras, and `dev` group (`ruff`, `mypy`, `pytest`, `httpx`).
 - **Quality gates**: `Makefile` defines `fmt`, `fmt-check`, `lint`, `mypy`, `typecheck`, `test`, `test-e2e`, `quality`, and `ci` targeting `tests`, `splat_studio`, and `tools/export_desktop_onnx.py` (`tools/gs_refine` is excluded from root checks and verified in its own subproject).
 - **Tests**:
-  - `tests/test_windows_compat.py`, `tests/test_layered_*.py`, `tests/test_moge3_refiner.py`, `tests/test_sam3d.py`, `tests/test_sam3d_sparse.py`, `tests/test_gs_refine_bridge.py`, `tests/test_viewer_pack.py`, `tests/test_mesh_uv_bake.py`, `tests/test_sam3d_mesh.py`, `tests/test_scene_objects.py`, `tests/test_video_mp4.py`, `tests/test_docs_sync_hook.py`, `tests/test_export_desktop_onnx.py` (`pytest -v`; `SPLAT_RUN_E2E=1` for `test_layered_e2e.py`).
+  - `tests/conftest.py` (autouse fixture redirecting `SPLAT_AUTOSAVE_DIR` to `tmp_path / "autosave"`), `tests/test_autosave.py`, `tests/test_windows_compat.py`, `tests/test_layered_*.py`, `tests/test_moge3_refiner.py`, `tests/test_sam3d.py`, `tests/test_sam3d_sparse.py`, `tests/test_gs_refine_bridge.py`, `tests/test_viewer_pack.py`, `tests/test_mesh_uv_bake.py`, `tests/test_sam3d_mesh.py`, `tests/test_scene_objects.py`, `tests/test_video_mp4.py`, `tests/test_docs_sync_hook.py`, `tests/test_export_desktop_onnx.py` (`pytest -v`; `SPLAT_RUN_E2E=1` for `test_layered_e2e.py`).
   - `tests/viewer_zoom.test.mjs`, `tests/viewer_fidelity.test.mjs`, `tests/mask_editor.test.mjs`, `tests/video_export.test.mjs`, `tests/workflow.test.mjs` (`node --test`).
 - **Doc-sync hook**: `.agents/hooks.json` + `.agents/scripts/check_docs_sync.py` enforce `docs/kb/` or `README.md` updates alongside changes in `splat_studio/`, `web/`, `frontend/`, `tests/`, `desktop/`, `tools/`, or root launcher/config files.
 
