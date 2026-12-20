@@ -1,0 +1,109 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {
+  computeFlyToCameraPose,
+  computeFrontAnchoredZ,
+  filterHybridObjects,
+  getAccentThreeHex,
+  normalizeDisplayMode,
+  parseStandaloneHybridParam,
+  resolveHybridSceneUrl,
+  summarizeObjectClasses,
+} from "../frontend/src/engines/hybridHelpers.js";
+
+test("getAccentThreeHex maps known accents and defaults to amber", () => {
+  assert.equal(getAccentThreeHex("amber"), 0xf5a623);
+  assert.equal(getAccentThreeHex("cyan"), 0x22d3ee);
+  assert.equal(getAccentThreeHex("mint"), 0x34d399);
+  assert.equal(getAccentThreeHex("vermilion"), 0xff5522);
+  assert.equal(getAccentThreeHex("unknown"), 0xf5a623);
+});
+
+test("resolveHybridSceneUrl handles direct and query URLs", () => {
+  assert.equal(
+    resolveHybridSceneUrl({
+      hybrid_scene_url: "/api/jobs/abc/hybrid/scene.json",
+      hybrid_url: "/?hybrid=/other/scene.json",
+    }),
+    "/api/jobs/abc/hybrid/scene.json",
+  );
+  assert.equal(
+    resolveHybridSceneUrl({
+      hybrid_url: "/?hybrid=/api/autosaves/foo/hybrid/scene.json",
+    }),
+    "/api/autosaves/foo/hybrid/scene.json",
+  );
+  assert.equal(
+    resolveHybridSceneUrl({
+      hybrid_url: "/hybrid.html?scene=/scene/scene.json",
+    }),
+    "/scene/scene.json",
+  );
+  assert.equal(resolveHybridSceneUrl({}), null);
+});
+
+test("parseStandaloneHybridParam extracts hybrid or scene query parameter", () => {
+  assert.equal(
+    parseStandaloneHybridParam("?hybrid=%2Fscene%2Fscene.json"),
+    "/scene/scene.json",
+  );
+  assert.equal(
+    parseStandaloneHybridParam("?scene=/api/jobs/1/hybrid/scene.json"),
+    "/api/jobs/1/hybrid/scene.json",
+  );
+  assert.equal(parseStandaloneHybridParam("?autosave=abc"), null);
+  assert.equal(parseStandaloneHybridParam(""), null);
+});
+
+test("computeFrontAnchoredZ anchors the front bumper during stretching", () => {
+  assert.equal(computeFrontAnchoredZ(-10, 1.0), 0);
+  assert.equal(computeFrontAnchoredZ(-10, 1.5), 5);
+  assert.equal(computeFrontAnchoredZ(4, 0.5), 2);
+});
+
+test("computeFlyToCameraPose frames object from elevated front 3/4 view", () => {
+  const pose = computeFlyToCameraPose([-1, 0, -22], [1, 2, -18], 45);
+  assert.deepEqual(pose.target, [0, 1, -20]);
+  assert.ok(pose.position[2] > pose.target[2], "camera should be on +Z front side");
+  assert.ok(pose.position[1] > pose.target[1], "camera should be elevated");
+  const dist = Math.hypot(
+    pose.position[0] - pose.target[0],
+    pose.position[1] - pose.target[1],
+    pose.position[2] - pose.target[2],
+  );
+  assert.ok(dist > 4, `expected reasonable inspection distance, got ${dist}`);
+});
+
+test("summarizeObjectClasses and filterHybridObjects work reliably", () => {
+  const objects = [
+    { id: "car_01", label: "car", depth_m: 12.4 },
+    { id: "bus_01", label: "bus", depth_m: 24.1 },
+    { id: "car_02", label: "car", depth_m: 18.8 },
+    { id: "truck_01", label: "truck", depth_m: 30.2 },
+  ];
+  assert.deepEqual(summarizeObjectClasses(objects), [
+    { label: "car", count: 2 },
+    { label: "bus", count: 1 },
+    { label: "truck", count: 1 },
+  ]);
+  assert.deepEqual(
+    filterHybridObjects(objects, { classFilter: "car" }).map((o) => o.id),
+    ["car_01", "car_02"],
+  );
+  assert.deepEqual(
+    filterHybridObjects(objects, { query: "02" }).map((o) => o.id),
+    ["car_02"],
+  );
+  assert.deepEqual(
+    filterHybridObjects(objects, { query: "BUS", classFilter: "car" }),
+    [],
+  );
+});
+
+test("normalizeDisplayMode falls back cleanly when splat is missing", () => {
+  assert.equal(normalizeDisplayMode("splat", false), "mesh");
+  assert.equal(normalizeDisplayMode("splat", true), "splat");
+  assert.equal(normalizeDisplayMode("off", false), "off");
+  assert.equal(normalizeDisplayMode("invalid", true), "mesh");
+});

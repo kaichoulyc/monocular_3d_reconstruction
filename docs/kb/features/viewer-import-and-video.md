@@ -1,6 +1,6 @@
 # WebGL 2 Viewer (`SPV1`), Splat Import & Looping MP4 Export
 
-Verified against: `2914367`
+Verified against: `ed12eee` (reworked Optical Darkroom UI)
 
 ## Purpose
 
@@ -57,7 +57,7 @@ The interactive **WebGL 2** viewer (`web/viewer.js`, `web/sort_worker.js`) deliv
 
 ## Controls, API & Environment Variables
 
-- **UI:** **Import splat**, **Framed | Free 3D**, zoom controls (`- / 100% / +`), **Phone motion**, **Reset view**, **Expand preview**, **Download preview (.splat)**, **Download PLY**, **Download loop video**.
+- **UI:** Unified **`Photo | Mask | 3D Splat | Hybrid 3D`** mode bar, **Photo** / **Splat** / **Folder** (autosave) source buttons, **Saved scenes** list, **Framed | Free 3D**, zoom controls (`- / 100% / +`), **Photo Overlay** (`0–100%`, `C` toggles `50%`), **Phone motion**, **Reset** (`R`), **Zen mode** (`Z`), **Shortcuts** (`?`), **Appearance** accent/theme popover, **Download .splat**, **Download .ply**, **Export Loop MP4**.
 - **API:** `GET /api/jobs/{id}/viewer`, `GET /api/jobs/{id}/scene`, `POST /api/scenes/import?filename=...`, `POST /api/video/mp4`.
 - **Env vars:** `SPLAT_VIEW_SPLATS` (default `2500000`).
 

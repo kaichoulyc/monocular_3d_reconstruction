@@ -1,0 +1,92 @@
+export async function parseJsonResponse(response) {
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(data.detail || `The server returned ${response.status}.`);
+  }
+  return data;
+}
+
+export async function fetchStatus() {
+  const resp = await fetch("/api/status", { cache: "no-store" });
+  return parseJsonResponse(resp);
+}
+
+export async function fetchExampleManifest() {
+  const resp = await fetch("/assets/example.json", { cache: "no-cache" });
+  return parseJsonResponse(resp);
+}
+
+export async function createGenerationJob(file, options) {
+  const { mode, quality, autoObjects, exportMeshes, objectPreset, filename } = options;
+  const baseQuery =
+    mode === "full"
+      ? `mode=full&quality=${encodeURIComponent(quality)}&auto_objects=${autoObjects}&export_meshes=${exportMeshes}&object_preset=${encodeURIComponent(objectPreset)}`
+      : `mode=${encodeURIComponent(mode)}`;
+  const query = filename
+    ? `${baseQuery}&filename=${encodeURIComponent(filename)}`
+    : baseQuery;
+  const resp = await fetch(`/api/jobs?${query}`, {
+    method: "POST",
+    body: file,
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function fetchJob(jobId) {
+  const resp = await fetch(`/api/jobs/${jobId}`, { cache: "no-store" });
+  return parseJsonResponse(resp);
+}
+
+export async function reconstructJobJson(jobId, payload) {
+  const resp = await fetch(`/api/jobs/${jobId}/reconstruct`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function reconstructJobMultipart(jobId, formData) {
+  const resp = await fetch(`/api/jobs/${jobId}/reconstruct`, {
+    method: "POST",
+    body: formData,
+  });
+  return parseJsonResponse(resp);
+}
+
+export function deleteJob(jobId) {
+  return fetch(`/api/jobs/${jobId}`, { method: "DELETE" }).catch(() => {});
+}
+
+export async function importSplatFile(file) {
+  const resp = await fetch(
+    `/api/scenes/import?filename=${encodeURIComponent(file.name)}`,
+    { method: "POST", body: file },
+  );
+  return parseJsonResponse(resp);
+}
+
+export async function preparePlyExport(url) {
+  const resp = await fetch(url, { method: "POST" });
+  return parseJsonResponse(resp);
+}
+
+export async function fetchAutosaves() {
+  const resp = await fetch("/api/autosaves", { cache: "no-store" });
+  return parseJsonResponse(resp);
+}
+
+export async function fetchAutosaveFolder(folder) {
+  const resp = await fetch(`/api/autosaves/${encodeURIComponent(folder)}`, {
+    cache: "no-store",
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function uploadAutosaveFolder(folder, formData) {
+  const resp = await fetch(
+    `/api/autosaves/import?folder=${encodeURIComponent(folder)}`,
+    { method: "POST", body: formData },
+  );
+  return parseJsonResponse(resp);
+}

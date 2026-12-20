@@ -70,6 +70,7 @@ _STALE_SCENE_KEYS = (
     "ply_url",
     "prepare_ply_url",
     "hybrid_url",
+    "hybrid_scene_url",
 )
 
 
@@ -588,9 +589,8 @@ def _attach_bundle_urls(paths: AutosavePaths, scene: dict[str, object]) -> None:
         scene["ply_url"] = f"{paths.url_prefix}/scene.ply"
     if (paths.hybrid_dir / "scene.json").is_file():
         scene["has_hybrid"] = True
-        scene["hybrid_url"] = (
-            f"/hybrid.html?scene={paths.url_prefix}/hybrid/scene.json"
-        )
+        scene["hybrid_scene_url"] = f"{paths.url_prefix}/hybrid/scene.json"
+        scene["hybrid_url"] = f"/?hybrid={paths.url_prefix}/hybrid/scene.json"
     else:
         scene["has_hybrid"] = False
     scene["autosave_folder"] = paths.folder_name

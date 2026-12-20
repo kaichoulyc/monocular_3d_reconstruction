@@ -1,0 +1,836 @@
+import { SparkRenderer, SplatMesh } from "@sparkjsdev/spark";
+import * as THREE from "three";
+import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
+import {
+  computeFlyToCameraPose,
+  computeFrontAnchoredZ,
+  normalizeDisplayMode,
+} from "./hybridHelpers.js";
+
+const TWEEN_DURATION_MS = 420;
+const CLICK_DRAG_THRESHOLD_PX = 5;
+
+function disposeMaterial(mat) {
+  if (!mat) return;
+  const list = Array.isArray(mat) ? mat : [mat];
+  for (const m of list) {
+    if (m.map && typeof m.map.dispose === "function") m.map.dispose();
+    if (typeof m.dispose === "function") m.dispose();
+  }
+}
+
+function disposeObjectTree(root) {
+  if (!root) return;
+  const seenMats = new Set();
+  root.traverse((node) => {
+    if (node.geometry && typeof node.geometry.dispose === "function") {
+      node.geometry.dispose();
+    }
+    if (node.userData?.unlitMat) seenMats.add(node.userData.unlitMat);
+    if (node.userData?.litMat) seenMats.add(node.userData.litMat);
+    if (node.material) {
+      const mats = Array.isArray(node.material) ? node.material : [node.material];
+      for (const m of mats) seenMats.add(m);
+    }
+  });
+  for (const mat of seenMats) disposeMaterial(mat);
+}
+
+function disposeSplatMesh(splat) {
+  if (!splat) return;
+  if (splat.parent) splat.parent.remove(splat);
+  if (typeof splat.dispose === "function") {
+    try {
+      splat.dispose();
+    } catch {
+      // Ignore upstream Spark disposal quirks during teardown.
+    }
+  }
+}
+
+function cubicOut(t) {
+  return 1 - Math.pow(1 - t, 3);
+}
+
+export class HybridEngine {
+  constructor(container, callbacks = {}) {
+    this.container = container;
+    this.callbacks = callbacks;
+    this.disposed = false;
+    this.paused = false;
+    this.rafId = 0;
+    this.loadToken = 0;
+    this.accentHex = callbacks.accentHex ?? 0xf5a623;
+
+    const width = Math.max(1, container.clientWidth || window.innerWidth);
+    const height = Math.max(1, container.clientHeight || window.innerHeight);
+
+    this.renderer = new THREE.WebGLRenderer({ antialias: false });
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.setSize(width, height);
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.toneMapping = THREE.NoToneMapping;
+    this.renderer.domElement.style.display = "block";
+    this.renderer.domElement.style.width = "100%";
+    this.renderer.domElement.style.height = "100%";
+    container.appendChild(this.renderer.domElement);
+
+    this.scene = new THREE.Scene();
+    this.scene.background = new THREE.Color(callbacks.bgHex ?? 0x0b0c0f);
+
+    this.camera = new THREE.PerspectiveCamera(45, width / height, 0.1, 5000);
+    this.camera.position.set(0, 0, 0);
+
+    this.spark = new SparkRenderer({ renderer: this.renderer });
+    this.scene.add(this.spark);
+
+    this.controls = new OrbitControls(this.camera, this.renderer.domElement);
+    this.controls.enableDamping = true;
+    this.controls.dampingFactor = 0.08;
+    this.controls.addEventListener("start", () => {
+      this.tween = null;
+    });
+
+    this.ambientLight = new THREE.AmbientLight(0xffffff, 0.55);
+    this.scene.add(this.ambientLight);
+    this.hemiLight = new THREE.HemisphereLight(0xffffff, 0x475569, 1.35);
+    this.scene.add(this.hemiLight);
+    this.dirLight = new THREE.DirectionalLight(0xffffff, 1.1);
+    this.dirLight.position.set(3, 6, 5);
+    this.scene.add(this.dirLight);
+    this.fillLight = new THREE.DirectionalLight(0xdbeafe, 0.45);
+    this.fillLight.position.set(-4, 2, -3);
+    this.scene.add(this.fillLight);
+
+    // Wireframe selection & hover helpers synced to active accent color.
+    this.tempBox = new THREE.Box3();
+    this.tempVec = new THREE.Vector3();
+    this.selectedHelper = new THREE.Box3Helper(
+      new THREE.Box3(),
+      new THREE.Color(this.accentHex),
+    );
+    this.selectedHelper.visible = false;
+    this.selectedHelper.renderOrder = 20;
+    this.scene.add(this.selectedHelper);
+
+    this.hoverHelper = new THREE.Box3Helper(
+      new THREE.Box3(),
+      new THREE.Color(this.accentHex),
+    );
+    this.hoverHelper.visible = false;
+    this.hoverHelper.material.transparent = true;
+    this.hoverHelper.material.opacity = 0.48;
+    this.hoverHelper.renderOrder = 19;
+    this.scene.add(this.hoverHelper);
+
+    this.raycaster = new THREE.Raycaster();
+    this.pointerNdc = new THREE.Vector2();
+    this.pointerDownPos = null;
+    this.hoverPending = null;
+    this.hoveredId = null;
+    this.tween = null;
+
+    this.baseUrl = "";
+    this.state = {
+      mode: "hybrid",
+      shading: "unlit",
+      brightness: 1.0,
+      wireframe: false,
+      selectedId: null,
+      streetMesh: null,
+      fusedMesh: null,
+      fusedPly: null,
+      fusedPromise: null,
+      fusedLoading: false,
+      objects: [],
+      defaultTarget: new THREE.Vector3(0, 0, -20),
+      defaultFov: 45,
+      cameraMeta: null,
+      streetSplats: null,
+    };
+
+    this.lastTagKey = "";
+    this.lastQuatKey = "";
+    this.frames = 0;
+    this.lastFpsTime = performance.now();
+
+    this._bindEvents();
+    this._startLoop();
+  }
+
+  _bindEvents() {
+    this.resizeObserver = new ResizeObserver(() => this._handleResize());
+    this.resizeObserver.observe(this.container);
+
+    const dom = this.renderer.domElement;
+    this._onPointerDown = (evt) => {
+      if (evt.button !== 0) return;
+      this.pointerDownPos = { x: evt.clientX, y: evt.clientY };
+    };
+    this._onPointerUp = (evt) => {
+      if (!this.pointerDownPos || evt.button !== 0) return;
+      const dist = Math.hypot(
+        evt.clientX - this.pointerDownPos.x,
+        evt.clientY - this.pointerDownPos.y,
+      );
+      this.pointerDownPos = null;
+      if (dist >= CLICK_DRAG_THRESHOLD_PX) return;
+      const hitId = this._pickObjectAt(evt.clientX, evt.clientY);
+      this.selectObject(hitId);
+      this.callbacks.onSelect?.(hitId);
+    };
+    this._onPointerMove = (evt) => {
+      this.hoverPending = { x: evt.clientX, y: evt.clientY };
+    };
+    this._onPointerLeave = () => {
+      this.hoverPending = null;
+      this._setHoveredId(null);
+    };
+    dom.addEventListener("pointerdown", this._onPointerDown);
+    dom.addEventListener("pointerup", this._onPointerUp);
+    dom.addEventListener("pointermove", this._onPointerMove);
+    dom.addEventListener("pointerleave", this._onPointerLeave);
+  }
+
+  _handleResize() {
+    if (this.disposed) return;
+    const width = this.container.clientWidth;
+    const height = this.container.clientHeight;
+    if (!width || !height) return;
+    this.camera.aspect = width / height;
+    this.camera.updateProjectionMatrix();
+    this.renderer.setSize(width, height);
+    if (this.paused) {
+      this.renderer.render(this.scene, this.camera);
+    }
+  }
+
+  _pickObjectAt(clientX, clientY) {
+    const showObjects =
+      this.state.mode === "hybrid" || this.state.mode === "meshes";
+    if (!showObjects || this.state.objects.length === 0) return null;
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+    this.pointerNdc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+    this.pointerNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+    this.raycaster.setFromCamera(this.pointerNdc, this.camera);
+    const targets = [];
+    for (const item of this.state.objects) {
+      if (item.root.visible) targets.push(item.root);
+    }
+    if (targets.length === 0) return null;
+    const hits = this.raycaster.intersectObjects(targets, true);
+    if (!hits.length) return null;
+    let node = hits[0].object;
+    while (node) {
+      if (node.userData?.hybridObjectId) return node.userData.hybridObjectId;
+      node = node.parent;
+    }
+    return null;
+  }
+
+  _setHoveredId(id) {
+    if (this.hoveredId === id) return;
+    this.hoveredId = id;
+    this.renderer.domElement.style.cursor = id ? "pointer" : "grab";
+    this._updateHelpers();
+    this.callbacks.onHover?.(id);
+  }
+
+  _updateHelpers() {
+    const showObjects =
+      this.state.mode === "hybrid" || this.state.mode === "meshes";
+    const sel = showObjects
+      ? this.state.objects.find((o) => o.id === this.state.selectedId)
+      : null;
+    if (sel && sel.display === "mesh") {
+      this.selectedHelper.box.setFromObject(sel.root);
+      this.selectedHelper.visible = !this.selectedHelper.box.isEmpty();
+    } else {
+      this.selectedHelper.visible = false;
+    }
+
+    const hov =
+      showObjects && this.hoveredId && this.hoveredId !== this.state.selectedId
+        ? this.state.objects.find((o) => o.id === this.hoveredId)
+        : null;
+    if (hov && hov.display === "mesh") {
+      this.hoverHelper.box.setFromObject(hov.root);
+      this.hoverHelper.visible = !this.hoverHelper.box.isEmpty();
+    } else {
+      this.hoverHelper.visible = false;
+    }
+  }
+
+  _emitProjectedTag() {
+    if (!this.callbacks.onProjectedTag) return;
+    const showObjects =
+      this.state.mode === "hybrid" || this.state.mode === "meshes";
+    const targetId = this.hoveredId || this.state.selectedId;
+    const item =
+      showObjects && targetId
+        ? this.state.objects.find((o) => o.id === targetId && o.display === "mesh")
+        : null;
+    if (!item) {
+      if (this.lastTagKey !== "") {
+        this.lastTagKey = "";
+        this.callbacks.onProjectedTag(null);
+      }
+      return;
+    }
+    this.tempBox.setFromObject(item.root);
+    if (this.tempBox.isEmpty()) return;
+    const cx = (this.tempBox.min.x + this.tempBox.max.x) * 0.5;
+    const cz = (this.tempBox.min.z + this.tempBox.max.z) * 0.5;
+    this.tempVec.set(cx, this.tempBox.max.y, cz);
+    this.tempVec.project(this.camera);
+    const width = this.container.clientWidth;
+    const height = this.container.clientHeight;
+    const visible =
+      this.tempVec.z >= -1 &&
+      this.tempVec.z <= 1 &&
+      this.tempVec.x >= -1.05 &&
+      this.tempVec.x <= 1.05 &&
+      this.tempVec.y >= -1.05 &&
+      this.tempVec.y <= 1.05;
+    if (!visible) {
+      if (this.lastTagKey !== "") {
+        this.lastTagKey = "";
+        this.callbacks.onProjectedTag(null);
+      }
+      return;
+    }
+    const x = Math.round((this.tempVec.x * 0.5 + 0.5) * width);
+    const y = Math.round((-this.tempVec.y * 0.5 + 0.5) * height);
+    const isSelected = item.id === this.state.selectedId;
+    const key = `${item.id}:${x}:${y}:${isSelected}`;
+    if (key === this.lastTagKey) return;
+    this.lastTagKey = key;
+    this.callbacks.onProjectedTag({
+      id: item.id,
+      label: item.label,
+      depth_m: item.depth_m,
+      x,
+      y,
+      selected: isSelected,
+    });
+  }
+
+  _emitOrientation() {
+    if (!this.callbacks.onOrientation) return;
+    const q = this.camera.quaternion;
+    const key = `${q.x.toFixed(2)},${q.y.toFixed(2)},${q.z.toFixed(2)},${q.w.toFixed(2)}`;
+    if (key === this.lastQuatKey) return;
+    this.lastQuatKey = key;
+    this.callbacks.onOrientation([q.x, q.y, q.z, q.w]);
+  }
+
+  _startLoop() {
+    if (this.rafId || this.disposed || this.paused) return;
+    const tick = () => {
+      if (this.disposed || this.paused) {
+        this.rafId = 0;
+        return;
+      }
+      this.rafId = requestAnimationFrame(tick);
+
+      if (this.hoverPending) {
+        const pt = this.hoverPending;
+        this.hoverPending = null;
+        this._setHoveredId(this._pickObjectAt(pt.x, pt.y));
+      }
+
+      if (this.tween) {
+        const elapsed = performance.now() - this.tween.startTime;
+        const t = Math.min(1, elapsed / TWEEN_DURATION_MS);
+        const eased = cubicOut(t);
+        this.camera.position.lerpVectors(
+          this.tween.fromPos,
+          this.tween.toPos,
+          eased,
+        );
+        this.controls.target.lerpVectors(
+          this.tween.fromTarget,
+          this.tween.toTarget,
+          eased,
+        );
+        if (t >= 1) this.tween = null;
+      }
+
+      this.controls.update();
+      this.renderer.render(this.scene, this.camera);
+      this._emitProjectedTag();
+      this._emitOrientation();
+
+      this.frames += 1;
+      const now = performance.now();
+      if (now - this.lastFpsTime > 1000) {
+        const fps = Math.round((this.frames * 1000) / (now - this.lastFpsTime));
+        this.callbacks.onFps?.(fps);
+        this.frames = 0;
+        this.lastFpsTime = now;
+      }
+    };
+    this.rafId = requestAnimationFrame(tick);
+  }
+
+  setPaused(paused) {
+    const next = Boolean(paused);
+    if (this.paused === next) return;
+    this.paused = next;
+    if (next) {
+      if (this.rafId) {
+        cancelAnimationFrame(this.rafId);
+        this.rafId = 0;
+      }
+    } else {
+      this._handleResize();
+      this.lastFpsTime = performance.now();
+      this.frames = 0;
+      this._startLoop();
+    }
+  }
+
+  setAccentHex(hex) {
+    if (!Number.isFinite(hex)) return;
+    this.accentHex = hex;
+    this.selectedHelper.material.color.setHex(hex);
+    this.hoverHelper.material.color.setHex(hex);
+  }
+
+  setBackgroundHex(hex) {
+    if (!Number.isFinite(hex)) return;
+    this.scene.background = new THREE.Color(hex);
+  }
+
+  _clearSceneObjects() {
+    disposeSplatMesh(this.state.streetMesh);
+    disposeSplatMesh(this.state.fusedMesh);
+    for (const item of this.state.objects) {
+      disposeSplatMesh(item.splatMesh);
+      if (item.root.parent) item.root.parent.remove(item.root);
+      disposeObjectTree(item.root);
+    }
+    this.state.streetMesh = null;
+    this.state.fusedMesh = null;
+    this.state.fusedPly = null;
+    this.state.fusedPromise = null;
+    this.state.fusedLoading = false;
+    this.state.objects = [];
+    this.state.selectedId = null;
+    this.hoveredId = null;
+    this.selectedHelper.visible = false;
+    this.hoverHelper.visible = false;
+    this.lastTagKey = "";
+    this.callbacks.onProjectedTag?.(null);
+  }
+
+  _emitObjects() {
+    this.callbacks.onObjectsChange?.(
+      this.state.objects.map((o) => ({
+        id: o.id,
+        label: o.label,
+        depth_m: o.depth_m,
+        display: o.display,
+        hasSplat: Boolean(o.splat_file),
+        splatLoading: Boolean(o.splatLoading),
+        lengthFactor: o.lengthFactor,
+      })),
+    );
+  }
+
+  _prepareMeshMaterials(root) {
+    const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
+    root.traverse((node) => {
+      if (!node.isMesh || !node.material) return;
+      const base = Array.isArray(node.material)
+        ? node.material[0]
+        : node.material;
+      const tex = base.map || null;
+      if (tex) {
+        tex.anisotropy = maxAniso;
+        tex.needsUpdate = true;
+      }
+      const unlitMat = base.isMeshBasicMaterial
+        ? base
+        : new THREE.MeshBasicMaterial({
+            map: tex,
+            color: base.color ? base.color.clone() : new THREE.Color(0xffffff),
+            side: THREE.DoubleSide,
+            vertexColors: !tex && Boolean(node.geometry.attributes.color),
+          });
+      unlitMat.side = THREE.DoubleSide;
+      const litMat = new THREE.MeshStandardMaterial({
+        map: tex,
+        color: base.color ? base.color.clone() : new THREE.Color(0xffffff),
+        roughness: 0.72,
+        metalness: 0.05,
+        side: THREE.DoubleSide,
+        vertexColors: !tex && Boolean(node.geometry.attributes.color),
+      });
+      node.userData.unlitMat = unlitMat;
+      node.userData.litMat = litMat;
+    });
+  }
+
+  _applyMode() {
+    const showStreet =
+      this.state.mode === "hybrid" || this.state.mode === "street";
+    const showFused = this.state.mode === "fused";
+    const showObjects =
+      this.state.mode === "hybrid" || this.state.mode === "meshes";
+    if (this.state.streetMesh) this.state.streetMesh.visible = showStreet;
+    if (this.state.fusedMesh) this.state.fusedMesh.visible = showFused;
+    for (const item of this.state.objects) {
+      item.root.visible = showObjects && item.display === "mesh";
+      if (item.splatMesh) {
+        item.splatMesh.visible = showObjects && item.display === "splat";
+      }
+    }
+    this._updateHelpers();
+  }
+
+  _applyShading() {
+    const useUnlit = this.state.shading === "unlit" || this.state.wireframe;
+    this.ambientLight.intensity = 0.55 * this.state.brightness;
+    this.hemiLight.intensity = 1.35 * this.state.brightness;
+    this.dirLight.intensity = 1.1 * this.state.brightness;
+    this.fillLight.intensity = 0.45 * this.state.brightness;
+    for (const item of this.state.objects) {
+      item.root.traverse((node) => {
+        if (!node.isMesh || !node.userData.unlitMat) return;
+        const mat = useUnlit ? node.userData.unlitMat : node.userData.litMat;
+        mat.wireframe = this.state.wireframe;
+        if (useUnlit && mat.color) {
+          mat.color.setScalar(this.state.brightness);
+        }
+        node.material = mat;
+      });
+    }
+  }
+
+  async _loadSplat(relPath, token) {
+    const url = this.baseUrl + relPath;
+    const mesh = new SplatMesh({ url });
+    // OpenCV (x right, y down, z fwd) -> glTF Y-up (x right, y up, -z fwd).
+    mesh.quaternion.set(1, 0, 0, 0);
+    await mesh.initialized;
+    if (this.disposed || token !== this.loadToken) {
+      disposeSplatMesh(mesh);
+      return null;
+    }
+    this.scene.add(mesh);
+    return mesh;
+  }
+
+  async loadScene(sceneUrl) {
+    const token = ++this.loadToken;
+    this._clearSceneObjects();
+    this.baseUrl = sceneUrl.slice(0, sceneUrl.lastIndexOf("/") + 1);
+    this.callbacks.onStatus?.("Loading hybrid manifest…", false);
+    this.callbacks.onLoading?.(true);
+    try {
+      const resp = await fetch(sceneUrl);
+      if (!resp.ok) {
+        const hint =
+          resp.status === 404
+            ? " (job may have expired or server restarted — regenerate the scene)"
+            : "";
+        throw new Error(`HTTP ${resp.status} loading ${sceneUrl}${hint}`);
+      }
+      const manifest = await resp.json();
+      if (this.disposed || token !== this.loadToken) return;
+
+      const cam = manifest.camera || {};
+      this.state.defaultFov = Number(cam.fov_y_deg) || 45;
+      const pivotZ = Number(cam.pivot_depth_m) || 20;
+      this.state.defaultTarget.set(0, 0, -pivotZ);
+      this.state.cameraMeta = {
+        fov_y_deg: Number(cam.fov_y_deg) || 45,
+        focal_px: Number(cam.focal_px) || null,
+        image_hw: Array.isArray(cam.image_hw) ? cam.image_hw : null,
+        pivot_depth_m: pivotZ,
+        hasFused: Boolean(manifest.fused_ply),
+        streetSplats: Number(manifest.street_splats) || null,
+      };
+      this.callbacks.onCameraMeta?.(this.state.cameraMeta);
+      this.resetCamera();
+
+      this.state.fusedPly = manifest.fused_ply || null;
+
+      if (manifest.street_ply) {
+        this.callbacks.onStatus?.(`Loading ${manifest.street_ply}…`, false);
+        const streetMesh = await this._loadSplat(manifest.street_ply, token);
+        if (this.disposed || token !== this.loadToken) return;
+        this.state.streetMesh = streetMesh;
+      }
+
+      const loader = new GLTFLoader();
+      const objs = Array.isArray(manifest.objects) ? manifest.objects : [];
+      for (const entry of objs) {
+        if (this.disposed || token !== this.loadToken) return;
+        try {
+          this.callbacks.onStatus?.(`Loading mesh ${entry.id}…`, false);
+          const gltf = await loader.loadAsync(this.baseUrl + entry.glb_file);
+          if (this.disposed || token !== this.loadToken) {
+            disposeObjectTree(gltf.scene);
+            return;
+          }
+          const root = gltf.scene;
+          root.traverse((node) => {
+            node.userData.hybridObjectId = entry.id;
+          });
+          this._prepareMeshMaterials(root);
+          const box = new THREE.Box3().setFromObject(root);
+          const frontMaxZ = Number.isFinite(box.max.z) ? box.max.z : 0;
+          this.scene.add(root);
+          this.state.objects.push({
+            id: entry.id,
+            label: entry.label || "object",
+            depth_m: Number(entry.depth_m) || 0,
+            display: entry.visible === false ? "off" : "mesh",
+            splat_file: entry.splat_file || null,
+            splatMesh: null,
+            splatPromise: null,
+            splatLoading: false,
+            frontMaxZ,
+            lengthFactor: 1.0,
+            root,
+          });
+        } catch (err) {
+          console.error(`Failed loading ${entry.glb_file}:`, err);
+        }
+      }
+      this._applyMode();
+      this._applyShading();
+      this._emitObjects();
+      this.callbacks.onStatus?.(
+        `Ready — ${this.state.objects.length} GLB mesh(es) + 3DGS street`,
+        false,
+      );
+    } catch (err) {
+      if (this.disposed || token !== this.loadToken) return;
+      console.error(err);
+      this.callbacks.onStatus?.(`Error: ${err.message}`, true);
+    } finally {
+      if (!this.disposed && token === this.loadToken) {
+        this.callbacks.onLoading?.(false);
+      }
+    }
+  }
+
+  async _ensureFusedLoaded() {
+    if (this.state.fusedMesh || !this.state.fusedPly) return;
+    const token = this.loadToken;
+    if (!this.state.fusedPromise) {
+      this.state.fusedLoading = true;
+      this.callbacks.onStatus?.(`Loading ${this.state.fusedPly}…`, false);
+      this.state.fusedPromise = this._loadSplat(this.state.fusedPly, token)
+        .then((mesh) => {
+          if (!mesh) return;
+          this.state.fusedMesh = mesh;
+          this._applyMode();
+          this.callbacks.onStatus?.(
+            `Ready — ${this.state.objects.length} GLB mesh(es) + Fused 3DGS`,
+            false,
+          );
+        })
+        .catch((err) => {
+          this.state.fusedPromise = null;
+          console.error(`Failed loading ${this.state.fusedPly}:`, err);
+          this.callbacks.onStatus?.(`Error: ${err.message}`, true);
+        })
+        .finally(() => {
+          this.state.fusedLoading = false;
+        });
+    }
+    await this.state.fusedPromise;
+  }
+
+  async _ensureObjectSplatLoaded(item) {
+    if (item.splatMesh || !item.splat_file) return;
+    const token = this.loadToken;
+    if (!item.splatPromise) {
+      item.splatLoading = true;
+      this._emitObjects();
+      this.callbacks.onStatus?.(`Loading ${item.id} splats…`, false);
+      item.splatPromise = this._loadSplat(item.splat_file, token)
+        .then((mesh) => {
+          if (!mesh) return;
+          item.splatMesh = mesh;
+          this._applyMode();
+          this.callbacks.onStatus?.(
+            `Ready — ${this.state.objects.length} GLB mesh(es) + 3DGS street`,
+            false,
+          );
+        })
+        .catch((err) => {
+          item.splatPromise = null;
+          console.error(`Failed loading ${item.splat_file}:`, err);
+          this.callbacks.onStatus?.(`Error: ${err.message}`, true);
+        })
+        .finally(() => {
+          item.splatLoading = false;
+          this._emitObjects();
+        });
+    }
+    await item.splatPromise;
+  }
+
+  setViewMode(mode) {
+    if (!["hybrid", "meshes", "street", "fused"].includes(mode)) return;
+    this.state.mode = mode;
+    this._applyMode();
+    if (mode === "fused") {
+      void this._ensureFusedLoaded();
+    }
+  }
+
+  setShading(shading) {
+    this.state.shading = shading === "lit" ? "lit" : "unlit";
+    this._applyShading();
+  }
+
+  setWireframe(enabled) {
+    this.state.wireframe = Boolean(enabled);
+    this._applyShading();
+  }
+
+  setBrightness(value) {
+    const next = Number(value);
+    if (!Number.isFinite(next)) return;
+    this.state.brightness = Math.max(0.2, Math.min(2.5, next));
+    this._applyShading();
+  }
+
+  selectObject(id) {
+    this.state.selectedId = id || null;
+    this.lastTagKey = "";
+    this._updateHelpers();
+  }
+
+  setObjectDisplay(id, mode) {
+    const item = this.state.objects.find((o) => o.id === id);
+    if (!item) return;
+    const next = normalizeDisplayMode(mode, Boolean(item.splat_file));
+    item.display = next;
+    this._applyMode();
+    this._emitObjects();
+    if (next === "splat") {
+      void this._ensureObjectSplatLoaded(item);
+    }
+  }
+
+  setAllObjectsDisplay(mode) {
+    for (const item of this.state.objects) {
+      const next = normalizeDisplayMode(mode, Boolean(item.splat_file));
+      item.display = next;
+      if (next === "splat") {
+        void this._ensureObjectSplatLoaded(item);
+      }
+    }
+    this._applyMode();
+    this._emitObjects();
+  }
+
+  setObjectLength(id, factor) {
+    const item = this.state.objects.find((o) => o.id === id);
+    if (!item) return;
+    const next = Math.max(0.5, Math.min(2.5, Number(factor) || 1));
+    item.lengthFactor = next;
+    item.root.scale.z = next;
+    item.root.position.z = computeFrontAnchoredZ(item.frontMaxZ, next);
+    this._updateHelpers();
+    this._emitObjects();
+  }
+
+  resetAllLengths() {
+    for (const item of this.state.objects) {
+      item.lengthFactor = 1.0;
+      item.root.scale.z = 1.0;
+      item.root.position.z = 0;
+    }
+    this._updateHelpers();
+    this._emitObjects();
+  }
+
+  _startTween(toPos, toTarget) {
+    this.tween = {
+      startTime: performance.now(),
+      fromPos: this.camera.position.clone(),
+      fromTarget: this.controls.target.clone(),
+      toPos: new THREE.Vector3(toPos[0], toPos[1], toPos[2]),
+      toTarget: new THREE.Vector3(toTarget[0], toTarget[1], toTarget[2]),
+    };
+  }
+
+  focusObject(id) {
+    const targetId = id || this.state.selectedId;
+    const item = this.state.objects.find((o) => o.id === targetId);
+    if (!item) return;
+    this.tempBox.setFromObject(item.root);
+    if (this.tempBox.isEmpty()) return;
+    const pose = computeFlyToCameraPose(
+      [this.tempBox.min.x, this.tempBox.min.y, this.tempBox.min.z],
+      [this.tempBox.max.x, this.tempBox.max.y, this.tempBox.max.z],
+      this.camera.fov,
+    );
+    this.selectObject(item.id);
+    this.callbacks.onSelect?.(item.id);
+    this._startTween(pose.position, pose.target);
+  }
+
+  setCameraPreset(preset) {
+    if (preset === "reset") {
+      this.resetCamera();
+      return;
+    }
+    const target = this.controls.target.clone();
+    const dist = Math.max(this.camera.position.distanceTo(target), 6);
+    if (preset === "front") {
+      this._startTween([target.x, target.y, target.z + dist], [target.x, target.y, target.z]);
+    } else if (preset === "top") {
+      this._startTween([target.x, target.y + dist, target.z + 0.01], [target.x, target.y, target.z]);
+    } else if (preset === "side") {
+      this._startTween([target.x + dist, target.y, target.z], [target.x, target.y, target.z]);
+    }
+  }
+
+  resetCamera() {
+    this.tween = null;
+    this.camera.fov = this.state.defaultFov;
+    this.camera.position.set(0, 0, 0);
+    this.controls.target.copy(this.state.defaultTarget);
+    this.camera.updateProjectionMatrix();
+    this.controls.update();
+  }
+
+  dispose() {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.loadToken += 1;
+    this.tween = null;
+    if (this.rafId) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = 0;
+    }
+    this.resizeObserver?.disconnect();
+    const dom = this.renderer.domElement;
+    dom.removeEventListener("pointerdown", this._onPointerDown);
+    dom.removeEventListener("pointerup", this._onPointerUp);
+    dom.removeEventListener("pointermove", this._onPointerMove);
+    dom.removeEventListener("pointerleave", this._onPointerLeave);
+    this._clearSceneObjects();
+    this.selectedHelper.geometry?.dispose?.();
+    this.selectedHelper.material?.dispose?.();
+    this.hoverHelper.geometry?.dispose?.();
+    this.hoverHelper.material?.dispose?.();
+    if (this.spark?.parent) this.spark.parent.remove(this.spark);
+    this.controls.dispose();
+    this.renderer.dispose();
+    if (dom.parentElement === this.container) {
+      this.container.removeChild(dom);
+    }
+  }
+}

@@ -253,7 +253,12 @@ def test_server_status_and_full_options_forwarding(
                 break
             time.sleep(0.02)
         assert js["phase"] == "ready"
-        assert "hybrid_url" in js["scene"]
+        assert js["scene"]["hybrid_scene_url"] == (
+            f"/api/jobs/{jid}/hybrid/scene.json"
+        )
+        assert js["scene"]["hybrid_url"] == (
+            f"/?hybrid=/api/jobs/{jid}/hybrid/scene.json"
+        )
         hy = client.get(f"/api/jobs/{jid}/hybrid/scene.json")
         assert hy.status_code == 200
     assert captured == [("fast", True, True, "street")]

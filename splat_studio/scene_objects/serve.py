@@ -54,7 +54,7 @@ def main(argv: list[str] | None = None) -> int:
     if not ns.hybrid_dir.is_dir():
         parser.error(f"Hybrid directory not found: {ns.hybrid_dir}")
     app = build_hybrid_app(ns.hybrid_dir)
-    url = f"http://{ns.host}:{ns.port}/hybrid.html?scene=/scene/scene.json"
+    url = f"http://{ns.host}:{ns.port}/?hybrid=/scene/scene.json"
     print(f"[hybrid-viewer] Open {url}", flush=True)
     uvicorn.run(app, host=ns.host, port=ns.port)
     return 0
