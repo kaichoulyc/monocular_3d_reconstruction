@@ -1,0 +1,1559 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { MaskEditor, clampEdgeParams } from "../../../web/mask_editor.js";
+import { stageNamesForMode } from "../../../web/workflow.js";
+import {
+  parseStandaloneHybridParam,
+  resolveHybridSceneUrl,
+} from "@/engines/hybridHelpers";
+import {
+  createGenerationJob,
+  deleteJob,
+  fetchAutosaveFolder,
+  fetchAutosaves,
+  fetchExampleManifest,
+  fetchJob,
+  fetchStatus,
+  importSplatFile,
+  preparePlyExport,
+  reconstructJobJson,
+  reconstructJobMultipart,
+  uploadAutosaveFolder,
+} from "@/lib/api";
+import {
+  applyAccent,
+  applyTheme,
+  getInitialAccent,
+  getInitialTheme,
+} from "@/lib/theme";
+
+const SAMPLE_URL = "/assets/example.webp";
+const EMPTY_WORKFLOW = { current: null, seconds: {} };
+const AUTOSAVE_ALLOWED_TOP =
+  /^(metadata\.json|mask\.png|scene\.splat|scene\.spv1|scene\.ply|source\.(jpg|jpeg|png|webp|img))$/i;
+const AUTOSAVE_ALLOWED_HYBRID =
+  /^hybrid\/.+\.(json|ply|glb|gltf|png|jpg|jpeg|webp|bin)$/i;
+
+const STAGE_LABELS = {
+  upload: "Upload photo",
+  queue: "Wait for processor",
+  segment: "Segment subject",
+  inpaint: "Inpaint background",
+  predict_bg: "Background 3D",
+  predict_fg: "Foreground 3D",
+  merge: "Merge layers",
+  objects: "Reconstruct objects",
+  geometry: "MoGe-3 geometry",
+  warm_fit: "3DGS warm fit",
+  refine: "Tiled Difix & SH refine",
+  pack: "Pack preview",
+  preview: "Load 3D preview",
+};
+
+const PHASE_MESSAGES = {
+  queued: "Waiting for the processor…",
+  preparing: "Preparing image…",
+  segmenting: "Segmenting subject…",
+  inpainting: "Inpainting background…",
+  predicting: "Estimating MoGe-3 depth and 3D geometry…",
+  reconstructing: "Reconstructing objects with SAM 3D…",
+  optimizing: "Running 3DGS warm fit…",
+  refining: "Running tiled Difix & full-SH refinement…",
+  predicting_bg: "Reconstructing background 3D…",
+  predicting_fg: "Reconstructing foreground 3D…",
+  merging: "Merging foreground and background…",
+  packing: "Preparing the interactive preview…",
+};
+
+function readBoolPref(key, fallback) {
+  try {
+    const val = localStorage.getItem(key);
+    if (val === "1" || val === "true") return true;
+    if (val === "0" || val === "false") return false;
+  } catch {
+    // Ignore storage failures.
+  }
+  return fallback;
+}
+
+function writeBoolPref(key, value) {
+  try {
+    localStorage.setItem(key, value ? "1" : "0");
+  } catch {
+    // Ignore storage failures.
+  }
+}
+
+function isSplatFile(file) {
+  return /\.(ply|splat|spv1)$/i.test(file?.name || "");
+}
+
+function loadImageElement(url) {
+  return new Promise((resolve, reject) => {
+    const img = new window.Image();
+    img.crossOrigin = "anonymous";
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error("The mask image could not be loaded."));
+    img.src = url;
+  });
+}
+
+export function predictInferenceSeconds(scene) {
+  const direct = scene?.timings?.predict;
+  if (Number.isFinite(direct)) return direct;
+  const t = scene?.timings;
+  if (!t) return null;
+  const parts = [
+    t.objects,
+    t.geometry,
+    t.warm_fit,
+    t.refine,
+    t.inpaint,
+    t.predict_bg,
+    t.predict_fg,
+  ];
+  if (parts.some(Number.isFinite)) {
+    return parts.reduce((sum, v) => sum + (Number.isFinite(v) ? v : 0), 0);
+  }
+  return null;
+}
+
+export function sourceEntryStatus(entry) {
+  if (!entry) return "";
+  if (entry.kind === "standalone-hybrid") return "Hybrid bundle";
+  const isAutosave = entry.kind === "autosave" || entry.kind === "autosave-import";
+  if (entry.result) {
+    if (entry.kind === "splat") return "Imported splat";
+    if (isAutosave) {
+      return entry.result.scene.has_hybrid ? "Saved · Hybrid 3D" : "Saved scene";
+    }
+    return "Scene ready";
+  }
+  if (entry.pending) {
+    if (entry.kind === "splat") return "Importing";
+    if (isAutosave) return "Loading";
+    return "Processing";
+  }
+  if (entry.phase === "awaiting_mask") return "Mask preview";
+  if (entry.error) return "Failed";
+  return entry.id === "example" ? "Built-in example" : "Photo";
+}
+
+function cloneSourceSummary(entry) {
+  return {
+    id: entry.id,
+    name: entry.name,
+    url: entry.url,
+    kind: entry.kind,
+    mode: entry.mode,
+    phase: entry.phase,
+    pending: Boolean(entry.pending),
+    progress: entry.progress,
+    error: entry.error || "",
+    message: entry.message || "",
+    status: sourceEntryStatus(entry),
+    cameraMode: entry.cameraMode || "framed",
+    hasScene: Boolean(entry.result),
+    hasHybrid: Boolean(resolveHybridSceneUrl(entry.result?.scene) || entry.standaloneHybridUrl),
+    hybridSceneUrl:
+      entry.standaloneHybridUrl || resolveHybridSceneUrl(entry.result?.scene) || null,
+    scene: entry.result?.scene ?? null,
+    downloadUrl: entry.result?.url ?? null,
+    plyUrl: entry.result?.scene?.ply_url ?? null,
+    exporting: Boolean(entry.exporting),
+    exportingVideo: Boolean(entry.exportingVideo),
+    videoProgress: entry.videoProgress ?? 0,
+    workflow: entry.workflow ?? EMPTY_WORKFLOW,
+    edgeGrow: entry.edgeGrow ?? 0,
+    edgeFeather: entry.edgeFeather ?? 1,
+    inpaintBg: entry.inpaintBg ?? true,
+    noSubjectDetected: Boolean(entry.maskMeta?.no_subject_detected),
+    isExample: entry.id === "example",
+    removable: entry.id !== "example" && entry.kind !== "standalone-hybrid" && !entry.pending,
+    canGenerate:
+      (Boolean(entry.file) && entry.kind === "photo") ||
+      (entry.id === "example" && !entry.hasScene),
+  };
+}
+
+export function useStudioStore() {
+  const standaloneHybridUrl = useMemo(
+    () => parseStandaloneHybridParam(window.location.search),
+    [],
+  );
+  const isStandaloneHybrid = Boolean(standaloneHybridUrl);
+
+  // Appearance & layout preferences
+  const [dark, setDark] = useState(getInitialTheme);
+  const [accent, setAccent] = useState(getInitialAccent);
+  const [leftDockOpen, setLeftDockOpen] = useState(() =>
+    isStandaloneHybrid ? false : readBoolPref("splat-left-dock", true),
+  );
+  const [rightInspectorOpen, setRightInspectorOpen] = useState(() =>
+    readBoolPref("splat-right-inspector", true),
+  );
+  const [zenMode, setZenMode] = useState(false);
+  const [telemetryExpanded, setTelemetryExpanded] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [compareOpacity, setCompareOpacity] = useState(0);
+
+  // Runtime & autosaves
+  const [server, setServer] = useState({
+    checked: false,
+    ready: false,
+    standalone: isStandaloneHybrid,
+    device: "",
+    detail: null,
+    example: false,
+    max_bytes: 20 * 1024 * 1024,
+    max_import_bytes: 1_500_000_000,
+    gs_refine_available: false,
+    gs_refine_detail: null,
+    sam3d_available: false,
+    sam3d_detail: null,
+  });
+  const [autosaves, setAutosaves] = useState({
+    enabled: false,
+    loading: false,
+    items: [],
+  });
+
+  // Reconstruction configuration
+  const [selectedMode, setSelectedMode] = useState("layered");
+  const [fullQuality, setFullQuality] = useState("high");
+  const [fullAutoObjects, setFullAutoObjects] = useState(false);
+  const [fullExportMeshes, setFullExportMeshes] = useState(false);
+  const [fullObjectPreset, setFullObjectPreset] = useState("vehicles");
+
+  // Sources registry
+  const sourcesRef = useRef(
+    new Map([
+      ...(isStandaloneHybrid
+        ? [
+            [
+              "standalone",
+              {
+                id: "standalone",
+                name: "Hybrid Bundle",
+                url: null,
+                kind: "standalone-hybrid",
+                standaloneHybridUrl,
+                mode: "full",
+                phase: "ready",
+                workflow: EMPTY_WORKFLOW,
+              },
+            ],
+          ]
+        : []),
+      [
+        "example",
+        {
+          id: "example",
+          name: "Eileen Collins",
+          url: SAMPLE_URL,
+          kind: "example",
+          mode: "full",
+          phase: "idle",
+          workflow: EMPTY_WORKFLOW,
+        },
+      ],
+    ]),
+  );
+  const selectedIdRef = useRef(isStandaloneHybrid ? "standalone" : "example");
+  const nextIdRef = useRef(0);
+  const selectionVersionRef = useRef(0);
+  const activeGenIdRef = useRef(null);
+  const serverRef = useRef(server);
+  serverRef.current = server;
+
+  const [sourceList, setSourceList] = useState(() =>
+    [...sourcesRef.current.values()].map(cloneSourceSummary),
+  );
+  const [selectedId, setSelectedId] = useState(selectedIdRef.current);
+  const [viewTab, setViewTab] = useState(isStandaloneHybrid ? "hybrid" : "photo");
+  const [notice, setNotice] = useState({ text: "", error: false });
+  const [zoomState, setZoomState] = useState({ zoom: 1, minZoom: 0.5, maxZoom: 4 });
+  const [motionActive, setMotionActive] = useState(false);
+  const [photoAspect, setPhotoAspect] = useState(1);
+
+  // Mask editor state snapshot
+  const [maskUi, setMaskUi] = useState({
+    view: "overlay",
+    tool: "add",
+    brushSize: 24,
+    canUndo: false,
+    dirty: false,
+  });
+
+  // Live workflow tick state
+  const [workflowTick, setWorkflowTick] = useState(0);
+  const workflowReceivedAtRef = useRef(performance.now());
+
+  // Canvas & engine refs attached by ViewportStage
+  const splatCanvasRef = useRef(null);
+  const maskCanvasRef = useRef(null);
+  const viewerRef = useRef(null);
+  const maskEditorRef = useRef(null);
+  const maskEditorEntryIdRef = useRef(null);
+  const motionAbortRef = useRef(null);
+
+  // Hybrid engine state synced from ViewportStage
+  const [hybridState, setHybridState] = useState({
+    viewMode: "hybrid",
+    shading: "unlit",
+    wireframe: false,
+    brightness: 1.0,
+    objects: [],
+    selectedObjectId: null,
+    hoveredObjectId: null,
+    projectedTag: null,
+    orientation: [0, 0, 0, 1],
+    cameraMeta: null,
+    fps: null,
+    loading: false,
+    status: "Idle",
+    statusError: false,
+  });
+  const hybridEngineRef = useRef(null);
+
+  const touchDevice = useMemo(
+    () =>
+      typeof navigator !== "undefined" &&
+      (navigator.maxTouchPoints > 0 ||
+        (typeof matchMedia === "function" &&
+          matchMedia("(pointer: coarse)").matches)),
+    [],
+  );
+  const motionAvailable =
+    touchDevice &&
+    typeof isSecureContext !== "undefined" &&
+    isSecureContext &&
+    typeof window !== "undefined" &&
+    "DeviceOrientationEvent" in window;
+
+  const syncSources = useCallback(() => {
+    setSourceList([...sourcesRef.current.values()].map(cloneSourceSummary));
+    workflowReceivedAtRef.current = performance.now();
+  }, []);
+
+  const announce = useCallback((text, error = false) => {
+    setNotice((prev) =>
+      prev.text === text && prev.error === error ? prev : { text, error },
+    );
+  }, []);
+
+  // Persist theme & accent changes
+  const toggleTheme = useCallback(() => {
+    setDark((prev) => {
+      const next = !prev;
+      applyTheme(next);
+      return next;
+    });
+  }, []);
+
+  const selectAccent = useCallback((key) => {
+    const safe = applyAccent(key);
+    setAccent(safe);
+  }, []);
+
+  const toggleLeftDock = useCallback(() => {
+    setLeftDockOpen((prev) => {
+      const next = !prev;
+      writeBoolPref("splat-left-dock", next);
+      return next;
+    });
+  }, []);
+
+  const toggleRightInspector = useCallback(() => {
+    setRightInspectorOpen((prev) => {
+      const next = !prev;
+      writeBoolPref("splat-right-inspector", next);
+      return next;
+    });
+  }, []);
+
+  const toggleZenMode = useCallback(() => {
+    setZenMode((prev) => !prev);
+  }, []);
+
+  const stopMotion = useCallback(() => {
+    motionAbortRef.current?.abort();
+    motionAbortRef.current = null;
+    setMotionActive(false);
+    if (viewerRef.current) viewerRef.current.motionReference = null;
+  }, []);
+
+  const syncMaskUi = useCallback(() => {
+    const editor = maskEditorRef.current;
+    setMaskUi({
+      view: editor?.view ?? "overlay",
+      tool: editor?.tool ?? "add",
+      brushSize: editor?.brushSize ?? 24,
+      canUndo: editor?.canUndo() ?? false,
+      dirty: editor?.isDirty() ?? false,
+    });
+  }, []);
+
+  const ensureMaskEditor = useCallback(() => {
+    if (maskEditorRef.current) return maskEditorRef.current;
+    if (!maskCanvasRef.current) return null;
+    const editor = new MaskEditor(maskCanvasRef.current, {
+      onChange: () => syncMaskUi(),
+    });
+    maskEditorRef.current = editor;
+    return editor;
+  }, [syncMaskUi]);
+
+  const loadMaskForEntry = useCallback(
+    async (entry) => {
+      const version = selectionVersionRef.current;
+      maskEditorEntryIdRef.current = null;
+      // Wait one tick if the mask canvas is about to mount.
+      await Promise.resolve();
+      const editor = ensureMaskEditor();
+      if (!editor) return;
+      try {
+        if (entry.maskState) {
+          editor.restoreState(entry.maskState);
+        } else {
+          const [photoImg, maskImg] = await Promise.all([
+            loadImageElement(entry.url),
+            loadImageElement(entry.maskUrl),
+          ]);
+          if (
+            version !== selectionVersionRef.current ||
+            selectedIdRef.current !== entry.id
+          ) {
+            return;
+          }
+          editor.load(photoImg, maskImg);
+        }
+        if (
+          version !== selectionVersionRef.current ||
+          selectedIdRef.current !== entry.id
+        ) {
+          return;
+        }
+        maskEditorEntryIdRef.current = entry.id;
+        editor.setEdgeParams(entry.edgeGrow ?? 0, entry.edgeFeather ?? 1);
+        setViewTab("mask");
+        syncMaskUi();
+      } catch (err) {
+        maskEditorEntryIdRef.current = null;
+        if (
+          version === selectionVersionRef.current &&
+          selectedIdRef.current === entry.id
+        ) {
+          announce(err.message, true);
+        }
+      }
+    },
+    [announce, ensureMaskEditor, syncMaskUi],
+  );
+
+  const showResultInViewer = useCallback(
+    async (entry, preferredTab = "scene") => {
+      const version = selectionVersionRef.current;
+      if (!entry.result || !splatCanvasRef.current) return;
+      const { scene, blob } = entry.result;
+      try {
+        const [data, mod] = await Promise.all([
+          blob.arrayBuffer(),
+          viewerRef.current ? null : import("../../../web/viewer.js"),
+        ]);
+        if (version !== selectionVersionRef.current) return;
+        if (!viewerRef.current) {
+          viewerRef.current = new mod.SplatViewer(
+            splatCanvasRef.current,
+            (message) => {
+              announce(message, true);
+            },
+            (z) => setZoomState(z),
+          );
+        }
+        viewerRef.current.setScene(scene, data);
+        const camMode = entry.cameraMode === "free" ? "free" : "framed";
+        entry.cameraMode = camMode;
+        viewerRef.current.setCameraMode(camMode);
+        if (scene.width && scene.height) {
+          setPhotoAspect(scene.width / scene.height);
+        }
+        const hybridUrl = resolveHybridSceneUrl(scene);
+        if (preferredTab === "hybrid" && hybridUrl) {
+          setViewTab("hybrid");
+        } else {
+          setViewTab("scene");
+          viewerRef.current.invalidate();
+        }
+        syncSources();
+      } catch (err) {
+        if (version === selectionVersionRef.current) {
+          announce(err.message, true);
+        }
+      }
+    },
+    [announce, syncSources],
+  );
+
+  const refreshAutosaves = useCallback(async () => {
+    try {
+      const data = await fetchAutosaves();
+      setAutosaves({
+        enabled: Boolean(data.enabled),
+        loading: false,
+        items: Array.isArray(data.items) ? data.items : [],
+      });
+    } catch {
+      setAutosaves({ enabled: false, loading: false, items: [] });
+    }
+  }, []);
+
+  const finalizeScene = useCallback(
+    async (entry, scene, builtIn) => {
+      const seconds = (builtIn ? scene.workflow : entry.workflow)?.seconds ?? {};
+      entry.progress = builtIn ? null : 94;
+      entry.message = "Loading the 3D scene…";
+      entry.workflow = { current: "preview", seconds };
+      if (entry.id === selectedIdRef.current) {
+        syncSources();
+        announce(entry.message, false);
+      }
+      const previewStart = performance.now();
+      const fetchUrl = scene.viewer_url || scene.url;
+      const response = await fetch(fetchUrl);
+      if (!response.ok) throw new Error("The scene file could not be loaded.");
+      const blob = await response.blob();
+      const isSpv1 =
+        blob.size >= 64 && (await blob.slice(0, 4).text()) === "SPV1";
+      if (
+        !isSpv1 &&
+        (!Number.isSafeInteger(scene.splats) ||
+          scene.splats <= 0 ||
+          blob.size !== scene.splats * 32)
+      ) {
+        throw new Error("The scene data is incomplete.");
+      }
+      const objectUrl = scene.viewer_url ? null : URL.createObjectURL(blob);
+      entry.phase = "ready";
+      entry.result = {
+        scene,
+        blob,
+        url: scene.viewer_url ? scene.url : objectUrl,
+        objectUrl,
+      };
+      entry.workflow = {
+        current: null,
+        seconds: {
+          ...seconds,
+          preview: (performance.now() - previewStart) / 1000,
+        },
+      };
+      const backendName = String(scene.backend || "autosave").toUpperCase();
+      const inference = predictInferenceSeconds(scene);
+      const timeText = Number.isFinite(inference)
+        ? `${inference.toFixed(1)} s inference on ${backendName}`
+        : `Ready on ${backendName}`;
+      entry.message = builtIn
+        ? "Example scene ready."
+        : `Scene ready. ${timeText}.`;
+      if (entry.id === selectedIdRef.current) {
+        announce(entry.message, false);
+      }
+    },
+    [announce, syncSources],
+  );
+
+  const pollJob = useCallback(
+    async (entry, initialJob) => {
+      let job = initialJob;
+      while (
+        job.phase !== "ready" &&
+        job.phase !== "error" &&
+        job.phase !== "awaiting_mask"
+      ) {
+        entry.workflow = job.workflow ?? entry.workflow;
+        entry.progress = job.progress;
+        entry.message = PHASE_MESSAGES[job.phase] ?? entry.message;
+        if (entry.id === selectedIdRef.current) {
+          syncSources();
+          announce(entry.message, false);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 650));
+        job = await fetchJob(job.id);
+      }
+      entry.workflow = job.workflow ?? EMPTY_WORKFLOW;
+      if (job.phase === "error") throw new Error(job.detail);
+      return job;
+    },
+    [announce, syncSources],
+  );
+
+  const runGeneration = useCallback(
+    async (entryId) => {
+      const targetId = entryId ?? selectedIdRef.current;
+      const entry = sourcesRef.current.get(targetId);
+      if (!entry) return;
+      const builtIn = entry.id === "example" && serverRef.current.example;
+      if (
+        entry.pending ||
+        entry.result ||
+        entry.phase === "awaiting_mask" ||
+        (!builtIn && (!serverRef.current.ready || activeGenIdRef.current))
+      ) {
+        return;
+      }
+      const runMode = builtIn ? "full" : selectedMode;
+      if (!builtIn) activeGenIdRef.current = entry.id;
+      entry.mode = runMode;
+      entry.pending = true;
+      entry.phase = "uploading";
+      entry.error = "";
+      entry.progress = null;
+      entry.message = builtIn
+        ? "Loading the example scene…"
+        : "Uploading image…";
+      entry.workflow = builtIn
+        ? EMPTY_WORKFLOW
+        : { current: "upload", seconds: {} };
+      syncSources();
+      if (entry.id === selectedIdRef.current) {
+        announce(entry.message, false);
+      }
+
+      try {
+        if (builtIn) {
+          const scene = await fetchExampleManifest();
+          await finalizeScene(entry, scene, true);
+        } else {
+          let uploadBody = entry.file;
+          let uploadName = entry.name;
+          if (!uploadBody && entry.id === "example") {
+            const resp = await fetch(SAMPLE_URL);
+            if (!resp.ok) {
+              throw new Error("Could not load the built-in example image.");
+            }
+            uploadBody = await resp.blob();
+            uploadName = "example.webp";
+          }
+          const initialJob = await createGenerationJob(uploadBody, {
+            mode: runMode,
+            quality: fullQuality,
+            autoObjects: fullAutoObjects,
+            exportMeshes: fullExportMeshes,
+            objectPreset: fullObjectPreset,
+            filename: uploadName,
+          });
+          entry.jobId = initialJob.id;
+          const job = await pollJob(entry, initialJob);
+          if (job.phase === "awaiting_mask") {
+            entry.phase = "awaiting_mask";
+            entry.maskUrl = job.mask_url;
+            entry.maskMeta = job.mask_meta ?? {};
+            entry.edgeGrow = 0;
+            entry.edgeFeather = 1;
+            entry.inpaintBg = true;
+            entry.maskState = undefined;
+            entry.progress = undefined;
+            entry.message = "Review the subject mask, then click Reconstruct 3D.";
+            syncSources();
+            if (entry.id === selectedIdRef.current) {
+              announce(entry.message, false);
+              void loadMaskForEntry(entry);
+            }
+            return;
+          }
+          await finalizeScene(entry, job.scene, false);
+          if (job.scene?.autosave_dir) void refreshAutosaves();
+        }
+      } catch (err) {
+        entry.phase = "error";
+        entry.workflow = { ...entry.workflow, current: null };
+        entry.error = err.message;
+        if (entry.id === selectedIdRef.current) announce(err.message, true);
+      } finally {
+        entry.pending = false;
+        if (activeGenIdRef.current === entry.id) activeGenIdRef.current = null;
+        syncSources();
+        if (entry.id === selectedIdRef.current && entry.result) {
+          void showResultInViewer(entry, "scene");
+        }
+      }
+    },
+    [
+      announce,
+      finalizeScene,
+      fullAutoObjects,
+      fullExportMeshes,
+      fullObjectPreset,
+      fullQuality,
+      loadMaskForEntry,
+      pollJob,
+      refreshAutosaves,
+      selectedMode,
+      showResultInViewer,
+      syncSources,
+    ],
+  );
+
+  const reconstructEntry = useCallback(
+    async (targetMode) => {
+      const entry = sourcesRef.current.get(selectedIdRef.current);
+      if (
+        !entry?.jobId ||
+        entry.phase !== "awaiting_mask" ||
+        entry.pending ||
+        activeGenIdRef.current
+      ) {
+        return;
+      }
+      if (maskEditorRef.current && maskEditorEntryIdRef.current === entry.id) {
+        entry.maskState = maskEditorRef.current.exportState();
+      }
+      activeGenIdRef.current = entry.id;
+      entry.mode = targetMode;
+      entry.pending = true;
+      entry.phase = "queued";
+      entry.error = "";
+      entry.progress = 12;
+      entry.message = "Starting 3D reconstruction…";
+      setViewTab("photo");
+      syncSources();
+      announce(entry.message, false);
+
+      try {
+        let initialJob;
+        if (targetMode === "full") {
+          initialJob = await reconstructJobJson(entry.jobId, {
+            mode: "full",
+            quality: fullQuality,
+            auto_objects: fullAutoObjects,
+            export_meshes: fullExportMeshes,
+            object_preset: fullObjectPreset,
+          });
+        } else if (maskEditorRef.current?.isDirty()) {
+          const maskBlob = await maskEditorRef.current.exportMaskBlob();
+          const form = new FormData();
+          form.append("mode", targetMode);
+          form.append("edge_grow", String(entry.edgeGrow ?? 0));
+          form.append("edge_feather", String(entry.edgeFeather ?? 1));
+          form.append("inpaint_bg", String(entry.inpaintBg ?? true));
+          form.append("mask", maskBlob, "mask.png");
+          initialJob = await reconstructJobMultipart(entry.jobId, form);
+        } else {
+          initialJob = await reconstructJobJson(entry.jobId, {
+            mode: targetMode,
+            edge_grow: entry.edgeGrow ?? 0,
+            edge_feather: entry.edgeFeather ?? 1,
+            inpaint_bg: entry.inpaintBg ?? true,
+          });
+        }
+        const job = await pollJob(entry, initialJob);
+        await finalizeScene(entry, job.scene, false);
+        if (job.scene?.autosave_dir) void refreshAutosaves();
+      } catch (err) {
+        entry.phase = "error";
+        entry.workflow = { ...entry.workflow, current: null };
+        entry.error = err.message;
+        if (entry.id === selectedIdRef.current) announce(err.message, true);
+      } finally {
+        entry.pending = false;
+        if (activeGenIdRef.current === entry.id) activeGenIdRef.current = null;
+        syncSources();
+        if (entry.id === selectedIdRef.current && entry.result) {
+          void showResultInViewer(entry, "scene");
+        }
+      }
+    },
+    [
+      announce,
+      finalizeScene,
+      fullAutoObjects,
+      fullExportMeshes,
+      fullObjectPreset,
+      fullQuality,
+      pollJob,
+      refreshAutosaves,
+      showResultInViewer,
+      syncSources,
+    ],
+  );
+
+  const selectSource = useCallback(
+    (entryId, loadExample = true) => {
+      const next = sourcesRef.current.get(entryId);
+      if (!next) return;
+      const prev = sourcesRef.current.get(selectedIdRef.current);
+      if (
+        prev &&
+        prev !== next &&
+        prev.phase === "awaiting_mask" &&
+        maskEditorRef.current &&
+        maskEditorEntryIdRef.current === prev.id
+      ) {
+        prev.maskState = maskEditorRef.current.exportState();
+      }
+      maskEditorEntryIdRef.current = null;
+      selectedIdRef.current = next.id;
+      setSelectedId(next.id);
+      selectionVersionRef.current += 1;
+      setCompareOpacity(0);
+      stopMotion();
+
+      if (next.phase === "awaiting_mask" && next.mode === "layered") {
+        setSelectedMode("layered");
+      }
+
+      if (next.kind === "standalone-hybrid") {
+        setViewTab("hybrid");
+        announce("", false);
+        syncSources();
+        return;
+      }
+
+      const defaultTab = next.result
+        ? "scene"
+        : next.phase === "awaiting_mask"
+          ? "mask"
+          : "photo";
+      setViewTab(defaultTab);
+      if (next.error) announce(next.error, true);
+      else announce(next.message || "", false);
+      syncSources();
+
+      if (next.result) void showResultInViewer(next, "scene");
+      else if (next.phase === "awaiting_mask") void loadMaskForEntry(next);
+      else if (next.id === "example" && loadExample && serverRef.current.example) {
+        void runGeneration("example");
+      }
+    },
+    [announce, loadMaskForEntry, runGeneration, showResultInViewer, stopMotion, syncSources],
+  );
+
+  const importSplatEntry = useCallback(
+    async (entry) => {
+      entry.pending = true;
+      entry.phase = "uploading";
+      entry.error = "";
+      entry.progress = null;
+      entry.message = "Importing splat file…";
+      entry.workflow = { current: "upload", seconds: {} };
+      syncSources();
+      if (entry.id === selectedIdRef.current) announce(entry.message, false);
+
+      try {
+        const job = await importSplatFile(entry.file);
+        entry.jobId = job.id;
+        entry.workflow = job.workflow ?? EMPTY_WORKFLOW;
+        await finalizeScene(entry, job.scene, false);
+        entry.cameraMode =
+          job.scene.default_camera_mode === "free" ? "free" : "framed";
+        entry.message = `Imported ${job.scene.splats.toLocaleString()} splats.`;
+        if (entry.id === selectedIdRef.current) announce(entry.message, false);
+      } catch (err) {
+        entry.phase = "error";
+        entry.workflow = { ...entry.workflow, current: null };
+        entry.error = err.message;
+        if (entry.id === selectedIdRef.current) announce(err.message, true);
+      } finally {
+        entry.pending = false;
+        syncSources();
+        if (entry.id === selectedIdRef.current && entry.result) {
+          void showResultInViewer(entry, "scene");
+        }
+      }
+    },
+    [announce, finalizeScene, showResultInViewer, syncSources],
+  );
+
+  const chooseFiles = useCallback(
+    (files) => {
+      if (!files?.length) return;
+      let firstId = null;
+      let skipped = 0;
+      const maxImport = serverRef.current.max_import_bytes || 1_500_000_000;
+      const maxBytes = serverRef.current.max_bytes || 20 * 1024 * 1024;
+      const splatEntries = [];
+      for (const file of files) {
+        if (isSplatFile(file)) {
+          if (!file.size || file.size > maxImport) {
+            skipped += 1;
+            continue;
+          }
+          const id = String(++nextIdRef.current);
+          const entry = {
+            id,
+            file,
+            name: file.name,
+            url: null,
+            kind: "splat",
+            mode: "import",
+            phase: "idle",
+            workflow: EMPTY_WORKFLOW,
+          };
+          sourcesRef.current.set(id, entry);
+          splatEntries.push(entry);
+          firstId ??= id;
+          continue;
+        }
+        if (
+          !file.size ||
+          file.size > maxBytes ||
+          (file.type &&
+            !["image/jpeg", "image/png", "image/webp"].includes(file.type))
+        ) {
+          skipped += 1;
+          continue;
+        }
+        const id = String(++nextIdRef.current);
+        const entry = {
+          id,
+          file,
+          name: file.name,
+          url: URL.createObjectURL(file),
+          kind: "photo",
+          mode: selectedMode,
+          phase: "idle",
+          workflow: EMPTY_WORKFLOW,
+        };
+        sourcesRef.current.set(id, entry);
+        firstId ??= id;
+      }
+      syncSources();
+      if (firstId) selectSource(firstId);
+      for (const entry of splatEntries) void importSplatEntry(entry);
+      if (skipped) {
+        announce(
+          `Skipped ${skipped} ${skipped === 1 ? "file" : "files"}. Choose JPEG/PNG/WebP (up to 20 MB) or .ply/.splat/.spv1 (up to 1.5 GB).`,
+          true,
+        );
+      }
+    },
+    [announce, importSplatEntry, selectSource, selectedMode, syncSources],
+  );
+
+  const removeSource = useCallback(
+    (entryId) => {
+      const entry = sourcesRef.current.get(entryId);
+      if (!entry || entry.id === "example" || entry.kind === "standalone-hybrid" || entry.pending) {
+        return;
+      }
+      const shouldDeleteJob =
+        entry.jobId &&
+        (entry.phase === "awaiting_mask" ||
+          entry.kind === "splat" ||
+          entry.kind === "autosave-import");
+      if (shouldDeleteJob) void deleteJob(entry.jobId);
+      sourcesRef.current.delete(entry.id);
+      if (entry.url?.startsWith("blob:")) URL.revokeObjectURL(entry.url);
+      if (entry.result?.objectUrl) URL.revokeObjectURL(entry.result.objectUrl);
+      if (entry.id === selectedIdRef.current) {
+        const fallback = [...sourcesRef.current.values()].at(-1);
+        if (fallback) selectSource(fallback.id, false);
+      } else {
+        syncSources();
+      }
+    },
+    [selectSource, syncSources],
+  );
+
+  const applyLoadedAutosave = useCallback(
+    async (entry, data, message) => {
+      entry.name = data.name || entry.name;
+      entry.url = data.source_url || null;
+      entry.mode = data.mode || "full";
+      entry.workflow = data.workflow ?? EMPTY_WORKFLOW;
+      await finalizeScene(entry, data.scene, false);
+      entry.cameraMode =
+        data.scene.default_camera_mode === "free" ? "free" : "framed";
+      entry.message = message;
+      if (entry.id === selectedIdRef.current) announce(message, false);
+    },
+    [announce, finalizeScene],
+  );
+
+  const loadAutosaveFolder = useCallback(
+    async (folder) => {
+      if (!folder) return;
+      const existing = [...sourcesRef.current.values()].find(
+        (item) => item.autosaveFolder === folder,
+      );
+      if (existing) {
+        selectSource(existing.id);
+        return;
+      }
+      const id = String(++nextIdRef.current);
+      const entry = {
+        id,
+        file: null,
+        name: folder,
+        url: null,
+        kind: "autosave",
+        autosaveFolder: folder,
+        mode: "full",
+        pending: true,
+        phase: "uploading",
+        error: "",
+        progress: null,
+        message: "Loading saved scene…",
+        workflow: EMPTY_WORKFLOW,
+      };
+      sourcesRef.current.set(id, entry);
+      syncSources();
+      selectSource(id);
+      try {
+        const data = await fetchAutosaveFolder(folder);
+        await applyLoadedAutosave(
+          entry,
+          data,
+          `Loaded saved scene ${data.name || folder}.`,
+        );
+      } catch (err) {
+        entry.phase = "error";
+        entry.workflow = { ...entry.workflow, current: null };
+        entry.error = err.message;
+        if (entry.id === selectedIdRef.current) announce(err.message, true);
+      } finally {
+        entry.pending = false;
+        syncSources();
+        if (entry.id === selectedIdRef.current && entry.result) {
+          const preferred = resolveHybridSceneUrl(entry.result.scene)
+            ? "hybrid"
+            : "scene";
+          void showResultInViewer(entry, preferred);
+        }
+      }
+    },
+    [announce, applyLoadedAutosave, selectSource, showResultInViewer, syncSources],
+  );
+
+  const importAutosaveFiles = useCallback(
+    async (fileList) => {
+      const rawFiles = [...(fileList || [])];
+      if (!rawFiles.length) return;
+      const firstRel = (rawFiles[0].webkitRelativePath || "").replace(/\\/g, "/");
+      const topPrefix = firstRel.includes("/")
+        ? firstRel.split("/", 1)[0]
+        : "autosave";
+      const form = new FormData();
+      let kept = 0;
+      for (const file of rawFiles) {
+        const rawRel = (file.webkitRelativePath || file.name).replace(/\\/g, "/");
+        const rel =
+          topPrefix && rawRel.startsWith(`${topPrefix}/`)
+            ? rawRel.slice(topPrefix.length + 1)
+            : rawRel;
+        if (
+          !AUTOSAVE_ALLOWED_TOP.test(rel) &&
+          !AUTOSAVE_ALLOWED_HYBRID.test(rel)
+        ) {
+          continue;
+        }
+        form.append("paths", rel);
+        form.append("files", file, file.name);
+        kept += 1;
+      }
+      if (!kept) {
+        announce(
+          "Selected folder does not contain recognized autosave files.",
+          true,
+        );
+        return;
+      }
+      const id = String(++nextIdRef.current);
+      const entry = {
+        id,
+        file: null,
+        name: topPrefix || "autosave",
+        url: null,
+        kind: "autosave-import",
+        mode: "full",
+        pending: true,
+        phase: "uploading",
+        error: "",
+        progress: null,
+        message: "Loading autosave folder…",
+        workflow: { current: "upload", seconds: {} },
+      };
+      sourcesRef.current.set(id, entry);
+      syncSources();
+      selectSource(id);
+      try {
+        const data = await uploadAutosaveFolder(topPrefix || "autosave", form);
+        entry.jobId = data.id;
+        await applyLoadedAutosave(
+          entry,
+          data,
+          `Loaded autosave folder ${data.name || topPrefix}.`,
+        );
+      } catch (err) {
+        entry.phase = "error";
+        entry.workflow = { ...entry.workflow, current: null };
+        entry.error = err.message;
+        if (entry.id === selectedIdRef.current) announce(err.message, true);
+      } finally {
+        entry.pending = false;
+        syncSources();
+        if (entry.id === selectedIdRef.current && entry.result) {
+          const preferred = resolveHybridSceneUrl(entry.result.scene)
+            ? "hybrid"
+            : "scene";
+          void showResultInViewer(entry, preferred);
+        }
+      }
+    },
+    [announce, applyLoadedAutosave, selectSource, showResultInViewer, syncSources],
+  );
+
+  // Camera & viewer actions
+  const setCameraMode = useCallback(
+    (nextMode) => {
+      const entry = sourcesRef.current.get(selectedIdRef.current);
+      if (!entry?.result) return;
+      const safe = nextMode === "free" ? "free" : "framed";
+      entry.cameraMode = safe;
+      viewerRef.current?.setCameraMode(safe);
+      syncSources();
+    },
+    [syncSources],
+  );
+
+  const resetView = useCallback(() => {
+    if (viewTab === "hybrid") {
+      hybridEngineRef.current?.resetCamera();
+    } else if (viewTab === "scene") {
+      viewerRef.current?.reset();
+    }
+  }, [viewTab]);
+
+  const zoomIn = useCallback(() => viewerRef.current?.magnify(1.25), []);
+  const zoomOut = useCallback(() => viewerRef.current?.magnify(1 / 1.25), []);
+  const zoomReset = useCallback(() => viewerRef.current?.resetZoom(), []);
+
+  const toggleMotion = useCallback(async () => {
+    if (motionAbortRef.current) {
+      stopMotion();
+      return;
+    }
+    if (!motionAvailable || viewTab !== "scene" || !viewerRef.current) return;
+    const session = new AbortController();
+    motionAbortRef.current = session;
+    try {
+      if (
+        typeof DeviceOrientationEvent.requestPermission === "function" &&
+        (await DeviceOrientationEvent.requestPermission()) !== "granted"
+      ) {
+        throw new Error(
+          "Phone motion was denied. Drag the scene to see the depth effect.",
+        );
+      }
+      if (session.signal.aborted) return;
+      setMotionActive(true);
+      const timeout = setTimeout(() => {
+        stopMotion();
+        announce("No motion data available. Drag to explore depth.", false);
+      }, 3200);
+      session.signal.addEventListener("abort", () => clearTimeout(timeout), {
+        once: true,
+      });
+      window.addEventListener(
+        "deviceorientation",
+        (evt) => {
+          if (!Number.isFinite(evt.beta) || !Number.isFinite(evt.gamma)) return;
+          clearTimeout(timeout);
+          viewerRef.current?.applyDeviceTilt(
+            evt.beta,
+            evt.gamma,
+            window.screen?.orientation?.angle ?? window.orientation ?? 0,
+          );
+        },
+        { signal: session.signal },
+      );
+    } catch (err) {
+      if (session.signal.aborted) return;
+      stopMotion();
+      announce(err.message || "Phone motion is unavailable.", true);
+    }
+  }, [announce, motionAvailable, stopMotion, viewTab]);
+
+  // Exports
+  const downloadPly = useCallback(async () => {
+    const entry = sourcesRef.current.get(selectedIdRef.current);
+    const scene = entry?.result?.scene;
+    if (!scene?.ply_url || entry.exporting) return;
+    let url = scene.ply_url;
+    entry.exporting = true;
+    syncSources();
+    announce("Preparing the full PLY scene…", false);
+    try {
+      if (scene.prepare_ply_url) {
+        const res = await preparePlyExport(scene.prepare_ply_url);
+        url = res.url;
+      }
+      const link = document.createElement("a");
+      link.href = url;
+      const base = entry.name.replace(/\.[^.]+$/, "") || "scene";
+      link.download = `${base}.ply`;
+      document.body.append(link);
+      link.click();
+      link.remove();
+      announce("PLY download started.", false);
+    } catch (err) {
+      announce(err.message, true);
+    } finally {
+      entry.exporting = false;
+      syncSources();
+    }
+  }, [announce, syncSources]);
+
+  const downloadVideo = useCallback(async () => {
+    const entry = sourcesRef.current.get(selectedIdRef.current);
+    if (!entry?.result || entry.exportingVideo) return;
+    if (viewTab !== "scene") {
+      setViewTab("scene");
+      await new Promise((r) => setTimeout(r, 60));
+    }
+    if (!viewerRef.current?.scene) return;
+    entry.exportingVideo = true;
+    entry.videoProgress = 0;
+    syncSources();
+    announce("Exporting looping MP4 video…", false);
+    try {
+      const { recordLoopVideo } = await import("../../../web/video_export.js");
+      const { blob, ext } = await recordLoopVideo(viewerRef.current, {
+        onProgress: (p) => {
+          entry.videoProgress = p;
+          syncSources();
+        },
+      });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `${entry.name.replace(/\.[^.]+$/, "") || "scene"}-loop.${ext}`;
+      document.body.append(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      announce("Looping MP4 download started.", false);
+    } catch (err) {
+      announce(err.message, true);
+    } finally {
+      entry.exportingVideo = false;
+      entry.videoProgress = 0;
+      syncSources();
+    }
+  }, [announce, syncSources, viewTab]);
+
+  // Mask actions
+  const maskAction = useCallback(
+    (action, value) => {
+      const entry = sourcesRef.current.get(selectedIdRef.current);
+      if (!entry || entry.phase !== "awaiting_mask") return;
+      const editor = maskEditorRef.current;
+      if (action === "view") {
+        editor?.setView(value);
+        syncMaskUi();
+      } else if (action === "tool") {
+        editor?.setTool(value);
+        syncMaskUi();
+      } else if (action === "brushSize") {
+        editor?.setBrushSize(value);
+        syncMaskUi();
+      } else if (action === "edgeGrow") {
+        const clamped = clampEdgeParams(value, entry.edgeFeather ?? 1);
+        entry.edgeGrow = clamped.grow;
+        editor?.setEdgeParams(clamped.grow, entry.edgeFeather ?? 1);
+        syncSources();
+      } else if (action === "edgeFeather") {
+        const clamped = clampEdgeParams(entry.edgeGrow ?? 0, value);
+        entry.edgeFeather = clamped.feather;
+        editor?.setEdgeParams(entry.edgeGrow ?? 0, clamped.feather);
+        syncSources();
+      } else if (action === "inpaintBg") {
+        entry.inpaintBg = Boolean(value);
+        syncSources();
+      } else if (action === "undo") {
+        editor?.undo();
+      } else if (action === "reset") {
+        entry.edgeGrow = 0;
+        entry.edgeFeather = 1;
+        editor?.setEdgeParams(0, 1);
+        editor?.reset();
+        syncSources();
+      } else if (action === "switchFull") {
+        void reconstructEntry("full");
+      } else if (action === "reconstruct") {
+        void reconstructEntry("layered");
+      }
+    },
+    [reconstructEntry, syncMaskUi, syncSources],
+  );
+
+  // Hybrid engine actions
+  const hybridActions = useMemo(
+    () => ({
+      setViewMode: (mode) => {
+        setHybridState((prev) => ({ ...prev, viewMode: mode }));
+        hybridEngineRef.current?.setViewMode(mode);
+      },
+      setShading: (shading) => {
+        setHybridState((prev) => ({ ...prev, shading }));
+        hybridEngineRef.current?.setShading(shading);
+      },
+      setWireframe: (enabled) => {
+        setHybridState((prev) => ({ ...prev, wireframe: Boolean(enabled) }));
+        hybridEngineRef.current?.setWireframe(Boolean(enabled));
+      },
+      setBrightness: (value) => {
+        setHybridState((prev) => ({ ...prev, brightness: value }));
+        hybridEngineRef.current?.setBrightness(value);
+      },
+      selectObject: (id) => {
+        setHybridState((prev) => ({ ...prev, selectedObjectId: id }));
+        hybridEngineRef.current?.selectObject(id);
+      },
+      setObjectDisplay: (id, mode) => {
+        hybridEngineRef.current?.setObjectDisplay(id, mode);
+      },
+      setAllObjectsDisplay: (mode) => {
+        hybridEngineRef.current?.setAllObjectsDisplay(mode);
+      },
+      setObjectLength: (id, factor) => {
+        hybridEngineRef.current?.setObjectLength(id, factor);
+      },
+      resetAllLengths: () => {
+        hybridEngineRef.current?.resetAllLengths();
+      },
+      focusObject: (id) => {
+        hybridEngineRef.current?.focusObject(id);
+      },
+      setCameraPreset: (preset) => {
+        hybridEngineRef.current?.setCameraPreset(preset);
+      },
+    }),
+    [],
+  );
+
+  // Switching between Photo / Mask / 3D Splat / Hybrid 3D tabs
+  const switchViewTab = useCallback(
+    (next) => {
+      const entry = sourcesRef.current.get(selectedIdRef.current);
+      if (!entry) return;
+      if (next === "photo" && entry.url && entry.kind !== "splat") {
+        setViewTab("photo");
+      } else if (next === "mask" && entry.phase === "awaiting_mask") {
+        setViewTab("mask");
+      } else if (next === "scene" && entry.result) {
+        setViewTab("scene");
+        requestAnimationFrame(() => viewerRef.current?.invalidate());
+      } else if (
+        next === "hybrid" &&
+        (entry.standaloneHybridUrl || resolveHybridSceneUrl(entry.result?.scene))
+      ) {
+        setViewTab("hybrid");
+      }
+      if (next !== "scene") stopMotion();
+    },
+    [stopMotion],
+  );
+
+  // Initial startup: check backend status, autosaves, and deep links
+  useEffect(() => {
+    let cancelled = false;
+    async function boot() {
+      if (isStandaloneHybrid) {
+        try {
+          const data = await fetchStatus();
+          if (cancelled) return;
+          setServer({ ...data, checked: true, standalone: false });
+          void refreshAutosaves();
+        } catch {
+          if (cancelled) return;
+          // Static serve.py has no /api/status route — keep standalone quiet.
+          setServer((prev) => ({
+            ...prev,
+            checked: true,
+            ready: false,
+            standalone: true,
+          }));
+        }
+        return;
+      }
+      try {
+        const data = await fetchStatus();
+        if (cancelled) return;
+        setServer({ ...data, checked: true, standalone: false });
+        if (!data.ready && data.detail) announce(data.detail, true);
+        await refreshAutosaves();
+        const deepAutosave = new URLSearchParams(window.location.search).get(
+          "autosave",
+        );
+        if (deepAutosave && !cancelled) {
+          void loadAutosaveFolder(deepAutosave);
+        }
+      } catch {
+        if (cancelled) return;
+        setServer((prev) => ({
+          ...prev,
+          checked: true,
+          ready: false,
+          detail: "Unable to reach the server. Reload the page to retry.",
+        }));
+        announce("Unable to reach the server. Reload the page to retry.", true);
+      }
+    }
+    void boot();
+    return () => {
+      cancelled = true;
+    };
+  }, [announce, isStandaloneHybrid, loadAutosaveFolder, refreshAutosaves]);
+
+  const currentSource = useMemo(
+    () =>
+      sourceList.find((s) => s.id === selectedId) ?? sourceList[0] ?? null,
+    [sourceList, selectedId],
+  );
+
+  // Workflow ticker when a job stage is active
+  const workflowCurrent = currentSource?.workflow?.current ?? null;
+  useEffect(() => {
+    if (!workflowCurrent) return;
+    const id = setInterval(() => setWorkflowTick((n) => n + 1), 100);
+    return () => clearInterval(id);
+  }, [workflowCurrent]);
+
+  // Derived workflow stages array for TelemetryBar
+  const workflowSummary = useMemo(() => {
+    void workflowTick;
+    const mode =
+      currentSource?.phase === "awaiting_mask" ||
+      currentSource?.hasScene ||
+      currentSource?.pending
+        ? currentSource.mode
+        : selectedMode;
+    const names = stageNamesForMode(mode === "layered" ? "layered" : "full");
+    const wf = currentSource?.workflow ?? EMPTY_WORKFLOW;
+    const seconds = wf.seconds || {};
+    let total = 0;
+    let slowestName = null;
+    let slowestVal = 0;
+    const extra = workflowCurrent
+      ? Math.max(0, (performance.now() - workflowReceivedAtRef.current) / 1000)
+      : 0;
+    const steps = names.map((name) => {
+      const active = wf.current === name;
+      const base = seconds[name];
+      const val = active ? (base ?? 0) + extra : base;
+      if (Number.isFinite(val)) {
+        total += val;
+        if (val > slowestVal) {
+          slowestVal = val;
+          slowestName = name;
+        }
+      }
+      return {
+        name,
+        label: STAGE_LABELS[name] || name,
+        active,
+        value: Number.isFinite(val) ? val : null,
+      };
+    });
+    return {
+      mode,
+      active: Boolean(wf.current),
+      total: slowestName ? total : null,
+      slowestName: !wf.current ? slowestName : null,
+      slowestVal,
+      steps: steps.map((s) => ({
+        ...s,
+        share: slowestVal > 0 && s.value !== null ? s.value / slowestVal : 0,
+        isSlowest: !wf.current && s.name === slowestName,
+      })),
+    };
+  }, [currentSource, selectedMode, workflowCurrent, workflowTick]);
+
+  const effectiveReconMode =
+    currentSource?.hasScene ||
+    currentSource?.pending ||
+    currentSource?.phase === "awaiting_mask"
+      ? currentSource.mode ?? selectedMode
+      : selectedMode;
+
+  const reconLocked =
+    Boolean(activeGenIdRef.current) ||
+    Boolean(currentSource?.pending) ||
+    currentSource?.phase === "awaiting_mask" ||
+    Boolean(currentSource?.hasScene);
+
+  return {
+    dark,
+    accent,
+    toggleTheme,
+    selectAccent,
+    leftDockOpen,
+    rightInspectorOpen,
+    toggleLeftDock,
+    toggleRightInspector,
+    zenMode,
+    setZenMode,
+    toggleZenMode,
+    telemetryExpanded,
+    setTelemetryExpanded,
+    shortcutsOpen,
+    setShortcutsOpen,
+    compareOpacity,
+    setCompareOpacity,
+    server,
+    isStandaloneHybrid,
+    autosaves,
+    refreshAutosaves,
+    loadAutosaveFolder,
+    importAutosaveFiles,
+    sourceList,
+    currentSource,
+    selectedId,
+    selectSource,
+    chooseFiles,
+    removeSource,
+    selectedMode,
+    setSelectedMode,
+    effectiveReconMode,
+    reconLocked,
+    fullQuality,
+    setFullQuality,
+    fullAutoObjects,
+    setFullAutoObjects,
+    fullExportMeshes,
+    setFullExportMeshes,
+    fullObjectPreset,
+    setFullObjectPreset,
+    runGeneration,
+    reconstructEntry,
+    viewTab,
+    switchViewTab,
+    notice,
+    zoomState,
+    zoomIn,
+    zoomOut,
+    zoomReset,
+    motionAvailable,
+    motionActive,
+    toggleMotion,
+    cameraMode: currentSource?.cameraMode || "framed",
+    setCameraMode,
+    resetView,
+    photoAspect,
+    setPhotoAspect,
+    maskUi,
+    maskAction,
+    downloadPly,
+    downloadVideo,
+    splatCanvasRef,
+    maskCanvasRef,
+    viewerRef,
+    hybridEngineRef,
+    hybridState,
+    setHybridState,
+    hybridActions,
+    workflowSummary,
+    hasActiveGeneration: Boolean(activeGenIdRef.current),
+  };
+}

@@ -6,8 +6,17 @@
   <title>Splat Studio</title>
   <script>
     try {
-      if (localStorage.getItem("splat-theme") === "dark") document.documentElement.classList.add("dark");
-    } catch {}
+      var savedTheme = localStorage.getItem("splat-theme");
+      if (savedTheme !== "light") {
+        document.documentElement.classList.add("dark");
+      }
+      var savedAccent = localStorage.getItem("splat-accent");
+      var validAccents = { amber: 1, cyan: 1, mint: 1, vermilion: 1 };
+      document.documentElement.dataset.accent = validAccents[savedAccent] ? savedAccent : "amber";
+    } catch (e) {
+      document.documentElement.classList.add("dark");
+      document.documentElement.dataset.accent = "amber";
+    }
   </script>
 </head>
 <body>

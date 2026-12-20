@@ -1,0 +1,100 @@
+const ACCENT_THREE_HEX = {
+  amber: 0xf5a623,
+  cyan: 0x22d3ee,
+  mint: 0x34d399,
+  vermilion: 0xff5522,
+};
+
+export function getAccentThreeHex(accentKey) {
+  return ACCENT_THREE_HEX[accentKey] ?? ACCENT_THREE_HEX.amber;
+}
+
+export function resolveHybridSceneUrl(scene) {
+  if (!scene || typeof scene !== "object") return null;
+  if (typeof scene.hybrid_scene_url === "string" && scene.hybrid_scene_url.trim()) {
+    return scene.hybrid_scene_url.trim();
+  }
+  if (typeof scene.hybrid_url !== "string" || !scene.hybrid_url.trim()) {
+    return null;
+  }
+  const raw = scene.hybrid_url.trim();
+  if (raw.endsWith(".json") && !raw.includes("?")) return raw;
+  const queryIndex = raw.indexOf("?");
+  if (queryIndex === -1) return raw;
+  const params = new URLSearchParams(raw.slice(queryIndex + 1));
+  return params.get("hybrid") || params.get("scene") || null;
+}
+
+export function parseStandaloneHybridParam(search) {
+  if (!search || typeof search !== "string") return null;
+  const clean = search.startsWith("?") ? search.slice(1) : search;
+  const params = new URLSearchParams(clean);
+  const url = params.get("hybrid") || params.get("scene");
+  return url && url.trim() ? url.trim() : null;
+}
+
+export function computeFrontAnchoredZ(frontMaxZ, factor) {
+  const safeMaxZ = Number.isFinite(frontMaxZ) ? frontMaxZ : 0;
+  const safeFactor = Number.isFinite(factor) ? factor : 1;
+  const offset = safeMaxZ * (1.0 - safeFactor);
+  return offset === 0 ? 0 : offset;
+}
+
+export function computeFlyToCameraPose(boxMin, boxMax, fovYDeg = 45) {
+  const cx = (boxMin[0] + boxMax[0]) * 0.5;
+  const cy = (boxMin[1] + boxMax[1]) * 0.5;
+  const cz = (boxMin[2] + boxMax[2]) * 0.5;
+  const dx = Math.max(0.1, boxMax[0] - boxMin[0]);
+  const dy = Math.max(0.1, boxMax[1] - boxMin[1]);
+  const dz = Math.max(0.1, boxMax[2] - boxMin[2]);
+  const radius = Math.hypot(dx, dy, dz) * 0.5;
+  const fovRad = (Math.max(15, Math.min(110, fovYDeg)) * Math.PI) / 180;
+  const fitDist = radius / Math.sin(fovRad * 0.5);
+  const distance = Math.max(fitDist * 1.18, radius * 2.6, 1.5);
+  // Subtle elevated 3/4 inspection angle facing from the front (+Z) side.
+  const dirX = 0.34;
+  const dirY = 0.32;
+  const dirZ = 0.884;
+  const norm = Math.hypot(dirX, dirY, dirZ);
+  return {
+    target: [cx, cy, cz],
+    position: [
+      cx + (dirX / norm) * distance,
+      cy + (dirY / norm) * distance,
+      cz + (dirZ / norm) * distance,
+    ],
+  };
+}
+
+export function summarizeObjectClasses(objects) {
+  if (!Array.isArray(objects) || objects.length === 0) return [];
+  const counts = new Map();
+  for (const item of objects) {
+    const label = String(item?.label || "object").trim().toLowerCase() || "object";
+    counts.set(label, (counts.get(label) ?? 0) + 1);
+  }
+  return [...counts.entries()]
+    .map(([label, count]) => ({ label, count }))
+    .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+}
+
+export function filterHybridObjects(objects, { query = "", classFilter = "all" } = {}) {
+  if (!Array.isArray(objects)) return [];
+  const normQuery = String(query || "").trim().toLowerCase();
+  const normClass = String(classFilter || "all").trim().toLowerCase();
+  return objects.filter((item) => {
+    const label = String(item?.label || "object").trim().toLowerCase();
+    const id = String(item?.id || "").trim().toLowerCase();
+    if (normClass !== "all" && label !== normClass) return false;
+    if (normQuery && !id.includes(normQuery) && !label.includes(normQuery)) {
+      return false;
+    }
+    return true;
+  });
+}
+
+export function normalizeDisplayMode(mode, hasSplat) {
+  if (mode === "splat" && !hasSplat) return "mesh";
+  if (mode === "mesh" || mode === "splat" || mode === "off") return mode;
+  return "mesh";
+}

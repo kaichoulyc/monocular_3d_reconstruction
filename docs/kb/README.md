@@ -1,6 +1,6 @@
 # System Knowledge Base
 
-Verified against: `2914367`
+Verified against: `ed12eee` (reworked Optical Darkroom UI & native Hybrid 3D Review)
 
 This knowledge base documents the architecture, tooling, standing decisions, and verified run history for **Splat Studio**, tracked in [`kaichoulyc/monocular_gausian_splatting`](https://github.com/kaichoulyc/monocular_gausian_splatting).
 
@@ -85,7 +85,7 @@ uv run --no-sync ruff format --check splat_studio tests tools/export_desktop_onn
 uv run --no-sync ruff check splat_studio tests tools/export_desktop_onnx.py
 uv run --no-sync mypy splat_studio tests tools/export_desktop_onnx.py
 uv run --no-sync pytest -v
-node --test tests/viewer_zoom.test.mjs tests/viewer_fidelity.test.mjs tests/mask_editor.test.mjs tests/video_export.test.mjs tests/workflow.test.mjs
+node --test tests/viewer_zoom.test.mjs tests/viewer_fidelity.test.mjs tests/mask_editor.test.mjs tests/video_export.test.mjs tests/workflow.test.mjs tests/hybrid_engine.test.mjs
 
 cargo fmt --manifest-path desktop/Cargo.toml --all --check
 cargo clippy --workspace --all-targets --manifest-path desktop/Cargo.toml -- -D warnings

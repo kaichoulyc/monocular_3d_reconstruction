@@ -119,6 +119,7 @@ if (-not (Test-Path $webIndex -PathType Leaf) -or -not (Test-Path $webUi -PathTy
     & npm --prefix frontend run build
     if ($LASTEXITCODE -ne 0) { throw "npm run build failed." }
     New-Item -ItemType Directory -Force -Path $webUi | Out-Null
+    Remove-Item -Path (Join-Path $webUi "*") -Recurse -Force -ErrorAction SilentlyContinue
     Copy-Item -Path (Join-Path $Root "frontend\dist\ui\*") -Destination $webUi -Recurse -Force
     Copy-Item -Path (Join-Path $Root "frontend\dist\index.html") -Destination $webIndex -Force
     Set-Content -Path $frontendStamp -Value $frontendHash -NoNewline

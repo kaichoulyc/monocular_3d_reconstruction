@@ -355,8 +355,11 @@ def test_list_and_full_load_autosave_with_hybrid(
         assert scene["ply_url"] == f"/api/autosaves/{folder}/scene.ply"
         assert scene["has_hybrid"] is True
         assert "prepare_ply_url" not in scene
+        assert scene["hybrid_scene_url"] == (
+            f"/api/autosaves/{folder}/hybrid/scene.json"
+        )
         assert scene["hybrid_url"] == (
-            f"/hybrid.html?scene=/api/autosaves/{folder}/hybrid/scene.json"
+            f"/?hybrid=/api/autosaves/{folder}/hybrid/scene.json"
         )
 
         assert client.get(data["source_url"]).status_code == 200
@@ -486,8 +489,11 @@ def test_import_external_autosave_folder(
         assert scene["viewer_url"] == f"/api/jobs/{job_id}/viewer"
         assert scene["url"] == f"/api/jobs/{job_id}/scene"
         assert scene["ply_url"] == f"/api/jobs/{job_id}/scene.ply"
+        assert scene["hybrid_scene_url"] == (
+            f"/api/jobs/{job_id}/hybrid/scene.json"
+        )
         assert scene["hybrid_url"] == (
-            f"/hybrid.html?scene=/api/jobs/{job_id}/hybrid/scene.json"
+            f"/?hybrid=/api/jobs/{job_id}/hybrid/scene.json"
         )
         assert data["workflow"]["seconds"]["predict"] == 1.5
 

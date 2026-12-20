@@ -150,8 +150,17 @@ def test_build_hybrid_app_mounts_scene_and_web(tmp_path: Path) -> None:
     hybrid.mkdir()
     web.mkdir()
     (hybrid / "scene.json").write_text("{}", encoding="utf-8")
+    (web / "index.html").write_text("<html></html>", encoding="utf-8")
     (web / "hybrid.html").write_text("<html></html>", encoding="utf-8")
     app = build_hybrid_app(hybrid, web_dir=web)
     paths = {str(getattr(r, "path", "")) for r in app.routes}
     assert "/scene" in paths
     assert "" in paths or "/" in paths
+
+
+def test_legacy_hybrid_html_redirects_to_unified_studio() -> None:
+    """Verify web/hybrid.html redirects legacy ?scene= URLs to /?hybrid=."""
+    hybrid_html = Path(__file__).resolve().parents[1] / "web" / "hybrid.html"
+    text = hybrid_html.read_text(encoding="utf-8")
+    assert "window.location.replace" in text
+    assert "/?hybrid=" in text

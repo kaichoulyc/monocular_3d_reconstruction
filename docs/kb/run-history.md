@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `395eda8`
+Verified against: `ed12eee` (reworked Optical Darkroom UI & native Hybrid 3D Review)
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -483,3 +483,23 @@ Verified against: `395eda8`
   - Root `pytest -q`: **`140 passed, 1 skipped`** (`20.02s`).
   - JS `node --test`: **`27/27 passed`** (`107.92ms`).
   - Frontend `vite build`: succeeded (`4.09s`, copied to `web/`).
+
+## 2026-12-20 — Unified Optical Darkroom Web UI & Native Hybrid 3D Review
+- **Worktree Sync**: Fast-forwarded onto `main` (`ed12eee`) so autosave endpoints, **Load autosave folder** (`webkitdirectory`), **Saved scenes** list, and `/?autosave=<folder>` deep linking are preserved.
+- **Unified Studio & Native Hybrid 3D Engine (`frontend/src/`)**:
+  - Replaced the boxed 3-column dashboard, imperative `web/app.js` controller, and separate iframe viewer (`frontend/hybrid.html`, `frontend/src/hybrid.js`) with a full-bleed (`100dvh`) **Optical Darkroom** SPA (`App.jsx`, `useStudioStore.js`, `lib/api.js`, `lib/theme.js`, `TopBar`, `LeftDock`, `ViewportStage`, `RightInspector`, `AxisGizmo`, `TelemetryBar`, `ShortcutsDialog`).
+  - Added Radix UI primitives (`switch`, `slider`, `tooltip`, `popover`, `dialog`), live 4-swatch accent switcher (`Cine Amber`, `Electric Cyan`, `Rangefinder Mint`, `Signal Vermilion` synced to CSS tokens and Three.js bounding-box wireframes), Dark/Light toggle, Zen mode (`Z`), keyboard shortcuts (`?`), **Original Photo Compare Overlay** (`0–100%`, `C`), and collapsible docks/telemetry bar.
+  - Added `frontend/src/engines/hybridEngine.js` + `hybridHelpers.js` embedding **Spark + Three.js** natively with `ResizeObserver`, `rAF` pause/resume across tabs, raycast 3D click-to-select & hover wireframes, floating 3D object tag, smooth fly-to (`F`), Axis Gizmo presets, Scene Outliner search/class filters/batch actions, per-object `Mesh | Splat | Off` lazy fallback toggles (`M`/`S`/`H`), and front-anchored `Length` scaling (`0.5×–2.5×`).
+- **Backend, CLI & Redirect (`splat_studio/server.py`, `autosave.py`, `scene_objects/serve.py`, `web/hybrid.html`, `run.ps1`)**:
+  - Set both `scene["hybrid_scene_url"]` and `scene["hybrid_url"]` (`/?hybrid=...`) in `server.py` and `autosave.py`; added `"hybrid_scene_url"` to `_STALE_SCENE_KEYS`.
+  - Updated `serve.py` default URL to `/?hybrid=/scene/scene.json`, replaced `web/hybrid.html` with a minimal redirect page, simplified `frontend/vite.config.js` to a single entry, and cleared stale `web/ui/*` chunks in `run.ps1`.
+- **Browser Verification Fixes**:
+  - Fixed `Eileen Collins` example selection when `server.example === false` (select cleanly + fetch `/assets/example.webp` blob on **Generate Scene** instead of sending an empty `POST /api/jobs`).
+  - Widened Appearance popover (`w-64`, `whitespace-nowrap`) so `Vermilion` never truncates.
+  - Guarded `Escape` against clearing 3D selection while a Radix Popover/Dialog is open.
+  - Added `AmbientLight` + calibrated key/fill lights in `HybridEngine` so `Lit PBR` solid meshes illuminate cleanly in Dark mode, routed wireframe mode through `unlitMat` for crisp colored edges in both shading modes, and deepened light-mode `amber`/`cyan` accents.
+- **Quality Gates**:
+  - Frontend `vite build`: succeeded (`5.02s`, copied to `web/`).
+  - JS `node --test` (incl. new `tests/hybrid_engine.test.mjs`): **`34/34 passed`**.
+  - Root Python (`main` `.venv`): `ruff format --check` (`52` files), `ruff check`, strict `mypy` (`52` source files) — passed (`0` issues); `pytest -q` — **`141 passed, 1 skipped`**.
+  - Live browser check (`1440×900`): verified `:8765` (landing, `Eileen Collins` selection, `Vermilion` swatch, shortcuts dialog) and `:8769/hybrid.html?scene=/scene/scene.json` redirect -> `/?hybrid=%2Fscene%2Fscene.json` (0 `<iframe>` elements, native WebGL rendering, selection bbox, floating tag, inline Length slider, Axis Gizmo, `Escape` guard, `Lit PBR` solid lighting, crisp wireframe edges in Unlit mode; note `Lit PBR + Wireframe` was switched to `unlitMat` in the final rebuild).

@@ -312,8 +312,11 @@ async def process_full_job(
         scene["ply_url"] = f"/api/jobs/{job['id']}/scene.ply"
         scene["prepare_ply_url"] = scene["ply_url"]
         if scene.get("has_hybrid"):
+            scene["hybrid_scene_url"] = (
+                f"/api/jobs/{job['id']}/hybrid/scene.json"
+            )
             scene["hybrid_url"] = (
-                f"/hybrid.html?scene=/api/jobs/{job['id']}/hybrid/scene.json"
+                f"/?hybrid=/api/jobs/{job['id']}/hybrid/scene.json"
             )
         await _maybe_autosave(state, job, target, source, None, scene)
         job.update(phase="ready", progress=100, scene=scene)

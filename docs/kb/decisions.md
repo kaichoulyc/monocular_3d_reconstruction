@@ -1,6 +1,6 @@
 # Standing Decisions
 
-Verified against: `2914367`
+Verified against: `ed12eee` (reworked Optical Darkroom UI & native Hybrid 3D Review)
 
 1. **Pure MoGe-2 + Self-Contained Gaussian Math (`Splat Studio`)**:
    - All Apple ML-SHARP checkpoints/sources (`third_party/ml-sharp/`), RK3588/RKNN NPU tooling (`tools/`, `rknn*.py`, `Dockerfile.compiler`, `run.sh`), and `push_bg_behind` ("move background to back") options were removed.
@@ -77,3 +77,8 @@ Verified against: `2914367`
 16. **Removal of 360° Single-Subject Mode & Exclusive Models from `main`**:
     - The 360° single-subject research direction did not meet expected quality targets, so all 360°-only UI controls, backend endpoints, viewer orbit/auto-fade/layer-toggle paths, 6-second turntable video export, and exclusive model code/docs/licenses were removed from `main`.
     - Shared helpers still required by **Full Scene** multi-object extraction (`splat_studio/scene_objects/`) were decoupled into `splat_studio/scene_objects/align.py` and inlined into `splat_studio/scene_objects/gs_render.py`. `sam3d.py`, `sam3d_models.py`, `sam3d_sparse.py`, `sam3d_mesh.py`, and `GET /api/status` `sam3d_available`/`sam3d_detail` remain solely for Full Scene object and mesh reconstruction.
+
+17. **Unified Optical Darkroom Web UI & Native Hybrid 3D Review (`frontend/src/`)**:
+    - Retires the boxed 3-column dashboard, imperative DOM controller (`web/app.js`), and standalone iframe viewer (`frontend/hybrid.html` / `frontend/src/hybrid.js`) in favor of a full-bleed (`100dvh`) React workspace (`useStudioStore.js`, `TopBar`, `LeftDock`, `ViewportStage`, `RightInspector`, `TelemetryBar`, `ShortcutsDialog`) with live 4-swatch accent palettes (`Cine Amber`, `Electric Cyan`, `Rangefinder Mint`, `Signal Vermilion` synced to Three.js highlight wireframes), Dark/Light toggle, Zen mode (`Z`), keyboard shortcuts (`?`), **Original Photo Compare Overlay**, and full parity with `main`'s autosave browser and folder loader.
+    - Embeds `HybridEngine` (`Spark + Three.js`) directly inside `ViewportStage.jsx` with `rAF` pause/resume across tabs (preventing WebGL context churn), raycast 3D picking + hover wireframes, smooth fly-to (`F`), Axis Gizmo presets, and Scene Outliner filtering/batch actions.
+    - Keeps pure JS engine modules (`web/viewer.js`, `web/sort_worker.js`, `web/mask_editor.js`, `web/video_export.js`, `web/workflow.js`) untouched so all existing `node --test` suites stay green, routes both `server.py`/`autosave.py` `hybrid_url` and CLI `serve.py` onto `/?hybrid=<scene_json_url>`, and keeps a minimal `web/hybrid.html` redirect for backwards compatibility.
