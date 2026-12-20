@@ -234,7 +234,7 @@ export function ViewportStage({ studio }) {
 
       {/* Photo View Layer */}
       {viewTab === "photo" && hasPhoto && (
-        <div className="absolute inset-0 grid place-items-center p-4">
+        <div className="absolute inset-0 flex items-center justify-center overflow-hidden p-4">
           <img
             id="photo"
             src={currentSource.url}
@@ -243,7 +243,7 @@ export function ViewportStage({ studio }) {
                 ? "NASA astronaut Eileen Collins"
                 : `Source photo ${currentSource.name}`
             }
-            className="max-h-full max-w-full rounded object-contain shadow-2xl"
+            className="h-full w-full min-h-0 min-w-0 rounded object-contain"
             onLoad={(e) => {
               const img = e.currentTarget;
               if (img.naturalWidth && img.naturalHeight) {
@@ -270,14 +270,14 @@ export function ViewportStage({ studio }) {
 
       {/* Mask Editor Layer */}
       <div
-        className="absolute inset-0 grid place-items-center p-4"
+        className="absolute inset-0 flex items-center justify-center overflow-hidden p-4"
         hidden={viewTab !== "mask"}
       >
         <canvas
           id="mask-canvas"
           ref={maskCanvasRef}
           aria-label="Subject mask editor. Paint to add or erase the foreground subject."
-          className="max-h-full max-w-full rounded object-contain shadow-2xl"
+          className="h-full w-full min-h-0 min-w-0 rounded object-contain"
         />
       </div>
 
