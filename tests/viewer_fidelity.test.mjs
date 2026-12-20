@@ -666,3 +666,51 @@ test("SplatViewer falls back to synchronous sort permanently after worker.onerro
     globalThis.Worker = prevWorker;
   }
 });
+
+test("SplatViewer disables Mip-AA opacity crush on lifted layered SPV1 scenes", () => {
+  const prevResize = globalThis.ResizeObserver;
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCancelRaf = globalThis.cancelAnimationFrame;
+  const prevWindow = globalThis.window;
+
+  globalThis.ResizeObserver = class {
+    observe() {}
+  };
+  globalThis.requestAnimationFrame = () => 1;
+  globalThis.cancelAnimationFrame = () => {};
+  globalThis.window = { devicePixelRatio: 1, addEventListener: () => {} };
+
+  try {
+    const { gl } = createMockGl();
+    const canvas = {
+      width: 640,
+      height: 480,
+      clientWidth: 640,
+      clientHeight: 480,
+      parentElement: { style: { setProperty: () => {} } },
+      getContext: () => gl,
+      addEventListener: () => {},
+    };
+    const viewer = new SplatViewer(canvas, err => { throw new Error(err); });
+    const layeredData = makeSpv1Buffer(4, 0, { ewaFilter: 0.15, antialiased: true });
+    viewer.setScene(
+      { splats: 4, width: 400, height: 600, focal: 2000, depth: 15, mode: "layered" },
+      layeredData,
+    );
+    assert.equal(viewer.useMipComp, 0);
+    assert.equal(viewer.ewaFilter, 0.1);
+
+    const refinedData = makeSpv1Buffer(4, 3, { ewaFilter: 0.3, antialiased: true });
+    viewer.setScene(
+      { splats: 4, width: 400, height: 600, focal: 600, depth: 15, mode: "full" },
+      refinedData,
+    );
+    assert.equal(viewer.useMipComp, 1);
+    assert.ok(Math.abs(viewer.ewaFilter - 0.3) < 1e-6);
+  } finally {
+    globalThis.ResizeObserver = prevResize;
+    globalThis.requestAnimationFrame = prevRaf;
+    globalThis.cancelAnimationFrame = prevCancelRaf;
+    globalThis.window = prevWindow;
+  }
+});

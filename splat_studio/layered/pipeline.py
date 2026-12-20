@@ -470,13 +470,13 @@ class LayeredRunner:
             request.splat_out.with_suffix(".spv1"),
             (focal, (height, width)),
             options=Spv1PackOptions(
-                limit=request.limit, ewa_filter=0.15, antialiased=True
+                limit=request.limit, ewa_filter=0.1, antialiased=False
             ),
         )
         pack_meta["splats"] = spv1_meta["splats"]
         pack_meta["sh_degree"] = 0
-        pack_meta["antialiased"] = True
-        pack_meta["ewa_filter"] = 0.15
+        pack_meta["antialiased"] = False
+        pack_meta["ewa_filter"] = 0.1
         pack_elapsed = round(time.perf_counter() - pack_start, 3)
         return pack_meta, merge_elapsed, pack_elapsed
 
@@ -650,13 +650,13 @@ class LayeredRunner:
             request.splat_out.with_suffix(".spv1"),
             (focal, (height, width)),
             options=Spv1PackOptions(
-                limit=request.limit, ewa_filter=0.15, antialiased=True
+                limit=request.limit, ewa_filter=0.1, antialiased=False
             ),
         )
         meta["splats"] = spv1_meta["splats"]
         meta["sh_degree"] = 0
-        meta["antialiased"] = True
-        meta["ewa_filter"] = 0.15
+        meta["antialiased"] = False
+        meta["ewa_filter"] = 0.1
         retain_gaussians(gaussians, request.splat_out.with_suffix(".pt"))
         t_pack = round(time.perf_counter() - t_pack_start, 3)
         return {

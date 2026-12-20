@@ -475,7 +475,7 @@ def pack_gaussians_to_spv1(
     log_scales = np.log(np.maximum(scales, 1e-7)).astype(np.float32)
 
     opts = options or Spv1PackOptions(
-        limit=2_500_000, ewa_filter=0.15, antialiased=True
+        limit=2_500_000, ewa_filter=0.1, antialiased=False
     )
     arrays = Spv1Arrays(
         xyz=np.asarray(xyz, dtype=np.float32),

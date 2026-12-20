@@ -21,7 +21,7 @@ The interactive **WebGL 2** viewer (`web/viewer.js`, `web/sort_worker.js`) deliv
 ### 2. Unified WebGL 2 Renderer & Off-Thread Sorter (`web/viewer.js`, `web/sort_worker.js`)
 
 - **Lazy SH Shaders:** Compiles GLSL ES 3.00 shaders for the scene's actual SH degree `0..3` on demand. SH helper locals are scoped inside `{ ... }` with `sh*` prefixes to prevent collisions with `main()` covariance variables (`a0`, `d0`).
-- **EWA Anti-Aliasing & Rasterization:** Smallest-3 quaternion decoding, EWA Jacobian tangent clamping (`±1.3 * halfFov`), Mip-Splatting EWA opacity compensation (`sqrt(detOrig / detBlur)` with `ewa_filter=0.3` for `gs-refine` and `0.15` for MoGe-3 lifted scenes), tight per-splat `3.33σ` circular quads with `highp` fragment blending, screen-space frustum culling, and DPR cap `2`.
+- **EWA Anti-Aliasing & Rasterization:** Smallest-3 quaternion decoding, EWA Jacobian tangent clamping (`±1.3 * halfFov`), Mip-Splatting EWA opacity compensation (`sqrt(detOrig / detBlur)` with `ewa_filter=0.3` for `gs-refine` Full-SH scenes; automatically disabled with `ewa_filter=0.1` for unoptimized MoGe-3 lifted `layered` and SH-0 `full` fallback scenes — including existing autosaves — so dense sub-pixel FG splats stay solid), tight per-splat `3.33σ` circular quads with `highp` fragment blending, screen-space frustum culling, and DPR cap `2`.
 - **Off-Thread Counting Sort (`web/sort_worker.js`):**
   - Runs 16-bit counting sort in a Web Worker across **all modes** (`tilt` and `free`).
   - Switches to camera-relative IEEE-754 float32 log-depth sorting with behind-camera near-plane culling in `Free 3D` mode.

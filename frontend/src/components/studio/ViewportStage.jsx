@@ -543,8 +543,8 @@ export function ViewportStage({ studio }) {
 
               {hasPhoto && (
                 <>
-                  <span className="hidden h-4 w-px bg-[var(--studio-border-strong)] sm:block" />
-                  <div className="hidden items-center gap-2 sm:flex">
+                  <span className="h-4 w-px bg-[var(--studio-border-strong)]" />
+                  <div className="flex items-center gap-2">
                     <button
                       type="button"
                       onClick={() =>

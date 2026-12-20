@@ -1116,8 +1116,15 @@ export class SplatViewer {
     this.ndcToCamera = [1, 1, 1];
     this.shDegree = header.shDegree;
     this.shScales = [...header.shScales];
-    this.ewaFilter = header.ewaFilter;
-    this.useMipComp = header.antialiased ? 1 : 0;
+    // Unoptimized MoGe-3 lifted scenes have dense sub-pixel FG splats where
+    // Mip-Splatting sqrt(detOrig/detBlur) attenuation crushes FG opacity.
+    const isLifted =
+      scene.mode === "layered" ||
+      (scene.mode === "full" && header.shDegree === 0 && header.ewaFilter <= 0.2);
+    this.ewaFilter = isLifted
+      ? Math.min(header.ewaFilter, 0.1)
+      : header.ewaFilter;
+    this.useMipComp = header.antialiased && !isLifted ? 1 : 0;
     this.focusDepth = centerDepthMetric(posTex, header.count, scene.depth);
     this.ensurePipeline(header.shDegree);
     return positions;
