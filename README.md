@@ -100,6 +100,7 @@ Pretrained weights downloaded on demand:
   - `HF_TOKEN` / `HUGGING_FACE_HUB_TOKEN` — Hugging Face token for gated `facebook/sam-3d-objects` downloads (alternative to `hf auth login` or `SPLAT_SAM3D_DIR`)
   - `SPLAT_FULL_BACKEND` — Web UI **Full Scene** backend (`auto` default uses isolated CUDA `gs-refine` with MoGe-3 + tiled Full-SH 3DGS + Difix + optional tiled SAM 3D objects; `legacy` forces quick single-pass MoGe-3)
   - `SPLAT_VIEW_SPLATS` — maximum splats in viewer preview (default `2500000`)
+  - `SPLAT_JOB_TTL` — finished job sliding retention TTL in seconds (default `86400`, refreshed on scene/hybrid/PLY access)
   - `SPLAT_CPU_THREADS` — PyTorch CPU worker thread count
 
 ## Project Layout

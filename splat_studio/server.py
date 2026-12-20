@@ -29,7 +29,7 @@ IMPORT_SUFFIXES = {".ply", ".splat", ".spv1"}
 MAX_ACTIVE = 3
 MAX_PAUSED = 8
 MAX_FINISHED = 8
-TTL = 3600
+TTL = int(os.environ.get("SPLAT_JOB_TTL", "86400"))
 PAUSED_TTL = 1800
 LOG = logging.getLogger("splat_studio")
 
@@ -40,6 +40,8 @@ mimetypes.add_type("text/css", ".css")
 
 if LIMIT < 1:
     raise ValueError("Choose a positive splat limit.")
+if TTL < 1:
+    raise ValueError("Choose a positive job TTL.")
 
 
 @asynccontextmanager
@@ -104,6 +106,12 @@ def public(job):
             },
         },
     }
+
+
+def _touch_finished_job(job: dict | None) -> None:
+    """Refresh sliding expiration timestamp when a ready job is accessed."""
+    if job is not None and job.get("phase") == "ready" and "finished" in job:
+        job["finished"] = time.monotonic()
 
 
 def prune(state):
@@ -496,6 +504,8 @@ async def create_job(
 async def hybrid_asset(identifier: str, rel_path: str, request: Request):
     """Serve assets inside a job's hybrid Mesh + 3DGS bundle safely."""
     state = request.app.state
+    job = state.jobs.get(identifier)
+    _touch_finished_job(job)
     prune(state)
     job = state.jobs.get(identifier)
     if job is None or job.get("phase") == "error":
@@ -543,6 +553,8 @@ class _ReconstructPayload:
     inpaint_bg: bool = True
     quality: str | None = None
     auto_objects: bool = False
+    export_meshes: bool = False
+    object_preset: str = "vehicles"
     mask_bytes: bytes | None = None
 
 
@@ -621,6 +633,12 @@ async def _parse_reconstruct_body(request: Request) -> _ReconstructPayload:
     req_mode = str(raw_mode) if raw_mode is not None else None
     raw_quality = payload.get("quality")
     req_quality = str(raw_quality) if raw_quality is not None else None
+    raw_preset = payload.get("object_preset")
+    req_preset = (
+        str(raw_preset).strip().lower()
+        if raw_preset is not None
+        else "vehicles"
+    )
     return _ReconstructPayload(
         mode=req_mode,
         edge_grow=_parse_int_field(payload.get("edge_grow"), "edge_grow", 0),
@@ -634,6 +652,10 @@ async def _parse_reconstruct_body(request: Request) -> _ReconstructPayload:
         auto_objects=_parse_bool_field(
             payload.get("auto_objects"), "auto_objects", False
         ),
+        export_meshes=_parse_bool_field(
+            payload.get("export_meshes"), "export_meshes", False
+        ),
+        object_preset=req_preset,
     )
 
 
@@ -659,6 +681,12 @@ async def reconstruct_endpoint(identifier: str, request: Request):
     parsed = await _parse_reconstruct_body(request)
     raw_mode = job.get("mode") if parsed.mode is None else parsed.mode
     resolved_mode = resolve_mode(raw_mode)
+    resolved_quality = resolve_full_quality(parsed.quality)
+    preset = parsed.object_preset.strip().lower()
+    if resolved_mode == "full" and preset not in {"vehicles", "street", "all"}:
+        raise HTTPException(
+            400, "object_preset must be vehicles, street, or all."
+        )
     source = state.storage / f"{identifier}.upload"
     if not source.is_file():
         raise HTTPException(404, "Uploaded source image is missing.")
@@ -678,8 +706,10 @@ async def reconstruct_endpoint(identifier: str, request: Request):
             state,
             job,
             source,
-            quality=resolve_full_quality(parsed.quality),
+            quality=resolved_quality,
             auto_objects=parsed.auto_objects,
+            export_meshes=parsed.export_meshes,
+            object_preset=preset,
         )
     else:
         settings = MaskSettings(
@@ -731,6 +761,7 @@ async def scene_file(identifier: str, request: Request):
     job = state.jobs.get(identifier)
     if job is None or job["phase"] != "ready":
         raise HTTPException(404, "This scene is unavailable.")
+    _touch_finished_job(job)
     return FileResponse(
         state.storage / f"{identifier}.splat",
         media_type="application/octet-stream",
@@ -828,6 +859,7 @@ async def viewer_file(identifier: str, request: Request):
     path = state.storage / f"{identifier}.spv1"
     if job is None or job["phase"] != "ready" or not path.is_file():
         raise HTTPException(404, "This viewer scene is unavailable.")
+    _touch_finished_job(job)
     return FileResponse(
         path,
         media_type="application/octet-stream",
@@ -837,6 +869,7 @@ async def viewer_file(identifier: str, request: Request):
 
 def ply_job(request: Request, identifier: str):
     state = request.app.state
+    _touch_finished_job(state.jobs.get(identifier))
     prune(state)
     job = state.jobs.get(identifier)
     if job is None or job["phase"] != "ready":

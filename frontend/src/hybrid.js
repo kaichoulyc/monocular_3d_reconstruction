@@ -294,7 +294,12 @@ async function ensureFusedLoaded() {
 async function loadScene() {
   setStatus(`Loading ${sceneUrl}…`);
   const resp = await fetch(sceneUrl);
-  if (!resp.ok) throw new Error(`HTTP ${resp.status} loading ${sceneUrl}`);
+  if (!resp.ok) {
+    const hint = resp.status === 404
+      ? " (job may have expired or server restarted — regenerate the scene)"
+      : "";
+    throw new Error(`HTTP ${resp.status} loading ${sceneUrl}${hint}`);
+  }
   const manifest = await resp.json();
 
   const cam = manifest.camera || {};

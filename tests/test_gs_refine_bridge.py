@@ -266,3 +266,157 @@ def test_preset_for_quality_rejects_unknown(bad_quality: str) -> None:
 
     with pytest.raises(ValueError):
         preset_for_quality(bad_quality)
+
+
+def test_hybrid_asset_refreshes_ttl_and_does_not_prune_requested_job(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify hybrid asset access refreshes finished TTL instead of 404ing."""
+    from fastapi.testclient import TestClient
+
+    from splat_studio import server
+    from splat_studio.layered.pipeline import LayeredRunner
+
+    def _fake_full(
+        self: LayeredRunner, req: FullSceneRequest
+    ) -> dict[str, Any]:
+        del self
+        req.splat_out.write_bytes(b"\x00" * 32)
+        assert req.hybrid_dir is not None
+        req.hybrid_dir.mkdir(parents=True, exist_ok=True)
+        (req.hybrid_dir / "scene.json").write_text("{}", encoding="utf-8")
+        return {
+            "splats": 1,
+            "predicted": 1,
+            "depth": 5.0,
+            "width": 16,
+            "height": 16,
+            "focal": 20.0,
+            "backend": "gs_refine",
+            "mode": "full",
+            "has_hybrid": True,
+            "timings": {"geometry": 0.1, "pack": 0.1},
+        }
+
+    monkeypatch.setattr(LayeredRunner, "reconstruct_full", _fake_full)
+    buf = io.BytesIO()
+    Image.new("RGB", (16, 16), (80, 90, 100)).save(buf, format="PNG")
+    with TestClient(server.app) as client:
+        resp = client.post(
+            "/api/jobs?mode=full&quality=fast&auto_objects=true"
+            "&export_meshes=true&object_preset=vehicles",
+            content=buf.getvalue(),
+            headers={"content-type": "image/png"},
+        )
+        assert resp.status_code == 202
+        jid = resp.json()["id"]
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            js = client.get(f"/api/jobs/{jid}").json()
+            if js["phase"] in {"ready", "error"}:
+                break
+            time.sleep(0.02)
+        assert js["phase"] == "ready"
+        stale_ts = time.monotonic() - (server.TTL + 600)
+        server.app.state.jobs[jid]["finished"] = stale_ts
+
+        hy = client.get(f"/api/jobs/{jid}/hybrid/scene.json")
+        assert hy.status_code == 200
+        assert server.app.state.jobs[jid]["finished"] > stale_ts
+
+
+def test_reconstruct_full_forwards_export_meshes_and_preset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify POST /reconstruct forwards export_meshes and object_preset."""
+    from fastapi.testclient import TestClient
+
+    from splat_studio import server
+    from splat_studio.layered.pipeline import LayeredRunner
+
+    captured: list[tuple[str, bool, bool, str]] = []
+
+    def _fake_segment(
+        self: LayeredRunner, source: Path, mask_out: Path, device: Any
+    ) -> dict[str, Any]:
+        del self, source, device
+        Image.new("L", (16, 16), 255).save(mask_out)
+        return {
+            "width": 16,
+            "height": 16,
+            "focal": 20.0,
+            "coverage": 1.0,
+            "no_subject_detected": False,
+        }
+
+    def _fake_full(
+        self: LayeredRunner, req: FullSceneRequest
+    ) -> dict[str, Any]:
+        del self
+        captured.append(
+            (
+                req.quality,
+                req.auto_objects,
+                req.export_meshes,
+                req.object_preset,
+            )
+        )
+        req.splat_out.write_bytes(b"\x00" * 32)
+        return {
+            "splats": 1,
+            "predicted": 1,
+            "depth": 5.0,
+            "width": 16,
+            "height": 16,
+            "focal": 20.0,
+            "backend": "gs_refine",
+            "mode": "full",
+            "has_hybrid": False,
+            "timings": {"geometry": 0.1, "pack": 0.1},
+        }
+
+    monkeypatch.setattr(LayeredRunner, "segment", _fake_segment)
+    monkeypatch.setattr(LayeredRunner, "reconstruct_full", _fake_full)
+    buf = io.BytesIO()
+    Image.new("RGB", (16, 16), (80, 90, 100)).save(buf, format="PNG")
+    with TestClient(server.app) as client:
+        resp = client.post(
+            "/api/jobs?mode=layered",
+            content=buf.getvalue(),
+            headers={"content-type": "image/png"},
+        )
+        assert resp.status_code == 202
+        jid = resp.json()["id"]
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            js = client.get(f"/api/jobs/{jid}").json()
+            if js["phase"] in {"awaiting_mask", "error"}:
+                break
+            time.sleep(0.02)
+        assert js["phase"] == "awaiting_mask"
+
+        bad = client.post(
+            f"/api/jobs/{jid}/reconstruct",
+            json={"mode": "full", "object_preset": "invalid"},
+        )
+        assert bad.status_code == 400
+
+        rec = client.post(
+            f"/api/jobs/{jid}/reconstruct",
+            json={
+                "mode": "full",
+                "quality": "fast",
+                "auto_objects": True,
+                "export_meshes": True,
+                "object_preset": "street",
+            },
+        )
+        assert rec.status_code == 202
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            js = client.get(f"/api/jobs/{jid}").json()
+            if js["phase"] in {"ready", "error"}:
+                break
+            time.sleep(0.02)
+        assert js["phase"] == "ready"
+    assert captured == [("fast", True, True, "street")]

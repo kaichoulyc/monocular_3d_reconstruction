@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `2914367`
+Verified against: `94efcbe`
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -446,3 +446,16 @@ Verified against: `2914367`
   - JS `node --test`: **`27/27 passed`** (`112.03ms`).
   - Frontend `vite build`: built cleanly (`5.63s`, copied to `web/`).
   - `tools/gs_refine/` `pytest`: **`122 passed, 2 skipped`** (`31.53s`).
+
+## 2026-12-20 — Fix HTTP 404 on Hybrid Scene Access (Sliding TTL & Reconstruct Forwarding)
+- **Root Cause**: `hybrid_asset()` called `prune(state)` before looking up `job`, and `TTL` was hardcoded to `3600`s without refreshing on access, so opening **Hybrid 3D** more than 1 hour after job completion deleted `<id>_hybrid/` and returned `404`. Additionally, `POST /api/jobs/{id}/reconstruct` and `web/app.js` did not forward `export_meshes` / `object_preset` when switching from Focus mask preview to Full Scene.
+- **Fixes**:
+  - `splat_studio/server.py`: Added `SPLAT_JOB_TTL` env var (default `86400`s, validated positive), `_touch_finished_job()` called before `prune(state)` in `hybrid_asset()` / `ply_job()` and on access in `scene_file()` / `viewer_file()`, and added `export_meshes` / `object_preset` parsing and pre-mutation validation (alongside `resolve_full_quality`) in `reconstruct_endpoint()`.
+  - `web/app.js`: Forwarded `export_meshes` and `object_preset` in `reconstructEntry()` for `targetMode === "full"`.
+  - `frontend/src/hybrid.js`: Added an actionable 404 expiration/restart hint in `loadScene()`; rebuilt Vite bundle into `web/`.
+  - `tests/test_gs_refine_bridge.py`: Added `test_hybrid_asset_refreshes_ttl_and_does_not_prune_requested_job` and `test_reconstruct_full_forwards_export_meshes_and_preset`.
+- **Quality Gates**:
+  - Root: `ruff format --check` (`49` files), `ruff check`, strict `mypy` (`49` source files) — passed (`0` issues).
+  - Root `pytest -q`: **`130 passed, 1 skipped`** (`19.66s`).
+  - JS `node --test`: **`27/27 passed`** (`130.97ms`).
+  - Frontend `vite build`: succeeded (`11.25s`, copied to `web/`).
