@@ -4,6 +4,7 @@ import { Workflow } from "./workflow.js";
 const element = id => document.getElementById(id);
 const input = element("file");
 const splatInput = element("splat-file");
+const autosaveInput = element("autosave-folder");
 const photo = element("photo");
 const stage = element("stage");
 const canvas = element("canvas");
@@ -85,9 +86,12 @@ function predictSeconds(scene) {
 
 function formatSceneInfo(scene) {
   if (!scene) return "Ready when a 3D scene loads.";
+  const hasDims = Number.isFinite(scene.width) && scene.width > 0 && Number.isFinite(scene.height) && scene.height > 0;
   const lead = scene.mode === "import"
     ? "Imported splat"
-    : `${scene.width.toLocaleString()} × ${scene.height.toLocaleString()} source image`;
+    : hasDims
+      ? `${scene.width.toLocaleString()} × ${scene.height.toLocaleString()} source image`
+      : "Saved scene";
   const parts = [lead];
   if (Number.isFinite(scene.sh_degree) && scene.sh_degree > 0) {
     parts.push(`Full SH-${scene.sh_degree}`);
@@ -148,6 +152,23 @@ function dispatchMaskState() {
   }));
 }
 
+function sourceEntryStatus(entry) {
+  const isAutosave = entry.kind === "autosave" || entry.kind === "autosave-import";
+  if (entry.result) {
+    if (entry.kind === "splat") return "Imported splat";
+    if (isAutosave) return entry.result.scene.has_hybrid ? "Saved · Hybrid 3D" : "Saved scene";
+    return "Scene ready";
+  }
+  if (entry.pending) {
+    if (entry.kind === "splat") return "Importing";
+    if (isAutosave) return "Loading";
+    return "Processing";
+  }
+  if (entry.phase === "awaiting_mask") return "Mask preview";
+  if (entry.error) return "Failed";
+  return "Photo";
+}
+
 function updateControls() {
   generate.disabled = !selected.file || selected.kind === "splat" || !server.ready ||
     Boolean(activeGeneration) || Boolean(selected.result) || selected.phase === "awaiting_mask";
@@ -172,14 +193,10 @@ function updateControls() {
   document.dispatchEvent(new CustomEvent("splat:sources", { detail: {
     selected: selected.id,
     exampleAvailable: Boolean(server.example || server.ready || example.result),
-    photos: [...sources.values()].filter(entry => entry.file).map(entry => ({
+    photos: [...sources.values()].filter(entry => entry !== example).map(entry => ({
       id: entry.id, name: entry.name, url: entry.url, pending: Boolean(entry.pending),
       kind: entry.kind ?? "photo",
-      status: entry.result ? (entry.kind === "splat" ? "Imported splat" : "Scene ready")
-        : entry.pending ? (entry.kind === "splat" ? "Importing" : "Processing")
-        : entry.phase === "awaiting_mask" ? "Mask preview"
-        : entry.error ? "Failed"
-        : "Photo",
+      status: sourceEntryStatus(entry),
     })),
   } }));
   dispatchMode();
@@ -274,7 +291,7 @@ function dispatchView(showing) {
     detail: {
       mode: effectiveMode,
       sceneReady: Boolean(currentScene),
-      hasPhoto: selected.kind !== "splat",
+      hasPhoto: Boolean(selected.url) && selected.kind !== "splat",
       hybridUrl: currentScene?.hybrid_url ?? null,
       cameraMode: selected.cameraMode ?? "framed",
     },
@@ -288,7 +305,7 @@ function mode(target) {
   const showing = wantsHybrid || wantsScene;
   viewTab = wantsHybrid ? "hybrid" : wantsScene ? "scene" : "photo";
   const masking = selected.phase === "awaiting_mask" && !selected.pending && !showing;
-  photo.hidden = showing || selected.kind === "splat";
+  photo.hidden = showing || !selected.url || selected.kind === "splat";
   canvas.hidden = !wantsScene;
   stage.toggleAttribute("data-scene", showing);
   if (showing || masking) photo.setAttribute("aria-hidden", "true");
@@ -306,7 +323,7 @@ function mode(target) {
   element("view-tag").textContent = wantsHybrid ? "Hybrid 3D"
     : wantsScene ? "Live 3D scene"
     : masking ? "Mask preview"
-    : selected.file ? "Source photo" : "Example photo";
+    : selected === example ? "Example photo" : "Source photo";
   if (wantsScene) viewer.invalidate();
 }
 
@@ -380,7 +397,7 @@ function selectSource(entry, loadExample = true) {
   selected = entry;
   selectionVersion += 1;
   photo.src = entry.url || "";
-  photo.alt = entry.kind === "splat" ? "" : (entry.file ? `Source photo ${entry.name}` : "NASA astronaut Eileen Collins");
+  photo.alt = !entry.url || entry.kind === "splat" ? "" : (entry === example ? "NASA astronaut Eileen Collins" : `Source photo ${entry.name}`);
   element("source-current").textContent = entry.name;
   currentScene = undefined;
   setMetrics(entry.result?.scene);
@@ -468,12 +485,17 @@ function choose(files) {
 }
 
 function removeSource(entry) {
-  if (!entry.file || entry.pending) return;
-  if (entry.jobId && (entry.phase === "awaiting_mask" || entry.kind === "splat")) {
+  if (entry === example || entry.pending) return;
+  const shouldDeleteJob = entry.jobId && (
+    entry.phase === "awaiting_mask" ||
+    entry.kind === "splat" ||
+    entry.kind === "autosave-import"
+  );
+  if (shouldDeleteJob) {
     fetch(`/api/jobs/${entry.jobId}`, { method: "DELETE" }).catch(() => {});
   }
   sources.delete(entry.id);
-  if (entry.url) URL.revokeObjectURL(entry.url);
+  if (entry.url?.startsWith("blob:")) URL.revokeObjectURL(entry.url);
   if (entry.result?.objectUrl) URL.revokeObjectURL(entry.result.objectUrl);
   if (entry === selected) {
     selectSource([...sources.values()].at(-1), false);
@@ -561,7 +583,7 @@ async function finalizeScene(entry, scene, builtIn) {
   entry.workflow = { current: null, seconds: {
     ...seconds, preview: (performance.now() - previewStart) / 1000,
   } };
-  const name = scene.backend.toUpperCase();
+  const name = String(scene.backend || "autosave").toUpperCase();
   const inference = predictSeconds(scene);
   const timeText = Number.isFinite(inference) ? `${inference.toFixed(1)} s inference on ${name}` : `Ready on ${name}`;
   entry.message = builtIn ? "Example scene ready." : `Scene ready. ${timeText}.`;
@@ -615,6 +637,7 @@ async function run(entry) {
         return;
       }
       await finalizeScene(entry, job.scene, false);
+      if (job.scene?.autosave_dir) void refreshAutosaves();
     }
   } catch (error) {
     entry.phase = "error";
@@ -690,6 +713,7 @@ async function reconstructEntry(entry, targetMode) {
     const initialJob = await jsonResponse(response);
     const job = await pollJob(entry, initialJob);
     await finalizeScene(entry, job.scene, false);
+    if (job.scene?.autosave_dir) void refreshAutosaves();
   } catch (error) {
     entry.phase = "error";
     entry.workflow = { ...entry.workflow, current: null };
@@ -703,6 +727,141 @@ async function reconstructEntry(entry, targetMode) {
   }
 }
 
+const AUTOSAVE_ALLOWED_TOP = /^(metadata\.json|mask\.png|scene\.splat|scene\.spv1|scene\.ply|source\.(jpg|jpeg|png|webp|img))$/i;
+const AUTOSAVE_ALLOWED_HYBRID = /^hybrid\/.+\.(json|ply|glb|gltf|png|jpg|jpeg|webp|bin)$/i;
+
+async function refreshAutosaves() {
+  try {
+    const data = await fetch("/api/autosaves", { cache: "no-store" }).then(jsonResponse);
+    document.dispatchEvent(new CustomEvent("splat:autosaves", {
+      detail: {
+        enabled: Boolean(data.enabled),
+        loading: false,
+        items: Array.isArray(data.items) ? data.items : [],
+      },
+    }));
+  } catch {
+    document.dispatchEvent(new CustomEvent("splat:autosaves", {
+      detail: { enabled: false, loading: false, items: [] },
+    }));
+  }
+}
+
+async function applyLoadedAutosave(entry, data, message) {
+  entry.name = data.name || entry.name;
+  entry.url = data.source_url || null;
+  entry.mode = data.mode || "full";
+  entry.workflow = data.workflow ?? emptyWorkflow;
+  if (entry === selected) {
+    photo.src = entry.url || "";
+    photo.alt = entry.url ? `Source photo ${entry.name}` : "";
+    element("source-current").textContent = entry.name;
+    workflow.configure(entry.mode);
+  }
+  await finalizeScene(entry, data.scene, false);
+  entry.cameraMode = data.scene.default_camera_mode === "free" ? "free" : "framed";
+  entry.message = message;
+}
+
+async function loadAutosaveFolder(folder) {
+  if (!folder) return;
+  const existing = [...sources.values()].find(item => item.autosaveFolder === folder);
+  if (existing) {
+    selectSource(existing);
+    return;
+  }
+  const id = String(++nextSourceId);
+  const entry = {
+    id,
+    file: null,
+    name: folder,
+    url: null,
+    kind: "autosave",
+    autosaveFolder: folder,
+    mode: "full",
+    pending: true,
+    phase: "uploading",
+    error: "",
+    progress: null,
+    message: "Loading saved scene…",
+    workflow: emptyWorkflow,
+  };
+  sources.set(id, entry);
+  selectSource(entry);
+  try {
+    const data = await fetch(`/api/autosaves/${encodeURIComponent(folder)}`, {
+      cache: "no-store",
+    }).then(jsonResponse);
+    await applyLoadedAutosave(entry, data, `Loaded saved scene ${data.name || folder}.`);
+  } catch (error) {
+    entry.phase = "error";
+    entry.workflow = { ...entry.workflow, current: null };
+    entry.error = error.message;
+  } finally {
+    entry.pending = false;
+    updateControls();
+    if (entry === selected) presentStatus();
+    if (entry === selected && entry.result) void showResult(entry);
+  }
+}
+
+async function importAutosaveFiles(fileList) {
+  const rawFiles = [...(fileList || [])];
+  if (!rawFiles.length) return;
+  const firstRel = (rawFiles[0].webkitRelativePath || "").replace(/\\/g, "/");
+  const topPrefix = firstRel.includes("/") ? firstRel.split("/", 1)[0] : "autosave";
+  const form = new FormData();
+  let kept = 0;
+  for (const file of rawFiles) {
+    const rawRel = (file.webkitRelativePath || file.name).replace(/\\/g, "/");
+    const rel = topPrefix && rawRel.startsWith(`${topPrefix}/`)
+      ? rawRel.slice(topPrefix.length + 1)
+      : rawRel;
+    if (!AUTOSAVE_ALLOWED_TOP.test(rel) && !AUTOSAVE_ALLOWED_HYBRID.test(rel)) continue;
+    form.append("paths", rel);
+    form.append("files", file, file.name);
+    kept += 1;
+  }
+  if (!kept) {
+    announce("Selected folder does not contain recognized autosave files.", true);
+    return;
+  }
+  const id = String(++nextSourceId);
+  const entry = {
+    id,
+    file: null,
+    name: topPrefix || "autosave",
+    url: null,
+    kind: "autosave-import",
+    mode: "full",
+    pending: true,
+    phase: "uploading",
+    error: "",
+    progress: null,
+    message: "Loading autosave folder…",
+    workflow: { current: "upload", seconds: {} },
+  };
+  sources.set(id, entry);
+  selectSource(entry);
+  try {
+    const data = await fetch(`/api/autosaves/import?folder=${encodeURIComponent(topPrefix || "autosave")}`, {
+      method: "POST",
+      body: form,
+    }).then(jsonResponse);
+    entry.jobId = data.id;
+    await applyLoadedAutosave(entry, data, `Loaded autosave folder ${data.name || topPrefix}.`);
+  } catch (error) {
+    entry.phase = "error";
+    entry.workflow = { ...entry.workflow, current: null };
+    entry.error = error.message;
+  } finally {
+    entry.pending = false;
+    updateControls();
+    if (entry === selected) presentStatus();
+    if (entry === selected && entry.result) void showResult(entry);
+  }
+}
+
 input.addEventListener("change", () => {
   choose(input.files);
   input.value = "";
@@ -711,6 +870,12 @@ splatInput.addEventListener("change", () => {
   choose(splatInput.files);
   splatInput.value = "";
 });
+if (autosaveInput) {
+  autosaveInput.addEventListener("change", () => {
+    void importAutosaveFiles(autosaveInput.files);
+    autosaveInput.value = "";
+  });
+}
 const drop = element("drop");
 drop.addEventListener("dragover", event => {
   event.preventDefault();
@@ -799,6 +964,12 @@ document.addEventListener("splat:source-action", ({ detail }) => {
   if (!entry) return;
   if (detail.action === "select") selectSource(entry);
   if (detail.action === "remove") removeSource(entry);
+});
+document.addEventListener("splat:autosave-load", ({ detail }) => {
+  void loadAutosaveFolder(detail?.folder);
+});
+document.addEventListener("splat:autosaves-refresh", () => {
+  void refreshAutosaves();
 });
 document.addEventListener("splat:mode-select", ({ detail }) => {
   const next = detail.mode === "full" ? "full" : "layered";
@@ -922,6 +1093,9 @@ async function checkProcessor() {
   }
   updateControls();
   presentStatus();
+  await refreshAutosaves();
+  const deepLinked = new URLSearchParams(window.location.search).get("autosave");
+  if (deepLinked) void loadAutosaveFolder(deepLinked);
 }
 
 checkProcessor();

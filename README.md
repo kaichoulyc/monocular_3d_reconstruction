@@ -23,7 +23,7 @@ In both modes, the interactive **WebGL 2** preview lets you explore 3D parallax 
   - Legacy `.splat` preview download (32 bytes per splat)
   - Binary `.ply` export unprojected to metric 3D coordinates (`ply_url`, and lossless SH-3 `.ply` in `gs-refine` Full Scene)
   - Looping 4-second H.264 `.mp4` parallax orbit export via WebCodecs + `mp4-muxer`, native `MediaRecorder` MP4, or server-side `ffmpeg` fallback (`/api/video/mp4`)
-  - Automatic post-generation autosave into the gitignored `autosave/<image-name>-<short-uuid>/` directory (source image, mask if layered, `.splat`, `.spv1`, `.ply`, `hybrid/` bundle when present, and `metadata.json`; configurable via `SPLAT_AUTOSAVE_DIR` / `SPLAT_AUTOSAVE`)
+  - Automatic post-generation autosave into the gitignored `autosave/<image-name>-<short-uuid>/` directory (source image, mask if layered, `.splat`, `.spv1`, `.ply`, `hybrid/` bundle when present, and `metadata.json`; configurable via `SPLAT_AUTOSAVE_DIR` / `SPLAT_AUTOSAVE`), with full reload directly from the **Saved scenes** sidebar list, `/?autosave=<folder>` deep links, or external folder import via **Load autosave folder**
 - **Standalone Native Desktop App (`desktop/`):** Zero-prerequisite Rust app for Windows x64 (ONNX Runtime **DirectML**, `wgpu` DX12/Vulkan/WARP, Media Foundation H.264) and macOS Apple Silicon `arm64` (ONNX Runtime **Apple Silicon CPU MLAS/NEON**, `wgpu` Metal, AVFoundation/VideoToolbox H.264), with resumable Hugging Face ONNX downloads (`Kaichoulyc/splat-studio-onnx`), local folder import, manual **Auto (GPU → CPU) / CPU Only** toggle, native 2D mask editor, and broad image format decoding (including macOS `ImageIO` HEIC/HEIF/AVIF/JP2 support).
 
 ## Quick Start
