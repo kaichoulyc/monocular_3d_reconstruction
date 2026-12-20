@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `84dcba0`
+Verified against: `395eda8`
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -471,3 +471,15 @@ Verified against: `84dcba0`
   - Root: `ruff format --check` (`52` files), `ruff check`, strict `mypy` (`52` source files) — passed (`0` issues).
   - Root `pytest -q`: **`136 passed, 1 skipped`** (`13.52s`).
   - JS `node --test`: **`27/27 passed`** (`99.88ms`).
+
+## 2026-12-20 — Full Scene Loading from Autosave Structure
+- **Implementation**:
+  - `splat_studio/autosave.py`: Saved `workflow` timings in `metadata.json` and added `AutosavePaths`, `validate_autosave_folder_name()`, `resolve_autosave_folder()`, `find_autosave_source()`, `source_media_type()`, `autosave_spv1_cache_path()`, `autosave_paths_from_folder()`, `autosave_paths_from_job()`, `normalize_autosave_relpath()`, `map_import_relpath_to_job_path()`, `read_autosave_metadata()`, `list_autosaves()`, and `build_loaded_scene_descriptor()` (with cached `.ply`→`.spv1` fallback).
+  - `splat_studio/server.py`: Added `GET /api/autosaves`, `POST /api/autosaves/import`, `GET /api/autosaves/{folder}` + `/source`, `/mask`, `/viewer`, `/scene`, `/scene.ply`, `/hybrid/{rel_path:path}`, and `GET /api/jobs/{identifier}/source`; extracted shared `_serve_hybrid_file()`; extended `delete_scene_files()` to remove `.metadata.json` and `.source.*`.
+  - `frontend/src/main.jsx`, `frontend/src/styles.css`, `web/app.js`: Added **Load autosave folder** (`webkitdirectory` picker), **Saved scenes** sidebar list with refresh, `/?autosave=<folder>` deep linking, auto-refresh after generation, and safe handling of loaded autosave entries (source photo tab, 3D scene, Hybrid 3D tab, downloads, and removal without deleting saved files). Rebuilt Vite bundle into `web/`.
+  - `tests/test_autosave.py`: Added coverage for listing, full load with hybrid bundle & traversal guards, layered mask serving & `.ply`-only cached `.spv1` conversion, external folder import & cleanup on delete, and disabled state.
+- **Quality Gates**:
+  - Root: `ruff format --check` (`52` files), `ruff check`, strict `mypy` (`52` source files) — passed (`0` issues).
+  - Root `pytest -q`: **`140 passed, 1 skipped`** (`20.02s`).
+  - JS `node --test`: **`27/27 passed`** (`107.92ms`).
+  - Frontend `vite build`: succeeded (`4.09s`, copied to `web/`).

@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { Activity, AlertTriangle, ArrowDownToLine, ArrowUpRight, Box, Brush, Cpu, Eraser, Film, Focus, Image, Layers3, Maximize2, Moon, RotateCcw, Smartphone, Sun, Trash2, Undo2, Upload, ZoomIn, ZoomOut } from "lucide-react";
+import { Activity, AlertTriangle, ArrowDownToLine, ArrowUpRight, Box, Brush, Cpu, Eraser, Film, Focus, FolderOpen, Image, Layers3, Maximize2, Moon, RefreshCw, RotateCcw, Smartphone, Sun, Trash2, Undo2, Upload, ZoomIn, ZoomOut } from "lucide-react";
 import "@fontsource-variable/geist";
 import "./styles.css";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -33,6 +33,8 @@ function Dashboard() {
   });
   const [progress, setProgress] = useState(undefined);
   const [sources, setSources] = useState({ selected: "example", photos: [], exampleAvailable: false });
+  const [autosaves, setAutosaves] = useState({ enabled: false, loading: false, items: [] });
+  const autosaveInputRef = useRef(null);
   const [reconMode, setReconMode] = useState({
     mode: "layered",
     locked: false,
@@ -66,7 +68,13 @@ function Dashboard() {
     document.addEventListener("splat:mode", modeListener);
     document.addEventListener("splat:mask", maskListener);
     const sourcesListener = (event) => setSources(event.detail);
+    const autosavesListener = (event) => setAutosaves(event.detail);
     document.addEventListener("splat:sources", sourcesListener);
+    document.addEventListener("splat:autosaves", autosavesListener);
+    if (autosaveInputRef.current) {
+      autosaveInputRef.current.webkitdirectory = true;
+      autosaveInputRef.current.directory = true;
+    }
     import("../../web/app.js").catch((error) => {
       console.error(error);
       const notice = document.getElementById("notice");
@@ -79,6 +87,7 @@ function Dashboard() {
       document.removeEventListener("splat:mode", modeListener);
       document.removeEventListener("splat:mask", maskListener);
       document.removeEventListener("splat:sources", sourcesListener);
+      document.removeEventListener("splat:autosaves", autosavesListener);
     };
   }, []);
 
@@ -123,11 +132,15 @@ function Dashboard() {
                   <div className="drop-target" id="drop">
                     <input id="file" type="file" accept="image/jpeg,image/png,image/webp" aria-describedby="drop-caption" multiple hidden />
                     <input id="splat-file" type="file" accept=".ply,.splat,.spv1" aria-describedby="drop-caption" multiple hidden />
+                    <input id="autosave-folder" ref={autosaveInputRef} type="file" multiple hidden />
                     <Button id="upload" variant="outline" className="w-full" type="button" onClick={() => document.getElementById("file").click()}>
                       <Upload data-icon="inline-start" aria-hidden="true" /> Upload images
                     </Button>
                     <Button id="import-splat" variant="outline" className="w-full mt-2" type="button" onClick={() => document.getElementById("splat-file").click()}>
                       <Box data-icon="inline-start" aria-hidden="true" /> Import splat
+                    </Button>
+                    <Button id="load-autosave-folder" variant="outline" className="w-full mt-2" type="button" onClick={() => document.getElementById("autosave-folder").click()}>
+                      <FolderOpen data-icon="inline-start" aria-hidden="true" /> Load autosave folder
                     </Button>
                   </div>
                 </Field>
@@ -147,7 +160,7 @@ function Dashboard() {
                     <Button className="sample-button min-w-0 w-full" variant="outline" type="button"
                       aria-pressed={sources.selected === item.id}
                       onClick={() => sourceAction("select", item.id)}>
-                      {item.kind === "splat" ? (
+                      {item.kind === "splat" || !item.url ? (
                         <span className="splat-thumb" aria-hidden="true"><Box /></span>
                       ) : (
                         <img src={item.url} alt="" width="54" height="36" loading="lazy" />
@@ -164,6 +177,46 @@ function Dashboard() {
                   </li>
                 ))}
               </ul>
+              {(autosaves.enabled || autosaves.items.length > 0) && (
+                <div className="autosave-section">
+                  <div className="autosave-header">
+                    <span className="mode-label">Saved scenes</span>
+                    <Button id="refresh-autosaves" variant="ghost" size="icon" type="button" className="size-6"
+                      aria-label="Refresh saved scenes" title="Refresh saved scenes"
+                      onClick={() => document.dispatchEvent(new CustomEvent("splat:autosaves-refresh"))}>
+                      <RefreshCw aria-hidden="true" />
+                    </Button>
+                  </div>
+                  {autosaves.items.length === 0 ? (
+                    <p className="mode-hint">Generated scenes autosave here.</p>
+                  ) : (
+                    <ul className="autosave-list" aria-label="Saved scenes">
+                      {autosaves.items.map((item) => {
+                        const modeText = item.mode === "layered" ? "Focus" : "Full Scene";
+                        const metaParts = [modeText];
+                        if (item.has_hybrid) metaParts.push("Hybrid 3D");
+                        if (Number.isFinite(item.splats)) metaParts.push(`${item.splats.toLocaleString()} splats`);
+                        return (
+                          <li key={item.folder}>
+                            <Button className="sample-button w-full" variant="outline" type="button"
+                              onClick={() => document.dispatchEvent(new CustomEvent("splat:autosave-load", { detail: { folder: item.folder } }))}>
+                              {item.source_url ? (
+                                <img src={item.source_url} alt="" width="54" height="36" loading="lazy" />
+                              ) : (
+                                <span className="splat-thumb" aria-hidden="true"><Box /></span>
+                              )}
+                              <span className="min-w-0 grow text-left">
+                                <strong className="truncate" title={item.folder}>{item.name}</strong>
+                                <small>{metaParts.join(" · ")}</small>
+                              </span>
+                            </Button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </div>
+              )}
               <Separator />
               <div className="mode-section">
                 <span className="mode-label" id="mode-label">Reconstruction mode</span>

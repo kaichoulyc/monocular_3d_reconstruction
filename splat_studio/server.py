@@ -150,6 +150,9 @@ def delete_scene_files(target: Path):
     target.with_suffix(".pt").unlink(missing_ok=True)
     target.with_suffix(".upload").unlink(missing_ok=True)
     target.with_suffix(".mask.png").unlink(missing_ok=True)
+    target.with_suffix(".metadata.json").unlink(missing_ok=True)
+    for source_file in target.parent.glob(f"{target.stem}.source.*"):
+        source_file.unlink(missing_ok=True)
     hybrid_dir = target.parent / f"{target.stem}_hybrid"
     if hybrid_dir.is_dir():
         import shutil
@@ -266,6 +269,7 @@ async def _maybe_autosave(
         filename=job.get("_filename"),
         scene=dict(scene),
         autosave_root=autosave_root,
+        workflow=public(job).get("workflow"),
     )
     try:
         saved_dir = await asyncio.get_running_loop().run_in_executor(
@@ -545,17 +549,8 @@ async def create_job(
     return public(job)
 
 
-@app.get("/api/jobs/{identifier}/hybrid/{rel_path:path}")
-async def hybrid_asset(identifier: str, rel_path: str, request: Request):
-    """Serve assets inside a job's hybrid Mesh + 3DGS bundle safely."""
-    state = request.app.state
-    job = state.jobs.get(identifier)
-    _touch_finished_job(job)
-    prune(state)
-    job = state.jobs.get(identifier)
-    if job is None or job.get("phase") == "error":
-        raise HTTPException(404, "Hybrid bundle unavailable.")
-    base_dir = (state.storage / f"{identifier}_hybrid").resolve()
+def _serve_hybrid_file(base_dir: Path, rel_path: str) -> FileResponse:
+    """Serve a file safely confined within a hybrid bundle directory."""
     target = (base_dir / rel_path).resolve()
     if not target.is_relative_to(base_dir) or not target.is_file():
         raise HTTPException(404, "Hybrid asset not found.")
@@ -571,6 +566,43 @@ async def hybrid_asset(identifier: str, rel_path: str, request: Request):
         target,
         media_type=media_type,
         headers={"Cache-Control": "private, max-age=300"},
+    )
+
+
+@app.get("/api/jobs/{identifier}/hybrid/{rel_path:path}")
+async def hybrid_asset(identifier: str, rel_path: str, request: Request):
+    """Serve assets inside a job's hybrid Mesh + 3DGS bundle safely."""
+    state = request.app.state
+    job = state.jobs.get(identifier)
+    _touch_finished_job(job)
+    prune(state)
+    job = state.jobs.get(identifier)
+    if job is None or job.get("phase") == "error":
+        raise HTTPException(404, "Hybrid bundle unavailable.")
+    base_dir = (state.storage / f"{identifier}_hybrid").resolve()
+    return _serve_hybrid_file(base_dir, rel_path)
+
+
+@app.get("/api/jobs/{identifier}/source")
+async def job_source_file(identifier: str, request: Request):
+    """Serve the saved source image for an imported autosave job."""
+    from splat_studio.autosave import source_media_type
+
+    state = request.app.state
+    job = state.jobs.get(identifier)
+    _touch_finished_job(job)
+    prune(state)
+    job = state.jobs.get(identifier)
+    if job is None or job.get("phase") == "error":
+        raise HTTPException(404, "This source image is unavailable.")
+    matches = sorted(state.storage.glob(f"{identifier}.source.*"))
+    src = next((p for p in matches if p.is_file()), None)
+    if src is None:
+        raise HTTPException(404, "This source image is unavailable.")
+    return FileResponse(
+        src,
+        media_type=source_media_type(src),
+        headers={"Cache-Control": "private, no-store"},
     )
 
 
@@ -1008,6 +1040,236 @@ async def convert_video_mp4(request: Request):
         media_type="video/mp4",
         headers={"Cache-Control": "private, no-store"},
     )
+
+
+def _resolve_autosave_request_dir(folder: str) -> Path:
+    """Resolve an autosave folder from an HTTP request or raise 400/404."""
+    from splat_studio.autosave import (
+        resolve_autosave_dir,
+        resolve_autosave_folder,
+    )
+
+    autosave_root = resolve_autosave_dir(ROOT)
+    if autosave_root is None:
+        raise HTTPException(404, "Autosave directory is disabled.")
+    try:
+        return resolve_autosave_folder(autosave_root, folder)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+async def _write_autosave_import_files(
+    form, storage_dir: Path, identifier: str
+) -> int:
+    """Persist validated multipart autosave folder files within size limits."""
+    from splat_studio.autosave import (
+        map_import_relpath_to_job_path,
+        normalize_autosave_relpath,
+    )
+
+    raw_paths = form.getlist("paths")
+    raw_files = form.getlist("files")
+    if not raw_paths or len(raw_paths) != len(raw_files):
+        raise HTTPException(
+            400, "Provide matching paths and files for the autosave folder."
+        )
+    total_bytes = 0
+    written = 0
+    for raw_path, upload in zip(raw_paths, raw_files, strict=True):
+        rel = normalize_autosave_relpath(str(raw_path))
+        if rel is None or not hasattr(upload, "read"):
+            continue
+        dest = map_import_relpath_to_job_path(rel, storage_dir, identifier)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with dest.open("wb") as handle:
+            while True:
+                chunk = await upload.read(1024 * 1024)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > MAX_IMPORT_BYTES:
+                    raise HTTPException(
+                        413, "Choose an autosave folder under 1.5 GB."
+                    )
+                handle.write(chunk)
+        written += 1
+    return written
+
+
+@app.get("/api/autosaves")
+async def get_autosaves():
+    """List autosaved generation folders available for instant loading."""
+    from splat_studio.autosave import list_autosaves, resolve_autosave_dir
+
+    autosave_root = resolve_autosave_dir(ROOT)
+    if autosave_root is None:
+        return {"enabled": False, "items": []}
+    items = await asyncio.to_thread(list_autosaves, autosave_root)
+    return {"enabled": True, "items": items}
+
+
+@app.post("/api/autosaves/import")
+async def import_autosave_folder(request: Request, folder: str = "autosave"):
+    """Import an external autosave folder structure into a live viewer job."""
+    from splat_studio.autosave import (
+        autosave_paths_from_job,
+        build_loaded_scene_descriptor,
+    )
+
+    state = request.app.state
+    prune(state)
+    identifier = uuid.uuid4().hex
+    base = state.storage / f"{identifier}.splat"
+    t_start = time.monotonic()
+    try:
+        form = await request.form()
+        written = await _write_autosave_import_files(
+            form, state.storage, identifier
+        )
+        if written == 0:
+            raise HTTPException(
+                400, "No recognized autosave files were uploaded."
+            )
+        paths = autosave_paths_from_job(state.storage, identifier, folder)
+        descriptor = await asyncio.get_running_loop().run_in_executor(
+            state.pool, build_loaded_scene_descriptor, paths, LIMIT
+        )
+    except ValueError as exc:
+        delete_scene_files(base)
+        raise HTTPException(400, str(exc)) from exc
+    except BaseException:
+        delete_scene_files(base)
+        raise
+
+    now = time.monotonic()
+    raw_workflow = descriptor.get("workflow")
+    seconds = (
+        dict(raw_workflow.get("seconds", {}))
+        if isinstance(raw_workflow, dict)
+        and isinstance(raw_workflow.get("seconds"), dict)
+        else {}
+    )
+    seconds.setdefault("upload", max(0.0, now - t_start))
+    descriptor["id"] = identifier
+    descriptor["workflow"] = {"current": None, "seconds": seconds}
+    state.jobs[identifier] = {
+        "id": identifier,
+        "phase": "ready",
+        "progress": 100,
+        "mode": descriptor["mode"],
+        "scene": descriptor["scene"],
+        "finished": now,
+        "_step": None,
+        "_since": now,
+        "_seconds": seconds,
+    }
+    prune(state)
+    return descriptor
+
+
+@app.get("/api/autosaves/{folder}")
+async def load_autosave(folder: str, request: Request):
+    """Return a full scene descriptor for one autosaved folder."""
+    from splat_studio.autosave import (
+        autosave_paths_from_folder,
+        build_loaded_scene_descriptor,
+    )
+
+    folder_path = _resolve_autosave_request_dir(folder)
+    state = request.app.state
+    paths = autosave_paths_from_folder(folder_path, folder, state.storage)
+    try:
+        return await asyncio.get_running_loop().run_in_executor(
+            state.pool, build_loaded_scene_descriptor, paths, LIMIT
+        )
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@app.get("/api/autosaves/{folder}/source")
+async def autosave_source_file(folder: str):
+    """Serve the saved source image from an autosave folder."""
+    from splat_studio.autosave import find_autosave_source, source_media_type
+
+    folder_path = _resolve_autosave_request_dir(folder)
+    source = find_autosave_source(folder_path)
+    if source is None:
+        raise HTTPException(404, "Saved source image is unavailable.")
+    return FileResponse(
+        source,
+        media_type=source_media_type(source),
+        headers={"Cache-Control": "private, max-age=300"},
+    )
+
+
+@app.get("/api/autosaves/{folder}/mask")
+async def autosave_mask_file(folder: str):
+    """Serve the saved mask PNG from an autosave folder."""
+    folder_path = _resolve_autosave_request_dir(folder)
+    mask = folder_path / "mask.png"
+    if not mask.is_file():
+        raise HTTPException(404, "Saved mask is unavailable.")
+    return FileResponse(
+        mask,
+        media_type="image/png",
+        headers={"Cache-Control": "private, max-age=300"},
+    )
+
+
+@app.get("/api/autosaves/{folder}/viewer")
+async def autosave_viewer_file(folder: str, request: Request):
+    """Serve the saved or cached SPV1 payload for an autosave folder."""
+    from splat_studio.autosave import autosave_spv1_cache_path
+
+    folder_path = _resolve_autosave_request_dir(folder)
+    spv1 = folder_path / "scene.spv1"
+    if not spv1.is_file():
+        spv1 = autosave_spv1_cache_path(request.app.state.storage, folder)
+    if not spv1.is_file():
+        raise HTTPException(404, "Saved viewer scene is unavailable.")
+    return FileResponse(
+        spv1,
+        media_type="application/octet-stream",
+        headers={"Cache-Control": "private, no-store"},
+    )
+
+
+@app.get("/api/autosaves/{folder}/scene")
+async def autosave_scene_file(folder: str):
+    """Serve ``scene.splat`` from an autosave folder."""
+    folder_path = _resolve_autosave_request_dir(folder)
+    splat = folder_path / "scene.splat"
+    if not splat.is_file():
+        raise HTTPException(404, "Saved splat scene is unavailable.")
+    return FileResponse(
+        splat,
+        media_type="application/octet-stream",
+        headers={"Cache-Control": "private, no-store"},
+    )
+
+
+@app.get("/api/autosaves/{folder}/scene.ply")
+async def autosave_ply_file(folder: str):
+    """Serve ``scene.ply`` from an autosave folder."""
+    folder_path = _resolve_autosave_request_dir(folder)
+    ply = folder_path / "scene.ply"
+    if not ply.is_file():
+        raise HTTPException(404, "Saved PLY scene is unavailable.")
+    return FileResponse(
+        ply,
+        media_type="application/octet-stream",
+        headers={"Cache-Control": "private, no-store"},
+    )
+
+
+@app.get("/api/autosaves/{folder}/hybrid/{rel_path:path}")
+async def autosave_hybrid_asset(folder: str, rel_path: str):
+    """Serve files inside an autosave folder's ``hybrid/`` bundle safely."""
+    folder_path = _resolve_autosave_request_dir(folder)
+    base_dir = (folder_path / "hybrid").resolve()
+    return _serve_hybrid_file(base_dir, rel_path)
 
 
 app.mount("/", StaticFiles(directory=WEB, html=True), name="studio")
