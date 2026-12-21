@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  Check,
   Crosshair,
   Grid3x3,
   ImageDown,
@@ -8,6 +9,7 @@ import {
   Smartphone,
   Undo2,
   Upload,
+  X,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
@@ -45,6 +47,7 @@ export function ViewportStage({ studio }) {
     hybridActions,
     maskUi,
     maskAction,
+    samBusy,
     chooseFiles,
   } = studio;
 
@@ -186,7 +189,15 @@ export function ViewportStage({ studio }) {
         `DEFOCUS ${Math.round((currentSource?.defocusStrength ?? 0.5) * 100)}%`,
       );
     }
-    telemetryParts.push(`${maskUi.tool.toUpperCase()} · ${maskUi.brushSize}px`);
+    if (maskUi.interactionMode === "sam") {
+      telemetryParts.push(
+        `SAM 3 · ${maskUi.samAction.toUpperCase()} · ${
+          samBusy ? "RUNNING…" : `${maskUi.samPointCount} PTS`
+        }`,
+      );
+    } else {
+      telemetryParts.push(`${maskUi.tool.toUpperCase()} · ${maskUi.brushSize}px`);
+    }
   } else if (currentSource) {
     telemetryParts.push(currentSource.isExample ? "EXAMPLE PHOTO" : "SOURCE PHOTO");
   }
@@ -613,6 +624,25 @@ export function ViewportStage({ studio }) {
 
           {viewTab === "mask" && (
             <>
+              {maskUi.hasSamPreview && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => maskAction("samApply")}
+                    className="inline-flex h-6 items-center gap-1 rounded-full bg-[var(--accent)] px-2.5 text-[11px] font-semibold text-[var(--accent-fg)] hover:opacity-90"
+                  >
+                    <Check className="size-3" /> Apply
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => maskAction("samClear")}
+                    className="inline-flex h-6 items-center gap-1 rounded-full px-2 text-[11px] font-medium text-[var(--studio-muted)] hover:bg-[var(--studio-elevated)] hover:text-[var(--studio-text)]"
+                  >
+                    <X className="size-3" /> Clear
+                  </button>
+                  <span className="h-4 w-px bg-[var(--studio-border-strong)]" />
+                </>
+              )}
               <button
                 type="button"
                 disabled={!maskUi.canUndo}

@@ -521,3 +521,174 @@ def test_focus_image_multipart_does_not_mutate_disk_mask_and_validates(
         assert edited_out.status_code == 200
         assert default_out.content != edited_out.content
         assert disk_mask_path.read_bytes() == original_disk_mask
+
+
+def test_sam3_endpoints_and_unload_before_reconstruct(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify SAM 3 point/text routes, validation, 503 auth, and unload."""
+    from splat_studio.layered.sam3_refine import (
+        Sam3AuthError,
+        Sam3Refiner,
+        SamPointResult,
+        SamTextInstance,
+    )
+
+    _patch_layered_env(monkeypatch)
+    monkeypatch.setattr(
+        "splat_studio.layered.sam3_refine.sam3_status",
+        lambda: (True, None),
+    )
+
+    unloaded: list[bool] = []
+    sample_png = _center_mask_png_bytes(32)
+
+    def fake_points(
+        self: Sam3Refiner,
+        job_id: str,
+        source: Path,
+        prompt: Any,
+        device: torch.device,
+    ) -> SamPointResult:
+        del self, job_id, source, device
+        assert len(prompt.points) >= 1
+        return SamPointResult(mask_png=sample_png, iou_score=0.91)
+
+    def fake_text(
+        self: Sam3Refiner,
+        source: Path,
+        text: str,
+        threshold: float,
+        device: torch.device,
+    ) -> list[SamTextInstance]:
+        del self, source, threshold, device
+        assert text == "person"
+        return [
+            SamTextInstance(
+                index=0,
+                score=0.94,
+                bbox=(2, 2, 14, 14),
+                area_fraction=0.5,
+                mask_png=sample_png,
+            )
+        ]
+
+    def fake_unload(self: Sam3Refiner) -> None:
+        del self
+        unloaded.append(True)
+
+    def fake_reconstruct(
+        self: LayeredRunner, request: ReconstructRequest
+    ) -> dict[str, Any]:
+        del self
+        request.splat_out.write_bytes(b"splat")
+        return {
+            "splats": 10,
+            "width": 16,
+            "height": 16,
+            "focal": 20.0,
+            "backend": "cpu",
+            "mode": "layered",
+            "timings": {},
+        }
+
+    monkeypatch.setattr(Sam3Refiner, "predict_points", fake_points)
+    monkeypatch.setattr(Sam3Refiner, "predict_text", fake_text)
+    monkeypatch.setattr(Sam3Refiner, "unload", fake_unload)
+    monkeypatch.setattr(LayeredRunner, "reconstruct", fake_reconstruct)
+
+    with TestClient(server.app) as client:
+        status_body = client.get("/api/status").json()
+        assert status_body["sam3_available"] is True
+        assert status_body["sam3_detail"] is None
+
+        assert (
+            client.post(
+                "/api/jobs/missing/sam-points",
+                json={"points": [[1, 1]], "labels": [1]},
+            ).status_code
+            == 404
+        )
+
+        resp = client.post(
+            "/api/jobs?mode=layered",
+            content=_png_bytes(),
+            headers={"content-type": "image/png"},
+        )
+        job_id = resp.json()["id"]
+        _poll_until(client, job_id, {"awaiting_mask"})
+
+        # Invalid point prompts return 400.
+        assert (
+            client.post(
+                f"/api/jobs/{job_id}/sam-points",
+                json={"points": [], "labels": []},
+            ).status_code
+            == 400
+        )
+        assert (
+            client.post(
+                f"/api/jobs/{job_id}/sam-points",
+                json={"points": [[4, 5]], "labels": [3]},
+            ).status_code
+            == 400
+        )
+
+        # Valid point refinement returns grayscale PNG + IoU header.
+        pt_resp = client.post(
+            f"/api/jobs/{job_id}/sam-points",
+            json={"points": [[8, 8]], "labels": [1]},
+        )
+        assert pt_resp.status_code == 200
+        assert pt_resp.headers["content-type"].startswith("image/png")
+        assert pt_resp.headers["x-sam3-iou"] == "0.9100"
+        assert pt_resp.content == sample_png
+
+        # Text validation + valid instance listing + serving.
+        assert (
+            client.post(
+                f"/api/jobs/{job_id}/sam-text",
+                json={"text": "   "},
+            ).status_code
+            == 400
+        )
+        text_resp = client.post(
+            f"/api/jobs/{job_id}/sam-text",
+            json={"text": "person", "threshold": 0.45},
+        )
+        assert text_resp.status_code == 200
+        body = text_resp.json()
+        assert len(body["instances"]) == 1
+        mask_url = body["instances"][0]["mask_url"]
+        inst_resp = client.get(mask_url)
+        assert inst_resp.status_code == 200
+        assert inst_resp.content == sample_png
+        assert (
+            client.get(f"/api/jobs/{job_id}/sam-instances/9").status_code == 404
+        )
+
+        # Auth errors map cleanly to 503.
+        def fake_auth_fail(*args: Any, **kwargs: Any) -> SamPointResult:
+            raise Sam3AuthError("no token")
+
+        monkeypatch.setattr(Sam3Refiner, "predict_points", fake_auth_fail)
+        auth_resp = client.post(
+            f"/api/jobs/{job_id}/sam-points",
+            json={"points": [[8, 8]], "labels": [1]},
+        )
+        assert auth_resp.status_code == 503
+
+        # Phase 2 reconstruct unloads SAM 3 before heavy 3D stages run.
+        unloaded.clear()
+        rec = client.post(f"/api/jobs/{job_id}/reconstruct", json={})
+        assert rec.status_code == 202
+        done = _poll_until(client, job_id, {"ready", "error"})
+        assert done["phase"] == "ready"
+        assert len(unloaded) >= 1
+        assert (
+            client.post(
+                f"/api/jobs/{job_id}/sam-points",
+                json={"points": [[8, 8]], "labels": [1]},
+            ).status_code
+            == 409
+        )

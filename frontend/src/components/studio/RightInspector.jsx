@@ -2,14 +2,19 @@ import { useMemo, useState } from "react";
 import {
   AlertTriangle,
   Brush,
+  Check,
   Cpu,
   Crosshair,
   Eraser,
   ImageDown,
   Layers3,
+  Loader2,
+  MousePointerClick,
   RotateCcw,
   Search,
+  Sparkles,
   Undo2,
+  X,
 } from "lucide-react";
 import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
@@ -413,8 +418,20 @@ function SplatInspector({ studio }) {
 }
 
 function MaskInspector({ studio }) {
-  const { currentSource, maskUi, maskAction } = studio;
+  const {
+    server,
+    currentSource,
+    maskUi,
+    maskAction,
+    samBusy,
+    samText,
+    samInstances,
+    selectedInstanceIds,
+    runSamText,
+  } = studio;
   if (!currentSource) return null;
+  const isSamMode = maskUi.interactionMode === "sam";
+  const samReady = Boolean(server.sam3_available);
 
   return (
     <div className="studio-scroll flex flex-1 flex-col gap-3.5 overflow-y-auto p-3">
@@ -463,26 +480,229 @@ function MaskInspector({ studio }) {
       </div>
 
       <div className="flex flex-col gap-1.5">
-        <span className="text-[11px] text-[var(--studio-muted)]">Brush Tool</span>
+        <span className="text-[11px] text-[var(--studio-muted)]">Tool Mode</span>
         <div className="seg-track grid w-full grid-cols-2">
           <button
             type="button"
             className="seg-btn w-full text-[11px]"
-            data-active={maskUi.tool === "add"}
-            onClick={() => maskAction("tool", "add")}
+            data-active={!isSamMode}
+            onClick={() => maskAction("interactionMode", "brush")}
           >
-            <Brush className="size-3" /> Add
+            <Brush className="size-3" /> Brush
           </button>
           <button
+            id="mask-mode-sam"
             type="button"
-            className="seg-btn w-full text-[11px]"
-            data-active={maskUi.tool === "erase"}
-            onClick={() => maskAction("tool", "erase")}
+            disabled={!samReady}
+            title={
+              samReady
+                ? "Refine mask with SAM 3 points or text concepts"
+                : server.sam3_detail || "SAM 3 unavailable"
+            }
+            className="seg-btn w-full text-[11px] disabled:opacity-40"
+            data-active={isSamMode}
+            onClick={() => maskAction("interactionMode", "sam")}
           >
-            <Eraser className="size-3" /> Erase
+            <Sparkles className="size-3" /> SAM 3
           </button>
         </div>
       </div>
+
+      {!isSamMode ? (
+        <div className="flex flex-col gap-1.5">
+          <span className="text-[11px] text-[var(--studio-muted)]">Brush Tool</span>
+          <div className="seg-track grid w-full grid-cols-2">
+            <button
+              type="button"
+              className="seg-btn w-full text-[11px]"
+              data-active={maskUi.tool === "add"}
+              onClick={() => maskAction("tool", "add")}
+            >
+              <Brush className="size-3" /> Add
+            </button>
+            <button
+              type="button"
+              className="seg-btn w-full text-[11px]"
+              data-active={maskUi.tool === "erase"}
+              onClick={() => maskAction("tool", "erase")}
+            >
+              <Eraser className="size-3" /> Erase
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div className="flex flex-col gap-2.5 rounded-md border border-[var(--studio-border)] bg-[var(--studio-bg)] p-2.5">
+          <div className="flex flex-col gap-1">
+            <span className="text-[10.5px] text-[var(--studio-muted)]">
+              Apply mode
+            </span>
+            <div className="seg-track grid w-full grid-cols-3">
+              {[
+                { id: "add", label: "+ Add" },
+                { id: "remove", label: "− Remove" },
+                { id: "replace", label: "Replace" },
+              ].map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className="seg-btn w-full px-1 text-[10.5px]"
+                  data-active={maskUi.samAction === item.id}
+                  onClick={() => maskAction("samAction", item.id)}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-1">
+            <div className="flex items-center justify-between text-[10.5px]">
+              <span className="text-[var(--studio-muted)]">Point prompt</span>
+              <span className="font-mono-num text-[var(--studio-text)]">
+                {maskUi.samPointCount} {maskUi.samPointCount === 1 ? "pin" : "pins"}
+              </span>
+            </div>
+            <div className="seg-track grid w-full grid-cols-2">
+              <button
+                type="button"
+                className="seg-btn w-full text-[10.5px]"
+                data-active={maskUi.samClickLabel === 1}
+                onClick={() => maskAction("samClickLabel", 1)}
+              >
+                <MousePointerClick className="size-3" /> + Include
+              </button>
+              <button
+                type="button"
+                className="seg-btn w-full text-[10.5px]"
+                data-active={maskUi.samClickLabel === 0}
+                onClick={() => maskAction("samClickLabel", 0)}
+              >
+                − Exclude
+              </button>
+            </div>
+            <p className="text-[10px] leading-snug text-[var(--studio-muted)]">
+              Left-click include · Right-click exclude · Click pin to remove.
+            </p>
+            <div className="grid grid-cols-2 gap-1">
+              <button
+                type="button"
+                disabled={maskUi.samPointCount === 0 || samBusy}
+                onClick={() => maskAction("samUndoPoint")}
+                className="h-6 rounded border border-[var(--studio-border)] bg-[var(--studio-elevated)] text-[10.5px] font-medium disabled:opacity-40"
+              >
+                Undo pin
+              </button>
+              <button
+                type="button"
+                disabled={
+                  (maskUi.samPointCount === 0 && !maskUi.hasSamPreview) || samBusy
+                }
+                onClick={() => maskAction("samClear")}
+                className="h-6 rounded border border-[var(--studio-border)] bg-[var(--studio-elevated)] text-[10.5px] font-medium disabled:opacity-40"
+              >
+                Clear
+              </button>
+            </div>
+          </div>
+
+          <form
+            className="flex flex-col gap-1.5 border-t border-[var(--studio-border)] pt-2"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void runSamText(samText);
+            }}
+          >
+            <span className="text-[10.5px] text-[var(--studio-muted)]">
+              Find by concept (instances)
+            </span>
+            <div className="flex gap-1">
+              <input
+                type="text"
+                value={samText}
+                onChange={(e) => maskAction("samText", e.target.value)}
+                placeholder="e.g. person, car, bag…"
+                aria-label="SAM 3 concept prompt"
+                className="h-7 min-w-0 flex-1 rounded-md border border-[var(--studio-border)] bg-[var(--studio-elevated)] px-2 text-[11px] text-[var(--studio-text)] placeholder:text-[var(--studio-muted)] focus:border-[var(--accent-border)] focus:outline-none"
+              />
+              <button
+                type="submit"
+                disabled={samBusy || !samText.trim()}
+                className="h-7 shrink-0 rounded-md border border-[var(--studio-border)] bg-[var(--studio-elevated)] px-2.5 text-[11px] font-medium text-[var(--studio-text)] hover:border-[var(--studio-border-strong)] disabled:opacity-40"
+              >
+                Find
+              </button>
+            </div>
+            {samInstances.length > 0 && (
+              <div className="flex flex-col gap-1 pt-0.5">
+                <div className="flex items-center justify-between text-[10px] text-[var(--studio-muted)]">
+                  <span>{samInstances.length} found</span>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => maskAction("samSelectAllInstances")}
+                      className="hover:text-[var(--accent)]"
+                    >
+                      All
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => maskAction("samSelectNoneInstances")}
+                      className="hover:text-[var(--accent)]"
+                    >
+                      None
+                    </button>
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-1">
+                  {samInstances.map((inst) => {
+                    const active = selectedInstanceIds.includes(inst.index);
+                    return (
+                      <button
+                        key={inst.index}
+                        type="button"
+                        data-active={active}
+                        onClick={() =>
+                          maskAction("samToggleInstance", inst.index)
+                        }
+                        className="seg-btn font-mono-num h-5 rounded-full border border-[var(--studio-border)] px-2 text-[10px]"
+                      >
+                        #{inst.index + 1} · {Math.round(inst.score * 100)}%
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </form>
+
+          {samBusy && (
+            <div className="flex items-center gap-1.5 text-[10.5px] text-[var(--accent)]">
+              <Loader2 className="size-3 animate-spin" />
+              <span>Running SAM 3…</span>
+            </div>
+          )}
+
+          {maskUi.hasSamPreview && (
+            <div className="grid grid-cols-2 gap-1.5 border-t border-[var(--studio-border)] pt-2">
+              <button
+                id="sam-apply-selection"
+                type="button"
+                onClick={() => maskAction("samApply")}
+                className="flex h-7 items-center justify-center gap-1 rounded-md bg-[var(--accent)] text-[11px] font-semibold text-[var(--accent-fg)] hover:opacity-90"
+              >
+                <Check className="size-3" /> Apply
+              </button>
+              <button
+                type="button"
+                onClick={() => maskAction("samClear")}
+                className="flex h-7 items-center justify-center gap-1 rounded-md border border-[var(--studio-border)] bg-[var(--studio-elevated)] text-[11px] font-medium text-[var(--studio-muted)] hover:text-[var(--studio-text)]"
+              >
+                <X className="size-3" /> Discard
+              </button>
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="flex items-center justify-between text-[11.5px]">
         <label htmlFor="mask-inpaint-switch" className="cursor-pointer">
@@ -496,20 +716,22 @@ function MaskInspector({ studio }) {
       </div>
 
       <div className="flex flex-col gap-2.5 border-t border-[var(--studio-border)] pt-3">
-        <div className="flex flex-col gap-1.5">
-          <div className="flex items-center justify-between text-[11px]">
-            <span className="text-[var(--studio-muted)]">Brush size</span>
-            <span className="font-mono-num">{maskUi.brushSize}px</span>
+        {!isSamMode && (
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center justify-between text-[11px]">
+              <span className="text-[var(--studio-muted)]">Brush size</span>
+              <span className="font-mono-num">{maskUi.brushSize}px</span>
+            </div>
+            <Slider
+              min={4}
+              max={80}
+              step={2}
+              value={[maskUi.brushSize]}
+              onValueChange={([v]) => maskAction("brushSize", v)}
+              aria-label="Mask brush size"
+            />
           </div>
-          <Slider
-            min={4}
-            max={80}
-            step={2}
-            value={[maskUi.brushSize]}
-            onValueChange={([v]) => maskAction("brushSize", v)}
-            aria-label="Mask brush size"
-          />
-        </div>
+        )}
 
         <div className="flex flex-col gap-1.5">
           <div className="flex items-center justify-between text-[11px]">
@@ -658,6 +880,12 @@ function PhotoInspector({ studio }) {
             <dt className="text-[var(--studio-muted)]">SAM 3D Objects</dt>
             <dd className="font-mono-num">
               {server.sam3d_available ? "Available" : "Unavailable"}
+            </dd>
+          </div>
+          <div className="flex justify-between" title={server.sam3_detail || ""}>
+            <dt className="text-[var(--studio-muted)]">SAM 3 Refine</dt>
+            <dd className="font-mono-num">
+              {server.sam3_available ? "Available" : "Unavailable"}
             </dd>
           </div>
         </dl>

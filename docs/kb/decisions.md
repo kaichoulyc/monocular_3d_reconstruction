@@ -1,6 +1,6 @@
 # Standing Decisions
 
-Verified against: `a819df1` (+ BiRefNet background defocus preview & full-resolution PNG export)
+Verified against: `6a78c61` (+ SAM 3 multi-point & concept/instance mask refinement)
 
 1. **Pure MoGe-2 + Self-Contained Gaussian Math (`Splat Studio`)**:
    - All Apple ML-SHARP checkpoints/sources (`third_party/ml-sharp/`), RK3588/RKNN NPU tooling (`tools/`, `rknn*.py`, `Dockerfile.compiler`, `run.sh`), and `push_bg_behind` ("move background to back") options were removed.
@@ -87,3 +87,8 @@ Verified against: `a819df1` (+ BiRefNet background defocus preview & full-resolu
     - Integrated directly inside the Python Web UI **Focus** Mask Editor (`phase="awaiting_mask"`), leaving the native Rust Desktop app unchanged and keeping 3D Gaussian Splat reconstruction sharp.
     - Uses **normalized convolution** over background-only weights (`clip(1 - alpha * 1.5, 0, 1)`) in both the live JS preview (`O(1)` sliding-window box blur on a `<= 512px` grid) and the full-resolution Python PNG export (`cv2.GaussianBlur` with `INTER_AREA`/`INTER_LINEAR` downsampling above `sigma = 8.0`) so subject colors do not bleed across silhouettes while scaling blur consistently across photo resolutions (`sigma = max(0.5, max(W, H) * 0.025 * strength^1.35)`).
     - `POST /api/jobs/{id}/focus-image` renders off the event loop (`asyncio.to_thread`), refreshes `_paused_at`, leaves `{id}.mask.png` untouched on disk, and keeps the job in `awaiting_mask` for iterative tweaking or proceeding directly to **Reconstruct 3D**.
+
+19. **Interactive SAM 3 Refinement & `transformers>=5.0` Upgrade (`splat_studio/layered/sam3_refine.py`, `matting.py`)**:
+    - Upgraded root `pyproject.toml` to `transformers>=5.0,<6` (keeping isolated `tools/gs_refine/` on Python 3.10 + `transformers<4.47`) to unlock native `Sam3TrackerModel` (multi-point prompts with cached per-job image embeddings) and `Sam3Model` (concept/instance text segmentation) from gated `facebook/sam3`.
+    - Live testing under `transformers 5.27.1` revealed `ZhengPeng7/BiRefNet` checkpoints load in FP16 by default; `SubjectMattingModel._ensure_loaded` passes `low_cpu_mem_usage=False` and casts `.float()` to preserve exact FP32 execution without meta-tensor errors.
+    - `Sam3Refiner` keeps at most one SAM 3 model on GPU at a time and is explicitly unloaded before Phase 2 `reconstruct` / `reconstruct_full`. Missing HF access degrades gracefully (`sam3_available: false`, `503` on SAM endpoints) without affecting brush editing, Background Defocus, or 3D reconstruction.

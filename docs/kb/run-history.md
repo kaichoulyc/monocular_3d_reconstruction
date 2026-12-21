@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `a819df1` (+ BiRefNet background defocus preview & full-resolution PNG export)
+Verified against: `6a78c61` (+ SAM 3 multi-point & concept/instance mask refinement)
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -528,3 +528,24 @@ Verified against: `a819df1` (+ BiRefNet background defocus preview & full-resolu
   - `pytest -v`: **`150 passed, 1 skipped`** (`46.14s`).
   - JS `node --test`: **`38/38 passed`** (`166.88ms`).
   - Frontend `vite build`: succeeded (`9.62s`, synced to `web/`).
+
+## 2026-12-21 — SAM 3 Interactive Multi-Point & Concept/Instance Mask Refinement
+- **Dependencies & Compatibility**:
+  - Upgraded root `pyproject.toml` / `uv.lock` from `transformers>=4.48,<5` to `transformers>=5.0,<6` (resolved `transformers==5.27.1`, `huggingface-hub==2.8.0`).
+  - Updated `splat_studio/layered/matting.py` (`SubjectMattingModel._ensure_loaded`) to pass `low_cpu_mem_usage=False` and cast `.float()` so `ZhengPeng7/BiRefNet` loads and runs cleanly in FP32 without `transformers 5.x` meta-tensor or FP16 mismatch errors.
+  - Updated `tests/test_autosave.py` multipart payload syntax for `httpx==0.29.0` strict typing.
+- **Implementation**:
+  - Added `splat_studio/layered/sam3_refine.py` (`Sam3Refiner`, `SamPointPrompt`, `SamPointResult`, `SamTextInstance`, `Sam3AuthError`, `resolve_sam3_model_ref`, `sam3_status`) integrating gated `facebook/sam3` (`Sam3TrackerModel` with cached per-job image embeddings + `Sam3Model` text/concept instance segmentation), unloading the inactive model on switch and releasing all VRAM before Phase 2 3D reconstruction.
+  - Updated `splat_studio/server.py` with `sam3_available`/`sam3_detail` on `GET /api/status`, `POST /api/jobs/{id}/sam-points`, `POST /api/jobs/{id}/sam-text`, `GET /api/jobs/{id}/sam-instances/{index}`, pre-3D `sam3_refiner.unload()`, and cache cleanup on prune/delete/shutdown.
+  - Extended `web/mask_editor.js` (`combineMaskWithSam`, `unionMasks`, `interactionMode="brush"|"sam"`, `samAction="add"|"remove"|"replace"`, left/right-click pin overlay, non-destructive live preview across `Overlay`/`Cutout`/`Defocus`, single-step undo apply, snapshot persistence).
+  - Updated `frontend/src/lib/api.js`, `useStudioStore.js`, `App.jsx` (`Enter`/`Escape` shortcuts), `RightInspector.jsx`, and `ViewportStage.jsx` with **`Brush | SAM 3`** mode switcher, **`+ Add | − Remove | Replace`**, **`+ Include | − Exclude`** pin controls, **Find by concept** text input with clickable instance chips, `Apply`/`Discard` actions, and `SAM 3 Refine` runtime status.
+  - Added `tests/test_sam3_refine.py` and expanded `tests/test_layered_api.py` and `tests/mask_editor.test.mjs`.
+  - Documented **SAM 3** (`facebook/sam3`, Meta SAM License, gated) in `README.md`, `THIRD_PARTY_NOTICES.md`, and `docs/kb/`.
+- **Live GPU Smoke Tests** (`NVIDIA GeForce RTX 4090 Laptop GPU`, `web/assets/example.webp`):
+  - **BiRefNet (`transformers 5.27.1`, FP32):** `OK` (`(512, 512) uint8`, coverage `0.5345`).
+  - **SAM 3 (`facebook/sam3`):** `status: (True, None)`; click 1 `63.61s` (incl. initial ~3.4 GB download + load + encode, `iou: 0.523`); click 2 (cached embeddings) **`0.046s`** (`iou: 0.89`); text `"person"` `7.87s` (incl. model swap load) -> `1` instance (`score: 0.983`, `bbox: (20, 16, 362, 512)`, `area: 0.406`); clean `unload()` (`121.5 MB` allocated).
+- **Quality Gates**:
+  - `ruff format --check` (`56` files), `ruff check`, strict `mypy` (`56` source files) — passed (`0` issues).
+  - `pytest`: **`156 passed, 1 skipped`** (`test_layered_api.py` 9/9 re-run green after `sam_text_endpoint` pre-validation fix).
+  - JS `node --test`: **`41/41 passed`** (`119.95ms`).
+  - Frontend `vite build`: succeeded (`11.86s`, synced to `web/`).

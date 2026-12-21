@@ -79,6 +79,29 @@ export async function exportFocusImageMultipart(jobId, formData) {
   return parseBlobResponse(resp);
 }
 
+export async function predictSamPoints(jobId, payload) {
+  const resp = await fetch(`/api/jobs/${jobId}/sam-points`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return parseBlobResponse(resp);
+}
+
+export async function predictSamText(jobId, payload) {
+  const resp = await fetch(`/api/jobs/${jobId}/sam-text`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function fetchMaskBlob(url) {
+  const resp = await fetch(url, { cache: "no-store" });
+  return parseBlobResponse(resp);
+}
+
 export function deleteJob(jobId) {
   return fetch(`/api/jobs/${jobId}`, { method: "DELETE" }).catch(() => {});
 }

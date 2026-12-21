@@ -467,18 +467,16 @@ def test_import_external_autosave_folder(
         (".DS_Store", b"junk", "application/octet-stream"),
         ("../escape.txt", b"nope", "text/plain"),
     ]
-    multipart = [
-        *[("paths", (None, rel)) for rel, _, _ in entries],
-        *[
-            ("files", (Path(rel).name, body, mime))
-            for rel, body, mime in entries
-        ],
+    paths_data = {"paths": [rel for rel, _, _ in entries]}
+    files_list = [
+        ("files", (Path(rel).name, body, mime)) for rel, body, mime in entries
     ]
 
     with TestClient(server.app) as client:
         resp = client.post(
             "/api/autosaves/import?folder=moved_scene-12345678",
-            files=multipart,
+            data=paths_data,
+            files=files_list,
         )
         assert resp.status_code == 200
         data = resp.json()
