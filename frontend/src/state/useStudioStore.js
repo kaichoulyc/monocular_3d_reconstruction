@@ -317,7 +317,6 @@ export function useStudioStore() {
     canUndo: false,
     dirty: false,
     interactionMode: "brush",
-    samAction: "add",
     samClickLabel: 1,
     samPointCount: 0,
     hasSamPreview: false,
@@ -435,7 +434,6 @@ export function useStudioStore() {
       canUndo: editor?.canUndo() ?? false,
       dirty: editor?.isDirty() ?? false,
       interactionMode: editor?.interactionMode ?? "brush",
-      samAction: editor?.samAction ?? "add",
       samClickLabel: editor?.samClickLabel ?? 1,
       samPointCount: editor?.samPoints?.length ?? 0,
       hasSamPreview: editor?.hasSamPreview?.() ?? false,
@@ -474,7 +472,7 @@ export function useStudioStore() {
         );
         if (reqId !== samReqIdRef.current) return;
         editor.setSamPreviewMask(alpha);
-        announce("SAM 3 selection ready. Click Apply or keep adding points.", false);
+        announce("Object selected. Choose Add, Remove, or Replace.", false);
       } catch (err) {
         if (reqId !== samReqIdRef.current) return;
         announce(err.message, true);
@@ -805,10 +803,6 @@ export function useStudioStore() {
         return;
       }
       if (maskEditorRef.current && maskEditorEntryIdRef.current === entry.id) {
-        if (targetMode === "layered" && maskEditorRef.current.hasSamPreview()) {
-          maskEditorRef.current.applySamSelection();
-          clearSamInstanceState();
-        }
         entry.maskState = maskEditorRef.current.exportState();
       }
       samReqIdRef.current += 1;
@@ -1365,10 +1359,6 @@ export function useStudioStore() {
     syncSources();
     announce("Rendering full-resolution focus PNG…", false);
     try {
-      if (maskEditorRef.current?.hasSamPreview()) {
-        maskEditorRef.current.applySamSelection();
-        clearSamInstanceState();
-      }
       const strength = clampDefocusStrength(entry.defocusStrength ?? 0.5);
       const edgeGrow = entry.edgeGrow ?? 0;
       const edgeFeather = entry.edgeFeather ?? 1;
@@ -1493,9 +1483,8 @@ export function useStudioStore() {
       } else if (action === "interactionMode") {
         editor?.setInteractionMode(value);
         syncMaskUi();
-      } else if (action === "samAction") {
-        editor?.setSamAction(value);
-        syncMaskUi();
+      } else if (action === "samHoverAction") {
+        editor?.setSamHoverAction(value ?? null);
       } else if (action === "samClickLabel") {
         editor?.setSamClickLabel(value);
         syncMaskUi();
@@ -1507,11 +1496,19 @@ export function useStudioStore() {
         clearSamInstanceState();
         editor?.clearSamSelection();
       } else if (action === "samApply") {
+        const mode =
+          value === "remove" || value === "replace" ? value : "add";
         samReqIdRef.current += 1;
         setSamBusy(false);
-        if (editor?.applySamSelection()) {
+        if (editor?.applySamSelection(mode)) {
           clearSamInstanceState();
-          announce("SAM 3 selection applied to mask.", false);
+          const msg =
+            mode === "remove"
+              ? "Removed selection from subject."
+              : mode === "replace"
+                ? "Replaced subject with selection."
+                : "Added selection to subject.";
+          announce(msg, false);
         }
       } else if (action === "samText") {
         setSamText(String(value ?? ""));

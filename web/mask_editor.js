@@ -370,7 +370,7 @@ export class MaskEditor {
     this.maxUndo = 20;
 
     this.interactionMode = "brush";
-    this.samAction = "add";
+    this.samHoverAction = null;
     this.samClickLabel = 1;
     this.samPoints = [];
     this.samPreviewAlpha = null;
@@ -455,6 +455,7 @@ export class MaskEditor {
     this.undoStack = [];
     this.samPoints = [];
     this.samPreviewAlpha = null;
+    this.samHoverAction = null;
     this.dirty = false;
     this.drawing = false;
     this.lastPt = null;
@@ -482,7 +483,6 @@ export class MaskEditor {
       tool: this.tool,
       brushSize: this.brushSize,
       interactionMode: this.interactionMode,
-      samAction: this.samAction,
       samClickLabel: this.samClickLabel,
       samPoints: this.samPoints.map((p) => ({ ...p })),
       samPreviewAlpha: this.samPreviewAlpha
@@ -506,10 +506,7 @@ export class MaskEditor {
     this.tool = state.tool;
     this.brushSize = state.brushSize;
     this.interactionMode = state.interactionMode === "sam" ? "sam" : "brush";
-    this.samAction =
-      state.samAction === "remove" || state.samAction === "replace"
-        ? state.samAction
-        : "add";
+    this.samHoverAction = null;
     this.samClickLabel = state.samClickLabel === 0 ? 0 : 1;
     this.samPoints = Array.isArray(state.samPoints)
       ? state.samPoints.map((p) => ({ ...p }))
@@ -557,15 +554,15 @@ export class MaskEditor {
     this.onChange();
   }
 
-  setSamAction(action) {
-    if (action === "remove" || action === "replace") {
-      this.samAction = action;
-    } else {
-      this.samAction = "add";
-    }
+  setSamHoverAction(action) {
+    const next =
+      action === "add" || action === "remove" || action === "replace"
+        ? action
+        : null;
+    if (this.samHoverAction === next) return;
+    this.samHoverAction = next;
     this.cachedImageData = null;
     this.render();
-    this.onChange();
   }
 
   setSamClickLabel(label) {
@@ -604,13 +601,16 @@ export class MaskEditor {
   clearSamSelection() {
     this.samPoints = [];
     this.samPreviewAlpha = null;
+    this.samHoverAction = null;
     this.cachedImageData = null;
     this.render();
     this.onChange();
   }
 
-  applySamSelection() {
+  applySamSelection(action = "add") {
     if (!this.samPreviewAlpha || !this.workingAlpha) return false;
+    const resolved =
+      action === "remove" || action === "replace" ? action : "add";
     if (this.undoStack.length >= this.maxUndo) {
       this.undoStack.shift();
     }
@@ -618,11 +618,12 @@ export class MaskEditor {
     this.workingAlpha = combineMaskWithSam(
       this.workingAlpha,
       this.samPreviewAlpha,
-      this.samAction,
+      resolved,
     );
     this.dirty = true;
     this.samPoints = [];
     this.samPreviewAlpha = null;
+    this.samHoverAction = null;
     this.cachedImageData = null;
     this.render();
     this.onChange();
@@ -703,6 +704,7 @@ export class MaskEditor {
     this.undoStack = [];
     this.samPoints = [];
     this.samPreviewAlpha = null;
+    this.samHoverAction = null;
     this.dirty = false;
     this.cachedImageData = null;
     this.render();
@@ -737,11 +739,14 @@ export class MaskEditor {
   render() {
     if (!this.photoRgba || !this.workingAlpha || !this.width || !this.height) return;
     if (!this.cachedImageData) {
-      const effectiveAlpha = this.samPreviewAlpha
+      const previewingAction = Boolean(
+        this.samPreviewAlpha && this.samHoverAction,
+      );
+      const effectiveAlpha = previewingAction
         ? combineMaskWithSam(
             this.workingAlpha,
             this.samPreviewAlpha,
-            this.samAction,
+            this.samHoverAction,
           )
         : this.workingAlpha;
       const displayAlpha = applyEdgePreview(
@@ -789,6 +794,43 @@ export class MaskEditor {
           out[o + 3] = 255;
         }
       }
+
+      if (this.samPreviewAlpha && !previewingAction) {
+        const sel = this.samPreviewAlpha;
+        const w = this.width;
+        const h = this.height;
+        for (let y = 0; y < h; y += 1) {
+          const row = y * w;
+          for (let x = 0; x < w; x += 1) {
+            const i = row + x;
+            const sv = sel[i];
+            if (sv <= 16) continue;
+            const o = i * 4;
+            const isEdge =
+              sv >= 128 &&
+              (x === 0 ||
+                x === w - 1 ||
+                y === 0 ||
+                y === h - 1 ||
+                sel[i - 1] < 128 ||
+                sel[i + 1] < 128 ||
+                sel[i - w] < 128 ||
+                sel[i + w] < 128);
+            if (isEdge) {
+              out[o] = 103;
+              out[o + 1] = 232;
+              out[o + 2] = 249;
+              out[o + 3] = 255;
+            } else {
+              const t = (sv / 255) * 0.36;
+              const k = 1 - t;
+              out[o] = Math.round(out[o] * k + 34 * t);
+              out[o + 1] = Math.round(out[o + 1] * k + 211 * t);
+              out[o + 2] = Math.round(out[o + 2] * k + 238 * t);
+            }
+          }
+        }
+      }
       this.cachedImageData = imgData;
     }
 
@@ -818,7 +860,7 @@ export class MaskEditor {
       for (const pt of this.samPoints) {
         this.ctx.beginPath();
         this.ctx.arc(pt.x, pt.y, pinR, 0, Math.PI * 2);
-        this.ctx.fillStyle = pt.label === 1 ? "#22c55e" : "#ef4444";
+        this.ctx.fillStyle = pt.label === 1 ? "#06b6d4" : "#f59e0b";
         this.ctx.fill();
         this.ctx.lineWidth = lineW;
         this.ctx.strokeStyle = "#ffffff";

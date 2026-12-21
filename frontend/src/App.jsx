@@ -58,9 +58,6 @@ export function App() {
         studio.resetView();
       } else if (key === "c") {
         studio.setCompareOpacity((v) => (v > 0 ? 0 : 0.5));
-      } else if (evt.key === "Enter" && studio.viewTab === "mask" && studio.maskUi.hasSamPreview) {
-        evt.preventDefault();
-        studio.maskAction("samApply");
       } else if (evt.key === "Escape") {
         const hasOverlay = document.querySelector(
           '[data-slot="popover-content"][data-state="open"], [data-slot="dialog-content"][data-state="open"]',

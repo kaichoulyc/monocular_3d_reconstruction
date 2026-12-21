@@ -1,6 +1,6 @@
 # Standing Decisions
 
-Verified against: `6a78c61` (+ SAM 3 multi-point & concept/instance mask refinement)
+Verified against: `10192ac` (+ SAM 3 two-step select-then-apply UX)
 
 1. **Pure MoGe-2 + Self-Contained Gaussian Math (`Splat Studio`)**:
    - All Apple ML-SHARP checkpoints/sources (`third_party/ml-sharp/`), RK3588/RKNN NPU tooling (`tools/`, `rknn*.py`, `Dockerfile.compiler`, `run.sh`), and `push_bg_behind` ("move background to back") options were removed.
@@ -92,3 +92,4 @@ Verified against: `6a78c61` (+ SAM 3 multi-point & concept/instance mask refinem
     - Upgraded root `pyproject.toml` to `transformers>=5.0,<6` (keeping isolated `tools/gs_refine/` on Python 3.10 + `transformers<4.47`) to unlock native `Sam3TrackerModel` (multi-point prompts with cached per-job image embeddings) and `Sam3Model` (concept/instance text segmentation) from gated `facebook/sam3`.
     - Live testing under `transformers 5.27.1` revealed `ZhengPeng7/BiRefNet` checkpoints load in FP16 by default; `SubjectMattingModel._ensure_loaded` passes `low_cpu_mem_usage=False` and casts `.float()` to preserve exact FP32 execution without meta-tensor errors.
     - `Sam3Refiner` keeps at most one SAM 3 model on GPU at a time and is explicitly unloaded before Phase 2 `reconstruct` / `reconstruct_full`. Missing HF access degrades gracefully (`sam3_available: false`, `503` on SAM endpoints) without affecting brush editing, Background Defocus, or 3D reconstruction.
+    - **Two-step "Select, then Act" UX:** Avoids confusing nested `+ Add`/`− Remove` and `+ Include`/`− Exclude` toggles by making SAM 3 strictly select an object/region first (cyan **Pick** / amber **Trim** pins or text instances -> cyan highlight + contour outline), then exposing explicit **`Add to Subject`**, **`Remove from Subject`**, and **`Replace Subject`** buttons with live hover preview.
