@@ -13,6 +13,7 @@ import numpy as np
 import numpy.typing as npt
 import torch
 from PIL import Image
+from scipy import ndimage
 
 from splat_studio.model import read_image
 
@@ -21,6 +22,9 @@ MAX_POINTS: int = 64
 MAX_TEXT_LEN: int = 120
 MAX_TEXT_INSTANCES: int = 20
 DEFAULT_TEXT_THRESHOLD: float = 0.45
+_MAX_HOLE_FRACTION: float = 0.005
+_MIN_HOLE_PX: int = 64
+_MIN_SPRINKLE_PX: int = 64
 
 _AUTH_HINT = (
     "Missing Hugging Face access for facebook/sam3. "
@@ -176,10 +180,68 @@ def _encode_alpha_png(alpha_u8: npt.NDArray[np.uint8]) -> bytes:
     return buf.getvalue()
 
 
-def _logits_to_alpha_u8(logits: torch.Tensor) -> npt.NDArray[np.uint8]:
-    probs = torch.sigmoid(logits.detach().float()).clamp(0.0, 1.0)
-    scaled = (probs * 255.0).round().cpu().numpy()
-    return np.asarray(scaled, dtype=np.uint8)
+def _protected_hole_labels(
+    labeled: npt.NDArray[np.int32],
+    negative_points: tuple[tuple[float, float], ...],
+) -> set[int]:
+    height, width = labeled.shape[:2]
+    protected: set[int] = set()
+    for x, y in negative_points:
+        ix = max(0, min(width - 1, round(x)))
+        iy = max(0, min(height - 1, round(y)))
+        label_id = int(labeled[iy, ix])
+        if label_id > 0:
+            protected.add(label_id)
+    return protected
+
+
+def _fill_small_holes(
+    fg: npt.NDArray[np.bool_],
+    fg_px: int,
+    negative_points: tuple[tuple[float, float], ...],
+) -> npt.NDArray[np.bool_]:
+    filled = np.asarray(ndimage.binary_fill_holes(fg), dtype=bool)
+    holes = filled & (~fg)
+    labeled_raw, n_holes = ndimage.label(holes)
+    if n_holes == 0:
+        return fg
+    labeled = np.asarray(labeled_raw, dtype=np.int32)
+    max_hole_px = max(_MIN_HOLE_PX, round(fg_px * _MAX_HOLE_FRACTION))
+    counts = np.bincount(labeled.ravel())
+    small = counts <= max_hole_px
+    small[0] = False
+    for prot_id in _protected_hole_labels(labeled, negative_points):
+        small[prot_id] = False
+    return np.asarray(fg | small[labeled], dtype=bool)
+
+
+def _drop_tiny_sprinkles(
+    fg: npt.NDArray[np.bool_], fg_px: int
+) -> npt.NDArray[np.bool_]:
+    labeled_raw, n_comp = ndimage.label(fg)
+    if n_comp <= 1:
+        return fg
+    labeled = np.asarray(labeled_raw, dtype=np.int32)
+    counts = np.bincount(labeled.ravel())
+    min_island = min(_MIN_SPRINKLE_PX, max(1, fg_px // 20))
+    keep = counts >= min_island
+    keep[0] = False
+    if not bool(keep.any()):
+        return fg
+    return np.asarray(keep[labeled], dtype=bool)
+
+
+def _clean_sam_binary_mask(
+    binary: npt.NDArray[np.bool_],
+    negative_points: tuple[tuple[float, float], ...] = (),
+) -> npt.NDArray[np.uint8]:
+    fg = np.asarray(binary, dtype=bool)
+    fg_px = int(np.count_nonzero(fg))
+    if fg_px == 0:
+        return np.zeros(fg.shape, dtype=np.uint8)
+    fg = _fill_small_holes(fg, fg_px, negative_points)
+    fg = _drop_tiny_sprinkles(fg, int(np.count_nonzero(fg)))
+    return np.where(fg, 255, 0).astype(np.uint8)
 
 
 def _clamp_prompt_points(
@@ -248,7 +310,7 @@ def _extract_instance_list(
             round(float(box[2])),
             round(float(box[3])),
         )
-        alpha_u8 = np.where(mask_arr, 255, 0).astype(np.uint8)
+        alpha_u8 = _clean_sam_binary_mask(mask_arr)
         instances.append(
             SamTextInstance(
                 index=len(instances),
@@ -403,19 +465,18 @@ class Sam3Refiner:
         )
         input_points = prompt_inputs["input_points"].to(device)
         input_labels = prompt_inputs["input_labels"].to(device)
-        multimask = len(prompt.points) == 1
         with torch.inference_mode():
             outputs = model(
                 image_embeddings=cached.image_embeddings,
                 input_points=input_points,
                 input_labels=input_labels,
-                multimask_output=multimask,
+                multimask_output=True,
             )
             masks_list = processor.post_process_masks(
                 outputs.pred_masks.detach().cpu(),
                 cached.original_sizes,
                 mask_threshold=0.0,
-                binarize=False,
+                binarize=True,
             )
         masks_tensor = cast(torch.Tensor, masks_list[0])
         if masks_tensor.ndim == 4:
@@ -423,7 +484,18 @@ class Sam3Refiner:
         best_idx, best_iou = _select_best_mask_index(
             outputs.iou_scores, int(masks_tensor.shape[0])
         )
-        alpha_u8 = _logits_to_alpha_u8(masks_tensor[best_idx])
+        raw_mask = masks_tensor[best_idx].detach().cpu().numpy()
+        selected = (
+            raw_mask > 0.0
+            if np.issubdtype(raw_mask.dtype, np.floating)
+            else raw_mask.astype(bool)
+        )
+        neg_pts = tuple(
+            (pt[0], pt[1])
+            for pt, lbl in zip(in_pts[0][0], in_lbls[0][0], strict=True)
+            if lbl == 0
+        )
+        alpha_u8 = _clean_sam_binary_mask(selected, negative_points=neg_pts)
         return SamPointResult(
             mask_png=_encode_alpha_png(alpha_u8),
             iou_score=best_iou,
