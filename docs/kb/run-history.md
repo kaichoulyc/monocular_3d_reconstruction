@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `13de776` (+ SAM 3 multimask binarization & pinhole cleanup)
+Verified against: `ce4a872` (+ `Edge softness` `0..30px` & `Refine Edges (BiRefNet)` rerun)
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -560,3 +560,19 @@ Verified against: `13de776` (+ SAM 3 multimask binarization & pinhole cleanup)
 - **Root Cause**: On `DSC_6972.jpg` (`1753×1169`), passing raw `sigmoid(logits)` from `Sam3TrackerModel` turned classification logits into patchy semi-transparent blotches (up to `32.56%` of the frame in `(20..235)/255` on 2-point prompts), `multimask_output=False` without prior mask logits dropped IoU from `0.949` to `0.869`, and upscaling `288×288` masks left `14–33` tiny pinholes (`0.08–0.35%` of FG area).
 - **Fix (`splat_studio/layered/sam3_refine.py`)**: Always use `multimask_output=True`, binarize at `mask_threshold=0.0` (`binarize=True`), and clean both point and text masks via `_clean_sam_binary_mask` (fill tiny interior holes `<= 0.5%` of FG area while protecting holes containing negative `Trim` points, drop tiny isolated sprinkles `< 64 px`). Added `test_clean_sam_mask_fills_pinholes_and_respects_negative_points` in `tests/test_sam3_refine.py`.
 - **Verification**: Live `DSC_6972.jpg` (`1pt`/`2pt`/`3pt` & text `"girl in black"`): `semi(20..235)=0.0000`, `interior_holes=0`, `hole_px=0`, `uniq=[0, 255]`, IoU `0.766` / `0.949` / `0.955`, text score `0.941`. `ruff format --check`, `ruff check`, strict `mypy` (`56` files, `0` issues), and `pytest` (**`157 passed, 1 skipped`**, `22.66s`) all passed.
+
+## 2026-12-21 — Wider Edge Softness (`0..30px`) & Tight BiRefNet Rerun on Fixed Subject
+- **Implementation**:
+  - Expanded `MAX_EDGE_FEATHER` from `10` to `30` across `MaskSettings` (`splat_studio/layered/matting.py`), `DefocusSettings` (`splat_studio/layered/defocus.py`), `clampEdgeParams` (`web/mask_editor.js`), and the `Edge softness` `<Slider>` (`RightInspector.jsx`).
+  - Upgraded `blur1D` in `web/mask_editor.js` to an `O(1)` sliding-window 2-pass separable box blur (`r = max(1, round(f * 0.65))`) so wide `10–30px` feathers render smoothly and instantaneously in live preview.
+  - Added `refine_mask_with_birefnet` (`splat_studio/layered/matting.py`), `LayeredRunner.matting` (`pipeline.py`), and `POST /api/jobs/{identifier}/refine-birefnet` (`server.py`): unloads `Sam3Refiner`, crops tightly around `mask >= 0.5` (`12%` pad, min `24px`), blurs far distractors outside the dilated elliptical band (`sigma = max(8.0, band * 0.75)`), reruns BiRefNet at `1024×1024`, gates with `max(biref * outer_soft, inner_soft)`, unloads BiRefNet in `finally`, and returns lossless grayscale `image/png` without mutating `{id}.mask.png` or leaving `awaiting_mask`.
+  - Added `replaceWorkingMask` (`web/mask_editor.js`), `refineMaskBiRefNetJson`/`refineMaskBiRefNetMultipart` (`api.js`), `birefBusy` & `refineWithBiRefNet` (`useStudioStore.js`), and the **`Refine Edges (BiRefNet)`** button (`RightInspector.jsx`) committing the refined matte as a single undo step.
+- **Visual Band-Width Tuning (`DSC_6972.jpg`)**:
+  - Initial `band = clamp(2.5%, 12..48px)` yielded `band=44px`, dropping the hair bun and swallowing an adjacent background girl's black leg (`iou=0.9134`, `holes=2`).
+  - A sweep (`10, 16, 24, 44px`) showed `band=16px` maximized IoU (`0.9480`) with `holes=0`, clean hair bun, and zero leg bleed. Tightened constants to `_REFINE_BAND_FRACTION = 0.01`, `_REFINE_MIN_BAND = 8`, `_REFINE_MAX_BAND = 18`.
+  - Verified live on `DSC_6972.jpg`: `"girl in black"` (`iou=0.9484`, `soft_edge_frac=0.0156`, `holes=0`), `"woman in black"` (`iou=0.9490`, `soft_edge_frac=0.0156`, `holes=0`).
+- **Quality Gates**:
+  - `ruff format --check` (`56` files), `ruff check`, strict `mypy` (`56` source files) — `0` issues.
+  - JS `node --test`: **`43/43 passed`** (`100ms`).
+  - `pytest`: **`159 passed, 1 skipped`**.
+  - Frontend `vite build`: succeeded (`5.36s`, synced to `web/`).

@@ -1,6 +1,6 @@
 # System Knowledge Base
 
-Verified against: `13de776` (+ SAM 3 multimask binarization & pinhole cleanup)
+Verified against: `ce4a872` (+ `Edge softness` `0..30px` & `Refine Edges (BiRefNet)` rerun)
 
 This knowledge base documents the architecture, tooling, standing decisions, and verified run history for **Splat Studio**, tracked in [`kaichoulyc/monocular_gausian_splatting`](https://github.com/kaichoulyc/monocular_gausian_splatting).
 
@@ -19,7 +19,7 @@ Check each file's **Verified against** commit against `HEAD` before relying on i
 
 | Guide | How It Works |
 | --- | --- |
-| [features/subject-focus.md](features/subject-focus.md) | Subject Focus (`mode="layered"`): BiRefNet matting, Mask Editor, SAM 3 point & concept/instance refinement, halo-free Background Defocus & Focus PNG export, LaMa inpainting/outpainting, MoGe-3, Poisson `1/Z` alignment, native pinhole FG lifting |
+| [features/subject-focus.md](features/subject-focus.md) | Subject Focus (`mode="layered"`): BiRefNet matting & fixed-subject edge rerun, Mask Editor (`0..30px` softness), SAM 3 point & concept/instance refinement, halo-free Background Defocus & Focus PNG export, LaMa inpainting/outpainting, MoGe-3, Poisson `1/Z` alignment, native pinhole FG lifting |
 | [features/full-scene-and-gs-refine.md](features/full-scene-and-gs-refine.md) | Full Scene (`mode="full"`) & `tools/gs_refine/`: isolated CUDA subprocess bridge, full-frame MoGe-3, tiled Full-SH 3DGS, parallax-matched tiled Difix3D+, preview turntable |
 | [features/multi-object-and-hybrid-meshes.md](features/multi-object-and-hybrid-meshes.md) | Multi-object extraction (`splat_studio/scene_objects/`), tiled Mask2Former, watertight FlexiCubes `.glb` meshes, `2048×2048` UV PNG baking, Spark + Three.js Hybrid 3D viewer |
 | [features/viewer-import-and-video.md](features/viewer-import-and-video.md) | SuperSplat-parity WebGL 2 viewer, `SPV1` binary format, off-thread depth sorting, `Framed \| Free 3D` navigation, `.ply`/`.splat`/`.spv1` import, H.264 looping MP4 export |

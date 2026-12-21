@@ -243,6 +243,11 @@ class LayeredRunner:
         self._fg_config = fg_config or _DEFAULT_FG_CONFIG
 
     @property
+    def matting(self) -> SubjectMattingModel:
+        """Return the configured BiRefNet subject matting model."""
+        return self._matting
+
+    @property
     def inpainter(self) -> BackgroundInpainter:
         """Return the configured background inpainter model."""
         return self._inpainter

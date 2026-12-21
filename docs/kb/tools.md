@@ -1,6 +1,6 @@
 # Tools & Architecture
 
-Verified against: `13de776` (+ SAM 3 multimask binarization & pinhole cleanup)
+Verified against: `ce4a872` (+ `Edge softness` `0..30px` & `Refine Edges (BiRefNet)` rerun)
 
 ## Windows Launcher (`run.ps1`, `run.bat`)
 
@@ -28,6 +28,7 @@ Verified against: `13de776` (+ SAM 3 multimask binarization & pinhole cleanup)
   - `GET /api/jobs/{identifier}/mask`: Streams the 8-bit grayscale subject mask PNG (`Cache-Control: private, no-store`).
   - `POST /api/jobs/{identifier}/sam-points`: Runs SAM 3 (`Sam3TrackerModel`) cumulative multi-point mask refinement with cached per-job image embeddings (`splat_studio/layered/sam3_refine.py`), returning soft grayscale `image/png` with `X-Sam3-Iou` header (`503` on missing gated auth).
   - `POST /api/jobs/{identifier}/sam-text` & `GET /api/jobs/{identifier}/sam-instances/{index}`: Runs SAM 3 (`Sam3Model`) text/concept instance segmentation (`<= 20` instances sorted by descending score), caches PNG masks on the paused job, and serves individual instance masks.
+  - `POST /api/jobs/{identifier}/refine-birefnet`: Unloads SAM 3, crops tightly around the supplied multipart `mask` (or stored `{id}.mask.png`), blurs far distractors outside a dilated edge band, reruns BiRefNet (`SubjectMattingModel`) at `1024×1024`, gates with the outer dilation and solid inner erosion envelopes (`splat_studio/layered/matting.py:refine_mask_with_birefnet`), and returns lossless grayscale `image/png` (`Cache-Control: private, no-store`) without mutating `{id}.mask.png` or leaving `awaiting_mask`.
   - `POST /api/jobs/{identifier}/focus-image`: Renders and downloads a full-resolution lossless RGB PNG (`<stem>-focus.png`, `Cache-Control: private, no-store`) of the sharp subject over a halo-free defocused background (`splat_studio/layered/defocus.py`). Accepts JSON or multipart with optional edited `mask` (`<= MAX_UPLOAD`), `defocus_strength` (`[0.0, 1.0]`), `edge_grow`, and `edge_feather`. Refreshes `_paused_at` without mutating `{id}.mask.png` or advancing the job out of `awaiting_mask`.
   - `GET /api/jobs/{identifier}/hybrid/{rel_path:path}`: Safely serves hybrid FlexiCubes mesh + 3DGS viewer assets (`.glb`, `.ply`, `.png`, `scene.json`) from the job's hybrid directory.
   - `POST /api/jobs/{identifier}/reconstruct`: Resumes a paused `awaiting_mask` job into Phase 2 `layered` (accepting multipart edited `mask`, `edge_grow`, `edge_feather`, `inpaint_bg`, or JSON) or switches to `full` mode (`202 Accepted`).

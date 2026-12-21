@@ -5,6 +5,7 @@ import {
   MaskEditor,
   applyBrushStroke,
   applyDefocusPreview,
+  applyEdgePreview,
   clampDefocusStrength,
   clampEdgeParams,
   combineMaskWithSam,
@@ -58,14 +59,31 @@ function createMockCanvas(width = 8, height = 8) {
   };
 }
 
-test("clampEdgeParams clamps grow to [-10, 10] and feather to [0, 10]", () => {
+test("clampEdgeParams clamps grow to [-10, 10] and feather to [0, 30]", () => {
   assert.deepEqual(clampEdgeParams(-25, -5), { grow: -10, feather: 0 });
-  assert.deepEqual(clampEdgeParams(25, 18), { grow: 10, feather: 10 });
+  assert.deepEqual(clampEdgeParams(25, 18), { grow: 10, feather: 18 });
+  assert.deepEqual(clampEdgeParams(25, 45), { grow: 10, feather: 30 });
   assert.deepEqual(clampEdgeParams(3.6, 2.2), { grow: 4, feather: 2 });
   assert.deepEqual(clampEdgeParams(Number.NaN, undefined), {
     grow: 0,
     feather: 0,
   });
+});
+
+test("applyEdgePreview produces smooth wide feathering across boundaries", () => {
+  const width = 120;
+  const height = 120;
+  const alpha = new Uint8ClampedArray(width * height).fill(0);
+  for (let y = 30; y < 90; y += 1) {
+    for (let x = 30; x < 90; x += 1) {
+      alpha[y * width + x] = 255;
+    }
+  }
+  const softened = applyEdgePreview(alpha, width, height, 0, 20);
+  assert.ok(softened[60 * width + 60] > 240);
+  assert.ok(softened[60 * width + 30] > 20 && softened[60 * width + 30] < 235);
+  assert.ok(softened[60 * width + 20] > 0);
+  assert.equal(softened[0], 0);
 });
 
 test("applyBrushStroke sets alpha=255 for add and alpha=0 for erase within radius", () => {
@@ -338,4 +356,40 @@ test("MaskEditor SAM selection renders cyan highlight, hover-previews actions, a
 
   assert.equal(editor.undo(), true);
   assert.deepEqual(editor.getMaskAlpha(), base);
+});
+
+test("MaskEditor replaceWorkingMask commits as one undo step and clears SAM state", () => {
+  const canvas = createMockCanvas(4, 4);
+  const editor = new MaskEditor(canvas, {
+    createOffscreenCanvas: (w, h) => createMockCanvas(w, h),
+  });
+  const base = new Uint8ClampedArray(16).fill(0);
+  base[0] = 255;
+  editor.loadFromBuffers({
+    width: 4,
+    height: 4,
+    photoRgba: new Uint8ClampedArray(16 * 4).fill(180),
+    maskAlpha: base,
+  });
+
+  const sam = new Uint8ClampedArray(16).fill(0);
+  sam[1] = 255;
+  editor.setInteractionMode("sam");
+  editor.setSamPreviewMask(sam);
+  assert.equal(editor.hasSamPreview(), true);
+
+  // Wrong-length buffer is ignored safely.
+  assert.equal(editor.replaceWorkingMask(new Uint8ClampedArray(4)), false);
+  assert.equal(editor.isDirty(), false);
+
+  const refined = new Uint8ClampedArray(16).fill(128);
+  assert.equal(editor.replaceWorkingMask(refined), true);
+  assert.equal(editor.hasSamPreview(), false);
+  assert.equal(editor.isDirty(), true);
+  assert.equal(editor.canUndo(), true);
+  assert.deepEqual(editor.getMaskAlpha(), refined);
+
+  assert.equal(editor.undo(), true);
+  assert.deepEqual(editor.getMaskAlpha(), base);
+  assert.equal(editor.isDirty(), false);
 });

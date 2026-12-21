@@ -3,7 +3,7 @@ export function clampEdgeParams(grow, feather) {
   const f = Number.isFinite(Number(feather)) ? Math.round(Number(feather)) : 0;
   return {
     grow: Math.max(-10, Math.min(10, g)),
-    feather: Math.max(0, Math.min(10, f)),
+    feather: Math.max(0, Math.min(30, f)),
   };
 }
 
@@ -314,16 +314,37 @@ function morph1D(src, width, height, radius, isDilate, horizontal) {
 
 function blur1D(src, width, height, radius, horizontal) {
   const dst = new Uint8ClampedArray(src.length);
+  if (radius <= 0 || width <= 0 || height <= 0) {
+    dst.set(src);
+    return dst;
+  }
   const win = radius * 2 + 1;
-  for (let y = 0; y < height; y += 1) {
-    for (let x = 0; x < width; x += 1) {
+  if (horizontal) {
+    for (let y = 0; y < height; y += 1) {
+      const rowOff = y * width;
       let sum = 0;
       for (let k = -radius; k <= radius; k += 1) {
-        const sx = horizontal ? Math.max(0, Math.min(width - 1, x + k)) : x;
-        const sy = horizontal ? y : Math.max(0, Math.min(height - 1, y + k));
-        sum += src[sy * width + sx];
+        sum += src[rowOff + Math.max(0, Math.min(width - 1, k))];
       }
+      for (let x = 0; x < width; x += 1) {
+        dst[rowOff + x] = Math.round(sum / win);
+        const remX = Math.max(0, Math.min(width - 1, x - radius));
+        const addX = Math.max(0, Math.min(width - 1, x + radius + 1));
+        sum += src[rowOff + addX] - src[rowOff + remX];
+      }
+    }
+    return dst;
+  }
+  for (let x = 0; x < width; x += 1) {
+    let sum = 0;
+    for (let k = -radius; k <= radius; k += 1) {
+      sum += src[Math.max(0, Math.min(height - 1, k)) * width + x];
+    }
+    for (let y = 0; y < height; y += 1) {
       dst[y * width + x] = Math.round(sum / win);
+      const remY = Math.max(0, Math.min(height - 1, y - radius));
+      const addY = Math.max(0, Math.min(height - 1, y + radius + 1));
+      sum += src[addY * width + x] - src[remY * width + x];
     }
   }
   return dst;
@@ -340,8 +361,12 @@ export function applyEdgePreview(alpha, width, height, grow, feather) {
     current = morph1D(current, width, height, r, dilate, false);
   }
   if (f > 0) {
-    current = blur1D(current, width, height, f, true);
-    current = blur1D(current, width, height, f, false);
+    // 2-pass separable box blur closely approximates a Gaussian edge feather.
+    const r = Math.max(1, Math.round(f * 0.65));
+    current = blur1D(current, width, height, r, true);
+    current = blur1D(current, width, height, r, false);
+    current = blur1D(current, width, height, r, true);
+    current = blur1D(current, width, height, r, false);
   }
   return current;
 }
@@ -620,6 +645,29 @@ export class MaskEditor {
       this.samPreviewAlpha,
       resolved,
     );
+    this.dirty = true;
+    this.samPoints = [];
+    this.samPreviewAlpha = null;
+    this.samHoverAction = null;
+    this.cachedImageData = null;
+    this.render();
+    this.onChange();
+    return true;
+  }
+
+  replaceWorkingMask(alpha) {
+    if (
+      !this.workingAlpha ||
+      !alpha ||
+      alpha.length !== this.workingAlpha.length
+    ) {
+      return false;
+    }
+    if (this.undoStack.length >= this.maxUndo) {
+      this.undoStack.shift();
+    }
+    this.undoStack.push(new Uint8ClampedArray(this.workingAlpha));
+    this.workingAlpha = new Uint8ClampedArray(alpha);
     this.dirty = true;
     this.samPoints = [];
     this.samPreviewAlpha = null;
