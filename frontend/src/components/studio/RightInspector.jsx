@@ -5,6 +5,7 @@ import {
   Cpu,
   Crosshair,
   Eraser,
+  ImageDown,
   Layers3,
   RotateCcw,
   Search,
@@ -433,10 +434,10 @@ function MaskInspector({ studio }) {
 
       <div className="flex flex-col gap-1.5">
         <span className="text-[11px] text-[var(--studio-muted)]">Preview</span>
-        <div className="seg-track grid w-full grid-cols-2">
+        <div className="seg-track grid w-full grid-cols-3">
           <button
             type="button"
-            className="seg-btn w-full text-[11px]"
+            className="seg-btn w-full px-1 text-[11px]"
             data-active={maskUi.view === "overlay"}
             onClick={() => maskAction("view", "overlay")}
           >
@@ -444,11 +445,19 @@ function MaskInspector({ studio }) {
           </button>
           <button
             type="button"
-            className="seg-btn w-full text-[11px]"
+            className="seg-btn w-full px-1 text-[11px]"
             data-active={maskUi.view === "cutout"}
             onClick={() => maskAction("view", "cutout")}
           >
             Cutout
+          </button>
+          <button
+            type="button"
+            className="seg-btn w-full px-1 text-[11px]"
+            data-active={maskUi.view === "defocus"}
+            onClick={() => maskAction("view", "defocus")}
+          >
+            Defocus
           </button>
         </div>
       </div>
@@ -536,6 +545,40 @@ function MaskInspector({ studio }) {
             aria-label="Mask edge softness"
           />
         </div>
+      </div>
+
+      <div className="flex flex-col gap-2 border-t border-[var(--studio-border)] pt-3">
+        <div className="flex flex-col gap-1.5">
+          <div className="flex items-center justify-between text-[11px]">
+            <span className="text-[var(--studio-muted)]">Background defocus</span>
+            <span className="font-mono-num">
+              {Math.round((currentSource.defocusStrength ?? 0.5) * 100)}%
+            </span>
+          </div>
+          <Slider
+            min={0}
+            max={100}
+            step={1}
+            value={[Math.round((currentSource.defocusStrength ?? 0.5) * 100)]}
+            onValueChange={([v]) => maskAction("defocusStrength", v / 100)}
+            aria-label="Background defocus strength"
+          />
+        </div>
+        <p className="text-[10.5px] leading-snug text-[var(--studio-muted)]">
+          Blurs non-subject regions for 2D PNG export. 3D scene stays sharp.
+        </p>
+        <button
+          id="export-focus-image"
+          type="button"
+          disabled={currentSource.exportingFocus || currentSource.pending}
+          onClick={() => maskAction("exportFocus")}
+          className="flex h-7 w-full items-center justify-center gap-1.5 rounded-md border border-[var(--studio-border)] bg-[var(--studio-elevated)] text-[11px] font-medium text-[var(--studio-text)] hover:border-[var(--studio-border-strong)] disabled:opacity-40"
+        >
+          <ImageDown className="size-3.5" />
+          <span>
+            {currentSource.exportingFocus ? "Exporting PNG…" : "Export Focus PNG"}
+          </span>
+        </button>
       </div>
 
       <div className="grid grid-cols-2 gap-1.5">

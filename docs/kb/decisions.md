@@ -1,6 +1,6 @@
 # Standing Decisions
 
-Verified against: `ed12eee` (reworked Optical Darkroom UI & native Hybrid 3D Review)
+Verified against: `a819df1` (+ BiRefNet background defocus preview & full-resolution PNG export)
 
 1. **Pure MoGe-2 + Self-Contained Gaussian Math (`Splat Studio`)**:
    - All Apple ML-SHARP checkpoints/sources (`third_party/ml-sharp/`), RK3588/RKNN NPU tooling (`tools/`, `rknn*.py`, `Dockerfile.compiler`, `run.sh`), and `push_bg_behind` ("move background to back") options were removed.
@@ -82,3 +82,8 @@ Verified against: `ed12eee` (reworked Optical Darkroom UI & native Hybrid 3D Rev
     - Retires the boxed 3-column dashboard, imperative DOM controller (`web/app.js`), and standalone iframe viewer (`frontend/hybrid.html` / `frontend/src/hybrid.js`) in favor of a full-bleed (`100dvh`) React workspace (`useStudioStore.js`, `TopBar`, `LeftDock`, `ViewportStage`, `RightInspector`, `TelemetryBar`, `ShortcutsDialog`) with live 4-swatch accent palettes (`Cine Amber`, `Electric Cyan`, `Rangefinder Mint`, `Signal Vermilion` synced to Three.js highlight wireframes), Dark/Light toggle, Zen mode (`Z`), keyboard shortcuts (`?`), **Original Photo Compare Overlay**, and full parity with `main`'s autosave browser and folder loader.
     - Embeds `HybridEngine` (`Spark + Three.js`) directly inside `ViewportStage.jsx` with `rAF` pause/resume across tabs (preventing WebGL context churn), raycast 3D picking + hover wireframes, smooth fly-to (`F`), Axis Gizmo presets, and Scene Outliner filtering/batch actions.
     - Keeps pure JS engine modules (`web/viewer.js`, `web/sort_worker.js`, `web/mask_editor.js`, `web/video_export.js`, `web/workflow.js`) untouched so all existing `node --test` suites stay green, routes both `server.py`/`autosave.py` `hybrid_url` and CLI `serve.py` onto `/?hybrid=<scene_json_url>`, and keeps a minimal `web/hybrid.html` redirect for backwards compatibility.
+
+18. **Halo-Free Background Defocus & 2D-Only Focus PNG Export (`splat_studio/layered/defocus.py`, `web/mask_editor.js`)**:
+    - Integrated directly inside the Python Web UI **Focus** Mask Editor (`phase="awaiting_mask"`), leaving the native Rust Desktop app unchanged and keeping 3D Gaussian Splat reconstruction sharp.
+    - Uses **normalized convolution** over background-only weights (`clip(1 - alpha * 1.5, 0, 1)`) in both the live JS preview (`O(1)` sliding-window box blur on a `<= 512px` grid) and the full-resolution Python PNG export (`cv2.GaussianBlur` with `INTER_AREA`/`INTER_LINEAR` downsampling above `sigma = 8.0`) so subject colors do not bleed across silhouettes while scaling blur consistently across photo resolutions (`sigma = max(0.5, max(W, H) * 0.025 * strength^1.35)`).
+    - `POST /api/jobs/{id}/focus-image` renders off the event loop (`asyncio.to_thread`), refreshes `_paused_at`, leaves `{id}.mask.png` untouched on disk, and keeps the job in `awaiting_mask` for iterative tweaking or proceeding directly to **Reconstruct 3D**.

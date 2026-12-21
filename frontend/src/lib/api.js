@@ -6,6 +6,14 @@ export async function parseJsonResponse(response) {
   return data;
 }
 
+async function parseBlobResponse(response) {
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({}));
+    throw new Error(data.detail || `The server returned ${response.status}.`);
+  }
+  return response.blob();
+}
+
 export async function fetchStatus() {
   const resp = await fetch("/api/status", { cache: "no-store" });
   return parseJsonResponse(resp);
@@ -52,6 +60,23 @@ export async function reconstructJobMultipart(jobId, formData) {
     body: formData,
   });
   return parseJsonResponse(resp);
+}
+
+export async function exportFocusImageJson(jobId, payload) {
+  const resp = await fetch(`/api/jobs/${jobId}/focus-image`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return parseBlobResponse(resp);
+}
+
+export async function exportFocusImageMultipart(jobId, formData) {
+  const resp = await fetch(`/api/jobs/${jobId}/focus-image`, {
+    method: "POST",
+    body: formData,
+  });
+  return parseBlobResponse(resp);
 }
 
 export function deleteJob(jobId) {

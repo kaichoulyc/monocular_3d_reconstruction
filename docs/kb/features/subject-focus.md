@@ -1,6 +1,6 @@
 # Subject Focus (`Focus` / Layered Mode)
 
-Verified against: `2914367`
+Verified against: `a819df1` (+ BiRefNet background defocus preview & full-resolution PNG export)
 
 ## Purpose
 
@@ -12,8 +12,9 @@ Verified against: `2914367`
    - Validates and loads the image via `read_image` (EXIF transpose, focal length extraction from EXIF tags `41989`/`37386` with 30 mm fallback).
    - `SubjectMattingModel` (`splat_studio/layered/matting.py`) runs **BiRefNet** (`ZhengPeng7/BiRefNet`) to generate an 8-bit grayscale subject alpha mask and computes `coverage` / `is_no_subject`.
    - The job pauses at `phase="awaiting_mask"`, exposing `GET /api/jobs/{id}/mask`.
-2. **Interactive Mask Refinement (`web/mask_editor.js`):**
-   - Users inspect the mask in `Overlay` or `Cutout` mode, paint with `Add` / `Erase` brushes (with `Undo` / `Reset`), tune morphological `Edge grow` (`-10..+10px`) and Gaussian `Edge softness` (`0..10px`), and choose `Inpaint` vs. `No inpaint`.
+2. **Interactive Mask Refinement & Background Defocus (`web/mask_editor.js`, `splat_studio/layered/defocus.py`):**
+   - Users inspect the mask in `Overlay`, `Cutout`, or `Defocus` mode, paint with `Add` / `Erase` brushes (with `Undo` / `Reset`), tune morphological `Edge grow` (`-10..+10px`) and Gaussian `Edge softness` (`0..10px`), and choose `Inpaint` vs. `No inpaint`.
+   - Users can adjust **Background defocus** strength (`0%–100%`, default `50%`) to preview out-of-focus non-subject regions in real time (downsampled `O(1)` sliding-window normalized-convolution blur in `web/mask_editor.js`, auto-switching to `Defocus` view on slider drag) and click **Export Focus PNG** (`POST /api/jobs/{id}/focus-image`) to download a full-resolution lossless PNG (`<name>-focus.png`) with the sharp subject composited over a halo-free defocused background. Exporting keeps the job paused in `awaiting_mask` (refreshing `_paused_at`) without modifying the stored mask or affecting 3D reconstruction (which remains sharp).
    - Users can also switch the paused job to `Full Scene` before resuming.
 3. **Phase 2 — Sequential Reconstruction (`POST /api/jobs/{id}/reconstruct`):**
    - `LayeredRunner.reconstruct` (`splat_studio/layered/pipeline.py`) runs each heavy stage sequentially with explicit unloading and `torch.cuda.empty_cache()` between stages:
@@ -31,6 +32,7 @@ Verified against: `2914367`
 - **Pure-PyTorch MoGe-3 (`splat_studio/layered/moge3.py`):** Pairs the shared `moge.model.v2.MoGeModel` ViT-L backbone (`remap_output="exp"`) with a pure-PyTorch 5-level `Sparse3DUNet` refiner (`[32, 64, 128, 256, 512]` channels, `refiner_depth_resolution=256.0`, `NeighborCache` packed `int64` sort + `torch.searchsorted`, active-edge `SubmanifoldConv3d`, `PoolDown`/`NearestUp`, FP32 `voxelize`). Runs identically on CUDA and CPU with zero `FlexGEMM`/`Triton` dependencies.
 - **Uniform Pinhole Lifting:** Uses `_pinhole_points_from_depth` and `INTER_AREA` normal downsampling instead of `INTER_NEAREST` `(X, Y)` strides to prevent square waffle-grid artifacts at high foreground resolution.
 - **Anisotropic Grazing Stretching:** Tangentially stretches slanted-surface Gaussians (`max_grazing_stretch=3.0` FG, `12.0` BG) and applies overlap-compensated opacity (`opacity_overlap=2.5`, `radius_factor=1.25`, `alpha_threshold=0.08`) so floors and walls remain gap-free without bloating silhouettes.
+- **Background Defocus (`splat_studio/layered/defocus.py`):** Uses normalized convolution over background-only pixels (`bg_weight = clip(1 - alpha * 1.5, 0, 1)`) so bright foreground colors do not bleed into defocused background silhouettes. Resolution-independent sigma follows `max(0.5, max(W, H) * 0.025 * strength^1.35)` (`0.0` returns an exact RGB copy). For `sigma > 8.0`, Gaussian blur downscales with `INTER_AREA`, blurs at `sigma <= 8.0`, and upscales with `INTER_LINEAR` before compositing the full-resolution sharp subject.
 - **Coordinate Space:** Lifting occurs in metric/NDC camera space (`+X` right, `+Y` down, `+Z` forward); unprojection via `splat_studio/gaussians.py` emits metric OpenCV coordinates for `.ply` and `SPV1`.
 
 ## Key Invariants & Edge Cases
@@ -43,8 +45,8 @@ Verified against: `2914367`
 
 ## Controls, API & Environment Variables
 
-- **UI:** Mode toggle `Focus` (or `Subject Focus` in Mask Preview), Mask Editor controls (`Overlay`/`Cutout`, `Add`/`Erase`, `Brush`, `Edge grow`, `Edge softness`, `Inpaint`/`No inpaint`, `Undo`, `Reset`, `Switch to Full Scene`, `Reconstruct 3D`).
-- **API:** `POST /api/jobs?mode=layered`, `GET /api/jobs/{id}/mask`, `POST /api/jobs/{id}/reconstruct` (multipart edited `mask`, `edge_grow`, `edge_feather`, `inpaint_bg`), `DELETE /api/jobs/{id}`, `GET /api/jobs/{id}/viewer`, `GET /api/jobs/{id}/scene`, `POST`/`GET /api/jobs/{id}/scene.ply`.
+- **UI:** Mode toggle `Focus` (or `Subject Focus` in Mask Preview), Mask Editor controls (`Overlay`/`Cutout`/`Defocus`, `Add`/`Erase`, `Brush`, `Edge grow`, `Edge softness`, `Background defocus`, `Export Focus PNG` / bottom HUD `Export PNG`, `Inpaint`/`No inpaint`, `Undo`, `Reset`, `Switch to Full Scene`, `Reconstruct 3D`).
+- **API:** `POST /api/jobs?mode=layered`, `GET /api/jobs/{id}/mask`, `POST /api/jobs/{id}/focus-image` (JSON or multipart edited `mask`, `defocus_strength` in `[0, 1]`, `edge_grow`, `edge_feather`; returns full-res `image/png` attachment without advancing the job), `POST /api/jobs/{id}/reconstruct` (multipart edited `mask`, `edge_grow`, `edge_feather`, `inpaint_bg`), `DELETE /api/jobs/{id}`, `GET /api/jobs/{id}/viewer`, `GET /api/jobs/{id}/scene`, `POST`/`GET /api/jobs/{id}/scene.ply`.
 - **Env vars:** `SPLAT_MOGE_VERSION` (`3` default | `2`), `SPLAT_MOGE_REFINE_STEPS` (`0`–`3`, default `3`), `SPLAT_TORCH_DEVICE` (`auto` | `cuda` | `mps` | `cpu`), `SPLAT_VIEW_SPLATS` (default `2500000`).
 
 ## Fallbacks & Failure Modes
