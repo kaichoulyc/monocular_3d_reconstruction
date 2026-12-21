@@ -342,3 +342,182 @@ def test_subject360_mode_rejected_and_status_omits_360_models(
             headers={"content-type": "image/png"},
         )
         assert bad_mode.status_code == 400
+
+
+def _split_scene_png_bytes() -> bytes:
+    """Create a 32x32 RGB PNG: red center subject on checkered background."""
+    buf = io.BytesIO()
+    img = Image.new("RGB", (32, 32), color=(0, 0, 255))
+    pixels = img.load()
+    assert pixels is not None
+    for y in range(32):
+        for x in range(32):
+            if 10 <= x < 22 and 10 <= y < 22:
+                pixels[x, y] = (255, 0, 0)
+            elif ((x // 2) + (y // 2)) % 2 == 0:
+                pixels[x, y] = (20, 20, 220)
+            else:
+                pixels[x, y] = (220, 220, 20)
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _center_mask_png_bytes(size: int = 32) -> bytes:
+    """Create a grayscale mask PNG with white center square."""
+    buf = io.BytesIO()
+    mask = Image.new("L", (size, size), color=0)
+    pixels = mask.load()
+    assert pixels is not None
+    for y in range(10, 22):
+        for x in range(10, 22):
+            pixels[x, y] = 255
+    mask.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_focus_image_export_json_keeps_job_paused_and_allows_reconstruct(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify JSON focus-image export returns PNG and keeps awaiting_mask."""
+
+    def seg(
+        self: LayeredRunner,
+        source: Path,
+        mask_out: Path,
+        device: torch.device,
+    ) -> dict[str, Any]:
+        del self, source, device
+        mask_out.write_bytes(_center_mask_png_bytes())
+        return {
+            "width": 32,
+            "height": 32,
+            "focal": 20.0,
+            "coverage": 0.14,
+            "no_subject_detected": False,
+        }
+
+    def fake_reconstruct(
+        self: LayeredRunner, request: ReconstructRequest
+    ) -> dict[str, Any]:
+        del self
+        request.splat_out.write_bytes(b"splat")
+        return {
+            "splats": 10,
+            "width": 32,
+            "height": 32,
+            "focal": 20.0,
+            "backend": "cpu",
+            "mode": "layered",
+            "timings": {},
+        }
+
+    monkeypatch.setattr(LayeredRunner, "segment", seg)
+    monkeypatch.setattr(LayeredRunner, "reconstruct", fake_reconstruct)
+
+    with TestClient(server.app) as client:
+        resp = client.post(
+            "/api/jobs?mode=layered&filename=portrait.jpg",
+            content=_split_scene_png_bytes(),
+            headers={"content-type": "image/png"},
+        )
+        assert resp.status_code == 202
+        job_id = resp.json()["id"]
+        _poll_until(client, job_id, {"awaiting_mask"})
+
+        export_resp = client.post(
+            f"/api/jobs/{job_id}/focus-image",
+            json={
+                "defocus_strength": 0.8,
+                "edge_grow": 0,
+                "edge_feather": 0,
+            },
+        )
+        assert export_resp.status_code == 200
+        assert export_resp.headers["content-type"].startswith("image/png")
+        assert (
+            'filename="portrait-focus.png"'
+            in export_resp.headers["content-disposition"]
+        )
+        with Image.open(io.BytesIO(export_resp.content)) as out_img:
+            assert out_img.mode == "RGB"
+            assert out_img.size == (32, 32)
+            assert out_img.getpixel((16, 16)) == (255, 0, 0)
+
+        assert client.get(f"/api/jobs/{job_id}").json()["phase"] == (
+            "awaiting_mask"
+        )
+
+        rec = client.post(f"/api/jobs/{job_id}/reconstruct", json={})
+        assert rec.status_code == 202
+        done = _poll_until(client, job_id, {"ready", "error"})
+        assert done["phase"] == "ready"
+
+        conflict = client.post(f"/api/jobs/{job_id}/focus-image", json={})
+        assert conflict.status_code == 409
+
+
+def test_focus_image_multipart_does_not_mutate_disk_mask_and_validates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify multipart mask export leaves disk mask untouched and validates."""
+    _patch_layered_env(monkeypatch)
+    with TestClient(server.app) as client:
+        assert (
+            client.post(
+                "/api/jobs/nonexistent/focus-image", json={}
+            ).status_code
+            == 404
+        )
+
+        resp = client.post(
+            "/api/jobs?mode=layered",
+            content=_split_scene_png_bytes(),
+            headers={"content-type": "image/png"},
+        )
+        assert resp.status_code == 202
+        job_id = resp.json()["id"]
+        _poll_until(client, job_id, {"awaiting_mask"})
+
+        storage: Path = server.app.state.storage
+        disk_mask_path = storage / f"{job_id}.mask.png"
+        original_disk_mask = disk_mask_path.read_bytes()
+
+        # Invalid strength values return 400
+        for bad_val in (-0.1, 1.5, "abc", True):
+            bad_resp = client.post(
+                f"/api/jobs/{job_id}/focus-image",
+                json={"defocus_strength": bad_val},
+            )
+            assert bad_resp.status_code == 400
+
+        # Corrupt mask PNG returns 400
+        corrupt = client.post(
+            f"/api/jobs/{job_id}/focus-image",
+            data={"defocus_strength": "0.6"},
+            files={"mask": ("mask.png", b"not-a-png", "image/png")},
+        )
+        assert corrupt.status_code == 400
+
+        # Valid multipart mask produces different output than all-white mask
+        # without overwriting the stored mask on disk.
+        all_bg_buf = io.BytesIO()
+        Image.new("L", (32, 32), color=0).save(all_bg_buf, format="PNG")
+        all_bg_mask = all_bg_buf.getvalue()
+
+        default_out = client.post(
+            f"/api/jobs/{job_id}/focus-image",
+            json={"defocus_strength": 0.9, "edge_feather": 0},
+        )
+        edited_out = client.post(
+            f"/api/jobs/{job_id}/focus-image",
+            data={
+                "defocus_strength": "0.9",
+                "edge_grow": "0",
+                "edge_feather": "0",
+            },
+            files={"mask": ("mask.png", all_bg_mask, "image/png")},
+        )
+        assert default_out.status_code == 200
+        assert edited_out.status_code == 200
+        assert default_out.content != edited_out.content
+        assert disk_mask_path.read_bytes() == original_disk_mask

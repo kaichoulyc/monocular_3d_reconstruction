@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `ed12eee` (reworked Optical Darkroom UI & native Hybrid 3D Review)
+Verified against: `a819df1` (+ BiRefNet background defocus preview & full-resolution PNG export)
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -515,3 +515,16 @@ Verified against: `ed12eee` (reworked Optical Darkroom UI & native Hybrid 3D Rev
   - **Root Cause**: Unoptimized MoGe-3 lifted `layered` scenes (`4032×6048`, `2.26M` dense FG splats projecting to ~`0.16px` 1-sigma radius) were packed with `antialiased=True, ewa_filter=0.15`. Mip-Splatting's `sqrt(detOrig/detBlur)` factor crushed FG opacity from `0.975` to `0.14` (85% see-through) while leaving larger BG splats at `~0.96`.
   - **Fix**: Changed `pipeline.py` (Focus & MoGe-3 fallback) and `viewer_pack.py` default `pack_gaussians_to_spv1` to `ewa_filter=0.1, antialiased=False` (keeping `gs-refine` `pack_full_sh_ply_to_spv1` at `0.3, True`), and updated `web/viewer.js` `uploadSpv1Scene` to disable `useMipComp` and cap `ewaFilter <= 0.1` on lifted scenes so existing autosaves render solid immediately.
 - **Verification**: Added regression test in `tests/viewer_fidelity.test.mjs`; rebuilt `web/` (`vite build`); JS `node --test` (`35/35`), Python `ruff`/`mypy` (`52` files, `0` issues), and `pytest -q` passed.
+
+## 2026-12-21 — BiRefNet Background Defocus Preview & Subject-in-Focus PNG Export
+- **Implementation**:
+  - Added `splat_studio/layered/defocus.py` (`DefocusSettings`, `compute_defocus_sigma`, `apply_background_defocus`, `render_focus_png_bytes`) with halo-free normalized convolution over background-only pixels (`bg_weight = clip(1 - alpha * 1.5, 0, 1)`), resolution-independent sigma scaling (`max(0.5, max(W, H) * 0.025 * strength^1.35)`), and `INTER_AREA`/`INTER_LINEAR` downsample acceleration above `sigma = 8.0`.
+  - Added `POST /api/jobs/{identifier}/focus-image` in `splat_studio/server.py` (JSON or multipart edited `mask`, `defocus_strength` in `[0.0, 1.0]`, `edge_grow`, `edge_feather`), rendering full-res lossless PNGs via `asyncio.to_thread` while refreshing `_paused_at`, leaving `{id}.mask.png` untouched, and keeping the job in `awaiting_mask` so 3D reconstruction stays sharp.
+  - Extended `web/mask_editor.js` (`clampDefocusStrength`, `applyDefocusPreview`, `view="defocus"`, `setDefocusStrength`, snapshot persistence) with a downsampled `<= 512px` `O(1)` sliding-window normalized-convolution preview.
+  - Updated `frontend/src/lib/api.js`, `useStudioStore.js`, `RightInspector.jsx`, and `ViewportStage.jsx` with the 3-way `Overlay | Cutout | Defocus` toggle, `Background defocus` (`0–100%`) slider, `Export Focus PNG` button (and compact bottom HUD `Export PNG` button), and `DEFOCUS <N>%` telemetry.
+  - Added unit/API/JS tests in `tests/test_layered_defocus.py`, `tests/test_layered_api.py`, and `tests/mask_editor.test.mjs`.
+- **Quality Gates** (verified via main `.venv` and `frontend/node_modules` junction):
+  - `ruff format --check` (`54` files), `ruff check`, strict `mypy` (`54` source files) — passed (`0` issues).
+  - `pytest -v`: **`150 passed, 1 skipped`** (`46.14s`).
+  - JS `node --test`: **`38/38 passed`** (`166.88ms`).
+  - Frontend `vite build`: succeeded (`9.62s`, synced to `web/`).

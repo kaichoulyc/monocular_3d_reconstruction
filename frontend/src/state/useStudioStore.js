@@ -1,5 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { MaskEditor, clampEdgeParams } from "../../../web/mask_editor.js";
+import {
+  MaskEditor,
+  clampDefocusStrength,
+  clampEdgeParams,
+} from "../../../web/mask_editor.js";
 import { stageNamesForMode } from "../../../web/workflow.js";
 import {
   parseStandaloneHybridParam,
@@ -8,6 +12,8 @@ import {
 import {
   createGenerationJob,
   deleteJob,
+  exportFocusImageJson,
+  exportFocusImageMultipart,
   fetchAutosaveFolder,
   fetchAutosaves,
   fetchExampleManifest,
@@ -166,6 +172,8 @@ function cloneSourceSummary(entry) {
     edgeGrow: entry.edgeGrow ?? 0,
     edgeFeather: entry.edgeFeather ?? 1,
     inpaintBg: entry.inpaintBg ?? true,
+    defocusStrength: entry.defocusStrength ?? 0.5,
+    exportingFocus: Boolean(entry.exportingFocus),
     noSubjectDetected: Boolean(entry.maskMeta?.no_subject_detected),
     isExample: entry.id === "example",
     removable: entry.id !== "example" && entry.kind !== "standalone-hybrid" && !entry.pending,
@@ -435,6 +443,7 @@ export function useStudioStore() {
         }
         maskEditorEntryIdRef.current = entry.id;
         editor.setEdgeParams(entry.edgeGrow ?? 0, entry.edgeFeather ?? 1);
+        editor.setDefocusStrength(entry.defocusStrength ?? 0.5);
         setViewTab("mask");
         syncMaskUi();
       } catch (err) {
@@ -651,6 +660,8 @@ export function useStudioStore() {
             entry.edgeGrow = 0;
             entry.edgeFeather = 1;
             entry.inpaintBg = true;
+            entry.defocusStrength = 0.5;
+            entry.exportingFocus = false;
             entry.maskState = undefined;
             entry.progress = undefined;
             entry.message = "Review the subject mask, then click Reconstruct 3D.";
@@ -1242,6 +1253,57 @@ export function useStudioStore() {
     }
   }, [announce, syncSources, viewTab]);
 
+  const exportFocusImage = useCallback(async () => {
+    const entry = sourcesRef.current.get(selectedIdRef.current);
+    if (
+      !entry?.jobId ||
+      entry.phase !== "awaiting_mask" ||
+      entry.pending ||
+      entry.exportingFocus
+    ) {
+      return;
+    }
+    entry.exportingFocus = true;
+    syncSources();
+    announce("Rendering full-resolution focus PNG…", false);
+    try {
+      const strength = clampDefocusStrength(entry.defocusStrength ?? 0.5);
+      const edgeGrow = entry.edgeGrow ?? 0;
+      const edgeFeather = entry.edgeFeather ?? 1;
+      let blob;
+      if (maskEditorRef.current?.isDirty()) {
+        const maskBlob = await maskEditorRef.current.exportMaskBlob();
+        const form = new FormData();
+        form.append("defocus_strength", String(strength));
+        form.append("edge_grow", String(edgeGrow));
+        form.append("edge_feather", String(edgeFeather));
+        form.append("mask", maskBlob, "mask.png");
+        blob = await exportFocusImageMultipart(entry.jobId, form);
+      } else {
+        blob = await exportFocusImageJson(entry.jobId, {
+          defocus_strength: strength,
+          edge_grow: edgeGrow,
+          edge_feather: edgeFeather,
+        });
+      }
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      const base = entry.name.replace(/\.[^.]+$/, "") || "photo";
+      link.download = `${base}-focus.png`;
+      document.body.append(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      announce("Focus image PNG downloaded.", false);
+    } catch (err) {
+      announce(err.message, true);
+    } finally {
+      entry.exportingFocus = false;
+      syncSources();
+    }
+  }, [announce, syncSources]);
+
   // Mask actions
   const maskAction = useCallback(
     (action, value) => {
@@ -1267,6 +1329,17 @@ export function useStudioStore() {
         entry.edgeFeather = clamped.feather;
         editor?.setEdgeParams(entry.edgeGrow ?? 0, clamped.feather);
         syncSources();
+      } else if (action === "defocusStrength") {
+        const clamped = clampDefocusStrength(value);
+        entry.defocusStrength = clamped;
+        editor?.setDefocusStrength(clamped);
+        if (editor && editor.view !== "defocus") {
+          editor.setView("defocus");
+          syncMaskUi();
+        }
+        syncSources();
+      } else if (action === "exportFocus") {
+        void exportFocusImage();
       } else if (action === "inpaintBg") {
         entry.inpaintBg = Boolean(value);
         syncSources();
@@ -1275,7 +1348,9 @@ export function useStudioStore() {
       } else if (action === "reset") {
         entry.edgeGrow = 0;
         entry.edgeFeather = 1;
+        entry.defocusStrength = 0.5;
         editor?.setEdgeParams(0, 1);
+        editor?.setDefocusStrength(0.5);
         editor?.reset();
         syncSources();
       } else if (action === "switchFull") {
@@ -1284,7 +1359,7 @@ export function useStudioStore() {
         void reconstructEntry("layered");
       }
     },
-    [reconstructEntry, syncMaskUi, syncSources],
+    [exportFocusImage, reconstructEntry, syncMaskUi, syncSources],
   );
 
   // Hybrid engine actions

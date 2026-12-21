@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import {
   Crosshair,
   Grid3x3,
+  ImageDown,
   Maximize2,
   RotateCcw,
   Smartphone,
@@ -180,6 +181,11 @@ export function ViewportStage({ studio }) {
     if (s.antialiased) telemetryParts.push("MIP-AA");
   } else if (viewTab === "mask") {
     telemetryParts.push("MASK EDITOR");
+    if (maskUi.view === "defocus") {
+      telemetryParts.push(
+        `DEFOCUS ${Math.round((currentSource?.defocusStrength ?? 0.5) * 100)}%`,
+      );
+    }
     telemetryParts.push(`${maskUi.tool.toUpperCase()} · ${maskUi.brushSize}px`);
   } else if (currentSource) {
     telemetryParts.push(currentSource.isExample ? "EXAMPLE PHOTO" : "SOURCE PHOTO");
@@ -622,6 +628,15 @@ export function ViewportStage({ studio }) {
                 className="inline-flex h-6 items-center gap-1 rounded-full px-2.5 text-[11px] font-medium text-[var(--studio-muted)] hover:bg-[var(--studio-elevated)] hover:text-[var(--studio-text)] disabled:opacity-35"
               >
                 <RotateCcw className="size-3" /> Reset
+              </button>
+              <button
+                type="button"
+                disabled={currentSource?.exportingFocus || currentSource?.pending}
+                onClick={() => maskAction("exportFocus")}
+                className="inline-flex h-6 items-center gap-1 rounded-full px-2.5 text-[11px] font-medium text-[var(--studio-text)] hover:bg-[var(--studio-elevated)] disabled:opacity-35"
+              >
+                <ImageDown className="size-3" />{" "}
+                {currentSource?.exportingFocus ? "Exporting…" : "Export PNG"}
               </button>
               <button
                 type="button"

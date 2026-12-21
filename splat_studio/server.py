@@ -6,8 +6,10 @@ import asyncio
 import functools
 import json
 import logging
+import math
 import mimetypes
 import os
+import re
 import tempfile
 import time
 import uuid
@@ -736,6 +738,153 @@ async def _parse_reconstruct_body(request: Request) -> _ReconstructPayload:
             payload.get("export_meshes"), "export_meshes", False
         ),
         object_preset=req_preset,
+    )
+
+
+@dataclass(frozen=True)
+class _FocusImagePayload:
+    defocus_strength: float = 0.5
+    edge_grow: int = 0
+    edge_feather: int = 1
+    mask_bytes: bytes | None = None
+
+
+def _parse_float_field(value: object, name: str, default: float) -> float:
+    """Parse a finite float form/JSON field, rejecting booleans and NaN/Inf."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        raise HTTPException(400, f"{name} must be a number.")
+    try:
+        parsed = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(400, f"{name} must be a number.") from exc
+    if not math.isfinite(parsed):
+        raise HTTPException(400, f"{name} must be a finite number.")
+    return parsed
+
+
+def _parse_defocus_strength(value: object) -> float:
+    """Parse and validate defocus_strength in [0.0, 1.0]."""
+    parsed = _parse_float_field(value, "defocus_strength", 0.5)
+    if parsed < 0.0 or parsed > 1.0:
+        raise HTTPException(400, "defocus_strength must be between 0 and 1.")
+    return parsed
+
+
+def _safe_download_stem(filename: str | None) -> str:
+    """Sanitize an uploaded filename stem for Content-Disposition headers."""
+    raw = Path(filename).stem if filename else ""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", raw).strip("-._")
+    return cleaned[:64] or "photo"
+
+
+async def _parse_focus_image_multipart(
+    request: Request,
+) -> _FocusImagePayload:
+    """Parse multipart/form-data payload for POST /focus-image."""
+    form = await request.form()
+    strength = _parse_defocus_strength(form.get("defocus_strength"))
+    edge_grow = _parse_int_field(form.get("edge_grow"), "edge_grow", 0)
+    edge_feather = _parse_int_field(form.get("edge_feather"), "edge_feather", 1)
+    mask_upload = form.get("mask")
+    mask_bytes: bytes | None = None
+    if mask_upload is not None and hasattr(mask_upload, "read"):
+        data = await mask_upload.read()
+        if len(data) > MAX_UPLOAD:
+            raise HTTPException(413, "Mask file exceeds 20 MB.")
+        if data:
+            mask_bytes = data
+    return _FocusImagePayload(
+        defocus_strength=strength,
+        edge_grow=edge_grow,
+        edge_feather=edge_feather,
+        mask_bytes=mask_bytes,
+    )
+
+
+async def _parse_focus_image_body(request: Request) -> _FocusImagePayload:
+    """Parse multipart or JSON payload for POST /focus-image."""
+    content_type = request.headers.get("content-type", "")
+    if "multipart/form-data" in content_type:
+        return await _parse_focus_image_multipart(request)
+
+    raw_body = await request.body()
+    if not raw_body:
+        return _FocusImagePayload()
+    try:
+        payload = json.loads(raw_body)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(400, "Invalid JSON payload.") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(400, "JSON payload must be an object.")
+    return _FocusImagePayload(
+        defocus_strength=_parse_defocus_strength(
+            payload.get("defocus_strength")
+        ),
+        edge_grow=_parse_int_field(payload.get("edge_grow"), "edge_grow", 0),
+        edge_feather=_parse_int_field(
+            payload.get("edge_feather"), "edge_feather", 1
+        ),
+    )
+
+
+@app.post("/api/jobs/{identifier}/focus-image")
+async def focus_image_endpoint(identifier: str, request: Request):
+    """Render and download a full-resolution subject-in-focus PNG."""
+    from splat_studio.layered.defocus import (
+        DefocusSettings,
+        render_focus_png_bytes,
+    )
+
+    state = request.app.state
+    job = state.jobs.get(identifier)
+    if job is not None and job.get("phase") == "awaiting_mask":
+        job["_paused_at"] = time.monotonic()
+    prune(state)
+    job = state.jobs.get(identifier)
+    if job is None:
+        raise HTTPException(
+            404, "This job has expired. Upload the image again."
+        )
+    if job.get("phase") != "awaiting_mask":
+        raise HTTPException(409, "Job is not awaiting mask confirmation.")
+
+    parsed = await _parse_focus_image_body(request)
+    source = state.storage / f"{identifier}.upload"
+    if not source.is_file():
+        raise HTTPException(404, "Uploaded source image is missing.")
+
+    mask_source: Path | bytes
+    if parsed.mask_bytes is not None:
+        mask_source = parsed.mask_bytes
+    else:
+        mask_path = state.storage / f"{identifier}.mask.png"
+        if not mask_path.is_file():
+            raise HTTPException(404, "Mask file is missing.")
+        mask_source = mask_path
+
+    settings = DefocusSettings(
+        strength=parsed.defocus_strength,
+        edge_grow=parsed.edge_grow,
+        edge_feather=parsed.edge_feather,
+    )
+    try:
+        png_bytes = await asyncio.to_thread(
+            render_focus_png_bytes, source, mask_source, settings
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    job["_paused_at"] = time.monotonic()
+    stem = _safe_download_stem(job.get("_filename"))
+    return Response(
+        content=png_bytes,
+        media_type="image/png",
+        headers={
+            "Cache-Control": "private, no-store",
+            "Content-Disposition": f'attachment; filename="{stem}-focus.png"',
+        },
     )
 
 
