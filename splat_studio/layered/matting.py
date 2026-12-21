@@ -13,6 +13,12 @@ from transformers import AutoModelForImageSegmentation
 
 _IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 _IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+MAX_EDGE_FEATHER = 30
+_REFINE_PAD_FRACTION = 0.12
+_REFINE_MIN_PAD = 24
+_REFINE_BAND_FRACTION = 0.01
+_REFINE_MIN_BAND = 8
+_REFINE_MAX_BAND = 18
 
 
 def _clamp_int(value: int, low: int, high: int) -> int:
@@ -35,7 +41,7 @@ class MaskSettings:
     Attributes:
         edge_grow: Morphological dilation (>0) or erosion (<0) in pixels,
             clamped to [-10, 10].
-        edge_feather: Gaussian blur radius in pixels, clamped to [0, 10].
+        edge_feather: Gaussian blur radius in pixels, clamped to [0, 30].
         inpaint_bg: Whether to run LaMa inpainting on the subject hole.
     """
 
@@ -48,7 +54,9 @@ class MaskSettings:
             self, "edge_grow", _clamp_int(self.edge_grow, -10, 10)
         )
         object.__setattr__(
-            self, "edge_feather", _clamp_int(self.edge_feather, 0, 10)
+            self,
+            "edge_feather",
+            _clamp_int(self.edge_feather, 0, MAX_EDGE_FEATHER),
         )
 
 
@@ -220,3 +228,122 @@ class SubjectMattingModel:
             self._model = None
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+
+
+def _subject_crop_bounds(
+    binary: npt.NDArray[np.uint8],
+    height: int,
+    width: int,
+) -> tuple[int, int, int, int]:
+    """Compute padded bounding box around foreground pixels."""
+    ys, xs = np.nonzero(binary)
+    if ys.size == 0:
+        raise ValueError("Mask has no foreground pixels to refine.")
+    x0, x1 = int(xs.min()), int(xs.max()) + 1
+    y0, y1 = int(ys.min()), int(ys.max()) + 1
+    span = max(x1 - x0, y1 - y0)
+    pad = max(_REFINE_MIN_PAD, round(span * _REFINE_PAD_FRACTION))
+    return (
+        max(0, x0 - pad),
+        max(0, y0 - pad),
+        min(width, x1 + pad),
+        min(height, y1 + pad),
+    )
+
+
+def _build_refine_envelopes(
+    binary_crop: npt.NDArray[np.uint8],
+) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32], int]:
+    """Build softened outer dilation and inner erosion envelopes."""
+    crop_h, crop_w = binary_crop.shape[:2]
+    band = _clamp_int(
+        round(max(crop_h, crop_w) * _REFINE_BAND_FRACTION),
+        _REFINE_MIN_BAND,
+        _REFINE_MAX_BAND,
+    )
+    ksize = 2 * band + 1
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize))
+    outer = cv2.dilate(binary_crop, kernel, iterations=1).astype(np.float32)
+    inner = cv2.erode(binary_crop, kernel, iterations=1).astype(np.float32)
+    sigma = max(2.0, band * 0.25)
+    outer_soft = np.asarray(
+        cv2.GaussianBlur(outer, (0, 0), sigmaX=sigma, sigmaY=sigma),
+        dtype=np.float32,
+    )
+    inner_soft = np.asarray(
+        cv2.GaussianBlur(inner, (0, 0), sigmaX=sigma, sigmaY=sigma),
+        dtype=np.float32,
+    )
+    return outer_soft, inner_soft, band
+
+
+def _suppress_far_distractors(
+    rgb_crop: npt.NDArray[np.uint8],
+    outer_soft: npt.NDArray[np.float32],
+    band: int,
+) -> npt.NDArray[np.uint8]:
+    """Blur regions outside the dilated subject envelope to deter drift."""
+    blur_sigma = max(8.0, band * 0.75)
+    blurred = cv2.GaussianBlur(
+        rgb_crop,
+        (0, 0),
+        sigmaX=blur_sigma,
+        sigmaY=blur_sigma,
+        borderType=cv2.BORDER_REPLICATE,
+    )
+    weight = np.clip(outer_soft * 1.2, 0.0, 1.0)[..., None]
+    blended = rgb_crop.astype(np.float32) * weight + (
+        blurred.astype(np.float32) * (1.0 - weight)
+    )
+    return np.asarray(
+        np.clip(blended, 0.0, 255.0).round(),
+        dtype=np.uint8,
+    )
+
+
+def refine_mask_with_birefnet(
+    rgb: npt.NDArray[np.uint8],
+    mask: npt.NDArray[np.generic],
+    matting_model: SubjectMattingModel,
+    device: torch.device,
+) -> npt.NDArray[np.uint8]:
+    """Rerun BiRefNet tightly on a fixed subject mask for fine edge matting.
+
+    Crops tightly around ``mask >= 0.5`` with padding, blurs far background
+    distractors outside a dilated edge band, predicts a fresh alpha matte,
+    and gates the result with the dilated outer envelope and eroded solid
+    core so interior holes cannot reopen.
+
+    Args:
+        rgb: Full-resolution RGB uint8 image of shape (H, W, 3).
+        mask: 2D subject mask array matching ``rgb`` height and width.
+        matting_model: ``SubjectMattingModel`` instance to invoke and unload.
+        device: Target PyTorch device for inference.
+
+    Returns:
+        Refined full-resolution uint8 alpha matte of shape (H, W).
+
+    Raises:
+        ValueError: If dimensions differ or the mask has no foreground pixels.
+    """
+    height, width = rgb.shape[:2]
+    if mask.shape[:2] != (height, width):
+        raise ValueError("Mask dimensions must match the source image.")
+    binary = (_to_float_mask(mask) >= 0.5).astype(np.uint8)
+    x0, y0, x1, y1 = _subject_crop_bounds(binary, height, width)
+    rgb_crop = rgb[y0:y1, x0:x1]
+    binary_crop = binary[y0:y1, x0:x1]
+    outer_soft, inner_soft, band = _build_refine_envelopes(binary_crop)
+    suppressed = _suppress_far_distractors(rgb_crop, outer_soft, band)
+    try:
+        raw_crop = matting_model.predict(suppressed, device)
+    finally:
+        matting_model.unload()
+    biref_f = _to_float_mask(raw_crop)
+    gated = np.maximum(biref_f * outer_soft, inner_soft)
+    out = np.zeros((height, width), dtype=np.uint8)
+    out[y0:y1, x0:x1] = np.asarray(
+        np.clip(gated * 255.0, 0.0, 255.0).round(),
+        dtype=np.uint8,
+    )
+    return out

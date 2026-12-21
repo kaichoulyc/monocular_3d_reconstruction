@@ -79,6 +79,21 @@ export async function exportFocusImageMultipart(jobId, formData) {
   return parseBlobResponse(resp);
 }
 
+export async function refineMaskBiRefNetJson(jobId) {
+  const resp = await fetch(`/api/jobs/${jobId}/refine-birefnet`, {
+    method: "POST",
+  });
+  return parseBlobResponse(resp);
+}
+
+export async function refineMaskBiRefNetMultipart(jobId, formData) {
+  const resp = await fetch(`/api/jobs/${jobId}/refine-birefnet`, {
+    method: "POST",
+    body: formData,
+  });
+  return parseBlobResponse(resp);
+}
+
 export async function predictSamPoints(jobId, payload) {
   const resp = await fetch(`/api/jobs/${jobId}/sam-points`, {
     method: "POST",

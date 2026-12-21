@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import numpy as np
+import numpy.typing as npt
+import pytest
+import torch
 
 from splat_studio.layered.matting import (
     MaskSettings,
+    SubjectMattingModel,
     compute_coverage,
     dilate_inpaint_mask,
     is_no_subject,
     postprocess_mask,
+    refine_mask_with_birefnet,
 )
 
 
@@ -80,11 +85,85 @@ def test_is_no_subject_bounds() -> None:
 
 
 def test_mask_settings_clamping() -> None:
-    """Verify MaskSettings clamps edge_grow to [-10, 10] and feather [0, 10]."""
+    """Verify MaskSettings clamps edge_grow to [-10, 10] and feather [0, 30]."""
     clamped = MaskSettings(edge_grow=25, edge_feather=-3)
     assert clamped.edge_grow == 10
     assert clamped.edge_feather == 0
 
     clamped_neg = MaskSettings(edge_grow=-99, edge_feather=42)
     assert clamped_neg.edge_grow == -10
-    assert clamped_neg.edge_feather == 10
+    assert clamped_neg.edge_feather == 30
+
+
+class _FakeMattingModel(SubjectMattingModel):
+    """Stub matting model recording received crops and unload calls."""
+
+    def __init__(self, output_value: int = 0) -> None:
+        super().__init__(model_id="fake")
+        self.output_value = output_value
+        self.seen_shapes: list[tuple[int, int, int]] = []
+        self.seen_crops: list[npt.NDArray[np.uint8]] = []
+        self.unloaded = 0
+
+    def predict(
+        self,
+        rgb: npt.NDArray[np.uint8],
+        device: torch.device,
+    ) -> npt.NDArray[np.uint8]:
+        del device
+        self.seen_shapes.append(rgb.shape)
+        self.seen_crops.append(rgb.copy())
+        return np.full(rgb.shape[:2], self.output_value, dtype=np.uint8)
+
+    def unload(self) -> None:
+        self.unloaded += 1
+
+
+def test_refine_mask_with_birefnet_crops_suppresses_and_preserves_core() -> (
+    None
+):
+    """Verify padded crop, distractor blur, gating, solid core, and unload."""
+    rgb = np.zeros((300, 300, 3), dtype=np.uint8)
+    # High-frequency checkerboard distractor across the full image.
+    yy, xx = np.indices((300, 300))
+    rgb[..., 0] = (((xx // 2) + (yy // 2)) % 2 * 255).astype(np.uint8)
+    mask = np.zeros((300, 300), dtype=np.uint8)
+    mask[80:220, 80:220] = 255
+
+    # Even if BiRefNet drops interior pixels to 0, eroded solid core stays 255.
+    model = _FakeMattingModel(output_value=0)
+    refined = refine_mask_with_birefnet(rgb, mask, model, torch.device("cpu"))
+    assert model.unloaded == 1
+    assert refined.shape == (300, 300)
+    assert refined.dtype == np.uint8
+    assert len(model.seen_shapes) == 1
+    crop_h, crop_w, _ = model.seen_shapes[0]
+    assert crop_h < 300 and crop_w < 300
+    assert int(refined[150, 150]) == 255
+    assert int(refined[0, 0]) == 0
+
+    # Far distractor corners inside the padded crop should be heavily blurred.
+    crop = model.seen_crops[0]
+    assert float(np.std(crop[:5, :5, 0])) < float(np.std(rgb[:5, :5, 0]))
+
+    # Even if BiRefNet predicts 255 everywhere, pixels outside envelope stay 0.
+    full_model = _FakeMattingModel(output_value=255)
+    gated = refine_mask_with_birefnet(
+        rgb, mask, full_model, torch.device("cpu")
+    )
+    assert full_model.unloaded == 1
+    assert int(gated[10, 10]) == 0
+    assert int(gated[150, 150]) == 255
+
+    # Empty mask and shape mismatch raise ValueError.
+    with pytest.raises(ValueError, match="no foreground"):
+        refine_mask_with_birefnet(
+            rgb,
+            np.zeros((300, 300), dtype=np.uint8),
+            model,
+            torch.device("cpu"),
+        )
+    with pytest.raises(ValueError, match="dimensions"):
+        refine_mask_with_birefnet(
+            rgb, np.zeros((10, 10), dtype=np.uint8), model, torch.device("cpu")
+        )

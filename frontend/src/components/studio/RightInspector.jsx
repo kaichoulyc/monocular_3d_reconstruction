@@ -423,6 +423,7 @@ function MaskInspector({ studio }) {
     maskUi,
     maskAction,
     samBusy,
+    birefBusy,
     samText,
     samInstances,
     selectedInstanceIds,
@@ -774,12 +775,34 @@ function MaskInspector({ studio }) {
           </div>
           <Slider
             min={0}
-            max={10}
+            max={30}
             step={1}
             value={[currentSource.edgeFeather]}
             onValueChange={([v]) => maskAction("edgeFeather", v)}
             aria-label="Mask edge softness"
           />
+        </div>
+
+        <div className="flex flex-col gap-1 pt-0.5">
+          <button
+            id="refine-birefnet"
+            type="button"
+            disabled={birefBusy || samBusy || currentSource.pending}
+            onClick={() => maskAction("refineBiRefNet")}
+            className="flex h-7 w-full items-center justify-center gap-1.5 rounded-md border border-[var(--studio-border)] bg-[var(--studio-elevated)] text-[11px] font-medium text-[var(--studio-text)] hover:border-[var(--studio-border-strong)] disabled:opacity-40"
+          >
+            {birefBusy ? (
+              <Loader2 className="size-3.5 animate-spin" />
+            ) : (
+              <Sparkles className="size-3.5" />
+            )}
+            <span>
+              {birefBusy ? "Refining edges…" : "Refine Edges (BiRefNet)"}
+            </span>
+          </button>
+          <p className="text-[10px] leading-snug text-[var(--studio-muted)]">
+            Reruns BiRefNet tightly on your fixed subject for fine hair &amp; edge matting.
+          </p>
         </div>
       </div>
 

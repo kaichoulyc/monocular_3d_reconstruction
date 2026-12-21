@@ -12,7 +12,11 @@ import numpy as np
 import numpy.typing as npt
 from PIL import Image
 
-from splat_studio.layered.matting import MaskSettings, postprocess_mask
+from splat_studio.layered.matting import (
+    MAX_EDGE_FEATHER,
+    MaskSettings,
+    postprocess_mask,
+)
 from splat_studio.model import read_image
 
 MAX_SIGMA_FRACTION: float = 0.025
@@ -40,7 +44,7 @@ class DefocusSettings:
         strength: Blur strength in ``[0.0, 1.0]`` (clamped). Must be finite.
         edge_grow: Morphological dilation (>0) or erosion (<0) in pixels,
             clamped to ``[-10, 10]``.
-        edge_feather: Gaussian feather radius in pixels, clamped to ``[0, 10]``.
+        edge_feather: Gaussian feather radius in pixels, clamped to ``[0, 30]``.
     """
 
     strength: float = 0.5
@@ -57,7 +61,9 @@ class DefocusSettings:
             self, "edge_grow", _clamp_int(self.edge_grow, -10, 10)
         )
         object.__setattr__(
-            self, "edge_feather", _clamp_int(self.edge_feather, 0, 10)
+            self,
+            "edge_feather",
+            _clamp_int(self.edge_feather, 0, MAX_EDGE_FEATHER),
         )
 
 

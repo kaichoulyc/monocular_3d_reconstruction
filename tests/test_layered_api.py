@@ -692,3 +692,127 @@ def test_sam3_endpoints_and_unload_before_reconstruct(
             ).status_code
             == 409
         )
+
+
+def test_refine_birefnet_endpoint_returns_png_and_unloads_sam3(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify refine-birefnet returns PNG, unloads SAM 3, and validates."""
+    import numpy as np
+
+    from splat_studio.layered import matting
+    from splat_studio.layered.sam3_refine import Sam3Refiner
+
+    _patch_layered_env(monkeypatch)
+    unloaded_sam: list[bool] = []
+    seen_fg: list[int] = []
+
+    def fake_unload(self: Sam3Refiner) -> None:
+        del self
+        unloaded_sam.append(True)
+
+    def fake_refine(
+        rgb: Any, mask: Any, matting_model: Any, device: torch.device
+    ) -> Any:
+        del rgb, matting_model, device
+        fg_count = int(np.count_nonzero(mask >= 128))
+        if fg_count == 0:
+            raise ValueError("Mask has no foreground pixels to refine.")
+        seen_fg.append(fg_count)
+        out = np.zeros_like(mask, dtype=np.uint8)
+        out[4:12, 4:12] = 200
+        return out
+
+    monkeypatch.setattr(Sam3Refiner, "unload", fake_unload)
+    monkeypatch.setattr(matting, "refine_mask_with_birefnet", fake_refine)
+
+    def fake_reconstruct(
+        self: LayeredRunner, req: ReconstructRequest
+    ) -> dict[str, Any]:
+        del self
+        req.splat_out.write_bytes(b"splat")
+        return {
+            "splats": 10,
+            "width": 16,
+            "height": 16,
+            "focal": 20.0,
+            "backend": "cpu",
+            "mode": "layered",
+            "timings": {},
+        }
+
+    monkeypatch.setattr(LayeredRunner, "reconstruct", fake_reconstruct)
+
+    with TestClient(server.app) as client:
+        assert (
+            client.post("/api/jobs/missing/refine-birefnet").status_code == 404
+        )
+        resp = client.post(
+            "/api/jobs?mode=layered",
+            content=_png_bytes(16, 16),
+            headers={"content-type": "image/png"},
+        )
+        job_id = resp.json()["id"]
+        _poll_until(client, job_id, {"awaiting_mask"})
+
+        storage: Path = server.app.state.storage
+        disk_mask_path = storage / f"{job_id}.mask.png"
+        original_disk_mask = disk_mask_path.read_bytes()
+
+        # Multipart with edited mask returns 200 grayscale PNG and keeps pause.
+        buf = io.BytesIO()
+        edited = Image.new("L", (16, 16), color=0)
+        for y in range(2, 14):
+            for x in range(2, 14):
+                edited.putpixel((x, y), 255)
+        edited.save(buf, format="PNG")
+        ref_resp = client.post(
+            f"/api/jobs/{job_id}/refine-birefnet",
+            files={"mask": ("mask.png", buf.getvalue(), "image/png")},
+        )
+        assert ref_resp.status_code == 200
+        assert ref_resp.headers["content-type"].startswith("image/png")
+        assert len(unloaded_sam) == 1
+        assert seen_fg == [144]
+        assert disk_mask_path.read_bytes() == original_disk_mask
+        assert client.get(f"/api/jobs/{job_id}").json()["phase"] == (
+            "awaiting_mask"
+        )
+        with Image.open(io.BytesIO(ref_resp.content)) as out_img:
+            assert out_img.mode == "L"
+            assert out_img.size == (16, 16)
+            assert out_img.getpixel((8, 8)) == 200
+
+        # Empty mask returns 400.
+        empty_buf = io.BytesIO()
+        Image.new("L", (16, 16), color=0).save(empty_buf, format="PNG")
+        assert (
+            client.post(
+                f"/api/jobs/{job_id}/refine-birefnet",
+                files={"mask": ("mask.png", empty_buf.getvalue(), "image/png")},
+            ).status_code
+            == 400
+        )
+
+        # Corrupt mask PNG returns 400.
+        assert (
+            client.post(
+                f"/api/jobs/{job_id}/refine-birefnet",
+                files={"mask": ("mask.png", b"not-a-png", "image/png")},
+            ).status_code
+            == 400
+        )
+
+        # Without multipart, falls back to the stored disk mask.
+        json_resp = client.post(f"/api/jobs/{job_id}/refine-birefnet")
+        assert json_resp.status_code == 200
+        assert seen_fg[-1] == 256
+
+        # After reconstruct leaves awaiting_mask, returns 409.
+        rec = client.post(f"/api/jobs/{job_id}/reconstruct", json={})
+        assert rec.status_code == 202
+        _poll_until(client, job_id, {"ready", "error"})
+        assert (
+            client.post(f"/api/jobs/{job_id}/refine-birefnet").status_code
+            == 409
+        )

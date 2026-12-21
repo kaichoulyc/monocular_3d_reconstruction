@@ -1019,6 +1019,90 @@ async def sam_instance_mask_endpoint(
     )
 
 
+def _run_birefnet_refine(
+    state, source: Path, mask_source: Path | bytes
+) -> bytes:
+    """Unload SAM 3, rerun BiRefNet tightly on the mask, and return PNG."""
+    import io
+
+    import numpy as np
+    from PIL import Image, UnidentifiedImageError
+
+    from splat_studio.layered.matting import refine_mask_with_birefnet
+    from splat_studio.model import device_for, read_image
+
+    sam3_refiner = getattr(state, "sam3_refiner", None)
+    if sam3_refiner is not None:
+        sam3_refiner.unload()
+
+    rgb, _ = read_image(source)
+    height, width = rgb.shape[:2]
+    mask_input: Path | io.BytesIO = (
+        mask_source
+        if isinstance(mask_source, Path)
+        else io.BytesIO(mask_source)
+    )
+    try:
+        with Image.open(mask_input) as img:
+            gray = img.convert("L")
+            if gray.size != (width, height):
+                gray = gray.resize((width, height), Image.Resampling.BILINEAR)
+            mask = np.asarray(gray, dtype=np.uint8)
+    except (UnidentifiedImageError, OSError, ValueError) as exc:
+        raise ValueError("Invalid mask PNG image.") from exc
+
+    refined = refine_mask_with_birefnet(
+        rgb, mask, state.layered_runner.matting, device_for()
+    )
+    buf = io.BytesIO()
+    Image.fromarray(refined, mode="L").save(buf, format="PNG")
+    return buf.getvalue()
+
+
+@app.post("/api/jobs/{identifier}/refine-birefnet")
+async def refine_birefnet_endpoint(identifier: str, request: Request):
+    """Rerun BiRefNet tightly on the current subject mask for fine edges."""
+    state = request.app.state
+    job, source = _require_awaiting_mask_job(state, identifier)
+
+    content_type = request.headers.get("content-type", "")
+    mask_bytes: bytes | None = None
+    if "multipart/form-data" in content_type:
+        form = await request.form()
+        mask_upload = form.get("mask")
+        if mask_upload is not None and hasattr(mask_upload, "read"):
+            data = await mask_upload.read()
+            if len(data) > MAX_UPLOAD:
+                raise HTTPException(413, "Mask file exceeds 20 MB.")
+            if data:
+                mask_bytes = data
+
+    mask_source: Path | bytes
+    if mask_bytes is not None:
+        mask_source = mask_bytes
+    else:
+        mask_path = state.storage / f"{identifier}.mask.png"
+        if not mask_path.is_file():
+            raise HTTPException(404, "Mask file is missing.")
+        mask_source = mask_path
+
+    loop = asyncio.get_running_loop()
+    try:
+        png_bytes = await loop.run_in_executor(
+            state.pool,
+            functools.partial(_run_birefnet_refine, state, source, mask_source),
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    job["_paused_at"] = time.monotonic()
+    return Response(
+        content=png_bytes,
+        media_type="image/png",
+        headers={"Cache-Control": "private, no-store"},
+    )
+
+
 @app.post("/api/jobs/{identifier}/focus-image")
 async def focus_image_endpoint(identifier: str, request: Request):
     """Render and download a full-resolution subject-in-focus PNG."""

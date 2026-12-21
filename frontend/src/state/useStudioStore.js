@@ -27,6 +27,8 @@ import {
   preparePlyExport,
   reconstructJobJson,
   reconstructJobMultipart,
+  refineMaskBiRefNetJson,
+  refineMaskBiRefNetMultipart,
   uploadAutosaveFolder,
 } from "@/lib/api";
 import {
@@ -322,6 +324,7 @@ export function useStudioStore() {
     hasSamPreview: false,
   });
   const [samBusy, setSamBusy] = useState(false);
+  const [birefBusy, setBirefBusy] = useState(false);
   const [samText, setSamText] = useState("");
   const [samInstances, setSamInstances] = useState([]);
   const [selectedInstanceIds, setSelectedInstanceIds] = useState([]);
@@ -1396,6 +1399,49 @@ export function useStudioStore() {
     }
   }, [announce, clearSamInstanceState, syncSources]);
 
+  const refineWithBiRefNet = useCallback(async () => {
+    const entry = sourcesRef.current.get(selectedIdRef.current);
+    const editor = maskEditorRef.current;
+    if (
+      !entry?.jobId ||
+      entry.phase !== "awaiting_mask" ||
+      entry.pending ||
+      !editor ||
+      birefBusy
+    ) {
+      return;
+    }
+    samReqIdRef.current += 1;
+    setSamBusy(false);
+    clearSamInstanceState();
+    editor.clearSamSelection();
+    setBirefBusy(true);
+    announce("Refining subject edges with BiRefNet…", false);
+    try {
+      let blob;
+      if (editor.isDirty()) {
+        const maskBlob = await editor.exportMaskBlob();
+        const form = new FormData();
+        form.append("mask", maskBlob, "mask.png");
+        blob = await refineMaskBiRefNetMultipart(entry.jobId, form);
+      } else {
+        blob = await refineMaskBiRefNetJson(entry.jobId);
+      }
+      const alpha = await decodeMaskBlobToAlpha(
+        blob,
+        editor.width,
+        editor.height,
+      );
+      if (editor.replaceWorkingMask(alpha)) {
+        announce("Subject edges refined with BiRefNet.", false);
+      }
+    } catch (err) {
+      announce(err.message, true);
+    } finally {
+      setBirefBusy(false);
+    }
+  }, [announce, birefBusy, clearSamInstanceState]);
+
   const applySelectedInstances = useCallback(
     (instances, ids) => {
       const editor = maskEditorRef.current;
@@ -1549,6 +1595,8 @@ export function useStudioStore() {
           syncMaskUi();
         }
         syncSources();
+      } else if (action === "refineBiRefNet") {
+        void refineWithBiRefNet();
       } else if (action === "exportFocus") {
         void exportFocusImage();
       } else if (action === "inpaintBg") {
@@ -1579,6 +1627,7 @@ export function useStudioStore() {
       clearSamInstanceState,
       exportFocusImage,
       reconstructEntry,
+      refineWithBiRefNet,
       samInstances,
       syncMaskUi,
       syncSources,
@@ -1843,6 +1892,7 @@ export function useStudioStore() {
     maskUi,
     maskAction,
     samBusy,
+    birefBusy,
     samText,
     samInstances,
     selectedInstanceIds,

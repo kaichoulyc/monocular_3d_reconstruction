@@ -1,6 +1,6 @@
 # Standing Decisions
 
-Verified against: `13de776` (+ SAM 3 multimask binarization & pinhole cleanup)
+Verified against: `ce4a872` (+ `Edge softness` `0..30px` & `Refine Edges (BiRefNet)` rerun)
 
 1. **Pure MoGe-2 + Self-Contained Gaussian Math (`Splat Studio`)**:
    - All Apple ML-SHARP checkpoints/sources (`third_party/ml-sharp/`), RK3588/RKNN NPU tooling (`tools/`, `rknn*.py`, `Dockerfile.compiler`, `run.sh`), and `push_bg_behind` ("move background to back") options were removed.
@@ -94,3 +94,7 @@ Verified against: `13de776` (+ SAM 3 multimask binarization & pinhole cleanup)
     - `Sam3Refiner` keeps at most one SAM 3 model on GPU at a time and is explicitly unloaded before Phase 2 `reconstruct` / `reconstruct_full`. Missing HF access degrades gracefully (`sam3_available: false`, `503` on SAM endpoints) without affecting brush editing, Background Defocus, or 3D reconstruction.
     - **Two-step "Select, then Act" UX:** Avoids confusing nested `+ Add`/`− Remove` and `+ Include`/`− Exclude` toggles by making SAM 3 strictly select an object/region first (cyan **Pick** / amber **Trim** pins or text instances -> cyan highlight + contour outline), then exposing explicit **`Add to Subject`**, **`Remove from Subject`**, and **`Replace Subject`** buttons with live hover preview.
     - **Solid SAM 3 Masks (no raw-logit blotches or pinholes):** `Sam3TrackerModel` outputs classification logits calibrated at `0.0` (passing raw `sigmoid` left up to `32.6%` of `DSC_6972.jpg` semi-transparent on 2-point prompts, and `multimask_output=False` without prior mask logits degraded IoU from `0.949` to `0.869`). `predict_points` always uses `multimask_output=True` + `binarize=True` (`mask_threshold=0.0`), and both point and text paths apply `_clean_sam_binary_mask` to fill tiny pinholes (`<= 0.5%` FG area, respecting negative `Trim` points) and drop isolated sprinkles.
+
+20. **Wider Edge Softness (`0..30px`) & Tight BiRefNet Rerun on Fixed Subject (`splat_studio/layered/matting.py`, `web/mask_editor.js`):**
+    - Raises `MAX_EDGE_FEATHER` from `10` to `30` across `MaskSettings`, `DefocusSettings`, `clampEdgeParams`, and the `Edge softness` slider. Upgrades `blur1D` in `web/mask_editor.js` to an `O(1)` sliding-window 2-pass separable box blur (`r = max(1, round(f * 0.65))`) so wide `10–30px` feathers render smoothly and instantaneously in live preview.
+    - Adds one-click **Refine Edges (BiRefNet)** (`POST /api/jobs/{id}/refine-birefnet`) returning a refined grayscale PNG committed as a single undo step via `replaceWorkingMask`. Uses far-distractor blurring outside a dilated elliptical band + solid eroded core gating (`max(biref * outer_soft, inner_soft)`) so BiRefNet focuses its full `1024×1024` resolution on fine hair and garment edges without shifting back onto distractors or reopening interior holes. Unloads `Sam3Refiner` before loading BiRefNet and unloads BiRefNet in `finally`.

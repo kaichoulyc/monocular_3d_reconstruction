@@ -51,7 +51,7 @@ def test_defocus_settings_clamping_and_validation() -> None:
     high = DefocusSettings(strength=2.5, edge_grow=99, edge_feather=42)
     assert high.strength == 1.0
     assert high.edge_grow == 10
-    assert high.edge_feather == 10
+    assert high.edge_feather == 30
 
     with pytest.raises(ValueError):
         DefocusSettings(strength=float("nan"))
