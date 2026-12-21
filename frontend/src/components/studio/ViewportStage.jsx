@@ -190,11 +190,14 @@ export function ViewportStage({ studio }) {
       );
     }
     if (maskUi.interactionMode === "sam") {
-      telemetryParts.push(
-        `SAM 3 · ${maskUi.samAction.toUpperCase()} · ${
-          samBusy ? "RUNNING…" : `${maskUi.samPointCount} PTS`
-        }`,
-      );
+      const samStatus = samBusy
+        ? "RUNNING…"
+        : maskUi.samPointCount > 0
+          ? `${maskUi.samPointCount} PTS`
+          : maskUi.hasSamPreview
+            ? "SELECTED"
+            : "CLICK TO SELECT";
+      telemetryParts.push(`SAM 3 · ${samStatus}`);
     } else {
       telemetryParts.push(`${maskUi.tool.toUpperCase()} · ${maskUi.brushSize}px`);
     }
@@ -628,17 +631,37 @@ export function ViewportStage({ studio }) {
                 <>
                   <button
                     type="button"
-                    onClick={() => maskAction("samApply")}
-                    className="inline-flex h-6 items-center gap-1 rounded-full bg-[var(--accent)] px-2.5 text-[11px] font-semibold text-[var(--accent-fg)] hover:opacity-90"
+                    onMouseEnter={() => maskAction("samHoverAction", "add")}
+                    onMouseLeave={() => maskAction("samHoverAction", null)}
+                    onClick={() => maskAction("samApply", "add")}
+                    className="inline-flex h-6 items-center gap-1 rounded-full bg-emerald-500/20 px-2.5 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-500/30 dark:text-emerald-300"
                   >
-                    <Check className="size-3" /> Apply
+                    <Check className="size-3" /> Add
+                  </button>
+                  <button
+                    type="button"
+                    onMouseEnter={() => maskAction("samHoverAction", "remove")}
+                    onMouseLeave={() => maskAction("samHoverAction", null)}
+                    onClick={() => maskAction("samApply", "remove")}
+                    className="inline-flex h-6 items-center gap-1 rounded-full bg-rose-500/20 px-2.5 text-[11px] font-semibold text-rose-700 hover:bg-rose-500/30 dark:text-rose-300"
+                  >
+                    <X className="size-3" /> Remove
+                  </button>
+                  <button
+                    type="button"
+                    onMouseEnter={() => maskAction("samHoverAction", "replace")}
+                    onMouseLeave={() => maskAction("samHoverAction", null)}
+                    onClick={() => maskAction("samApply", "replace")}
+                    className="inline-flex h-6 items-center rounded-full px-2 text-[11px] font-medium text-[var(--studio-text)] hover:bg-[var(--studio-elevated)]"
+                  >
+                    Replace
                   </button>
                   <button
                     type="button"
                     onClick={() => maskAction("samClear")}
-                    className="inline-flex h-6 items-center gap-1 rounded-full px-2 text-[11px] font-medium text-[var(--studio-muted)] hover:bg-[var(--studio-elevated)] hover:text-[var(--studio-text)]"
+                    className="inline-flex h-6 items-center rounded-full px-2 text-[11px] font-medium text-[var(--studio-muted)] hover:bg-[var(--studio-elevated)] hover:text-[var(--studio-text)]"
                   >
-                    <X className="size-3" /> Clear
+                    Clear
                   </button>
                   <span className="h-4 w-px bg-[var(--studio-border-strong)]" />
                 </>

@@ -285,7 +285,7 @@ test("unionMasks takes pixel-wise maximum across instance masks", () => {
   assert.deepEqual(unionMasks([], 4), new Uint8ClampedArray([0, 0, 0, 0]));
 });
 
-test("MaskEditor SAM preview applies as one undo step and persists in snapshots", () => {
+test("MaskEditor SAM selection renders cyan highlight, hover-previews actions, and applies as one undo step", () => {
   const canvas = createMockCanvas(4, 4);
   const editor = new MaskEditor(canvas, {
     createOffscreenCanvas: (w, h) => createMockCanvas(w, h),
@@ -302,14 +302,27 @@ test("MaskEditor SAM preview applies as one undo step and persists in snapshots"
   sam[5] = 255;
   sam[6] = 255;
   editor.setInteractionMode("sam");
-  editor.setSamAction("remove");
   editor.setSamPreviewMask(sam);
   assert.equal(editor.hasSamPreview(), true);
   assert.equal(editor.isDirty(), false);
 
+  // Cyan contour outline is drawn for selected pixels before hovering an action.
+  assert.equal(canvas._imageData.data[5 * 4], 103);
+  assert.equal(canvas._imageData.data[5 * 4 + 1], 232);
+  assert.equal(canvas._imageData.data[5 * 4 + 2], 249);
+
+  // Hovering "remove" previews the resulting mask overlay tint on pixel 5.
+  editor.setSamHoverAction("remove");
+  assert.notEqual(canvas._imageData.data[5 * 4 + 2], 249);
+  assert.equal(editor.getMaskAlpha()[5], 255);
+
+  // Clearing hover restores the cyan selection highlight.
+  editor.setSamHoverAction(null);
+  assert.equal(canvas._imageData.data[5 * 4], 103);
+
   const snap = editor.exportState();
   assert.equal(snap.interactionMode, "sam");
-  assert.equal(snap.samAction, "remove");
+  assert.equal("samAction" in snap, false);
   assert.equal(snap.samPreviewAlpha[5], 255);
 
   editor.clearSamSelection();
@@ -317,7 +330,7 @@ test("MaskEditor SAM preview applies as one undo step and persists in snapshots"
   editor.restoreState(snap);
   assert.equal(editor.hasSamPreview(), true);
 
-  assert.equal(editor.applySamSelection(), true);
+  assert.equal(editor.applySamSelection("remove"), true);
   assert.equal(editor.hasSamPreview(), false);
   assert.equal(editor.isDirty(), true);
   assert.equal(editor.getMaskAlpha()[5], 0);

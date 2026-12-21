@@ -9,7 +9,6 @@ import {
   ImageDown,
   Layers3,
   Loader2,
-  MousePointerClick,
   RotateCcw,
   Search,
   Sparkles,
@@ -533,32 +532,11 @@ function MaskInspector({ studio }) {
       ) : (
         <div className="flex flex-col gap-2.5 rounded-md border border-[var(--studio-border)] bg-[var(--studio-bg)] p-2.5">
           <div className="flex flex-col gap-1">
-            <span className="text-[10.5px] text-[var(--studio-muted)]">
-              Apply mode
-            </span>
-            <div className="seg-track grid w-full grid-cols-3">
-              {[
-                { id: "add", label: "+ Add" },
-                { id: "remove", label: "− Remove" },
-                { id: "replace", label: "Replace" },
-              ].map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  className="seg-btn w-full px-1 text-[10.5px]"
-                  data-active={maskUi.samAction === item.id}
-                  onClick={() => maskAction("samAction", item.id)}
-                >
-                  {item.label}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="flex flex-col gap-1">
             <div className="flex items-center justify-between text-[10.5px]">
-              <span className="text-[var(--studio-muted)]">Point prompt</span>
-              <span className="font-mono-num text-[var(--studio-text)]">
+              <span className="font-medium text-[var(--studio-text)]">
+                1. Select object
+              </span>
+              <span className="font-mono-num text-[var(--studio-muted)]">
                 {maskUi.samPointCount} {maskUi.samPointCount === 1 ? "pin" : "pins"}
               </span>
             </div>
@@ -569,7 +547,8 @@ function MaskInspector({ studio }) {
                 data-active={maskUi.samClickLabel === 1}
                 onClick={() => maskAction("samClickLabel", 1)}
               >
-                <MousePointerClick className="size-3" /> + Include
+                <span className="size-2 rounded-full bg-cyan-500" />
+                Pick
               </button>
               <button
                 type="button"
@@ -577,11 +556,12 @@ function MaskInspector({ studio }) {
                 data-active={maskUi.samClickLabel === 0}
                 onClick={() => maskAction("samClickLabel", 0)}
               >
-                − Exclude
+                <span className="size-2 rounded-full bg-amber-500" />
+                Trim
               </button>
             </div>
             <p className="text-[10px] leading-snug text-[var(--studio-muted)]">
-              Left-click include · Right-click exclude · Click pin to remove.
+              Left-click to pick · Right-click to trim selection · Click pin to remove.
             </p>
             <div className="grid grid-cols-2 gap-1">
               <button
@@ -683,21 +663,55 @@ function MaskInspector({ studio }) {
           )}
 
           {maskUi.hasSamPreview && (
-            <div className="grid grid-cols-2 gap-1.5 border-t border-[var(--studio-border)] pt-2">
+            <div className="flex flex-col gap-1.5 border-t border-[var(--studio-border)] pt-2">
+              <span className="text-[10.5px] font-medium text-[var(--studio-text)]">
+                2. Apply to subject
+              </span>
+              <p className="text-[10px] leading-snug text-[var(--studio-muted)]">
+                Hover an action to preview it on the mask.
+              </p>
               <button
-                id="sam-apply-selection"
+                id="sam-apply-add"
                 type="button"
-                onClick={() => maskAction("samApply")}
-                className="flex h-7 items-center justify-center gap-1 rounded-md bg-[var(--accent)] text-[11px] font-semibold text-[var(--accent-fg)] hover:opacity-90"
+                onMouseEnter={() => maskAction("samHoverAction", "add")}
+                onMouseLeave={() => maskAction("samHoverAction", null)}
+                onFocus={() => maskAction("samHoverAction", "add")}
+                onBlur={() => maskAction("samHoverAction", null)}
+                onClick={() => maskAction("samApply", "add")}
+                className="flex h-7 w-full items-center justify-center gap-1.5 rounded-md border border-emerald-500/40 bg-emerald-500/15 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-500/25 dark:text-emerald-300"
               >
-                <Check className="size-3" /> Apply
+                <Check className="size-3" /> Add to Subject
+              </button>
+              <button
+                id="sam-apply-remove"
+                type="button"
+                onMouseEnter={() => maskAction("samHoverAction", "remove")}
+                onMouseLeave={() => maskAction("samHoverAction", null)}
+                onFocus={() => maskAction("samHoverAction", "remove")}
+                onBlur={() => maskAction("samHoverAction", null)}
+                onClick={() => maskAction("samApply", "remove")}
+                className="flex h-7 w-full items-center justify-center gap-1.5 rounded-md border border-rose-500/40 bg-rose-500/15 text-[11px] font-semibold text-rose-700 hover:bg-rose-500/25 dark:text-rose-300"
+              >
+                <X className="size-3" /> Remove from Subject
+              </button>
+              <button
+                id="sam-apply-replace"
+                type="button"
+                onMouseEnter={() => maskAction("samHoverAction", "replace")}
+                onMouseLeave={() => maskAction("samHoverAction", null)}
+                onFocus={() => maskAction("samHoverAction", "replace")}
+                onBlur={() => maskAction("samHoverAction", null)}
+                onClick={() => maskAction("samApply", "replace")}
+                className="flex h-7 w-full items-center justify-center gap-1.5 rounded-md border border-[var(--studio-border-strong)] bg-[var(--studio-elevated)] text-[11px] font-medium text-[var(--studio-text)] hover:border-[var(--accent-border)]"
+              >
+                Replace Subject
               </button>
               <button
                 type="button"
                 onClick={() => maskAction("samClear")}
-                className="flex h-7 items-center justify-center gap-1 rounded-md border border-[var(--studio-border)] bg-[var(--studio-elevated)] text-[11px] font-medium text-[var(--studio-muted)] hover:text-[var(--studio-text)]"
+                className="h-6 w-full rounded text-[10.5px] font-medium text-[var(--studio-muted)] hover:bg-[var(--studio-elevated)] hover:text-[var(--studio-text)]"
               >
-                <X className="size-3" /> Discard
+                Clear selection
               </button>
             </div>
           )}

@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `6a78c61` (+ SAM 3 multi-point & concept/instance mask refinement)
+Verified against: `10192ac` (+ SAM 3 two-step select-then-apply UX)
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -549,3 +549,9 @@ Verified against: `6a78c61` (+ SAM 3 multi-point & concept/instance mask refinem
   - `pytest`: **`156 passed, 1 skipped`** (`test_layered_api.py` 9/9 re-run green after `sam_text_endpoint` pre-validation fix).
   - JS `node --test`: **`41/41 passed`** (`119.95ms`).
   - Frontend `vite build`: succeeded (`11.86s`, synced to `web/`).
+
+## 2026-12-21 — Simplify SAM 3 UX to Two-Step "Select, then Act"
+- **UX Fix**: Removed the stacked `Apply mode (+ Add / − Remove / Replace)` + `Point prompt (+ Include / − Exclude)` toggles in favor of an unmistakable two-step flow:
+  - **1. Select object:** Left-click cyan **Pick** / right-click amber **Trim** pins (or **Find by concept** instance chips) render as a bright **cyan selection highlight + contour outline** over the current mask view (`web/mask_editor.js`).
+  - **2. Apply to subject:** Three explicit buttons — **`Add to Subject`**, **`Remove from Subject`**, and **`Replace Subject`** (plus `Clear selection`) — with live hover preview (`setSamHoverAction`) showing the exact outcome before committing as a single undo step. Removed `Enter` auto-apply shortcut; kept `Escape` to clear selection.
+- **Verification**: JS `node --test` (**`41/41 passed`**), `vite build` (`6.30s`), Python `ruff` (`56` files, `0` issues), and `pytest tests/test_layered_api.py tests/test_sam3_refine.py` passed.
