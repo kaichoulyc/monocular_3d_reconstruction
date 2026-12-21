@@ -1,6 +1,6 @@
 # Standing Decisions
 
-Verified against: `10192ac` (+ SAM 3 two-step select-then-apply UX)
+Verified against: `13de776` (+ SAM 3 multimask binarization & pinhole cleanup)
 
 1. **Pure MoGe-2 + Self-Contained Gaussian Math (`Splat Studio`)**:
    - All Apple ML-SHARP checkpoints/sources (`third_party/ml-sharp/`), RK3588/RKNN NPU tooling (`tools/`, `rknn*.py`, `Dockerfile.compiler`, `run.sh`), and `push_bg_behind` ("move background to back") options were removed.
@@ -93,3 +93,4 @@ Verified against: `10192ac` (+ SAM 3 two-step select-then-apply UX)
     - Live testing under `transformers 5.27.1` revealed `ZhengPeng7/BiRefNet` checkpoints load in FP16 by default; `SubjectMattingModel._ensure_loaded` passes `low_cpu_mem_usage=False` and casts `.float()` to preserve exact FP32 execution without meta-tensor errors.
     - `Sam3Refiner` keeps at most one SAM 3 model on GPU at a time and is explicitly unloaded before Phase 2 `reconstruct` / `reconstruct_full`. Missing HF access degrades gracefully (`sam3_available: false`, `503` on SAM endpoints) without affecting brush editing, Background Defocus, or 3D reconstruction.
     - **Two-step "Select, then Act" UX:** Avoids confusing nested `+ Add`/`− Remove` and `+ Include`/`− Exclude` toggles by making SAM 3 strictly select an object/region first (cyan **Pick** / amber **Trim** pins or text instances -> cyan highlight + contour outline), then exposing explicit **`Add to Subject`**, **`Remove from Subject`**, and **`Replace Subject`** buttons with live hover preview.
+    - **Solid SAM 3 Masks (no raw-logit blotches or pinholes):** `Sam3TrackerModel` outputs classification logits calibrated at `0.0` (passing raw `sigmoid` left up to `32.6%` of `DSC_6972.jpg` semi-transparent on 2-point prompts, and `multimask_output=False` without prior mask logits degraded IoU from `0.949` to `0.869`). `predict_points` always uses `multimask_output=True` + `binarize=True` (`mask_threshold=0.0`), and both point and text paths apply `_clean_sam_binary_mask` to fill tiny pinholes (`<= 0.5%` FG area, respecting negative `Trim` points) and drop isolated sprinkles.

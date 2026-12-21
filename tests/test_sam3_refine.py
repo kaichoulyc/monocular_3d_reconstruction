@@ -19,6 +19,7 @@ from splat_studio.layered.sam3_refine import (
     Sam3AuthError,
     Sam3Refiner,
     SamPointPrompt,
+    _clean_sam_binary_mask,
     resolve_sam3_model_ref,
     sam3_status,
 )
@@ -134,6 +135,7 @@ class _FakeTrackerModel(torch.nn.Module):
         super().__init__()
         self.embed_calls = 0
         self.forward_calls = 0
+        self.multimask_flags: list[bool] = []
 
     def get_image_embeddings(
         self, pixel_values: torch.Tensor
@@ -151,9 +153,11 @@ class _FakeTrackerModel(torch.nn.Module):
     ) -> types.SimpleNamespace:
         del image_embeddings, input_points, input_labels
         self.forward_calls += 1
+        self.multimask_flags.append(multimask_output)
         n_masks = 3 if multimask_output else 1
-        pred = torch.full((1, 1, n_masks, 8, 8), -2.0)
-        pred[0, 0, -1, 2:6, 2:6] = 3.0
+        # Weak +/-0.4 logits verify binarization yields solid 255/0 masks.
+        pred = torch.full((1, 1, n_masks, 8, 8), -0.4)
+        pred[0, 0, -1, 2:6, 2:6] = 0.4
         scores = (
             torch.tensor([[[0.2, 0.4, 0.92]]])
             if multimask_output
@@ -185,16 +189,16 @@ def test_refiner_caches_tracker_embeddings_and_invalidates(
         assert img.mode == "L"
         assert img.size == (32, 24)
         arr = np.asarray(img, dtype=np.uint8)
-        assert int(arr.min()) < 100
-        assert int(arr.max()) > 200
+        assert set(np.unique(arr).tolist()) == {0, 255}
 
-    # Second click on same job hits embedding cache.
+    # Second click on same job hits embedding cache and keeps multimask=True.
     res2 = refiner.predict_points(
         "job1", src, SamPointPrompt(((10.0, 10.0), (15.0, 12.0)), (1, 0)), dev
     )
     assert fake_model.embed_calls == 1
     assert fake_model.forward_calls == 2
-    assert abs(res2.iou_score - 0.88) < 1e-4
+    assert fake_model.multimask_flags == [True, True]
+    assert abs(res2.iou_score - 0.92) < 1e-4
 
     # Clearing job cache forces re-encoding on the next click.
     refiner.clear_job_cache("job1")
@@ -294,3 +298,24 @@ def test_birefnet_loader_passes_low_cpu_mem_usage_false_and_float32(
     assert seen_kwargs["trust_remote_code"] is True
     assert seen_kwargs["low_cpu_mem_usage"] is False
     assert next(loaded.parameters()).dtype == torch.float32
+
+
+def test_clean_sam_mask_fills_pinholes_and_respects_negative_points() -> None:
+    """Verify small pinholes fill, sprinkles drop, and neg/large holes stay."""
+    binary = np.zeros((200, 200), dtype=bool)
+    binary[10:190, 10:190] = True  # 32,400 px foreground
+    # Tiny 3x3 pinhole (9 px) -> must fill.
+    binary[30:33, 30:33] = False
+    # Tiny 2x2 isolated background sprinkle (4 px) -> must remove.
+    binary[2:4, 2:4] = True
+    # Small 4x4 interior hole with a negative Trim point -> must stay 0.
+    binary[50:54, 50:54] = False
+    # Large 30x30 interior gap (900 px > 0.5% of 32k) -> must stay 0.
+    binary[100:130, 100:130] = False
+
+    cleaned = _clean_sam_binary_mask(binary, negative_points=((52.0, 52.0),))
+    assert set(np.unique(cleaned).tolist()) == {0, 255}
+    assert int(cleaned[31, 31]) == 255
+    assert int(cleaned[2, 2]) == 0
+    assert int(cleaned[52, 52]) == 0
+    assert int(cleaned[115, 115]) == 0

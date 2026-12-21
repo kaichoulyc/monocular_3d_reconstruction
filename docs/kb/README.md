@@ -1,6 +1,6 @@
 # System Knowledge Base
 
-Verified against: `10192ac` (+ SAM 3 two-step select-then-apply UX)
+Verified against: `13de776` (+ SAM 3 multimask binarization & pinhole cleanup)
 
 This knowledge base documents the architecture, tooling, standing decisions, and verified run history for **Splat Studio**, tracked in [`kaichoulyc/monocular_gausian_splatting`](https://github.com/kaichoulyc/monocular_gausian_splatting).
 

@@ -1,6 +1,6 @@
 # Subject Focus (`Focus` / Layered Mode)
 
-Verified against: `10192ac` (+ SAM 3 two-step select-then-apply UX)
+Verified against: `13de776` (+ SAM 3 multimask binarization & pinhole cleanup)
 
 ## Purpose
 
@@ -30,7 +30,7 @@ Verified against: `10192ac` (+ SAM 3 two-step select-then-apply UX)
 
 ## Models, Algorithms & Coordinate Spaces
 
-- **SAM 3 (`facebook/sam3`, `splat_studio/layered/sam3_refine.py`):** Gated Meta model loaded lazily via `transformers>=5.0` (`Sam3TrackerModel` for cumulative multi-point prompts with cached embeddings; `Sam3Model` for text/concept instance segmentation). At most one of the two SAM 3 models stays on device at once to cap VRAM.
+- **SAM 3 (`facebook/sam3`, `splat_studio/layered/sam3_refine.py`):** Gated Meta model loaded lazily via `transformers>=5.0` (`Sam3TrackerModel` with `multimask_output=True`, cached embeddings, and `mask_threshold=0.0, binarize=True` because raw logits are classification scores, not opacity mattes; `Sam3Model` for text/concept instance segmentation). Both paths run `_clean_sam_binary_mask` to fill tiny interior pinholes (`<= 0.5%` of FG area, minimum `64 px`) while preserving holes containing negative `Trim` points and dropping tiny isolated sprinkles (`< 64 px`). At most one of the two SAM 3 models stays on device at once to cap VRAM.
 - **BiRefNet** (`ZhengPeng7/BiRefNet`): High-resolution dichotomous image segmentation producing the initial `[0, 255]` alpha matte (loaded with `low_cpu_mem_usage=False` and cast to `.float()` for `transformers 5.x` compatibility).
 - **LaMa** (`models/big-lama.pt`, TorchScript): Fourier-convolution inpainting for occluded behind-subject holes and symmetric tilt border outpainting.
 - **Pure-PyTorch MoGe-3 (`splat_studio/layered/moge3.py`):** Pairs the shared `moge.model.v2.MoGeModel` ViT-L backbone (`remap_output="exp"`) with a pure-PyTorch 5-level `Sparse3DUNet` refiner (`[32, 64, 128, 256, 512]` channels, `refiner_depth_resolution=256.0`, `NeighborCache` packed `int64` sort + `torch.searchsorted`, active-edge `SubmanifoldConv3d`, `PoolDown`/`NearestUp`, FP32 `voxelize`). Runs identically on CUDA and CPU with zero `FlexGEMM`/`Triton` dependencies.

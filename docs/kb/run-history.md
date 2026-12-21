@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `10192ac` (+ SAM 3 two-step select-then-apply UX)
+Verified against: `13de776` (+ SAM 3 multimask binarization & pinhole cleanup)
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -555,3 +555,8 @@ Verified against: `10192ac` (+ SAM 3 two-step select-then-apply UX)
   - **1. Select object:** Left-click cyan **Pick** / right-click amber **Trim** pins (or **Find by concept** instance chips) render as a bright **cyan selection highlight + contour outline** over the current mask view (`web/mask_editor.js`).
   - **2. Apply to subject:** Three explicit buttons — **`Add to Subject`**, **`Remove from Subject`**, and **`Replace Subject`** (plus `Clear selection`) — with live hover preview (`setSamHoverAction`) showing the exact outcome before committing as a single undo step. Removed `Enter` auto-apply shortcut; kept `Escape` to clear selection.
 - **Verification**: JS `node --test` (**`41/41 passed`**), `vite build` (`6.30s`), Python `ruff` (`56` files, `0` issues), and `pytest tests/test_layered_api.py tests/test_sam3_refine.py` passed.
+
+## 2026-12-21 — Fix SAM 3 Semi-Transparent Subject Holes (`DSC_6972.jpg`)
+- **Root Cause**: On `DSC_6972.jpg` (`1753×1169`), passing raw `sigmoid(logits)` from `Sam3TrackerModel` turned classification logits into patchy semi-transparent blotches (up to `32.56%` of the frame in `(20..235)/255` on 2-point prompts), `multimask_output=False` without prior mask logits dropped IoU from `0.949` to `0.869`, and upscaling `288×288` masks left `14–33` tiny pinholes (`0.08–0.35%` of FG area).
+- **Fix (`splat_studio/layered/sam3_refine.py`)**: Always use `multimask_output=True`, binarize at `mask_threshold=0.0` (`binarize=True`), and clean both point and text masks via `_clean_sam_binary_mask` (fill tiny interior holes `<= 0.5%` of FG area while protecting holes containing negative `Trim` points, drop tiny isolated sprinkles `< 64 px`). Added `test_clean_sam_mask_fills_pinholes_and_respects_negative_points` in `tests/test_sam3_refine.py`.
+- **Verification**: Live `DSC_6972.jpg` (`1pt`/`2pt`/`3pt` & text `"girl in black"`): `semi(20..235)=0.0000`, `interior_holes=0`, `hole_px=0`, `uniq=[0, 255]`, IoU `0.766` / `0.949` / `0.955`, text score `0.941`. `ruff format --check`, `ruff check`, strict `mypy` (`56` files, `0` issues), and `pytest` (**`157 passed, 1 skipped`**, `22.66s`) all passed.
