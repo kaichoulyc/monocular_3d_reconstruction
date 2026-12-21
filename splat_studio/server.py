@@ -51,6 +51,7 @@ async def lifespan(app: FastAPI):
     import torch
 
     from splat_studio.layered.pipeline import LayeredRunner
+    from splat_studio.layered.sam3_refine import Sam3Refiner
 
     cpu_threads = os.environ.get("SPLAT_CPU_THREADS")
     if cpu_threads:
@@ -62,6 +63,7 @@ async def lifespan(app: FastAPI):
         app.state.storage = Path(storage)
         app.state.pool = ThreadPoolExecutor(max_workers=1)
         app.state.layered_runner = LayeredRunner()
+        app.state.sam3_refiner = Sam3Refiner()
         app.state.jobs = {}
         app.state.tasks = set()
         try:
@@ -69,6 +71,7 @@ async def lifespan(app: FastAPI):
         finally:
             if app.state.tasks:
                 await asyncio.gather(*app.state.tasks, return_exceptions=True)
+            app.state.sam3_refiner.unload()
             app.state.pool.shutdown()
 
 
@@ -141,6 +144,9 @@ def prune(state):
         sorted(paused, key=lambda item: item[1], reverse=True)
     ):
         if index >= MAX_PAUSED or now - timestamp > PAUSED_TTL:
+            state.jobs[key].pop("_sam_instances", None)
+            if hasattr(state, "sam3_refiner"):
+                state.sam3_refiner.clear_job_cache(key)
             delete_scene_files(state.storage / f"{key}.splat")
             del state.jobs[key]
 
@@ -221,6 +227,9 @@ def _run_full_scene(state, source: Path, target: Path, publish, step, opts):
     """Execute Full Scene reconstruction (gs-refine or MoGe-3 fallback)."""
     from splat_studio.layered.pipeline import FullSceneRequest
     from splat_studio.model import device_for
+
+    if hasattr(state, "sam3_refiner"):
+        state.sam3_refiner.unload()
 
     quality, auto_objects, export_meshes, object_preset = opts
     hybrid_dir = (
@@ -393,6 +402,9 @@ def _run_reconstruct(task: _ReconstructTask, publish, step):
     from splat_studio.layered.pipeline import ReconstructRequest
     from splat_studio.model import device_for
 
+    if hasattr(task.state, "sam3_refiner"):
+        task.state.sam3_refiner.unload()
+
     target = task.state.storage / f"{task.job['id']}.splat"
     req = ReconstructRequest(
         source=task.source,
@@ -451,10 +463,12 @@ def runtime_device() -> str:
 @app.get("/api/status")
 async def status():
     from splat_studio.layered.gs_refine_bridge import gs_refine_status
+    from splat_studio.layered.sam3_refine import sam3_status
     from splat_studio.layered.sam3d import sam3d_status
 
     gs_refine_available, gs_refine_detail = gs_refine_status()
     sam3d_available, sam3d_detail = sam3d_status()
+    sam3_available, sam3_detail = sam3_status()
     return {
         "ready": True,
         "backend": "torch",
@@ -467,6 +481,8 @@ async def status():
         "gs_refine_detail": gs_refine_detail,
         "sam3d_available": sam3d_available,
         "sam3d_detail": sam3d_detail,
+        "sam3_available": sam3_available,
+        "sam3_detail": sam3_detail,
     }
 
 
@@ -829,6 +845,180 @@ async def _parse_focus_image_body(request: Request) -> _FocusImagePayload:
     )
 
 
+def _require_awaiting_mask_job(state, identifier: str) -> tuple[dict, Path]:
+    """Touch, prune, validate awaiting_mask job, and return (job, source)."""
+    job = state.jobs.get(identifier)
+    if job is not None and job.get("phase") == "awaiting_mask":
+        job["_paused_at"] = time.monotonic()
+    prune(state)
+    job = state.jobs.get(identifier)
+    if job is None:
+        raise HTTPException(
+            404, "This job has expired. Upload the image again."
+        )
+    if job.get("phase") != "awaiting_mask":
+        raise HTTPException(409, "Job is not awaiting mask confirmation.")
+    source = state.storage / f"{identifier}.upload"
+    if not source.is_file():
+        raise HTTPException(404, "Uploaded source image is missing.")
+    return job, source
+
+
+@app.post("/api/jobs/{identifier}/sam-points")
+async def sam_points_endpoint(identifier: str, request: Request):
+    """Run SAM 3 multi-point mask refinement with cached image embeddings."""
+    from splat_studio.layered.sam3_refine import Sam3AuthError, SamPointPrompt
+    from splat_studio.model import device_for
+
+    state = request.app.state
+    job, source = _require_awaiting_mask_job(state, identifier)
+    try:
+        payload = await request.json()
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise HTTPException(400, "Invalid JSON payload.") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(400, "JSON payload must be an object.")
+
+    raw_points = payload.get("points")
+    raw_labels = payload.get("labels")
+    if not isinstance(raw_points, list) or not isinstance(raw_labels, list):
+        raise HTTPException(400, "points and labels must be lists.")
+
+    points: list[tuple[float, float]] = []
+    for item in raw_points:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            raise HTTPException(400, "Each point must be an [x, y] pair.")
+        x = _parse_float_field(item[0], "point.x", 0.0)
+        y = _parse_float_field(item[1], "point.y", 0.0)
+        points.append((x, y))
+
+    labels = [_parse_int_field(lbl, "label", -1) for lbl in raw_labels]
+    try:
+        prompt = SamPointPrompt(points=tuple(points), labels=tuple(labels))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    loop = asyncio.get_running_loop()
+    try:
+        result = await loop.run_in_executor(
+            state.pool,
+            functools.partial(
+                state.sam3_refiner.predict_points,
+                identifier,
+                source,
+                prompt,
+                device_for(),
+            ),
+        )
+    except Sam3AuthError as exc:
+        raise HTTPException(503, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    job["_paused_at"] = time.monotonic()
+    return Response(
+        content=result.mask_png,
+        media_type="image/png",
+        headers={
+            "Cache-Control": "private, no-store",
+            "X-Sam3-Iou": f"{result.iou_score:.4f}",
+        },
+    )
+
+
+@app.post("/api/jobs/{identifier}/sam-text")
+async def sam_text_endpoint(identifier: str, request: Request):
+    """Run SAM 3 text/concept instance segmentation on a paused job photo."""
+    from splat_studio.layered.sam3_refine import (
+        DEFAULT_TEXT_THRESHOLD,
+        Sam3AuthError,
+    )
+    from splat_studio.model import device_for
+
+    state = request.app.state
+    job, source = _require_awaiting_mask_job(state, identifier)
+    try:
+        payload = await request.json()
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise HTTPException(400, "Invalid JSON payload.") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(400, "JSON payload must be an object.")
+
+    raw_text = payload.get("text")
+    if not isinstance(raw_text, str):
+        raise HTTPException(400, "text must be a string.")
+    trimmed_text = raw_text.strip()
+    if not trimmed_text or len(trimmed_text) > 120:
+        raise HTTPException(
+            400, "Text prompt must be between 1 and 120 characters."
+        )
+    threshold = _parse_float_field(
+        payload.get("threshold"), "threshold", DEFAULT_TEXT_THRESHOLD
+    )
+    if threshold < 0.05 or threshold > 0.95:
+        raise HTTPException(400, "threshold must be between 0.05 and 0.95.")
+
+    loop = asyncio.get_running_loop()
+    try:
+        instances = await loop.run_in_executor(
+            state.pool,
+            functools.partial(
+                state.sam3_refiner.predict_text,
+                source,
+                trimmed_text,
+                threshold,
+                device_for(),
+            ),
+        )
+    except Sam3AuthError as exc:
+        raise HTTPException(503, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    version = uuid.uuid4().hex[:8]
+    job["_sam_instances"] = [inst.mask_png for inst in instances]
+    job["_paused_at"] = time.monotonic()
+    return {
+        "prompt": raw_text.strip(),
+        "instances": [
+            {
+                "index": inst.index,
+                "score": round(inst.score, 4),
+                "bbox": list(inst.bbox),
+                "area_fraction": round(inst.area_fraction, 4),
+                "mask_url": (
+                    f"/api/jobs/{identifier}/sam-instances/{inst.index}"
+                    f"?v={version}"
+                ),
+            }
+            for inst in instances
+        ],
+    }
+
+
+@app.get("/api/jobs/{identifier}/sam-instances/{index}")
+async def sam_instance_mask_endpoint(
+    identifier: str, index: int, request: Request
+):
+    """Serve the cached grayscale PNG mask for a SAM 3 text instance."""
+    state = request.app.state
+    job = state.jobs.get(identifier)
+    if job is not None and job.get("phase") == "awaiting_mask":
+        job["_paused_at"] = time.monotonic()
+    prune(state)
+    job = state.jobs.get(identifier)
+    if job is None:
+        raise HTTPException(404, "This instance mask is unavailable.")
+    cached = job.get("_sam_instances")
+    if not isinstance(cached, list) or index < 0 or index >= len(cached):
+        raise HTTPException(404, "This instance mask is unavailable.")
+    return Response(
+        content=cached[index],
+        media_type="image/png",
+        headers={"Cache-Control": "private, no-store"},
+    )
+
+
 @app.post("/api/jobs/{identifier}/focus-image")
 async def focus_image_endpoint(identifier: str, request: Request):
     """Render and download a full-resolution subject-in-focus PNG."""
@@ -927,6 +1117,9 @@ async def reconstruct_endpoint(identifier: str, request: Request):
         raise HTTPException(404, "Mask file is missing.")
 
     job.pop("_paused_at", None)
+    job.pop("_sam_instances", None)
+    if hasattr(state, "sam3_refiner"):
+        state.sam3_refiner.clear_job_cache(identifier)
     advance(job, "queue", time.monotonic())
     job.update(phase="queued", progress=12, mode=resolved_mode)
     if resolved_mode == "full":
@@ -967,6 +1160,9 @@ async def delete_job(identifier: str, request: Request):
         )
     if job.get("phase") not in {"awaiting_mask", "ready", "error"}:
         raise HTTPException(409, "Cannot delete an actively running job.")
+    job.pop("_sam_instances", None)
+    if hasattr(state, "sam3_refiner"):
+        state.sam3_refiner.clear_job_cache(identifier)
     delete_scene_files(state.storage / f"{identifier}.splat")
     del state.jobs[identifier]
     return {"deleted": True, "id": identifier}

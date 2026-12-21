@@ -171,8 +171,9 @@ class SubjectMattingModel:
             loaded = AutoModelForImageSegmentation.from_pretrained(
                 self._model_id,
                 trust_remote_code=True,
+                low_cpu_mem_usage=False,
             )
-            model = cast(torch.nn.Module, loaded)
+            model = cast(torch.nn.Module, loaded).float()
             model.eval()
             self._model = model
         self._model.to(device)

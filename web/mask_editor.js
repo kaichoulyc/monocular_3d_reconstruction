@@ -16,6 +16,42 @@ export function clampDefocusStrength(strength) {
   return Math.max(0, Math.min(1, v));
 }
 
+export function combineMaskWithSam(baseAlpha, samAlpha, action = "add") {
+  const len = Math.min(baseAlpha.length, samAlpha.length);
+  const out = new Uint8ClampedArray(baseAlpha.length);
+  if (action === "replace") {
+    for (let i = 0; i < len; i += 1) {
+      out[i] = samAlpha[i];
+    }
+    return out;
+  }
+  if (action === "remove") {
+    for (let i = 0; i < baseAlpha.length; i += 1) {
+      const s = i < len ? samAlpha[i] / 255 : 0;
+      out[i] = Math.round(baseAlpha[i] * (1 - s));
+    }
+    return out;
+  }
+  for (let i = 0; i < baseAlpha.length; i += 1) {
+    const s = i < len ? samAlpha[i] : 0;
+    out[i] = Math.max(baseAlpha[i], s);
+  }
+  return out;
+}
+
+export function unionMasks(maskList, length) {
+  const out = new Uint8ClampedArray(length);
+  if (!Array.isArray(maskList) || maskList.length === 0) return out;
+  for (const mask of maskList) {
+    if (!mask) continue;
+    const n = Math.min(length, mask.length);
+    for (let i = 0; i < n; i += 1) {
+      if (mask[i] > out[i]) out[i] = mask[i];
+    }
+  }
+  return out;
+}
+
 function boxBlur1DFloat4(src, dst, width, height, radius, horizontal) {
   const win = radius * 2 + 1;
   const inv = 1 / win;
@@ -323,6 +359,7 @@ export class MaskEditor {
         return c;
       });
     this.onChange = options.onChange ?? (() => {});
+    this.onSamPointsChange = options.onSamPointsChange ?? (() => {});
 
     this.width = 0;
     this.height = 0;
@@ -331,6 +368,12 @@ export class MaskEditor {
     this.workingAlpha = null;
     this.undoStack = [];
     this.maxUndo = 20;
+
+    this.interactionMode = "brush";
+    this.samAction = "add";
+    this.samClickLabel = 1;
+    this.samPoints = [];
+    this.samPreviewAlpha = null;
 
     this.tool = "add";
     this.brushSize = 24;
@@ -347,6 +390,9 @@ export class MaskEditor {
     this._onPointerDown = (e) => this.#handlePointerDown(e);
     this._onPointerMove = (e) => this.#handlePointerMove(e);
     this._onPointerUp = () => this.endStroke();
+    this._onContextMenu = (e) => {
+      if (this.interactionMode === "sam") e.preventDefault();
+    };
     this._onPointerLeave = () => {
       this.hoverPt = null;
       this.endStroke();
@@ -359,6 +405,7 @@ export class MaskEditor {
       this.canvas.addEventListener("pointerup", this._onPointerUp);
       this.canvas.addEventListener("pointercancel", this._onPointerUp);
       this.canvas.addEventListener("pointerleave", this._onPointerLeave);
+      this.canvas.addEventListener("contextmenu", this._onContextMenu);
     }
   }
 
@@ -369,6 +416,7 @@ export class MaskEditor {
       this.canvas.removeEventListener("pointerup", this._onPointerUp);
       this.canvas.removeEventListener("pointercancel", this._onPointerUp);
       this.canvas.removeEventListener("pointerleave", this._onPointerLeave);
+      this.canvas.removeEventListener("contextmenu", this._onContextMenu);
     }
   }
 
@@ -405,6 +453,8 @@ export class MaskEditor {
     this.initialAlpha = new Uint8ClampedArray(maskAlpha);
     this.workingAlpha = new Uint8ClampedArray(maskAlpha);
     this.undoStack = [];
+    this.samPoints = [];
+    this.samPreviewAlpha = null;
     this.dirty = false;
     this.drawing = false;
     this.lastPt = null;
@@ -431,6 +481,13 @@ export class MaskEditor {
       view: this.view,
       tool: this.tool,
       brushSize: this.brushSize,
+      interactionMode: this.interactionMode,
+      samAction: this.samAction,
+      samClickLabel: this.samClickLabel,
+      samPoints: this.samPoints.map((p) => ({ ...p })),
+      samPreviewAlpha: this.samPreviewAlpha
+        ? new Uint8ClampedArray(this.samPreviewAlpha)
+        : null,
     };
   }
 
@@ -448,6 +505,18 @@ export class MaskEditor {
     this.view = state.view;
     this.tool = state.tool;
     this.brushSize = state.brushSize;
+    this.interactionMode = state.interactionMode === "sam" ? "sam" : "brush";
+    this.samAction =
+      state.samAction === "remove" || state.samAction === "replace"
+        ? state.samAction
+        : "add";
+    this.samClickLabel = state.samClickLabel === 0 ? 0 : 1;
+    this.samPoints = Array.isArray(state.samPoints)
+      ? state.samPoints.map((p) => ({ ...p }))
+      : [];
+    this.samPreviewAlpha = state.samPreviewAlpha
+      ? new Uint8ClampedArray(state.samPreviewAlpha)
+      : null;
     this.canvas.width = state.width;
     this.canvas.height = state.height;
     this.cachedImageData = null;
@@ -479,6 +548,85 @@ export class MaskEditor {
     this.defocusStrength = clampDefocusStrength(strength);
     this.cachedImageData = null;
     this.render();
+  }
+
+  setInteractionMode(mode) {
+    this.interactionMode = mode === "sam" ? "sam" : "brush";
+    this.endStroke();
+    this.render();
+    this.onChange();
+  }
+
+  setSamAction(action) {
+    if (action === "remove" || action === "replace") {
+      this.samAction = action;
+    } else {
+      this.samAction = "add";
+    }
+    this.cachedImageData = null;
+    this.render();
+    this.onChange();
+  }
+
+  setSamClickLabel(label) {
+    this.samClickLabel = label === 0 ? 0 : 1;
+    this.onChange();
+  }
+
+  getSamPoints() {
+    return this.samPoints.map((p) => ({ ...p }));
+  }
+
+  hasSamPreview() {
+    return Boolean(this.samPreviewAlpha);
+  }
+
+  setSamPreviewMask(alpha) {
+    this.samPreviewAlpha = alpha ? new Uint8ClampedArray(alpha) : null;
+    this.cachedImageData = null;
+    this.render();
+    this.onChange();
+  }
+
+  removeLastSamPoint() {
+    if (this.samPoints.length === 0) return false;
+    this.samPoints.pop();
+    if (this.samPoints.length === 0) {
+      this.samPreviewAlpha = null;
+      this.cachedImageData = null;
+    }
+    this.render();
+    this.onChange();
+    this.onSamPointsChange(this.getSamPoints());
+    return true;
+  }
+
+  clearSamSelection() {
+    this.samPoints = [];
+    this.samPreviewAlpha = null;
+    this.cachedImageData = null;
+    this.render();
+    this.onChange();
+  }
+
+  applySamSelection() {
+    if (!this.samPreviewAlpha || !this.workingAlpha) return false;
+    if (this.undoStack.length >= this.maxUndo) {
+      this.undoStack.shift();
+    }
+    this.undoStack.push(new Uint8ClampedArray(this.workingAlpha));
+    this.workingAlpha = combineMaskWithSam(
+      this.workingAlpha,
+      this.samPreviewAlpha,
+      this.samAction,
+    );
+    this.dirty = true;
+    this.samPoints = [];
+    this.samPreviewAlpha = null;
+    this.cachedImageData = null;
+    this.render();
+    this.onChange();
+    return true;
   }
 
   setEdgeParams(grow, feather) {
@@ -553,6 +701,8 @@ export class MaskEditor {
     if (!this.initialAlpha) return;
     this.workingAlpha = new Uint8ClampedArray(this.initialAlpha);
     this.undoStack = [];
+    this.samPoints = [];
+    this.samPreviewAlpha = null;
     this.dirty = false;
     this.cachedImageData = null;
     this.render();
@@ -587,8 +737,15 @@ export class MaskEditor {
   render() {
     if (!this.photoRgba || !this.workingAlpha || !this.width || !this.height) return;
     if (!this.cachedImageData) {
+      const effectiveAlpha = this.samPreviewAlpha
+        ? combineMaskWithSam(
+            this.workingAlpha,
+            this.samPreviewAlpha,
+            this.samAction,
+          )
+        : this.workingAlpha;
       const displayAlpha = applyEdgePreview(
-        this.workingAlpha,
+        effectiveAlpha,
         this.width,
         this.height,
         this.edgeGrow,
@@ -637,7 +794,7 @@ export class MaskEditor {
 
     this.ctx.putImageData(this.cachedImageData, 0, 0);
 
-    if (this.hoverPt) {
+    if (this.interactionMode === "brush" && this.hoverPt) {
       this.ctx.save();
       this.ctx.beginPath();
       this.ctx.arc(
@@ -650,6 +807,34 @@ export class MaskEditor {
       this.ctx.strokeStyle = this.tool === "erase" ? "#ff6b6b" : "#77d6ad";
       this.ctx.lineWidth = Math.max(1.5, Math.min(this.width, this.height) * 0.003);
       this.ctx.stroke();
+      this.ctx.restore();
+    }
+
+    if (this.samPoints.length > 0 && this.ctx.fill && this.ctx.moveTo) {
+      const pinR = Math.max(6, Math.min(this.width, this.height) * 0.011);
+      const lineW = Math.max(1.5, pinR * 0.24);
+      const glyph = pinR * 0.48;
+      this.ctx.save();
+      for (const pt of this.samPoints) {
+        this.ctx.beginPath();
+        this.ctx.arc(pt.x, pt.y, pinR, 0, Math.PI * 2);
+        this.ctx.fillStyle = pt.label === 1 ? "#22c55e" : "#ef4444";
+        this.ctx.fill();
+        this.ctx.lineWidth = lineW;
+        this.ctx.strokeStyle = "#ffffff";
+        this.ctx.stroke();
+
+        this.ctx.beginPath();
+        this.ctx.moveTo(pt.x - glyph, pt.y);
+        this.ctx.lineTo(pt.x + glyph, pt.y);
+        if (pt.label === 1) {
+          this.ctx.moveTo(pt.x, pt.y - glyph);
+          this.ctx.lineTo(pt.x, pt.y + glyph);
+        }
+        this.ctx.lineWidth = Math.max(1.5, pinR * 0.22);
+        this.ctx.strokeStyle = "#ffffff";
+        this.ctx.stroke();
+      }
       this.ctx.restore();
     }
   }
@@ -690,6 +875,37 @@ export class MaskEditor {
   }
 
   #handlePointerDown(event) {
+    if (this.interactionMode === "sam") {
+      if (event.pointerType === "mouse" && event.button !== 0 && event.button !== 2) {
+        return;
+      }
+      const pt = this.#canvasCoords(event);
+      if (!pt) return;
+      if (pt.x < 0 || pt.y < 0 || pt.x >= this.width || pt.y >= this.height) {
+        return;
+      }
+      const hitR = Math.max(10, Math.min(this.width, this.height) * 0.018);
+      const hitR2 = hitR * hitR;
+      const existingIdx = this.samPoints.findIndex((p) => {
+        const dx = p.x - pt.x;
+        const dy = p.y - pt.y;
+        return dx * dx + dy * dy <= hitR2;
+      });
+      if (existingIdx >= 0) {
+        this.samPoints.splice(existingIdx, 1);
+      } else {
+        const label = event.button === 2 ? 0 : this.samClickLabel;
+        this.samPoints.push({ x: pt.x, y: pt.y, label });
+      }
+      if (this.samPoints.length === 0) {
+        this.samPreviewAlpha = null;
+        this.cachedImageData = null;
+      }
+      this.render();
+      this.onChange();
+      this.onSamPointsChange(this.getSamPoints());
+      return;
+    }
     if (event.button !== 0 && event.pointerType === "mouse") return;
     const pt = this.#canvasCoords(event);
     if (!pt) return;
@@ -699,6 +915,9 @@ export class MaskEditor {
   }
 
   #handlePointerMove(event) {
+    if (this.interactionMode === "sam") {
+      return;
+    }
     const pt = this.#canvasCoords(event);
     if (!pt) return;
     this.hoverPt = pt;

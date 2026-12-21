@@ -7,6 +7,8 @@ import {
   applyDefocusPreview,
   clampDefocusStrength,
   clampEdgeParams,
+  combineMaskWithSam,
+  unionMasks,
 } from "../web/mask_editor.js";
 
 function createMockCanvas(width = 8, height = 8) {
@@ -253,4 +255,74 @@ test("MaskEditor supports defocus view and persists defocusStrength in state sna
   editor.restoreState(exported);
   assert.equal(editor.view, "defocus");
   assert.equal(editor.defocusStrength, 0.75);
+});
+
+test("combineMaskWithSam supports add, remove, and replace modes", () => {
+  const base = new Uint8ClampedArray([200, 0, 255, 100]);
+  const sam = new Uint8ClampedArray([100, 255, 255, 0]);
+
+  assert.deepEqual(
+    combineMaskWithSam(base, sam, "add"),
+    new Uint8ClampedArray([200, 255, 255, 100]),
+  );
+  assert.deepEqual(
+    combineMaskWithSam(base, sam, "remove"),
+    new Uint8ClampedArray([122, 0, 0, 100]),
+  );
+  assert.deepEqual(
+    combineMaskWithSam(base, sam, "replace"),
+    new Uint8ClampedArray([100, 255, 255, 0]),
+  );
+});
+
+test("unionMasks takes pixel-wise maximum across instance masks", () => {
+  const a = new Uint8ClampedArray([10, 200, 0, 50]);
+  const b = new Uint8ClampedArray([80, 120, 255, 0]);
+  assert.deepEqual(
+    unionMasks([a, b], 4),
+    new Uint8ClampedArray([80, 200, 255, 50]),
+  );
+  assert.deepEqual(unionMasks([], 4), new Uint8ClampedArray([0, 0, 0, 0]));
+});
+
+test("MaskEditor SAM preview applies as one undo step and persists in snapshots", () => {
+  const canvas = createMockCanvas(4, 4);
+  const editor = new MaskEditor(canvas, {
+    createOffscreenCanvas: (w, h) => createMockCanvas(w, h),
+  });
+  const base = new Uint8ClampedArray(16).fill(255);
+  editor.loadFromBuffers({
+    width: 4,
+    height: 4,
+    photoRgba: new Uint8ClampedArray(16 * 4).fill(180),
+    maskAlpha: base,
+  });
+
+  const sam = new Uint8ClampedArray(16).fill(0);
+  sam[5] = 255;
+  sam[6] = 255;
+  editor.setInteractionMode("sam");
+  editor.setSamAction("remove");
+  editor.setSamPreviewMask(sam);
+  assert.equal(editor.hasSamPreview(), true);
+  assert.equal(editor.isDirty(), false);
+
+  const snap = editor.exportState();
+  assert.equal(snap.interactionMode, "sam");
+  assert.equal(snap.samAction, "remove");
+  assert.equal(snap.samPreviewAlpha[5], 255);
+
+  editor.clearSamSelection();
+  assert.equal(editor.hasSamPreview(), false);
+  editor.restoreState(snap);
+  assert.equal(editor.hasSamPreview(), true);
+
+  assert.equal(editor.applySamSelection(), true);
+  assert.equal(editor.hasSamPreview(), false);
+  assert.equal(editor.isDirty(), true);
+  assert.equal(editor.getMaskAlpha()[5], 0);
+  assert.equal(editor.getMaskAlpha()[0], 255);
+
+  assert.equal(editor.undo(), true);
+  assert.deepEqual(editor.getMaskAlpha(), base);
 });

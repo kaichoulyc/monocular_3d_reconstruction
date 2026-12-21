@@ -10,6 +10,7 @@ Splat Studio's own source code is licensed under the [MIT License](LICENSE). Thi
 | **LaMa** (`big-lama.pt`, `lama.onnx`) | `splat_studio/`, `desktop/`, `tools/gs_refine/` | [`advimman/lama`](https://github.com/advimman/lama) / [`enesmsahin/simple-lama-inpainting`](https://github.com/enesmsahin/simple-lama-inpainting) | Apache-2.0 | [`docs/licenses/Apache-2.0-LaMa.txt`](docs/licenses/Apache-2.0-LaMa.txt) |
 | **MoGe-3** (`microsoft/moge-3-vitl`, backbone `DINOv2`) | `splat_studio/` (default), `tools/gs_refine/` (default) | [`microsoft/moge-3-vitl`](https://huggingface.co/microsoft/moge-3-vitl) / [`microsoft/MoGe`](https://github.com/microsoft/MoGe) | **CC BY-NC-SA 4.0 (weights, non-commercial)**; MIT (code); Apache-2.0 (`facebook/dinov2-large`) | [`docs/licenses/CC-BY-NC-SA-4.0-MoGe2.txt`](docs/licenses/CC-BY-NC-SA-4.0-MoGe2.txt) |
 | **MoGe-2** (`moge2.onnx`, backbone `DINOv2`) | `desktop/`, `splat_studio/` (fallback), `tools/gs_refine/` (fallback) | [`microsoft/moge-2-vitl-normal`](https://huggingface.co/microsoft/moge-2-vitl-normal) / [`microsoft/MoGe`](https://github.com/microsoft/MoGe) | **CC BY-NC-SA 4.0 (weights, non-commercial)**; MIT (code); Apache-2.0 (`facebook/dinov2-large`) | [`docs/licenses/CC-BY-NC-SA-4.0-MoGe2.txt`](docs/licenses/CC-BY-NC-SA-4.0-MoGe2.txt) |
+| **SAM 3** (`facebook/sam3`) | `splat_studio/layered/sam3_refine.py` | [`facebook/sam3`](https://huggingface.co/facebook/sam3) | **SAM License (gated on Hugging Face)** | — |
 | **SAM 3D Objects** (`facebook/sam-3d-objects`) | `splat_studio/layered/sam3d*.py`, `splat_studio/scene_objects/`, `tools/gs_refine/` | [`facebook/sam-3d-objects`](https://huggingface.co/facebook/sam-3d-objects) | **SAM License (gated on Hugging Face)** | — |
 | **Mask2Former** (`facebook/mask2former-swin-large-coco-instance`) | `splat_studio/scene_objects/`, `tools/gs_refine/` | [`facebook/mask2former-swin-large-coco-instance`](https://huggingface.co/facebook/mask2former-swin-large-coco-instance) | **CC BY-NC 4.0 (Model Zoo weights, non-commercial)**; MIT (code) | — |
 | **Difix3D+** (`nvidia/difix_ref`) | `tools/gs_refine/` (optional Stage 4) | [`nvidia/difix_ref`](https://huggingface.co/nvidia/difix_ref) / [`nv-tlabs/Difix3D`](https://github.com/nv-tlabs/Difix3D) | **NVIDIA License (research / non-commercial)** + [`stabilityai/sd-turbo` terms](https://huggingface.co/stabilityai/sd-turbo/blob/main/LICENSE.md) | [`docs/licenses/NVIDIA-Difix3D.txt`](docs/licenses/NVIDIA-Difix3D.txt) |
@@ -37,9 +38,10 @@ Splat Studio's own source code is licensed under the [MIT License](LICENSE). Thi
 - **Waymo Open Dataset Attribution:**
   > This model was made using the Waymo Open Dataset, provided by Waymo LLC under the Waymo Dataset License Agreement for Non-Commercial Use, available at https://waymo.com/open/terms, and your access and use of such work are governed by the terms and conditions therein.
 
-### 4. SAM 3D Objects (`facebook/sam-3d-objects`)
-- **License:** Governed by Meta's custom **SAM License** (**gated** on Hugging Face; requires accepting the license terms and authenticating with `HF_TOKEN` or `hf auth login`, or providing local checkpoints via `SPLAT_SAM3D_DIR`).
-- **Modifications:** Pure-PyTorch sequential 4-checkpoint 3DGS inference (`splat_studio/layered/sam3d*.py`) and FlexiCubes dual-mesh decoder (`splat_studio/layered/sam3d_mesh.py`) using `NeighborCache` sparse 3D convolutions (avoiding `spconv`, `pytorch3d`, `kaolin`, `nvdiffrast`, and `flash-attn`).
+### 4. SAM 3 (`facebook/sam3`) & SAM 3D Objects (`facebook/sam-3d-objects`)
+- **License:** Governed by Meta's custom **SAM License** (**gated** on Hugging Face; requires accepting the license terms and authenticating with `HF_TOKEN` or `hf auth login`, or providing local checkpoints via `SPLAT_SAM3_DIR` / `SPLAT_SAM3D_DIR`).
+- **Usage (SAM 3):** Loaded via Hugging Face `transformers>=5.0` (`Sam3TrackerModel` for interactive multi-point refinement with cached embeddings and `Sam3Model` for text/concept instance segmentation) inside `splat_studio/layered/sam3_refine.py`.
+- **Modifications (SAM 3D Objects):** Pure-PyTorch sequential 4-checkpoint 3DGS inference (`splat_studio/layered/sam3d*.py`) and FlexiCubes dual-mesh decoder (`splat_studio/layered/sam3d_mesh.py`) using `NeighborCache` sparse 3D convolutions (avoiding `spconv`, `pytorch3d`, `kaolin`, `nvdiffrast`, and `flash-attn`).
 
 ### 5. Mask2Former (`facebook/mask2former-swin-large-coco-instance`)
 - **License:** Source code is **MIT**; pretrained Model Zoo weights are governed by **Creative Commons Attribution-NonCommercial 4.0 International (CC BY-NC 4.0)** (non-commercial use only). The Hugging Face model card lists `license: other`.
@@ -107,6 +109,17 @@ If you use Splat Studio or the models and libraries it builds on, please cite th
   archivePrefix={arXiv},
   primaryClass={cs.CV},
   url={https://arxiv.org/abs/2607.17967}
+}
+```
+
+### SAM 3
+
+```bibtex
+@article{carion2025sam3,
+  title={SAM 3: Segment Anything with Concepts},
+  author={Carion, Nicolas and Gustafson, Laura and Hu, Yuan-Ting and Debnath, Shoubhik and Hu, Ronghang and Suris, Didac and Ryali, Chaitanya and Alwala, Kalyan Vasudev and Khedr, Haitham and Huang, Andrew and Lei, Jie and Ma, Tengyu and Guo, Baishan and Kalla, Arpit and Marks, Markus and Greer, Joseph and Wang, Meng and Sun, Peize and R{\"a}dle, Roman and Afouras, Triantafyllos and Mavroudi, Effrosyni and Xu, Katherine and Wu, Tsung-Han and Zhou, Yu and Momeni, Liliane and Hazra, Rishi and Ding, Shuangrui and Vaze, Sagar and Porcher, Francois and Li, Feng and Li, Siyuan and Kamath, Aishwarya and Cheng, Ho Kei and Doll{\'a}r, Piotr and Ravi, Nikhila and Saenko, Kate and Zhang, Pengchuan and Feiszli, Christoph},
+  journal={arXiv preprint arXiv:2511.16719},
+  year={2025}
 }
 ```
 

@@ -13,7 +13,7 @@ In both modes, the interactive **WebGL 2** preview lets you explore 3D parallax 
 
 ## Features
 
-- **Subject Mask Editor & Background Defocus Export:** Inspect and paint-refine the BiRefNet alpha mask (`Overlay`/`Cutout`/`Defocus`, `Add`/`Erase`, brush size, `Undo`/`Reset`), adjust morphological `Edge grow` (`-10..+10px`) and Gaussian `Edge softness` (`0..10px`), tune **Background defocus** strength (`0–100%`) with real-time halo-free preview and **Export Focus PNG** (`<name>-focus.png`, full-resolution lossless PNG keeping only the subject in focus while the 3D scene stays sharp), and toggle background inpainting (`Inpaint` / `No inpaint`) before 3D lifting.
+- **Subject Mask Editor & Background Defocus Export:** Inspect and paint-refine the BiRefNet alpha mask (`Overlay`/`Cutout`/`Defocus`, `Add`/`Erase`, brush size, `Undo`/`Reset`), refine tricky regions interactively with gated **SAM 3** (`facebook/sam3`) multi-point prompts (left-click `+ Include` / right-click `− Exclude`, cached embeddings) or open-vocabulary **concept / instance** text prompts with clickable per-instance toggles (`+ Add` / `− Remove` / `Replace`, single-step undo), adjust morphological `Edge grow` (`-10..+10px`) and Gaussian `Edge softness` (`0..10px`), tune **Background defocus** strength (`0–100%`) with real-time halo-free preview and **Export Focus PNG** (`<name>-focus.png`, full-resolution lossless PNG keeping only the subject in focus while the 3D scene stays sharp), and toggle background inpainting (`Inpaint` / `No inpaint`) before 3D lifting.
 - **Inpainted Depth Alignment & Native-Resolution Foreground Lifting:** Inverse-depth Poisson solver matches inpainted regions and extrapolated borders smoothly to real background geometry while keeping reconstructed hole regions behind the subject. Foreground lifting dynamically sizes resolution to use up to the preview splat budget, uses uniform pinhole grid reconstruction with anisotropic grazing-angle tangent stretching, snaps flying silhouette rim pixels, and blends edges smoothly.
 - **High-Resolution Tiled Full-SH 3DGS & Multi-Object Reconstruction:** Web UI **Full Scene** delegates to the isolated CUDA `gs-refine` pipeline (`Fast 1024px`, `High 2560px`, `Full Frame`) with full-frame MoGe-3 perspective geometry, shifted-intrinsics tiled `gsplat` crop optimization, and parallax-matched tiled `Difix3D+` novel-view refinement. Enabling **Reconstruct objects (SAM 3D)** runs global + overlapping tiled **Mask2Former** detection (`Vehicles | Street | All` scope, interior mask hole sealing, exterior `person` occluder pass, partial-sliver rejection) and stage-batched **SAM 3D Objects** reconstruction with protected back-side geometry gradients.
 - **Watertight UV-Mapped FlexiCubes 3D Meshes & Native Hybrid 3D Review:** Optional **UV PNG Meshes** decodes watertight **FlexiCubes** `.glb` meshes from SAM 3D latents (narrow-band boundary clamping, hole filling, quadric decimation, Taubin smoothing, component-level exterior culling, front-anchored class aspect-ratio priors for buses/trucks/cars), unwraps with `xatlas` (`2048×2048`), bakes side/roof/back texels from 20 pure-PyTorch CUDA 3DGS orbit renders, projects front texels from the unscaled native full-resolution photo, embeds lossless PNG textures with `KHR_materials_unlit`, and exports per-object fallback `_splat.ply` files. Explore results natively inside the unified full-bleed **Optical Darkroom** studio under **Hybrid 3D** (no iframe, powered by **Spark + Three.js**) with `Hybrid | Meshes Only | Street Splats | Fused Splats` modes, `Unlit Photo | Lit PBR` shading, wireframe (`W`), brightness, 3D click-to-select & hover bounding-box highlights (synced to the live 4-swatch accent picker), smooth fly-to (`F`), interactive Axis Gizmo, **Original Photo Compare Overlay** (`0–100%`, `C`), **Scene Outliner** search/class filters/batch actions, per-object `Mesh | Splat | Off` lazy fallback toggles (`M`/`S`/`H`), and a live front-anchored `Length` slider (`0.5×–2.5×`). Legacy `/hybrid.html?scene=...` redirects cleanly to `/?hybrid=...`.
@@ -84,7 +84,7 @@ On first run, `run.ps1`:
 Pretrained weights downloaded on demand:
 
 - **BiRefNet** (`ZhengPeng7/BiRefNet`), **MoGe-3** (`microsoft/moge-3-vitl`, pure-PyTorch CPU/CUDA sparse 3D refinement with zero `FlexGEMM`/`Triton` dependencies; or `microsoft/moge-2-vitl-normal` when `SPLAT_MOGE_VERSION=2`), **Mask2Former** (`facebook/mask2former-swin-large-coco-instance`, for multi-object extraction), and **Difix3D+** (`nvidia/difix_ref`, for `gs-refine` Stage 4 novel-view refinement) are cached automatically by Hugging Face.
-- **SAM 3D Objects** (`facebook/sam-3d-objects`, used by `--auto-objects` / multi-object Full Scene) is gated on Hugging Face: accept the upstream SAM License terms and authenticate via `hf auth login`, `HF_TOKEN`, or a local `SPLAT_SAM3D_DIR` directory. Missing credentials never affect server startup, `Subject Focus`, or basic `Full Scene`.
+- **SAM 3** (`facebook/sam3`, used by interactive Mask Editor point & text/instance refinement) and **SAM 3D Objects** (`facebook/sam-3d-objects`, used by `--auto-objects` / multi-object Full Scene) are gated on Hugging Face: accept the upstream SAM License terms and authenticate via `hf auth login`, `HF_TOKEN`, or local directories (`SPLAT_SAM3_DIR`, `SPLAT_SAM3D_DIR`). Missing credentials never affect server startup, basic `Subject Focus` brush editing/defocus, or basic `Full Scene`.
 
 ##### Launcher Options & Environment Variables
 
@@ -97,6 +97,8 @@ Pretrained weights downloaded on demand:
   - `SPLAT_TORCH_DEVICE` — device override (`auto`, `cuda`, `mps`, `cpu`)
   - `SPLAT_MOGE_VERSION` — geometry model version in the Python Web UI (`3` default, or `2` for MoGe-2 fallback)
   - `SPLAT_MOGE_REFINE_STEPS` — MoGe-3 sparse 3D refinement iterations (`0`–`3`, default `3`)
+  - `SPLAT_SAM3_MODEL` — optional Hugging Face repo ID override for interactive SAM 3 mask refinement (default `facebook/sam3`)
+  - `SPLAT_SAM3_DIR` — optional local directory containing `facebook/sam3` weights and config
   - `SPLAT_SAM3D_DIR` — optional local directory containing `facebook/sam-3d-objects` `pipeline.yaml` and checkpoints (for Full Scene multi-object reconstruction)
   - `HF_TOKEN` / `HUGGING_FACE_HUB_TOKEN` — Hugging Face token for gated `facebook/sam-3d-objects` downloads (alternative to `hf auth login` or `SPLAT_SAM3D_DIR`)
   - `SPLAT_FULL_BACKEND` — Web UI **Full Scene** backend (`auto` default uses isolated CUDA `gs-refine` with MoGe-3 + tiled Full-SH 3DGS + Difix + optional tiled SAM 3D objects; `legacy` forces quick single-pass MoGe-3)
@@ -193,6 +195,7 @@ Splat Studio's source code is licensed under the [MIT License](LICENSE). Third-p
 | **LaMa** | Python Web UI, Desktop ONNX, `gs-refine` | [`advimman/lama`](https://github.com/advimman/lama) / [`enesmsahin/simple-lama-inpainting`](https://github.com/enesmsahin/simple-lama-inpainting) | Apache-2.0 | [`docs/licenses/Apache-2.0-LaMa.txt`](docs/licenses/Apache-2.0-LaMa.txt) |
 | **MoGe-3** (+ `facebook/dinov2-large`) | Python Web UI (default), `gs-refine` (default) | [`microsoft/moge-3-vitl`](https://huggingface.co/microsoft/moge-3-vitl) / [`microsoft/MoGe`](https://github.com/microsoft/MoGe) | **CC BY-NC-SA 4.0 (weights, non-commercial)**; MIT (code); Apache-2.0 (DINOv2) | [`docs/licenses/CC-BY-NC-SA-4.0-MoGe2.txt`](docs/licenses/CC-BY-NC-SA-4.0-MoGe2.txt) |
 | **MoGe-2** (+ `facebook/dinov2-large`) | Desktop ONNX, Python/`gs-refine` fallback | [`microsoft/moge-2-vitl-normal`](https://huggingface.co/microsoft/moge-2-vitl-normal) / [`microsoft/MoGe`](https://github.com/microsoft/MoGe) | **CC BY-NC-SA 4.0 (weights, non-commercial)**; MIT (code); Apache-2.0 (DINOv2) | [`docs/licenses/CC-BY-NC-SA-4.0-MoGe2.txt`](docs/licenses/CC-BY-NC-SA-4.0-MoGe2.txt) |
+| **SAM 3** | Python Web UI Mask Editor (`splat_studio/layered/sam3_refine.py`) | [`facebook/sam3`](https://huggingface.co/facebook/sam3) | **SAM License (gated on Hugging Face)** | See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) |
 | **SAM 3D Objects** | `splat_studio.scene_objects`, `gs-refine --auto-objects` (Full Scene) | [`facebook/sam-3d-objects`](https://huggingface.co/facebook/sam-3d-objects) | **SAM License (gated on Hugging Face)** | See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) |
 | **Mask2Former** | `splat_studio.scene_objects` / `gs-refine --auto-objects` | [`facebook/mask2former-swin-large-coco-instance`](https://huggingface.co/facebook/mask2former-swin-large-coco-instance) | **CC BY-NC 4.0 (Model Zoo weights, non-commercial)**; MIT (code) | See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) |
 | **Difix3D+** | `gs-refine` (optional Stage 4) | [`nvidia/difix_ref`](https://huggingface.co/nvidia/difix_ref) / [`nv-tlabs/Difix3D`](https://github.com/nv-tlabs/Difix3D) | **NVIDIA License (research / non-commercial)** + [`stabilityai/sd-turbo` terms](https://huggingface.co/stabilityai/sd-turbo/blob/main/LICENSE.md) | [`docs/licenses/NVIDIA-Difix3D.txt`](docs/licenses/NVIDIA-Difix3D.txt) |
@@ -256,6 +259,17 @@ If you use Splat Studio or the models and libraries it relies on, please cite th
   archivePrefix={arXiv},
   primaryClass={cs.CV},
   url={https://arxiv.org/abs/2607.17967}
+}
+```
+
+### SAM 3
+
+```bibtex
+@article{carion2025sam3,
+  title={SAM 3: Segment Anything with Concepts},
+  author={Carion, Nicolas and Gustafson, Laura and Hu, Yuan-Ting and Debnath, Shoubhik and Hu, Ronghang and Suris, Didac and Ryali, Chaitanya and Alwala, Kalyan Vasudev and Khedr, Haitham and Huang, Andrew and Lei, Jie and Ma, Tengyu and Guo, Baishan and Kalla, Arpit and Marks, Markus and Greer, Joseph and Wang, Meng and Sun, Peize and R{\"a}dle, Roman and Afouras, Triantafyllos and Mavroudi, Effrosyni and Xu, Katherine and Wu, Tsung-Han and Zhou, Yu and Momeni, Liliane and Hazra, Rishi and Ding, Shuangrui and Vaze, Sagar and Porcher, Francois and Li, Feng and Li, Siyuan and Kamath, Aishwarya and Cheng, Ho Kei and Doll{\'a}r, Piotr and Ravi, Nikhila and Saenko, Kate and Zhang, Pengchuan and Feiszli, Christoph},
+  journal={arXiv preprint arXiv:2511.16719},
+  year={2025}
 }
 ```
 

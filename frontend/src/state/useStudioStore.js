@@ -3,6 +3,7 @@ import {
   MaskEditor,
   clampDefocusStrength,
   clampEdgeParams,
+  unionMasks,
 } from "../../../web/mask_editor.js";
 import { stageNamesForMode } from "../../../web/workflow.js";
 import {
@@ -18,8 +19,11 @@ import {
   fetchAutosaves,
   fetchExampleManifest,
   fetchJob,
+  fetchMaskBlob,
   fetchStatus,
   importSplatFile,
+  predictSamPoints,
+  predictSamText,
   preparePlyExport,
   reconstructJobJson,
   reconstructJobMultipart,
@@ -101,6 +105,26 @@ function loadImageElement(url) {
     img.onerror = () => reject(new Error("The mask image could not be loaded."));
     img.src = url;
   });
+}
+
+async function decodeMaskBlobToAlpha(blob, width, height) {
+  const url = URL.createObjectURL(blob);
+  try {
+    const img = await loadImageElement(url);
+    const off = document.createElement("canvas");
+    off.width = width;
+    off.height = height;
+    const ctx = off.getContext("2d");
+    ctx.drawImage(img, 0, 0, width, height);
+    const data = ctx.getImageData(0, 0, width, height).data;
+    const alpha = new Uint8ClampedArray(width * height);
+    for (let i = 0; i < alpha.length; i += 1) {
+      alpha[i] = data[i * 4];
+    }
+    return alpha;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
 }
 
 export function predictInferenceSeconds(scene) {
@@ -218,6 +242,8 @@ export function useStudioStore() {
     gs_refine_detail: null,
     sam3d_available: false,
     sam3d_detail: null,
+    sam3_available: false,
+    sam3_detail: null,
   });
   const [autosaves, setAutosaves] = useState({
     enabled: false,
@@ -290,7 +316,17 @@ export function useStudioStore() {
     brushSize: 24,
     canUndo: false,
     dirty: false,
+    interactionMode: "brush",
+    samAction: "add",
+    samClickLabel: 1,
+    samPointCount: 0,
+    hasSamPreview: false,
   });
+  const [samBusy, setSamBusy] = useState(false);
+  const [samText, setSamText] = useState("");
+  const [samInstances, setSamInstances] = useState([]);
+  const [selectedInstanceIds, setSelectedInstanceIds] = useState([]);
+  const samReqIdRef = useRef(0);
 
   // Live workflow tick state
   const [workflowTick, setWorkflowTick] = useState(0);
@@ -398,14 +434,66 @@ export function useStudioStore() {
       brushSize: editor?.brushSize ?? 24,
       canUndo: editor?.canUndo() ?? false,
       dirty: editor?.isDirty() ?? false,
+      interactionMode: editor?.interactionMode ?? "brush",
+      samAction: editor?.samAction ?? "add",
+      samClickLabel: editor?.samClickLabel ?? 1,
+      samPointCount: editor?.samPoints?.length ?? 0,
+      hasSamPreview: editor?.hasSamPreview?.() ?? false,
     });
   }, []);
+
+  const clearSamInstanceState = useCallback(() => {
+    setSamInstances([]);
+    setSelectedInstanceIds([]);
+  }, []);
+
+  const handleSamPointsChange = useCallback(
+    async (points) => {
+      const entry = sourcesRef.current.get(selectedIdRef.current);
+      const editor = maskEditorRef.current;
+      clearSamInstanceState();
+      if (!entry?.jobId || entry.phase !== "awaiting_mask" || !editor) return;
+      const reqId = ++samReqIdRef.current;
+      if (!points.length) {
+        setSamBusy(false);
+        editor.setSamPreviewMask(null);
+        return;
+      }
+      setSamBusy(true);
+      announce("Refining selection with SAM 3…", false);
+      try {
+        const blob = await predictSamPoints(entry.jobId, {
+          points: points.map((p) => [p.x, p.y]),
+          labels: points.map((p) => p.label),
+        });
+        if (reqId !== samReqIdRef.current) return;
+        const alpha = await decodeMaskBlobToAlpha(
+          blob,
+          editor.width,
+          editor.height,
+        );
+        if (reqId !== samReqIdRef.current) return;
+        editor.setSamPreviewMask(alpha);
+        announce("SAM 3 selection ready. Click Apply or keep adding points.", false);
+      } catch (err) {
+        if (reqId !== samReqIdRef.current) return;
+        announce(err.message, true);
+      } finally {
+        if (reqId === samReqIdRef.current) setSamBusy(false);
+      }
+    },
+    [announce, clearSamInstanceState],
+  );
+
+  const handleSamPointsChangeRef = useRef(handleSamPointsChange);
+  handleSamPointsChangeRef.current = handleSamPointsChange;
 
   const ensureMaskEditor = useCallback(() => {
     if (maskEditorRef.current) return maskEditorRef.current;
     if (!maskCanvasRef.current) return null;
     const editor = new MaskEditor(maskCanvasRef.current, {
       onChange: () => syncMaskUi(),
+      onSamPointsChange: (pts) => void handleSamPointsChangeRef.current(pts),
     });
     maskEditorRef.current = editor;
     return editor;
@@ -717,8 +805,14 @@ export function useStudioStore() {
         return;
       }
       if (maskEditorRef.current && maskEditorEntryIdRef.current === entry.id) {
+        if (targetMode === "layered" && maskEditorRef.current.hasSamPreview()) {
+          maskEditorRef.current.applySamSelection();
+          clearSamInstanceState();
+        }
         entry.maskState = maskEditorRef.current.exportState();
       }
+      samReqIdRef.current += 1;
+      setSamBusy(false);
       activeGenIdRef.current = entry.id;
       entry.mode = targetMode;
       entry.pending = true;
@@ -785,6 +879,7 @@ export function useStudioStore() {
       refreshAutosaves,
       showResultInViewer,
       syncSources,
+      clearSamInstanceState,
     ],
   );
 
@@ -803,6 +898,9 @@ export function useStudioStore() {
         prev.maskState = maskEditorRef.current.exportState();
       }
       maskEditorEntryIdRef.current = null;
+      samReqIdRef.current += 1;
+      setSamBusy(false);
+      clearSamInstanceState();
       selectedIdRef.current = next.id;
       setSelectedId(next.id);
       selectionVersionRef.current += 1;
@@ -836,7 +934,7 @@ export function useStudioStore() {
         void runGeneration("example");
       }
     },
-    [announce, loadMaskForEntry, runGeneration, showResultInViewer, stopMotion, syncSources],
+    [announce, clearSamInstanceState, loadMaskForEntry, runGeneration, showResultInViewer, stopMotion, syncSources],
   );
 
   const importSplatEntry = useCallback(
@@ -1267,6 +1365,10 @@ export function useStudioStore() {
     syncSources();
     announce("Rendering full-resolution focus PNG…", false);
     try {
+      if (maskEditorRef.current?.hasSamPreview()) {
+        maskEditorRef.current.applySamSelection();
+        clearSamInstanceState();
+      }
       const strength = clampDefocusStrength(entry.defocusStrength ?? 0.5);
       const edgeGrow = entry.edgeGrow ?? 0;
       const edgeFeather = entry.edgeFeather ?? 1;
@@ -1302,7 +1404,79 @@ export function useStudioStore() {
       entry.exportingFocus = false;
       syncSources();
     }
-  }, [announce, syncSources]);
+  }, [announce, clearSamInstanceState, syncSources]);
+
+  const applySelectedInstances = useCallback(
+    (instances, ids) => {
+      const editor = maskEditorRef.current;
+      if (!editor) return;
+      const selected = instances
+        .filter((item) => ids.includes(item.index))
+        .map((item) => item.alpha);
+      if (!selected.length) {
+        editor.setSamPreviewMask(null);
+        return;
+      }
+      editor.setSamPreviewMask(
+        unionMasks(selected, editor.width * editor.height),
+      );
+    },
+    [],
+  );
+
+  const runSamText = useCallback(
+    async (rawText) => {
+      const entry = sourcesRef.current.get(selectedIdRef.current);
+      const editor = maskEditorRef.current;
+      const prompt = String(rawText ?? "").trim();
+      if (!entry?.jobId || entry.phase !== "awaiting_mask" || !editor || !prompt) {
+        return;
+      }
+      const reqId = ++samReqIdRef.current;
+      editor.clearSamSelection();
+      clearSamInstanceState();
+      setSamBusy(true);
+      announce(`Finding "${prompt}" with SAM 3…`, false);
+      try {
+        const res = await predictSamText(entry.jobId, {
+          text: prompt,
+          threshold: 0.45,
+        });
+        if (reqId !== samReqIdRef.current) return;
+        const rawList = Array.isArray(res.instances) ? res.instances : [];
+        if (!rawList.length) {
+          announce(`No matching objects found for "${prompt}".`, false);
+          return;
+        }
+        const loaded = await Promise.all(
+          rawList.map(async (inst) => {
+            const blob = await fetchMaskBlob(inst.mask_url);
+            const alpha = await decodeMaskBlobToAlpha(
+              blob,
+              editor.width,
+              editor.height,
+            );
+            return { ...inst, alpha };
+          }),
+        );
+        if (reqId !== samReqIdRef.current) return;
+        const allIds = loaded.map((inst) => inst.index);
+        setSamInstances(loaded);
+        setSelectedInstanceIds(allIds);
+        applySelectedInstances(loaded, allIds);
+        announce(
+          `Found ${loaded.length} ${loaded.length === 1 ? "instance" : "instances"} for "${prompt}".`,
+          false,
+        );
+      } catch (err) {
+        if (reqId !== samReqIdRef.current) return;
+        announce(err.message, true);
+      } finally {
+        if (reqId === samReqIdRef.current) setSamBusy(false);
+      }
+    },
+    [announce, applySelectedInstances, clearSamInstanceState],
+  );
 
   // Mask actions
   const maskAction = useCallback(
@@ -1316,6 +1490,46 @@ export function useStudioStore() {
       } else if (action === "tool") {
         editor?.setTool(value);
         syncMaskUi();
+      } else if (action === "interactionMode") {
+        editor?.setInteractionMode(value);
+        syncMaskUi();
+      } else if (action === "samAction") {
+        editor?.setSamAction(value);
+        syncMaskUi();
+      } else if (action === "samClickLabel") {
+        editor?.setSamClickLabel(value);
+        syncMaskUi();
+      } else if (action === "samUndoPoint") {
+        editor?.removeLastSamPoint();
+      } else if (action === "samClear") {
+        samReqIdRef.current += 1;
+        setSamBusy(false);
+        clearSamInstanceState();
+        editor?.clearSamSelection();
+      } else if (action === "samApply") {
+        samReqIdRef.current += 1;
+        setSamBusy(false);
+        if (editor?.applySamSelection()) {
+          clearSamInstanceState();
+          announce("SAM 3 selection applied to mask.", false);
+        }
+      } else if (action === "samText") {
+        setSamText(String(value ?? ""));
+      } else if (action === "samToggleInstance") {
+        setSelectedInstanceIds((prev) => {
+          const next = prev.includes(value)
+            ? prev.filter((id) => id !== value)
+            : [...prev, value];
+          applySelectedInstances(samInstances, next);
+          return next;
+        });
+      } else if (action === "samSelectAllInstances") {
+        const all = samInstances.map((inst) => inst.index);
+        setSelectedInstanceIds(all);
+        applySelectedInstances(samInstances, all);
+      } else if (action === "samSelectNoneInstances") {
+        setSelectedInstanceIds([]);
+        applySelectedInstances(samInstances, []);
       } else if (action === "brushSize") {
         editor?.setBrushSize(value);
         syncMaskUi();
@@ -1346,6 +1560,9 @@ export function useStudioStore() {
       } else if (action === "undo") {
         editor?.undo();
       } else if (action === "reset") {
+        samReqIdRef.current += 1;
+        setSamBusy(false);
+        clearSamInstanceState();
         entry.edgeGrow = 0;
         entry.edgeFeather = 1;
         entry.defocusStrength = 0.5;
@@ -1359,7 +1576,16 @@ export function useStudioStore() {
         void reconstructEntry("layered");
       }
     },
-    [exportFocusImage, reconstructEntry, syncMaskUi, syncSources],
+    [
+      announce,
+      applySelectedInstances,
+      clearSamInstanceState,
+      exportFocusImage,
+      reconstructEntry,
+      samInstances,
+      syncMaskUi,
+      syncSources,
+    ],
   );
 
   // Hybrid engine actions
@@ -1619,6 +1845,11 @@ export function useStudioStore() {
     setPhotoAspect,
     maskUi,
     maskAction,
+    samBusy,
+    samText,
+    samInstances,
+    selectedInstanceIds,
+    runSamText,
     downloadPly,
     downloadVideo,
     splatCanvasRef,

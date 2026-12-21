@@ -1,6 +1,6 @@
 # Subject Focus (`Focus` / Layered Mode)
 
-Verified against: `a819df1` (+ BiRefNet background defocus preview & full-resolution PNG export)
+Verified against: `6a78c61` (+ SAM 3 multi-point & concept/instance mask refinement)
 
 ## Purpose
 
@@ -12,8 +12,12 @@ Verified against: `a819df1` (+ BiRefNet background defocus preview & full-resolu
    - Validates and loads the image via `read_image` (EXIF transpose, focal length extraction from EXIF tags `41989`/`37386` with 30 mm fallback).
    - `SubjectMattingModel` (`splat_studio/layered/matting.py`) runs **BiRefNet** (`ZhengPeng7/BiRefNet`) to generate an 8-bit grayscale subject alpha mask and computes `coverage` / `is_no_subject`.
    - The job pauses at `phase="awaiting_mask"`, exposing `GET /api/jobs/{id}/mask`.
-2. **Interactive Mask Refinement & Background Defocus (`web/mask_editor.js`, `splat_studio/layered/defocus.py`):**
+2. **Interactive Mask Refinement, SAM 3 & Background Defocus (`web/mask_editor.js`, `splat_studio/layered/sam3_refine.py`, `splat_studio/layered/defocus.py`):**
    - Users inspect the mask in `Overlay`, `Cutout`, or `Defocus` mode, paint with `Add` / `Erase` brushes (with `Undo` / `Reset`), tune morphological `Edge grow` (`-10..+10px`) and Gaussian `Edge softness` (`0..10px`), and choose `Inpaint` vs. `No inpaint`.
+   - **SAM 3 refinement (`Tool Mode: SAM 3`, requires `transformers>=5.0` and gated `facebook/sam3` access):** Supports non-destructive **`+ Add` | `− Remove` | `Replace`** previewing over the BiRefNet mask across all view tabs via:
+     - **Multi-point prompts (`Sam3TrackerModel`):** Left-click (`+ Include`) or right-click (`− Exclude`) pins on the canvas (click an existing pin to remove it). Image embeddings are cached per paused job (`_CachedEmbedding`) so subsequent clicks skip the vision encoder.
+     - **Concept / instance prompts (`Sam3Model`):** Enter a short noun phrase (e.g., `"person"`, `"car"`, `"bag"`) to list detected instances (`POST /api/jobs/{id}/sam-text`) with clickable per-instance chips (`#1 · 94%`, `All` / `None`).
+     - Committing (`Apply` / `Enter`) pushes a single snapshot onto the 20-step `Undo` stack; exporting Focus PNG or clicking **Reconstruct 3D** auto-applies any pending preview. `Sam3Refiner.unload()` always releases GPU VRAM before Phase 2 3D reconstruction starts.
    - Users can adjust **Background defocus** strength (`0%–100%`, default `50%`) to preview out-of-focus non-subject regions in real time (downsampled `O(1)` sliding-window normalized-convolution blur in `web/mask_editor.js`, auto-switching to `Defocus` view on slider drag) and click **Export Focus PNG** (`POST /api/jobs/{id}/focus-image`) to download a full-resolution lossless PNG (`<name>-focus.png`) with the sharp subject composited over a halo-free defocused background. Exporting keeps the job paused in `awaiting_mask` (refreshing `_paused_at`) without modifying the stored mask or affecting 3D reconstruction (which remains sharp).
    - Users can also switch the paused job to `Full Scene` before resuming.
 3. **Phase 2 — Sequential Reconstruction (`POST /api/jobs/{id}/reconstruct`):**
@@ -27,7 +31,8 @@ Verified against: `a819df1` (+ BiRefNet background defocus preview & full-resolu
 
 ## Models, Algorithms & Coordinate Spaces
 
-- **BiRefNet** (`ZhengPeng7/BiRefNet`): High-resolution dichotomous image segmentation producing the initial `[0, 255]` alpha matte.
+- **SAM 3 (`facebook/sam3`, `splat_studio/layered/sam3_refine.py`):** Gated Meta model loaded lazily via `transformers>=5.0` (`Sam3TrackerModel` for cumulative multi-point prompts with cached embeddings; `Sam3Model` for text/concept instance segmentation). At most one of the two SAM 3 models stays on device at once to cap VRAM.
+- **BiRefNet** (`ZhengPeng7/BiRefNet`): High-resolution dichotomous image segmentation producing the initial `[0, 255]` alpha matte (loaded with `low_cpu_mem_usage=False` and cast to `.float()` for `transformers 5.x` compatibility).
 - **LaMa** (`models/big-lama.pt`, TorchScript): Fourier-convolution inpainting for occluded behind-subject holes and symmetric tilt border outpainting.
 - **Pure-PyTorch MoGe-3 (`splat_studio/layered/moge3.py`):** Pairs the shared `moge.model.v2.MoGeModel` ViT-L backbone (`remap_output="exp"`) with a pure-PyTorch 5-level `Sparse3DUNet` refiner (`[32, 64, 128, 256, 512]` channels, `refiner_depth_resolution=256.0`, `NeighborCache` packed `int64` sort + `torch.searchsorted`, active-edge `SubmanifoldConv3d`, `PoolDown`/`NearestUp`, FP32 `voxelize`). Runs identically on CUDA and CPU with zero `FlexGEMM`/`Triton` dependencies.
 - **Uniform Pinhole Lifting:** Uses `_pinhole_points_from_depth` and `INTER_AREA` normal downsampling instead of `INTER_NEAREST` `(X, Y)` strides to prevent square waffle-grid artifacts at high foreground resolution.
@@ -45,9 +50,9 @@ Verified against: `a819df1` (+ BiRefNet background defocus preview & full-resolu
 
 ## Controls, API & Environment Variables
 
-- **UI:** Mode toggle `Focus` (or `Subject Focus` in Mask Preview), Mask Editor controls (`Overlay`/`Cutout`/`Defocus`, `Add`/`Erase`, `Brush`, `Edge grow`, `Edge softness`, `Background defocus`, `Export Focus PNG` / bottom HUD `Export PNG`, `Inpaint`/`No inpaint`, `Undo`, `Reset`, `Switch to Full Scene`, `Reconstruct 3D`).
-- **API:** `POST /api/jobs?mode=layered`, `GET /api/jobs/{id}/mask`, `POST /api/jobs/{id}/focus-image` (JSON or multipart edited `mask`, `defocus_strength` in `[0, 1]`, `edge_grow`, `edge_feather`; returns full-res `image/png` attachment without advancing the job), `POST /api/jobs/{id}/reconstruct` (multipart edited `mask`, `edge_grow`, `edge_feather`, `inpaint_bg`), `DELETE /api/jobs/{id}`, `GET /api/jobs/{id}/viewer`, `GET /api/jobs/{id}/scene`, `POST`/`GET /api/jobs/{id}/scene.ply`.
-- **Env vars:** `SPLAT_MOGE_VERSION` (`3` default | `2`), `SPLAT_MOGE_REFINE_STEPS` (`0`–`3`, default `3`), `SPLAT_TORCH_DEVICE` (`auto` | `cuda` | `mps` | `cpu`), `SPLAT_VIEW_SPLATS` (default `2500000`).
+- **UI:** Mode toggle `Focus` (or `Subject Focus` in Mask Preview), Mask Editor controls (`Overlay`/`Cutout`/`Defocus`, `Brush`/`SAM 3`, `Add`/`Erase`, `Brush`, SAM 3 `+ Add`/`− Remove`/`Replace`, `+ Include`/`− Exclude` pins, `Undo pin`, `Clear`, **Find by concept**, instance chips, `Apply`/`Discard`, `Edge grow`, `Edge softness`, `Background defocus`, `Export Focus PNG` / bottom HUD `Export PNG`, `Inpaint`/`No inpaint`, `Undo`, `Reset`, `Switch to Full Scene`, `Reconstruct 3D`).
+- **API:** `POST /api/jobs?mode=layered`, `GET /api/jobs/{id}/mask`, `POST /api/jobs/{id}/sam-points`, `POST /api/jobs/{id}/sam-text`, `GET /api/jobs/{id}/sam-instances/{index}`, `POST /api/jobs/{id}/focus-image` (JSON or multipart edited `mask`, `defocus_strength` in `[0, 1]`, `edge_grow`, `edge_feather`; returns full-res `image/png` attachment without advancing the job), `POST /api/jobs/{id}/reconstruct` (multipart edited `mask`, `edge_grow`, `edge_feather`, `inpaint_bg`), `DELETE /api/jobs/{id}`, `GET /api/jobs/{id}/viewer`, `GET /api/jobs/{id}/scene`, `POST`/`GET /api/jobs/{id}/scene.ply`.
+- **Env vars:** `SPLAT_MOGE_VERSION` (`3` default | `2`), `SPLAT_MOGE_REFINE_STEPS` (`0`–`3`, default `3`), `SPLAT_SAM3_MODEL` (default `facebook/sam3`), `SPLAT_SAM3_DIR` (optional local directory), `HF_TOKEN`, `SPLAT_TORCH_DEVICE` (`auto` | `cuda` | `mps` | `cpu`), `SPLAT_VIEW_SPLATS` (default `2500000`).
 
 ## Fallbacks & Failure Modes
 
