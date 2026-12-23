@@ -1,6 +1,6 @@
 # Tools & Architecture
 
-Verified against: `ce4a872` (+ `Edge softness` `0..30px` & `Refine Edges (BiRefNet)` rerun)
+Verified against: `562a502` (+ Phases 1–5 Scene Effects & Animations)
 
 ## Windows Launcher (`run.ps1`, `run.bat`)
 
@@ -142,3 +142,21 @@ Verified against: `ce4a872` (+ `Edge softness` `0..30px` & `Refine Edges (BiRefN
   4. **Stage 4 (`cameras.py`, `difix.py`, `seeding.py`, `optimize.py`)** *(skipped with `--no-difix`, which defaults `--sh-degree 0` unless explicitly set)*: Progressive orbit rounds (`--rounds 2`, `--views-per-round 12`, `--max-tilt 20.0`), self-contained `DifixRefiner` (`nvidia/difix_ref`, single-step `t=199`, `ref_image = source_rgb`), inter-round `seed_hole_gaussians` (`alpha < 0.5` hole detection + Huber inverse-depth alignment on `alpha >= 0.85` pixels within `--max-splats` `600_000`), and progressive full-SH distillation (`--round-steps 800`, `--sh-degree 3`) keeping the unperturbed source photo anchored.
   5. **Stage 5 (`export.py`, `optimize.py`)**: Corrupt/low-opacity splat filtering, atomic binary full-SH `.ply` export (`f_dc_0..2` + channel-major `f_rest_0..44`), and optional `--preview-dir` diagnostics: streams `iter_novel_renders` (`--turntable-frames 120`, `--turntable-fps 30`, `--preview-edge 1280`) directly over raw RGB24 stdin into `ffmpeg` (`libx264`, `-preset medium`, `-crf 16`, `-profile:v high`) for smooth `turntable.mp4`, while clearing stale PNGs and saving evenly spaced `novel_XXX.png` keyframes, `compare_XXX.png` strips, and `metrics.json`.
 - **Subproject Tests**: Fast CPU unit tests in `tools/gs_refine/tests/test_*.py` plus opt-in live GPU E2E (`GS_REFINE_RUN_E2E=1 uv --directory tools/gs_refine run --no-sync pytest tests/test_e2e_gpu.py -v -s`).
+
+## Scene Effects, Sky Fill, Hero/Instanced Props & Isolated AI Water Flow (`splat_studio/scene_effects/`, `lantern_assets.py`, `tools/water_flow/`)
+
+- **Endpoints (`splat_studio/scene_effects/routes.py`, mounted on `server.py`)**:
+  - `GET / PUT /api/scenes/{scene_ref}/effects` — Read/save versioned `hybrid/effects.json` (`scene_ref` accepts either a live `job_id` or `autosave:<folder>`).
+  - `POST /api/scenes/{scene_ref}/effects/auto-sky` — Runs `generate_sky_dome` (SAM 3 + MoGe-3 infinity mask + LaMa dome synthesis -> `sky_dome.jpg`, `sky_mask.png`).
+  - `POST /api/scenes/{scene_ref}/effects/auto-lights` — Runs `detect_scene_lights` (SAM 3 + bright/saturated core clustering -> 3D `LightEmitter`s in `effects.json`).
+  - `POST /api/scenes/{scene_ref}/effects/extract-props` — Runs `extract_instanced_props` (tiled SAM 3 + SAM 3D hero `.glb` baking with top-pivot normalization + metric instancing into `scene.json` `instances[]` + linked lantern lights).
+  - `POST /api/scenes/{scene_ref}/effects/auto-water` — Runs `detect_water_and_flow` (SAM 3 water minus dilated static subjects -> `water_mask.png`, MoGe-3 slope `flow_map.png`, `water_splats_b.ply`).
+  - `POST /api/scenes/{scene_ref}/effects/ai-water-flow` — Runs isolated `tools/water_flow` subprocess (`Lightricks/LTX-Video` + `torchvision` `raft_large`, stripping `VIRTUAL_ENV`).
+  - `PUT /api/scenes/{scene_ref}/effects/flow-map` — Persists edited RGBA `flow_map.png` PNG bytes from the 2D **Flow Brush** editor.
+- **CLI Tools**:
+  - `uv run --no-sync python -m splat_studio.scene_objects.lantern_assets <scene_dir> --prompt "red paper lantern,japanese lantern" --heroes 2`
+  - `uv --directory tools/water_flow run --no-sync water-flow <source.jpg> --water-mask <water_mask.png> -o <flow_map.png>`
+- **Frontend Modules**:
+  - `frontend/src/engines/{skyDomeFx, splatEffectsDyno, lightFx, waterFx}.js` + `hybridEngine.js` integration (single composable SparkJS `dyno` `objectModifier`, sky dome, additive halos/cones, `PointLight` pool, top-pivot wind sway, Phase B water mesh, drifting lake mist planes, deterministic `stepAnimationTime` loop capture).
+  - `frontend/src/components/studio/{EffectsPanel, FlowBrushEditor}.jsx` wired into `RightInspector.jsx` (**Objects | Effects & FX** tabs), `ViewportStage.jsx`, and `useStudioStore.js`.
+- **Tests**: `tests/{test_sky_fill, test_light_fx, test_lantern_assets, test_water_fx}.py`, `tools/gs_refine/tests/test_sky_layer.py`, `tools/water_flow/tests/test_flow_encode.py`, and `tests/scene_effects.test.mjs`.

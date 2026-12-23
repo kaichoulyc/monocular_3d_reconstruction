@@ -7,6 +7,13 @@ import {
   computeFrontAnchoredZ,
   normalizeDisplayMode,
 } from "./hybridHelpers.js";
+import { LightFx, gltfToCvPosition } from "./lightFx.js";
+import { SkyDomeFx } from "./skyDomeFx.js";
+import {
+  buildSplatEffectsModifier,
+  createSplatEffectsUniforms,
+} from "./splatEffectsDyno.js";
+import { WaterFx } from "./waterFx.js";
 
 const TWEEN_DURATION_MS = 420;
 const CLICK_DRAG_THRESHOLD_PX = 5;
@@ -103,6 +110,27 @@ export class HybridEngine {
     this.fillLight.position.set(-4, 2, -3);
     this.scene.add(this.fillLight);
 
+    // Scene effects & animation subsystems (Phase 1-4)
+    this.dynoFxA = createSplatEffectsUniforms(0.0);
+    this.dynoFxB = createSplatEffectsUniforms(0.5);
+    this.skyDomeFx = new SkyDomeFx(this.scene);
+    this.lightFx = new LightFx(this.scene);
+    this.waterFx = new WaterFx(this.scene);
+    this.skyMaskLoader = new THREE.TextureLoader();
+    this.skyMaskTex = null;
+    this.skyMaskUrl = null;
+    this.instancesGroup = new THREE.Group();
+    this.instancesGroup.name = "splat-studio-instances";
+    this.scene.add(this.instancesGroup);
+    this.instanceItems = [];
+    this.waterPhaseBMesh = null;
+    this.waterPhaseBPly = null;
+    this.effects = null;
+    this.playing = true;
+    this.placingLight = false;
+    this.animTime = 0;
+    this.lastFrameMs = performance.now();
+
     // Wireframe selection & hover helpers synced to active accent color.
     this.tempBox = new THREE.Box3();
     this.tempVec = new THREE.Vector3();
@@ -176,6 +204,13 @@ export class HybridEngine {
       );
       this.pointerDownPos = null;
       if (dist >= CLICK_DRAG_THRESHOLD_PX) return;
+      if (this.placingLight) {
+        const pt = this._pickWorldPointAt(evt.clientX, evt.clientY);
+        if (pt) {
+          this.callbacks.onPlaceLight?.(gltfToCvPosition([pt.x, pt.y, pt.z]));
+        }
+        return;
+      }
       const hitId = this._pickObjectAt(evt.clientX, evt.clientY);
       this.selectObject(hitId);
       this.callbacks.onSelect?.(hitId);
@@ -326,14 +361,64 @@ export class HybridEngine {
     this.callbacks.onOrientation([q.x, q.y, q.z, q.w]);
   }
 
+  _pickWorldPointAt(clientX, clientY) {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+    this.pointerNdc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+    this.pointerNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+    this.raycaster.setFromCamera(this.pointerNdc, this.camera);
+    const targets = this.state.objects
+      .filter((o) => o.root.visible)
+      .map((o) => o.root);
+    if (targets.length > 0) {
+      const hits = this.raycaster.intersectObjects(targets, true);
+      if (hits.length > 0) return hits[0].point;
+    }
+    const dist = Math.max(
+      4,
+      Math.min(180, this.state.cameraMeta?.pivot_depth_m || 25),
+    );
+    const pt = new THREE.Vector3();
+    this.raycaster.ray.at(dist, pt);
+    return pt;
+  }
+
+  _updateEffectsFrame(dtSec) {
+    const loopDur = Math.max(0.5, Number(this.effects?.loop_duration_s) || 4.0);
+    if (this.playing) {
+      this.animTime = (this.animTime + dtSec) % loopDur;
+    }
+    const t = this.animTime;
+    for (const fx of [this.dynoFxA, this.dynoFxB]) {
+      fx.uTime.value = t;
+      fx.uLoopDuration.value = loopDur;
+    }
+    this.skyDomeFx.update(this.camera, t, loopDur);
+    this.lightFx.update(this.camera, t, loopDur, this.dynoFxA);
+    this.waterFx.update(t, loopDur);
+    const wind = Number(this.effects?.wind_sway ?? 1.0);
+    const omega = (2 * Math.PI) / loopDur;
+    for (const inst of this.instanceItems) {
+      if (!inst.group.visible) continue;
+      const amp = inst.swayAmp * wind;
+      inst.group.rotation.z = Math.sin(omega * t + inst.swayPhase) * amp;
+      inst.group.rotation.x =
+        Math.cos(omega * t + inst.swayPhase * 1.3) * amp * 0.5;
+    }
+  }
+
   _startLoop() {
     if (this.rafId || this.disposed || this.paused) return;
+    this.lastFrameMs = performance.now();
     const tick = () => {
       if (this.disposed || this.paused) {
         this.rafId = 0;
         return;
       }
       this.rafId = requestAnimationFrame(tick);
+      const nowMs = performance.now();
+      const dtSec = Math.min(0.1, Math.max(0, (nowMs - this.lastFrameMs) / 1000));
+      this.lastFrameMs = nowMs;
 
       if (this.hoverPending) {
         const pt = this.hoverPending;
@@ -342,7 +427,7 @@ export class HybridEngine {
       }
 
       if (this.tween) {
-        const elapsed = performance.now() - this.tween.startTime;
+        const elapsed = nowMs - this.tween.startTime;
         const t = Math.min(1, elapsed / TWEEN_DURATION_MS);
         const eased = cubicOut(t);
         this.camera.position.lerpVectors(
@@ -359,6 +444,7 @@ export class HybridEngine {
       }
 
       this.controls.update();
+      this._updateEffectsFrame(dtSec);
       this.renderer.render(this.scene, this.camera);
       this._emitProjectedTag();
       this._emitOrientation();
@@ -404,9 +490,21 @@ export class HybridEngine {
     this.scene.background = new THREE.Color(hex);
   }
 
+  _clearInstances() {
+    for (const inst of this.instanceItems) {
+      this.instancesGroup.remove(inst.group);
+    }
+    this.instanceItems = [];
+    this.callbacks.onInstancesChange?.(0);
+  }
+
   _clearSceneObjects() {
     disposeSplatMesh(this.state.streetMesh);
     disposeSplatMesh(this.state.fusedMesh);
+    disposeSplatMesh(this.waterPhaseBMesh);
+    this.waterPhaseBMesh = null;
+    this.waterPhaseBPly = null;
+    this._clearInstances();
     for (const item of this.state.objects) {
       disposeSplatMesh(item.splatMesh);
       if (item.root.parent) item.root.parent.remove(item.root);
@@ -510,9 +608,12 @@ export class HybridEngine {
     }
   }
 
-  async _loadSplat(relPath, token) {
+  async _loadSplat(relPath, token, dynoFx = null) {
     const url = this.baseUrl + relPath;
-    const mesh = new SplatMesh({ url });
+    const opts = dynoFx
+      ? { url, objectModifier: buildSplatEffectsModifier(dynoFx) }
+      : { url };
+    const mesh = new SplatMesh(opts);
     // OpenCV (x right, y down, z fwd) -> glTF Y-up (x right, y up, -z fwd).
     mesh.quaternion.set(1, 0, 0, 0);
     await mesh.initialized;
@@ -522,6 +623,135 @@ export class HybridEngine {
     }
     this.scene.add(mesh);
     return mesh;
+  }
+
+  async _loadInstances(instances, loader, token) {
+    this._clearInstances();
+    if (!Array.isArray(instances) || instances.length === 0) return;
+    const heroCache = new Map();
+    for (const entry of instances) {
+      if (this.disposed || token !== this.loadToken) return;
+      const heroPath = entry.hero_glb;
+      if (!heroPath) continue;
+      if (!heroCache.has(heroPath)) {
+        try {
+          const gltf = await loader.loadAsync(this.baseUrl + heroPath);
+          this._prepareMeshMaterials(gltf.scene);
+          heroCache.set(heroPath, gltf.scene);
+        } catch (err) {
+          console.error(`Failed loading hero ${heroPath}:`, err);
+          heroCache.set(heroPath, null);
+        }
+      }
+      const heroRoot = heroCache.get(heroPath);
+      if (!heroRoot) continue;
+      const clone = heroRoot.clone(true);
+      const group = new THREE.Group();
+      group.name = entry.id || "instance";
+      const pos = entry.position_gltf || [0, 0, -20];
+      const sc = entry.scale || [1, 1, 1];
+      group.position.set(pos[0], pos[1], pos[2]);
+      group.scale.set(sc[0], sc[1], sc[2]);
+      group.rotation.y = Number(entry.rotation_y) || 0;
+      group.visible = entry.visible !== false;
+      group.add(clone);
+      this.instancesGroup.add(group);
+      this.instanceItems.push({
+        id: entry.id,
+        group,
+        swayPhase: Number(entry.sway_phase) || 0,
+        swayAmp: Number(entry.sway_amp) || 0.04,
+      });
+    }
+    this.callbacks.onInstancesChange?.(this.instanceItems.length);
+  }
+
+  async _ensureWaterPhaseB(relPly, token) {
+    if (!relPly) return;
+    if (this.waterPhaseBMesh && this.waterPhaseBPly === relPly) {
+      this.waterPhaseBMesh.visible = true;
+      return;
+    }
+    disposeSplatMesh(this.waterPhaseBMesh);
+    this.waterPhaseBMesh = null;
+    this.waterPhaseBPly = relPly;
+    try {
+      const mesh = await this._loadSplat(relPly, token, this.dynoFxB);
+      if (mesh) this.waterPhaseBMesh = mesh;
+    } catch (err) {
+      console.error(`Failed loading ${relPly}:`, err);
+    }
+  }
+
+  applyEffects(effects) {
+    this.effects = effects || null;
+    if (!effects) return;
+    const cam = this.state.cameraMeta || {};
+    const focal = Number(cam.focal_px) || 1000;
+    const hw = Array.isArray(cam.image_hw) ? cam.image_hw : [1024, 1024];
+    for (const fx of [this.dynoFxA, this.dynoFxB]) {
+      fx.uFocalPx.value = focal;
+      fx.uImageSize.value.set(Math.max(1, hw[1]), Math.max(1, hw[0]));
+      fx.uSkyClipEnabled.value =
+        effects.sky?.enabled && effects.sky?.clip_enabled ? 1.0 : 0.0;
+      fx.uSkyClipDepth.value = Number(effects.sky?.clip_depth_m ?? 120.0);
+    }
+    this.skyDomeFx.configure(effects.sky, cam, this.baseUrl);
+    if (effects.sky?.mask_file && this.baseUrl) {
+      const mUrl = this.baseUrl + effects.sky.mask_file;
+      if (mUrl !== this.skyMaskUrl) {
+        this.skyMaskUrl = mUrl;
+        this.skyMaskLoader.load(mUrl, (tex) => {
+          tex.flipY = false;
+          tex.minFilter = THREE.LinearFilter;
+          tex.magFilter = THREE.LinearFilter;
+          if (this.skyMaskTex) this.skyMaskTex.dispose();
+          this.skyMaskTex = tex;
+          this.dynoFxA.uSkyMaskTex.value = tex;
+          this.dynoFxB.uSkyMaskTex.value = tex;
+        });
+      }
+    }
+    this.lightFx.configure(effects.lights || []);
+    this.waterFx.configureFlow(effects.water, this.baseUrl, [
+      this.dynoFxA,
+      this.dynoFxB,
+    ]);
+    this.waterFx.configureMist(effects.mist, cam);
+    if (
+      effects.water?.enabled &&
+      effects.water?.preset === "waterfall_cascade" &&
+      effects.water?.phase_b_ply
+    ) {
+      void this._ensureWaterPhaseB(effects.water.phase_b_ply, this.loadToken);
+    } else if (this.waterPhaseBMesh) {
+      this.waterPhaseBMesh.visible = false;
+    }
+  }
+
+  setPlaying(playing) {
+    this.playing = Boolean(playing);
+  }
+
+  setPlaceLightMode(enabled) {
+    this.placingLight = Boolean(enabled);
+    this.renderer.domElement.style.cursor = this.placingLight
+      ? "crosshair"
+      : "grab";
+  }
+
+  setSelectedLightId(id) {
+    this.lightFx.setSelectedId(id);
+  }
+
+  stepAnimationTime(timeSec) {
+    this.animTime = Math.max(0, Number(timeSec) || 0);
+    this._updateEffectsFrame(0);
+    this.renderer.render(this.scene, this.camera);
+  }
+
+  getCanvas() {
+    return this.renderer.domElement;
   }
 
   async loadScene(sceneUrl) {
@@ -561,7 +791,11 @@ export class HybridEngine {
 
       if (manifest.street_ply) {
         this.callbacks.onStatus?.(`Loading ${manifest.street_ply}…`, false);
-        const streetMesh = await this._loadSplat(manifest.street_ply, token);
+        const streetMesh = await this._loadSplat(
+          manifest.street_ply,
+          token,
+          this.dynoFxA,
+        );
         if (this.disposed || token !== this.loadToken) return;
         this.state.streetMesh = streetMesh;
       }
@@ -601,6 +835,24 @@ export class HybridEngine {
         } catch (err) {
           console.error(`Failed loading ${entry.glb_file}:`, err);
         }
+      }
+      if (Array.isArray(manifest.instances) && manifest.instances.length > 0) {
+        this.callbacks.onStatus?.("Loading instanced 3D props…", false);
+        await this._loadInstances(manifest.instances, loader, token);
+        if (this.disposed || token !== this.loadToken) return;
+      }
+      // Load optional hybrid/effects.json automatically
+      try {
+        const fxResp = await fetch(`${this.baseUrl}effects.json`, {
+          cache: "no-store",
+        });
+        if (fxResp.ok && !this.disposed && token === this.loadToken) {
+          const fxJson = await fxResp.json();
+          this.applyEffects(fxJson);
+          this.callbacks.onEffectsLoaded?.(fxJson);
+        }
+      } catch {
+        // Optional effects.json absent.
       }
       this._applyMode();
       this._applyShading();
@@ -826,6 +1078,12 @@ export class HybridEngine {
     this.selectedHelper.material?.dispose?.();
     this.hoverHelper.geometry?.dispose?.();
     this.hoverHelper.material?.dispose?.();
+    this.skyDomeFx?.dispose?.();
+    this.lightFx?.dispose?.();
+    this.waterFx?.dispose?.();
+    this.dynoFxA?.dispose?.();
+    this.dynoFxB?.dispose?.();
+    if (this.skyMaskTex) this.skyMaskTex.dispose();
     if (this.spark?.parent) this.spark.parent.remove(this.spark);
     this.controls.dispose();
     this.renderer.dispose();

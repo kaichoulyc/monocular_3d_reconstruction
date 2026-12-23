@@ -667,6 +667,137 @@ class Mask2FormerSegmenter:
             torch.cuda.empty_cache()
 
 
+class Sam3ConceptSegmenter:
+    """Lazy-loading SAM 3 open-vocabulary concept detector (global + tiled)."""
+
+    def __init__(self, model_ref: str | None = None) -> None:
+        """Initialize without downloading or loading weights."""
+        self._model_ref = model_ref
+        self._processor: Any = None  # transformers lacks strict stubs.
+        self._model: Any = None  # transformers lacks strict stubs.
+
+    def _ensure_loaded(self, device: torch.device) -> tuple[Any, Any]:
+        if self._model is None or self._processor is None:
+            from transformers import Sam3Model, Sam3Processor
+
+            from splat_studio.layered.sam3_refine import resolve_sam3_model_ref
+
+            ref = self._model_ref or resolve_sam3_model_ref()
+            proc_cls: Any = Sam3Processor  # untyped transformers API.
+            model_cls: Any = Sam3Model  # untyped transformers API.
+            self._processor = proc_cls.from_pretrained(ref)
+            self._model = model_cls.from_pretrained(ref)
+            self._model.eval()
+        self._model.to(device)
+        return self._processor, self._model
+
+    def _decode_prompt_result(
+        self,
+        processed: dict[str, Any],
+        prompt: str,
+        tag: str,
+    ) -> list[DetectedObject]:
+        masks_raw = processed.get("masks")
+        scores_raw = processed.get("scores")
+        if masks_raw is None or scores_raw is None:
+            return []
+        masks_t = torch.as_tensor(masks_raw)
+        scores_t = torch.as_tensor(scores_raw).detach().float().reshape(-1)
+        if masks_t.ndim == 2:
+            masks_t = masks_t.unsqueeze(0)
+        label = prompt.strip().lower()
+        clean = label.replace(" ", "_")
+        out: list[DetectedObject] = []
+        for idx in range(int(masks_t.shape[0])):
+            arr = masks_t[idx].detach().cpu().numpy()
+            binary = arr > 0.5 if np.issubdtype(arr.dtype, np.floating) else arr
+            mask_u8 = np.asarray(binary, dtype=np.uint8) * 255
+            score = (
+                float(scores_t[idx].item()) if idx < scores_t.numel() else 1.0
+            )
+            det = _build_detected(
+                f"{tag}_{idx:03d}_{clean}", label, score, mask_u8
+            )
+            if det is not None:
+                out.append(det)
+        return out
+
+    @torch.inference_mode()
+    def predict_prompt(
+        self,
+        rgb: npt.NDArray[np.uint8],
+        prompt: str,
+        device: torch.device,
+        *,
+        score_threshold: float = 0.35,
+    ) -> list[DetectedObject]:
+        """Run single-frame SAM 3 concept instance segmentation."""
+        processor, model = self._ensure_loaded(device)
+        height, width = rgb.shape[:2]
+        pil_img = Image.fromarray(rgb)
+        inputs = processor(
+            images=pil_img, text=prompt.strip(), return_tensors="pt"
+        )
+        inputs = {
+            k: v.to(device) if torch.is_tensor(v) else v
+            for k, v in inputs.items()
+        }
+        outputs = model(**inputs)
+        processed = processor.post_process_instance_segmentation(
+            outputs,
+            threshold=score_threshold,
+            mask_threshold=0.5,
+            target_sizes=[(height, width)],
+        )[0]
+        return self._decode_prompt_result(processed, prompt, "g")
+
+    def predict_tiled_prompts(
+        self,
+        rgb: npt.NDArray[np.uint8],
+        prompts: Sequence[str],
+        device: torch.device,
+        *,
+        tile_size: int = 1024,
+        overlap: float = 0.25,
+        score_threshold: float = 0.35,
+    ) -> list[DetectedObject]:
+        """Run global + overlapping tiled SAM 3 detection across prompts."""
+        height, width = rgb.shape[:2]
+        candidates: list[_TiledCandidate] = []
+        for prompt in prompts:
+            g_dets = self.predict_prompt(
+                rgb, prompt, device, score_threshold=score_threshold
+            )
+            candidates.extend(_TiledCandidate(d, False, False) for d in g_dets)
+        if max(height, width) > tile_size:
+            windows = _compute_tile_windows(height, width, tile_size, overlap)
+            for idx, win in enumerate(windows):
+                y0, x0, y1, x1 = win
+                crop = rgb[y0:y1, x0:x1]
+                for prompt in prompts:
+                    t_dets = self.predict_prompt(
+                        crop, prompt, device, score_threshold=score_threshold
+                    )
+                    for det in t_dets:
+                        renamed = replace(
+                            det, object_id=f"t{idx:02d}_{det.object_id}"
+                        )
+                        cand = _project_tile_detection(
+                            renamed, win, (height, width)
+                        )
+                        if cand is not None:
+                            candidates.append(cand)
+        return merge_tiled_detections(candidates)
+
+    def unload(self) -> None:
+        """Release SAM 3 weights and clear CUDA cache."""
+        self._model = None
+        self._processor = None
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+
 __all__ = [
     "CLASS_PRESETS",
     "DEFAULT_VEHICLE_CLASSES",
@@ -674,6 +805,7 @@ __all__ = [
     "STREET_OBJECT_CLASSES",
     "DetectedObject",
     "Mask2FormerSegmenter",
+    "Sam3ConceptSegmenter",
     "SegmentConfig",
     "_TiledCandidate",
     "classes_for_preset",

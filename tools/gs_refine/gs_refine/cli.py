@@ -37,7 +37,11 @@ from gs_refine.geom import (
     prepare_scene_geometry,
 )
 from gs_refine.image_io import load_and_prepare_image
-from gs_refine.init import concatenate_gaussians, initialize_gaussians
+from gs_refine.init import (
+    build_sky_gaussians,
+    concatenate_gaussians,
+    initialize_gaussians,
+)
 from gs_refine.losses import ssim_loss
 from gs_refine.objects import (
     HybridExportRequest,
@@ -142,6 +146,11 @@ def _add_pipeline_args(parser: argparse.ArgumentParser) -> None:
         "--no-border-outpaint",
         action="store_true",
         help="Disable Stage 1 LaMa border outpainting.",
+    )
+    parser.add_argument(
+        "--no-sky-fill",
+        action="store_true",
+        help="Disable Stage 1 MoGe sky-mask far-sphere sky synthesis.",
     )
     parser.add_argument(
         "--layered",
@@ -485,6 +494,7 @@ def _config_from_ns(ns: argparse.Namespace) -> RefineConfig:
         hybrid_dir=ns.hybrid_dir,
         mesh_tex_size=int(ns.mesh_tex_size),
         max_mesh_faces=int(ns.max_mesh_faces),
+        sky_fill=not bool(ns.no_sky_fill),
     )
 
 
@@ -1208,10 +1218,10 @@ def _export_hybrid_if_requested(
     ctx: tuple[Path, GeometryData, RefineConfig, float],
 ) -> int:
     output_ply, geom, config, pivot_depth = ctx
-    if config.hybrid_dir is None or bundle is None:
+    if config.hybrid_dir is None:
         return 0
     obj_params_by_id: dict[str, GaussianParams] = {}
-    if obj_owner is not None:
+    if bundle is not None and obj_owner is not None:
         padded = _extend_obj_owner(
             obj_owner, int(params.means.shape[0]), params.means.device
         )
@@ -1266,6 +1276,29 @@ def _append_back_obj_owner(
     return torch.cat([owner, ids_to_add.to(device)], dim=0)
 
 
+def _attach_sky_gaussians(
+    params: GaussianParams,
+    geom: GeometryData,
+    config: RefineConfig,
+    prot_mask: torch.Tensor | None,
+) -> tuple[GaussianParams, torch.Tensor | None]:
+    sky_g = build_sky_gaussians(geom, config, params.means.device)
+    if sky_g is None:
+        return params, prot_mask
+    n_lead = int(params.means.shape[0])
+    n_sky = int(sky_g.means.shape[0])
+    dev = params.means.device
+    lead_mask = (
+        prot_mask.to(device=dev, dtype=torch.bool)
+        if prot_mask is not None
+        else torch.zeros((n_lead,), dtype=torch.bool, device=dev)
+    )
+    sky_prot = torch.ones((n_sky,), dtype=torch.bool, device=dev)
+    return concatenate_gaussians(params, sky_g), torch.cat(
+        [lead_mask, sky_prot], dim=0
+    )
+
+
 def _run_stages_and_collect(
     input_path: Path,
     output_ply: Path,
@@ -1301,6 +1334,7 @@ def _run_stages_and_collect(
         obj_owner = _append_back_obj_owner(
             obj_owner, bundle.back_obj_ids, device
         )
+    params, prot_mask = _attach_sky_gaussians(params, geom, config, prot_mask)
     pivot_depth = compute_pivot_depth(geom.points_3d, geom.valid_mask)
     s4_ctx = _Stage4Ctx(geom, pivot_depth, config, stage_metrics, prot_mask)
     params, round_psnr, seeded, last_difix = _run_stage4_loop(params, s4_ctx)

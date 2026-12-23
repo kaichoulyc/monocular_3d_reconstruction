@@ -22,9 +22,11 @@ import {
   summarizeObjectClasses,
 } from "@/engines/hybridHelpers";
 import { predictInferenceSeconds } from "@/state/useStudioStore";
+import EffectsPanel from "./EffectsPanel";
 
 function HybridInspector({ studio }) {
   const { hybridState, hybridActions } = studio;
+  const [subTab, setSubTab] = useState("effects");
   const [query, setQuery] = useState("");
   const [classFilter, setClassFilter] = useState("all");
 
@@ -40,8 +42,63 @@ function HybridInspector({ studio }) {
   const hasFused = Boolean(hybridState.cameraMeta?.hasFused);
 
   return (
-    <div className="flex flex-1 flex-col gap-4 overflow-hidden">
-      <div className="flex flex-col gap-3 px-3 pt-3">
+    <div className="flex flex-1 flex-col gap-2 overflow-hidden">
+      <div className="px-3 pt-3">
+        <div className="seg-track grid w-full grid-cols-2">
+          <button
+            type="button"
+            className="seg-btn w-full text-[11px]"
+            data-active={subTab === "objects"}
+            onClick={() => setSubTab("objects")}
+          >
+            Objects ({hybridState.objects.length})
+          </button>
+          <button
+            type="button"
+            className="seg-btn w-full text-[11px]"
+            data-active={subTab === "effects"}
+            onClick={() => setSubTab("effects")}
+          >
+            Effects &amp; FX
+          </button>
+        </div>
+      </div>
+
+      {subTab === "effects" ? (
+        <EffectsPanel
+          effects={
+            hybridState.effects || {
+              schema_version: 1,
+              loop_duration_s: 4.0,
+              wind_sway: 1.0,
+              sky: {},
+              lights: [],
+              water: {},
+              mist: {},
+            }
+          }
+          playing={hybridState.effectsPlaying}
+          placingLight={hybridState.placingLight}
+          busyTask={hybridState.effectsBusyTask}
+          aiAvailable={hybridState.aiWaterFlowAvailable}
+          selectedLightId={hybridState.selectedLightId}
+          instanceCount={hybridState.instanceCount}
+          onTogglePlay={hybridActions.togglePlay}
+          onTogglePlaceLight={hybridActions.togglePlaceLight}
+          onSelectLight={hybridActions.selectLight}
+          onChangeEffects={hybridActions.setEffects}
+          onSaveEffects={hybridActions.saveEffects}
+          onAutoSky={hybridActions.runAutoSky}
+          onAutoLights={hybridActions.runAutoLights}
+          onExtractProps={hybridActions.runExtractProps}
+          onAutoWater={hybridActions.runAutoWater}
+          onAiWaterFlow={hybridActions.runAiWaterFlow}
+          onOpenFlowBrush={() => hybridActions.setFlowBrushOpen(true)}
+          onExportLoopMp4={hybridActions.exportHybridLoopMp4}
+        />
+      ) : (
+        <div className="flex flex-1 flex-col gap-4 overflow-hidden">
+      <div className="flex flex-col gap-3 px-3 pt-1">
         <div className="flex items-center justify-between">
           <span className="dock-label">Hybrid Inspector</span>
           {Number.isFinite(hybridState.fps) && (
@@ -333,6 +390,8 @@ function HybridInspector({ studio }) {
           )}
         </div>
       </div>
+        </div>
+      )}
     </div>
   );
 }

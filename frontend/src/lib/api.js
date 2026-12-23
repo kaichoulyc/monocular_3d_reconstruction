@@ -153,3 +153,81 @@ export async function uploadAutosaveFolder(folder, formData) {
   );
   return parseJsonResponse(resp);
 }
+
+export async function fetchSceneEffects(sceneRef) {
+  const resp = await fetch(
+    `/api/scenes/${encodeURIComponent(sceneRef)}/effects`,
+    { cache: "no-store" },
+  );
+  return parseJsonResponse(resp);
+}
+
+export async function saveSceneEffects(sceneRef, effects) {
+  const resp = await fetch(
+    `/api/scenes/${encodeURIComponent(sceneRef)}/effects`,
+    {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(effects),
+    },
+  );
+  return parseJsonResponse(resp);
+}
+
+export async function triggerAutoSky(sceneRef) {
+  const resp = await fetch(
+    `/api/scenes/${encodeURIComponent(sceneRef)}/effects/auto-sky`,
+    { method: "POST" },
+  );
+  return parseJsonResponse(resp);
+}
+
+export async function triggerAutoLights(sceneRef) {
+  const resp = await fetch(
+    `/api/scenes/${encodeURIComponent(sceneRef)}/effects/auto-lights`,
+    { method: "POST" },
+  );
+  return parseJsonResponse(resp);
+}
+
+export async function triggerExtractProps(sceneRef, payload) {
+  const resp = await fetch(
+    `/api/scenes/${encodeURIComponent(sceneRef)}/effects/extract-props`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload || {}),
+    },
+  );
+  return parseJsonResponse(resp);
+}
+
+export async function triggerAutoWater(sceneRef) {
+  const resp = await fetch(
+    `/api/scenes/${encodeURIComponent(sceneRef)}/effects/auto-water`,
+    { method: "POST" },
+  );
+  return parseJsonResponse(resp);
+}
+
+export async function triggerAiWaterFlow(sceneRef) {
+  const resp = await fetch(
+    `/api/scenes/${encodeURIComponent(sceneRef)}/effects/ai-water-flow`,
+    { method: "POST" },
+  );
+  return parseJsonResponse(resp);
+}
+
+export async function uploadFlowMapPng(sceneRef, pngBlob) {
+  const resp = await fetch(
+    `/api/scenes/${encodeURIComponent(sceneRef)}/effects/flow-map`,
+    {
+      method: "PUT",
+      headers: { "Content-Type": "image/png" },
+      body: pngBlob,
+    },
+  );
+  if (!resp.ok) {
+    throw new Error(`Failed saving flow_map.png (HTTP ${resp.status})`);
+  }
+}

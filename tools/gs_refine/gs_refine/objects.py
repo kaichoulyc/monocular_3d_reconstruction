@@ -470,7 +470,7 @@ class HybridExportRequest:
     hybrid_dir: Path
     street_params: GaussianParams
     fused_ply: Path
-    bundle: LoadedObjectsBundle
+    bundle: LoadedObjectsBundle | None
     geom: GeometryData
     config: RefineConfig
     pivot_depth_m: float
@@ -526,11 +526,14 @@ def export_hybrid_scene_bundle(req: HybridExportRequest) -> Path:
         and req.fused_ply.resolve() != fused_copy.resolve()
     ):
         shutil.copy2(req.fused_ply, fused_copy)
+    mesh_entries = (
+        () if req.bundle is None else req.bundle.object_mesh_entries
+    )
     obj_records = [
         _export_single_hybrid_obj(
             entry, out, req.obj_params_by_id, req.config.sh_degree
         )
-        for entry in req.bundle.object_mesh_entries
+        for entry in mesh_entries
     ]
     ext_h, ext_w = req.geom.rgb.shape[:2]
     inner_h = ext_h - 2 * req.geom.pad
