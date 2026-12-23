@@ -20,6 +20,7 @@ import {
   fetchExampleManifest,
   fetchJob,
   fetchMaskBlob,
+  fetchSceneEffects,
   fetchStatus,
   importSplatFile,
   predictSamPoints,
@@ -29,7 +30,14 @@ import {
   reconstructJobMultipart,
   refineMaskBiRefNetJson,
   refineMaskBiRefNetMultipart,
+  saveSceneEffects,
+  triggerAiWaterFlow,
+  triggerAutoLights,
+  triggerAutoSky,
+  triggerAutoWater,
+  triggerExtractProps,
   uploadAutosaveFolder,
+  uploadFlowMapPng,
 } from "@/lib/api";
 import {
   applyAccent,
@@ -358,8 +366,37 @@ export function useStudioStore() {
     loading: false,
     status: "Idle",
     statusError: false,
+    effects: null,
+    effectsPlaying: true,
+    placingLight: false,
+    selectedLightId: null,
+    instanceCount: 0,
+    effectsBusyTask: null,
+    flowBrushOpen: false,
+    aiWaterFlowAvailable: false,
   });
   const hybridEngineRef = useRef(null);
+  const hybridEffectsRef = useRef(null);
+  useEffect(() => {
+    hybridEffectsRef.current = hybridState.effects;
+  }, [hybridState.effects]);
+
+  const resolveCurrentSceneRef = useCallback(() => {
+    const entry = sourcesRef.current.get(selectedIdRef.current);
+    if (!entry) return null;
+    if (entry.kind === "autosave" && entry.autosaveFolder) {
+      return `autosave:${entry.autosaveFolder}`;
+    }
+    const hybridUrl =
+      entry.standaloneHybridUrl || resolveHybridSceneUrl(entry.result?.scene);
+    if (hybridUrl) {
+      const mAuto = hybridUrl.match(/\/api\/autosaves\/([^/]+)\/hybrid\//);
+      if (mAuto) return `autosave:${decodeURIComponent(mAuto[1])}`;
+      const mJob = hybridUrl.match(/\/api\/jobs\/([^/]+)\/hybrid\//);
+      if (mJob) return decodeURIComponent(mJob[1]);
+    }
+    return entry.jobId || null;
+  }, []);
 
   const touchDevice = useMemo(
     () =>
@@ -1675,8 +1712,369 @@ export function useStudioStore() {
       setCameraPreset: (preset) => {
         hybridEngineRef.current?.setCameraPreset(preset);
       },
+      setEffects: (fx) => {
+        hybridEffectsRef.current = fx;
+        setHybridState((prev) => ({ ...prev, effects: fx }));
+        hybridEngineRef.current?.applyEffects(fx);
+      },
+      loadSceneEffects: async () => {
+        const ref = resolveCurrentSceneRef();
+        if (!ref) return;
+        try {
+          const data = await fetchSceneEffects(ref);
+          const aiOk = Boolean(data.ai_water_flow_available);
+          hybridEffectsRef.current = data;
+          setHybridState((prev) => ({
+            ...prev,
+            effects: data,
+            aiWaterFlowAvailable: aiOk,
+          }));
+          hybridEngineRef.current?.applyEffects(data);
+        } catch {
+          // Optional effects endpoint absent or scene has no hybrid dir yet.
+        }
+      },
+      saveEffects: async () => {
+        const ref = resolveCurrentSceneRef();
+        const fx = hybridEffectsRef.current;
+        if (!ref || !fx) return;
+        setHybridState((prev) => ({ ...prev, effectsBusyTask: "save" }));
+        try {
+          const saved = await saveSceneEffects(ref, fx);
+          setHybridState((prev) => ({
+            ...prev,
+            effects: { ...saved, ai_water_flow_available: prev.aiWaterFlowAvailable },
+            status: "Effects saved to effects.json",
+            statusError: false,
+          }));
+        } catch (err) {
+          setHybridState((prev) => ({
+            ...prev,
+            status: `Save failed: ${err.message}`,
+            statusError: true,
+          }));
+        } finally {
+          setHybridState((prev) => ({ ...prev, effectsBusyTask: null }));
+        }
+      },
+      runAutoSky: async () => {
+        const ref = resolveCurrentSceneRef();
+        if (!ref) return;
+        setHybridState((prev) => ({
+          ...prev,
+          effectsBusyTask: "sky",
+          status: "Synthesizing building-free LaMa sky dome…",
+          statusError: false,
+        }));
+        try {
+          const fx = await triggerAutoSky(ref);
+          hybridEffectsRef.current = fx;
+          setHybridState((prev) => ({
+            ...prev,
+            effects: fx,
+            status: fx.sky?.enabled ? "Sky dome ready" : "No sky detected",
+            statusError: false,
+          }));
+          hybridEngineRef.current?.applyEffects(fx);
+        } catch (err) {
+          setHybridState((prev) => ({
+            ...prev,
+            status: `Sky fill failed: ${err.message}`,
+            statusError: true,
+          }));
+        } finally {
+          setHybridState((prev) => ({ ...prev, effectsBusyTask: null }));
+        }
+      },
+      runAutoLights: async () => {
+        const ref = resolveCurrentSceneRef();
+        if (!ref) return;
+        setHybridState((prev) => ({
+          ...prev,
+          effectsBusyTask: "lights",
+          status: "Detecting 3D light emitters (SAM 3)…",
+          statusError: false,
+        }));
+        try {
+          const fx = await triggerAutoLights(ref);
+          hybridEffectsRef.current = fx;
+          setHybridState((prev) => ({
+            ...prev,
+            effects: fx,
+            status: `Detected ${fx.lights?.length ?? 0} light emitter(s)`,
+            statusError: false,
+          }));
+          hybridEngineRef.current?.applyEffects(fx);
+        } catch (err) {
+          setHybridState((prev) => ({
+            ...prev,
+            status: `Light detect failed: ${err.message}`,
+            statusError: true,
+          }));
+        } finally {
+          setHybridState((prev) => ({ ...prev, effectsBusyTask: null }));
+        }
+      },
+      runExtractProps: async (prompt, heroes) => {
+        const ref = resolveCurrentSceneRef();
+        if (!ref) return;
+        setHybridState((prev) => ({
+          ...prev,
+          effectsBusyTask: "props",
+          status: `Reconstructing hero + instanced 3D props (${prompt})…`,
+          statusError: false,
+        }));
+        try {
+          const res = await triggerExtractProps(ref, { prompt, heroes });
+          if (res.effects) {
+            hybridEffectsRef.current = res.effects;
+            setHybridState((prev) => ({
+              ...prev,
+              effects: res.effects,
+              status: `Instanced ${res.count} 3D prop(s)`,
+              statusError: false,
+            }));
+          }
+          const hUrl =
+            sourcesRef.current.get(selectedIdRef.current)?.standaloneHybridUrl ||
+            resolveHybridSceneUrl(
+              sourcesRef.current.get(selectedIdRef.current)?.result?.scene,
+            );
+          if (hUrl) void hybridEngineRef.current?.loadScene(hUrl);
+        } catch (err) {
+          setHybridState((prev) => ({
+            ...prev,
+            status: `Prop extraction failed: ${err.message}`,
+            statusError: true,
+          }));
+        } finally {
+          setHybridState((prev) => ({ ...prev, effectsBusyTask: null }));
+        }
+      },
+      runAutoWater: async () => {
+        const ref = resolveCurrentSceneRef();
+        if (!ref) return;
+        setHybridState((prev) => ({
+          ...prev,
+          effectsBusyTask: "water",
+          status: "Detecting water mask & slope flow map (SAM 3)…",
+          statusError: false,
+        }));
+        try {
+          const fx = await triggerAutoWater(ref);
+          const next = {
+            ...fx,
+            water: { ...(fx.water || {}), _rev: Date.now() },
+          };
+          hybridEffectsRef.current = next;
+          setHybridState((prev) => ({
+            ...prev,
+            effects: next,
+            status: next.water?.enabled
+              ? `Water ready (${next.water.preset})`
+              : "No water detected",
+            statusError: false,
+          }));
+          hybridEngineRef.current?.applyEffects(next);
+        } catch (err) {
+          setHybridState((prev) => ({
+            ...prev,
+            status: `Water detect failed: ${err.message}`,
+            statusError: true,
+          }));
+        } finally {
+          setHybridState((prev) => ({ ...prev, effectsBusyTask: null }));
+        }
+      },
+      runAiWaterFlow: async () => {
+        const ref = resolveCurrentSceneRef();
+        if (!ref) return;
+        setHybridState((prev) => ({
+          ...prev,
+          effectsBusyTask: "ai_flow",
+          status: "Running LTX-Video + RAFT optical flow…",
+          statusError: false,
+        }));
+        try {
+          const fx = await triggerAiWaterFlow(ref);
+          const next = {
+            ...fx,
+            water: { ...(fx.water || {}), _rev: Date.now() },
+          };
+          hybridEffectsRef.current = next;
+          setHybridState((prev) => ({
+            ...prev,
+            effects: next,
+            status: "AI flow map extracted (LTX-Video + RAFT)",
+            statusError: false,
+          }));
+          hybridEngineRef.current?.applyEffects(next);
+        } catch (err) {
+          setHybridState((prev) => ({
+            ...prev,
+            status: `AI flow failed: ${err.message}`,
+            statusError: true,
+          }));
+        } finally {
+          setHybridState((prev) => ({ ...prev, effectsBusyTask: null }));
+        }
+      },
+      saveFlowMap: async (pngBlob) => {
+        const ref = resolveCurrentSceneRef();
+        if (!ref) return;
+        await uploadFlowMapPng(ref, pngBlob);
+        const cur = hybridEffectsRef.current || {};
+        const next = {
+          ...cur,
+          water: {
+            ...(cur.water || {}),
+            enabled: true,
+            flow_map_file: "flow_map.png",
+            flow_source: "manual_brush",
+            _rev: Date.now(),
+          },
+        };
+        hybridEffectsRef.current = next;
+        setHybridState((prev) => ({ ...prev, effects: next }));
+        hybridEngineRef.current?.applyEffects(next);
+      },
+      togglePlay: () => {
+        setHybridState((prev) => {
+          const next = !prev.effectsPlaying;
+          hybridEngineRef.current?.setPlaying(next);
+          return { ...prev, effectsPlaying: next };
+        });
+      },
+      togglePlaceLight: () => {
+        setHybridState((prev) => {
+          const next = !prev.placingLight;
+          hybridEngineRef.current?.setPlaceLightMode(next);
+          return { ...prev, placingLight: next };
+        });
+      },
+      selectLight: (id) => {
+        setHybridState((prev) => ({ ...prev, selectedLightId: id }));
+        hybridEngineRef.current?.setSelectedLightId(id);
+      },
+      placeLightAtCv: (posCv) => {
+        const cur = hybridEffectsRef.current || {
+          schema_version: 1,
+          loop_duration_s: 4.0,
+          wind_sway: 1.0,
+          sky: {},
+          lights: [],
+          water: {},
+          mist: {},
+        };
+        const id = `manual_${Date.now().toString(36).slice(-4)}`;
+        const newLight = {
+          id,
+          kind: "lantern",
+          preset: "lantern_flicker",
+          position_cv: posCv,
+          color_rgb: [1.0, 0.55, 0.25],
+          radius_m: 1.0,
+          intensity: 1.2,
+          amplitude: 0.22,
+          speed: 1.0,
+          phase: 0,
+          halo_size: 2.2,
+          cone: false,
+          enabled: true,
+          source_label: "manual",
+        };
+        const next = { ...cur, lights: [...(cur.lights || []), newLight] };
+        hybridEffectsRef.current = next;
+        hybridEngineRef.current?.setPlaceLightMode(false);
+        hybridEngineRef.current?.applyEffects(next);
+        hybridEngineRef.current?.setSelectedLightId(id);
+        setHybridState((prev) => ({
+          ...prev,
+          effects: next,
+          placingLight: false,
+          selectedLightId: id,
+          status: `Placed light ${id}`,
+        }));
+      },
+      setFlowBrushOpen: (open) => {
+        setHybridState((prev) => ({ ...prev, flowBrushOpen: Boolean(open) }));
+      },
+      exportHybridLoopMp4: async () => {
+        const engine = hybridEngineRef.current;
+        if (!engine) return;
+        const canvas = engine.getCanvas();
+        const dur = Math.max(
+          1,
+          Number(hybridEffectsRef.current?.loop_duration_s) || 4,
+        );
+        setHybridState((prev) => ({
+          ...prev,
+          effectsBusyTask: "mp4",
+          status: `Recording ${dur}s seamless loop video…`,
+        }));
+        try {
+          const stream = canvas.captureStream(30);
+          const mime = MediaRecorder.isTypeSupported("video/webm;codecs=vp9")
+            ? "video/webm;codecs=vp9"
+            : "video/webm";
+          const recorder = new MediaRecorder(stream, {
+            mimeType: mime,
+            videoBitsPerSecond: 10_000_000,
+          });
+          const chunks = [];
+          recorder.ondataavailable = (e) => {
+            if (e.data && e.data.size > 0) chunks.push(e.data);
+          };
+          const stopped = new Promise((res) => {
+            recorder.onstop = res;
+          });
+          engine.setPlaying(false);
+          recorder.start();
+          const totalFrames = Math.round(dur * 30);
+          for (let i = 0; i < totalFrames; i += 1) {
+            engine.stepAnimationTime((i / totalFrames) * dur);
+            await new Promise((r) => setTimeout(r, 33));
+          }
+          recorder.stop();
+          await stopped;
+          engine.setPlaying(true);
+          const webmBlob = new Blob(chunks, { type: mime });
+          let outBlob = webmBlob;
+          let ext = "webm";
+          try {
+            const resp = await fetch("/api/video/mp4", {
+              method: "POST",
+              body: webmBlob,
+            });
+            if (resp.ok) {
+              outBlob = await resp.blob();
+              ext = "mp4";
+            }
+          } catch {
+            // Fall back to direct WebM download if ffmpeg unavailable.
+          }
+          const a = document.createElement("a");
+          a.href = URL.createObjectURL(outBlob);
+          a.download = `splat-loop.${ext}`;
+          a.click();
+          URL.revokeObjectURL(a.href);
+          setHybridState((prev) => ({
+            ...prev,
+            status: `Exported splat-loop.${ext}`,
+            statusError: false,
+          }));
+        } catch (err) {
+          setHybridState((prev) => ({
+            ...prev,
+            status: `Video export failed: ${err.message}`,
+            statusError: true,
+          }));
+        } finally {
+          setHybridState((prev) => ({ ...prev, effectsBusyTask: null }));
+        }
+      },
     }),
-    [],
+    [resolveCurrentSceneRef],
   );
 
   // Switching between Photo / Mask / 3D Splat / Hybrid 3D tabs

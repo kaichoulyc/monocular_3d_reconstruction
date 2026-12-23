@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `ce4a872` (+ `Edge softness` `0..30px` & `Refine Edges (BiRefNet)` rerun)
+Verified against: `562a502` (+ Phases 1–5 Scene Effects & Animations)
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -576,3 +576,16 @@ Verified against: `ce4a872` (+ `Edge softness` `0..30px` & `Refine Edges (BiRefN
   - JS `node --test`: **`43/43 passed`** (`100ms`).
   - `pytest`: **`159 passed, 1 skipped`**.
   - Frontend `vite build`: succeeded (`5.36s`, synced to `web/`).
+
+## Phases 1–5: Scene Effects, Sky Depth Fix, 3D Lanterns, Light & Water Animations + Isolated `tools/water_flow/`
+- **Sky depth root-cause fix (`tools/gs_refine/gs_refine/geom.py`)**: Verified live on `DSC_2443.jpg` that MoGe-3 `out["mask"]` accurately marks sky (`invalid=0.870` top band, `0.000` buildings/street) — discarding it had placed sky splats at `median z = 79.4 m` in front of `132–448 m` buildings. Fixed with `predict_with_mask`, padded vertical principal point `cy = pad + height * 0.5`, LaMa continuation behind rooflines, and protected far-sphere sky Gaussians.
+- **Quality gates**:
+  - Root Python (`ruff format --check`, `ruff check`, `mypy --strict`): passed (`16` new/modified files). `uv run --no-sync pytest -q`: **`170 passed, 1 skipped`**.
+  - `tools/gs_refine` (`ruff`, `mypy --strict` 30 files): passed. `pytest -q`: **`123 passed, 2 skipped`**.
+  - `tools/water_flow` (`ruff`, `mypy --strict` 5 files): passed. `pytest -q`: **`2 passed`**.
+  - Frontend: `npm --prefix frontend run build` (`1772` modules, synced to `web/`), `node --test` (all 7 suites): **`46 passed`**.
+- **Live GPU Verification (RTX 4090 Laptop, 16 GB VRAM)**:
+  - **`DSC_2443-8ed15fdf`**: Sky Dome Fill (`sky_dome.jpg` + `sky_mask.png`, `clip_depth_m = 243.86 m`), Auto Lights (`48` emitters: `headlight: 16`, `lantern: 23`, `streetlight: 3`, `taillight: 6`), Hero + Instanced Lanterns (`hero_lantern_00.glb`, `hero_lantern_01.glb` + `111` top-pivot instances appended preserving `12` existing vehicle/person meshes).
+  - **`DSC_2427-waterfx`**: `gs-refine` High 2560px (`1,499,944` splats, `330.8s`), `water_mask.png` excluding heron/legs/stones/rocks, `preset = "waterfall_cascade"`, `water_splats_b.ply`, LTX-Video (`7s` @ `768×512`, `25` frames, `20` steps) + RAFT `flow_map.png` (`flow_source = "ai_ltx_raft"`).
+  - **`DSC_2691-waterfx`**: `gs-refine` High 2560px (`1,499,973` splats, `270.7s`), `water_mask.png` excluding both boats/boatman/oar/ducks/wall, LTX-Video + RAFT `flow_map.png`, `preset = "rippling_river"`.
+  - **`DSC_3698-waterfx`**: `gs-refine` High 2560px, `sky_dome.jpg` enabled, `water_mask.png` excluding swan boats/pier/dock, `preset = "calm_lake"`, `mist.enabled = True`, LTX-Video + RAFT `flow_map.png` (`34.7s`).

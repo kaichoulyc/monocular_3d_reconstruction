@@ -208,6 +208,8 @@ def build_gs_refine_cmd(py_exe: Path, spec: CmdSpec) -> list[str]:
     ]
     if preset.tiled:
         cmd.extend(["--tiled", "--tile-size", str(preset.tile_size)])
+    if spec.hybrid_dir is not None:
+        cmd.extend(["--hybrid-dir", str(spec.hybrid_dir)])
     if spec.auto_objects:
         cmd.append("--auto-objects")
         if spec.object_preset:
@@ -217,8 +219,6 @@ def build_gs_refine_cmd(py_exe: Path, spec: CmdSpec) -> list[str]:
         if spec.export_meshes and spec.hybrid_dir is not None:
             cmd.extend(
                 [
-                    "--hybrid-dir",
-                    str(spec.hybrid_dir),
                     "--mesh-tex-size",
                     "2048",
                     "--max-mesh-faces",

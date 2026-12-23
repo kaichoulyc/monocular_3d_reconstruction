@@ -232,11 +232,7 @@ def _run_full_scene(state, source: Path, target: Path, publish, step, opts):
         state.sam3_refiner.unload()
 
     quality, auto_objects, export_meshes, object_preset = opts
-    hybrid_dir = (
-        target.parent / f"{target.stem}_hybrid"
-        if (auto_objects and export_meshes)
-        else None
-    )
+    hybrid_dir = target.parent / f"{target.stem}_hybrid"
     req = FullSceneRequest(
         source=source,
         splat_out=target,
@@ -580,6 +576,9 @@ def _serve_hybrid_file(base_dir: Path, rel_path: str) -> FileResponse:
         ".glb": "model/gltf-binary",
         ".gltf": "model/gltf+json",
         ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
         ".ply": "application/octet-stream",
     }
     media_type = mime_map.get(target.suffix.lower(), "application/octet-stream")
@@ -1704,4 +1703,7 @@ async def autosave_hybrid_asset(folder: str, rel_path: str):
     return _serve_hybrid_file(base_dir, rel_path)
 
 
+from splat_studio.scene_effects.routes import router as effects_router
+
+app.include_router(effects_router)
 app.mount("/", StaticFiles(directory=WEB, html=True), name="studio")

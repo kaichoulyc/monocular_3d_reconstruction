@@ -17,6 +17,7 @@ import { Slider } from "@/components/ui/slider";
 import { HybridEngine } from "@/engines/hybridEngine";
 import { getAccentThreeHex } from "@/engines/hybridHelpers";
 import { AxisGizmo } from "./AxisGizmo";
+import FlowBrushEditor from "./FlowBrushEditor";
 
 export function ViewportStage({ studio }) {
   const {
@@ -95,6 +96,13 @@ export function ViewportStage({ studio }) {
           setHybridState((prev) => ({ ...prev, loading })),
         onStatus: (status, statusError) =>
           setHybridState((prev) => ({ ...prev, status, statusError })),
+        onEffectsLoaded: (effects) => {
+          setHybridState((prev) => ({ ...prev, effects }));
+          void hybridActions.loadSceneEffects();
+        },
+        onInstancesChange: (instanceCount) =>
+          setHybridState((prev) => ({ ...prev, instanceCount })),
+        onPlaceLight: (posCv) => hybridActions.placeLightAtCv(posCv),
       });
     }
 
@@ -107,12 +115,15 @@ export function ViewportStage({ studio }) {
         hoveredObjectId: null,
         projectedTag: null,
         objects: [],
+        instanceCount: 0,
         status: "Loading hybrid scene…",
         statusError: false,
       }));
-      void hybridEngineRef.current.loadScene(hybridSceneUrl);
+      void hybridEngineRef.current
+        .loadScene(hybridSceneUrl)
+        .then(() => hybridActions.loadSceneEffects());
     }
-  }, [accent, dark, hybridEngineRef, hybridSceneUrl, setHybridState]);
+  }, [accent, dark, hybridActions, hybridEngineRef, hybridSceneUrl, setHybridState]);
 
   // Pause HybridEngine rAF when another tab is active.
   useEffect(() => {
@@ -702,6 +713,39 @@ export function ViewportStage({ studio }) {
           )}
         </div>
       )}
+
+      {/* Flow Brush 2D Editor Modal */}
+      <FlowBrushEditor
+        open={Boolean(hybridState.flowBrushOpen)}
+        onClose={() => hybridActions.setFlowBrushOpen(false)}
+        sourceUrl={currentSource?.url || null}
+        flowMapUrl={
+          hybridSceneUrl && hybridState.effects?.water?.flow_map_file
+            ? hybridSceneUrl.slice(0, hybridSceneUrl.lastIndexOf("/") + 1) +
+              hybridState.effects.water.flow_map_file
+            : null
+        }
+        waterConfig={hybridState.effects?.water}
+        mistConfig={hybridState.effects?.mist}
+        onSaveFlowMap={hybridActions.saveFlowMap}
+        onUpdateWater={(patch) => {
+          const cur = hybridState.effects || {};
+          hybridActions.setEffects({
+            ...cur,
+            water: { ...(cur.water || {}), ...patch },
+          });
+        }}
+        onUpdateMist={(patch) => {
+          const cur = hybridState.effects || {};
+          hybridActions.setEffects({
+            ...cur,
+            mist: { ...(cur.mist || {}), ...patch },
+          });
+        }}
+        onExtractAiFlow={hybridActions.runAiWaterFlow}
+        aiAvailable={hybridState.aiWaterFlowAvailable}
+        aiBusy={hybridState.effectsBusyTask === "ai_flow"}
+      />
 
       {/* Global drag-and-drop overlay */}
       {draggingFiles && (

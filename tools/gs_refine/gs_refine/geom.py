@@ -207,13 +207,13 @@ class MogeGeometryModel:
             ),
         )
 
-    def predict(
+    def predict_with_mask(
         self,
         rgb: NDArray[np.uint8],
         focal_px: float,
         device: torch.device,
-    ) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
-        """Predict metric 3D points and unit surface normals."""
+    ) -> tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.bool_]]:
+        """Predict metric 3D points, normals, and MoGe valid-geometry mask."""
         width = rgb.shape[1]
         fov_x = 2.0 * math.degrees(
             math.atan(width / (2.0 * max(focal_px, 1e-3)))
@@ -230,8 +230,24 @@ class MogeGeometryModel:
             normals = np.asarray(
                 out["normal"].detach().float().cpu().numpy(), dtype=np.float32
             )
-            return points, normals
-        return points, _normals_from_points(points, z_sign=-1.0)
+        else:
+            normals = _normals_from_points(points, z_sign=-1.0)
+        if "mask" in out:
+            raw_mask = out["mask"].detach().cpu().numpy()
+            valid_mask = np.asarray(raw_mask > 0.5, dtype=bool)
+        else:
+            valid_mask = np.ones(points.shape[:2], dtype=bool)
+        return points, normals, valid_mask
+
+    def predict(
+        self,
+        rgb: NDArray[np.uint8],
+        focal_px: float,
+        device: torch.device,
+    ) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
+        """Predict metric 3D points and unit surface normals."""
+        points, normals, _ = self.predict_with_mask(rgb, focal_px, device)
+        return points, normals
 
     def unload(self) -> None:
         """Release the MoGe model from memory and clear CUDA cache."""
@@ -918,6 +934,169 @@ def _resolve_border_pad(
     )
 
 
+_SKY_MIN_RATIO = 0.01
+_SKY_BAND_EXTEND = 0.22
+_SKY_RADIUS_MULT = 2.5
+_SKY_MIN_RADIUS_M = 500.0
+
+
+def _extract_sky_mask(
+    valid_geom_mask: NDArray[np.bool_],
+    points_3d: NDArray[np.float32],
+) -> NDArray[np.bool_]:
+    """Extract sky pixels connected to the upper 40% of the frame."""
+    height, width = valid_geom_mask.shape[:2]
+    invalid = (~valid_geom_mask) | ~np.isfinite(points_3d[..., 2])
+    if float(np.mean(invalid)) < _SKY_MIN_RATIO:
+        return np.zeros((height, width), dtype=bool)
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
+        invalid.astype(np.uint8), connectivity=8
+    )
+    top_cut = max(1, int(height * 0.4))
+    min_area = max(16, int(height * width * 0.001))
+    sky = np.zeros((height, width), dtype=bool)
+    for lbl in range(1, num_labels):
+        top_y = int(stats[lbl, cv2.CC_STAT_TOP])
+        area = int(stats[lbl, cv2.CC_STAT_AREA])
+        if top_y < top_cut and area >= min_area:
+            sky[labels == lbl] = True
+    return sky
+
+
+def _compute_sky_radius(
+    points_3d: NDArray[np.float32], sky_mask: NDArray[np.bool_]
+) -> float:
+    z = points_3d[..., 2]
+    fg_valid = (~sky_mask) & np.isfinite(z) & (z > _MIN_DEPTH)
+    if not np.any(fg_valid):
+        return _SKY_MIN_RADIUS_M
+    z99 = float(np.percentile(z[fg_valid], 99))
+    return max(_SKY_RADIUS_MULT * z99, _SKY_MIN_RADIUS_M)
+
+
+def _sky_sphere_shell(
+    height: int,
+    width: int,
+    focal_px: float,
+    radius_m: float,
+    cy: float | None = None,
+) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
+    f_safe = max(float(focal_px), 1e-3)
+    cy_eff = height * 0.5 if cy is None else float(cy)
+    u = (np.arange(width, dtype=np.float32) + 0.5 - width * 0.5) / f_safe
+    v = (np.arange(height, dtype=np.float32) + 0.5 - cy_eff) / f_safe
+    gx, gy = np.meshgrid(u, v)
+    rays = np.stack([gx, gy, np.ones_like(gx)], axis=-1).astype(np.float32)
+    norms = np.maximum(np.linalg.norm(rays, axis=-1, keepdims=True), 1e-6)
+    unit = rays / norms
+    pts = (unit * float(radius_m)).astype(np.float32)
+    nrm = (-unit).astype(np.float32)
+    return pts, nrm
+
+
+def _inpaint_sky_band(
+    ctx: _SkyLayerCtx,
+    sky_mask: NDArray[np.bool_],
+    band_h: int,
+    lama: LamaOutpainter,
+    device: torch.device,
+) -> NDArray[np.uint8]:
+    band_rgb = ctx.rgb[:band_h].copy()
+    band_hole = np.asarray(
+        (~sky_mask[:band_h]).astype(np.uint8) * 255, dtype=np.uint8
+    )
+    if ctx.pad > 0:
+        p = ctx.pad
+        band_rgb = np.asarray(
+            cv2.copyMakeBorder(band_rgb, p, 0, p, p, cv2.BORDER_REPLICATE),
+            dtype=np.uint8,
+        )
+        band_hole = np.asarray(
+            cv2.copyMakeBorder(
+                band_hole,
+                p,
+                0,
+                p,
+                p,
+                cv2.BORDER_CONSTANT,
+                value=(255.0,),
+            ),
+            dtype=np.uint8,
+        )
+    try:
+        filled = lama.inpaint(band_rgb, band_hole, device)
+    finally:
+        lama.unload()
+    return filled
+
+
+@dataclass(frozen=True)
+class _SkyLayerCtx:
+    """Bundled inputs for synthesizing a far-sphere sky shell."""
+
+    rgb: NDArray[np.uint8]
+    points_3d: NDArray[np.float32]
+    valid_geom_mask: NDArray[np.bool_]
+    focal_px: float
+    pad: int
+
+
+def _attach_sky_layer(
+    geom: GeometryData,
+    ctx: _SkyLayerCtx,
+    config: RefineConfig,
+    lama: LamaOutpainter,
+    device: torch.device,
+) -> GeometryData:
+    if not config.sky_fill:
+        return geom
+    sky_mask = _extract_sky_mask(ctx.valid_geom_mask, ctx.points_3d)
+    if float(np.mean(sky_mask)) < _SKY_MIN_RATIO:
+        return geom
+    height, width = ctx.rgb.shape[:2]
+    ys = np.nonzero(sky_mask)[0]
+    lowest_y = int(ys.max())
+    ext_h = max(8, int(round(height * _SKY_BAND_EXTEND)))
+    band_h = min(height, lowest_y + ext_h)
+    radius_m = _compute_sky_radius(ctx.points_3d, sky_mask)
+    filled_rgb = _inpaint_sky_band(ctx, sky_mask, band_h, lama, device)
+    sh, sw = filled_rgb.shape[:2]
+    sky_pts, sky_nrm = _sky_sphere_shell(
+        sh, sw, ctx.focal_px, radius_m, cy=ctx.pad + height * 0.5
+    )
+    # Remove near-depth sky pixels from the foreground/scene valid mask.
+    new_valid = geom.valid_mask.copy()
+    sub = new_valid[ctx.pad : ctx.pad + height, ctx.pad : ctx.pad + width]
+    sub[sky_mask] = False
+    sky_ext = np.zeros(geom.valid_mask.shape, dtype=bool)
+    sky_ext[ctx.pad : ctx.pad + height, ctx.pad : ctx.pad + width] = sky_mask
+    return replace(
+        geom,
+        valid_mask=new_valid,
+        sky_mask=sky_ext,
+        sky_points=sky_pts,
+        sky_normals=sky_nrm,
+        sky_rgb=filled_rgb,
+    )
+
+
+def _predict_moge_safe(
+    moge: MogeGeometryModel,
+    rgb: NDArray[np.uint8],
+    focal_px: float,
+    device: torch.device,
+) -> tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.bool_]]:
+    """Call ``predict_with_mask`` or fall back for ``predict``-only fakes."""
+    fn = getattr(type(moge), "predict_with_mask", None)
+    if fn is not None and (
+        type(moge) is MogeGeometryModel
+        or fn is not MogeGeometryModel.predict_with_mask
+    ):
+        return moge.predict_with_mask(rgb, focal_px, device)
+    pts, nrm = moge.predict(rgb, focal_px, device)
+    return pts, nrm, np.ones(pts.shape[:2], dtype=bool)
+
+
 def _run_standard_geometry(
     prepared: PreparedImage,
     config: RefineConfig,
@@ -928,7 +1107,9 @@ def _run_standard_geometry(
     height, width = prepared.rgb.shape[:2]
     pad = _resolve_border_pad(prepared, config)
     try:
-        pts, nrm = moge.predict(prepared.rgb, prepared.focal_px, device)
+        pts, nrm, valid_geom = _predict_moge_safe(
+            moge, prepared.rgb, prepared.focal_px, device
+        )
     finally:
         moge.unload()
     ext_rgb = _outpaint_border_rgb(prepared.rgb, pad, device, lama)
@@ -937,7 +1118,7 @@ def _run_standard_geometry(
     )
     source_mask = np.zeros(ext_rgb.shape[:2], dtype=bool)
     source_mask[pad : pad + height, pad : pad + width] = True
-    return GeometryData(
+    geom = GeometryData(
         rgb=ext_rgb,
         points_3d=ext_pts,
         normals=ext_nrm,
@@ -945,6 +1126,13 @@ def _run_standard_geometry(
         source_mask=source_mask,
         focal_px=prepared.focal_px,
         pad=pad,
+    )
+    return _attach_sky_layer(
+        geom,
+        _SkyLayerCtx(prepared.rgb, pts, valid_geom, prepared.focal_px, pad),
+        config,
+        lama,
+        device,
     )
 
 
@@ -954,14 +1142,21 @@ def _predict_two_pass_moge(
     focal_cfg: tuple[float, RefineConfig],
     device: torch.device,
     moge: MogeGeometryModel,
-) -> tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.float32]]:
+) -> tuple[
+    NDArray[np.float32],
+    NDArray[np.float32],
+    NDArray[np.float32],
+    NDArray[np.bool_],
+]:
     focal_px, _ = focal_cfg
     try:
         bg_pts, _ = moge.predict(bg_inner, focal_px, device)
-        fg_pts, fg_nrm = moge.predict(fg_rgb, focal_px, device)
+        fg_pts, fg_nrm, fg_valid = _predict_moge_safe(
+            moge, fg_rgb, focal_px, device
+        )
     finally:
         moge.unload()
-    return bg_pts, fg_pts, fg_nrm
+    return bg_pts, fg_pts, fg_nrm, fg_valid
 
 
 def _inpaint_layered_bg(
@@ -1004,10 +1199,10 @@ def _run_layered_geometry(
     bg_rgb_ext, bg_inner = _inpaint_layered_bg(
         prepared.rgb, hole_mask, pad, device, lama
     )
-    bg_pts, fg_pts, fg_nrm = _predict_two_pass_moge(
+    bg_pts, fg_pts, fg_nrm, fg_valid = _predict_two_pass_moge(
         bg_inner, prepared.rgb, (prepared.focal_px, config), device, moge
     )
-    return _assemble_layered_geometry(
+    geom = _assemble_layered_geometry(
         _LayeredBundle(
             prepared=prepared,
             bg_rgb_ext=bg_rgb_ext,
@@ -1018,6 +1213,13 @@ def _run_layered_geometry(
             hole_mask=hole_mask,
             pad=pad,
         )
+    )
+    return _attach_sky_layer(
+        geom,
+        _SkyLayerCtx(prepared.rgb, fg_pts, fg_valid, prepared.focal_px, pad),
+        config,
+        lama,
+        device,
     )
 
 
@@ -1070,10 +1272,10 @@ def _run_objects_bg_geometry(
     bg_rgb_ext, bg_inner = _inpaint_layered_bg(
         prepared.rgb, hole_mask, pad, device, lama
     )
-    bg_pts, fg_pts, fg_nrm = _predict_two_pass_moge(
+    bg_pts, fg_pts, fg_nrm, fg_valid = _predict_two_pass_moge(
         bg_inner, prepared.rgb, (prepared.focal_px, config), device, moge
     )
-    return _assemble_objects_bg_geometry(
+    geom = _assemble_objects_bg_geometry(
         _LayeredBundle(
             prepared=prepared,
             bg_rgb_ext=bg_rgb_ext,
@@ -1084,6 +1286,13 @@ def _run_objects_bg_geometry(
             hole_mask=hole_mask,
             pad=pad,
         )
+    )
+    return _attach_sky_layer(
+        geom,
+        _SkyLayerCtx(prepared.rgb, fg_pts, fg_valid, prepared.focal_px, pad),
+        config,
+        lama,
+        device,
     )
 
 

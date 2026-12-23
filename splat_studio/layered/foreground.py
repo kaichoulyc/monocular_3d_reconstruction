@@ -501,13 +501,17 @@ class ForegroundGeometryModel:
             ),
         )
 
-    def predict(
+    def predict_with_mask(
         self,
         rgb: npt.NDArray[np.uint8],
         focal_px: float,
         device: torch.device,
-    ) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32]]:
-        """Predict metric 3D points and surface normals from an RGB image."""
+    ) -> tuple[
+        npt.NDArray[np.float32],
+        npt.NDArray[np.float32],
+        npt.NDArray[np.bool_],
+    ]:
+        """Predict metric 3D points, normals, and MoGe valid-geometry mask."""
         fov_x = 2.0 * math.degrees(
             math.atan(rgb.shape[1] / (2.0 * max(focal_px, 1e-3)))
         )
@@ -519,12 +523,29 @@ class ForegroundGeometryModel:
         model = self._ensure_loaded(device)
         with torch.no_grad():
             out = self._infer_raw(model, tensor, fov_x, device.type == "cuda")
-        points = out["points"].detach().float().cpu().numpy()
-        normals = out["normal"].detach().float().cpu().numpy()
-        return (
-            np.asarray(points, dtype=np.float32),
-            np.asarray(normals, dtype=np.float32),
+        points = np.asarray(
+            out["points"].detach().float().cpu().numpy(), dtype=np.float32
         )
+        normals = np.asarray(
+            out["normal"].detach().float().cpu().numpy(), dtype=np.float32
+        )
+        if "mask" in out:
+            valid = np.asarray(
+                out["mask"].detach().cpu().numpy() > 0.5, dtype=bool
+            )
+        else:
+            valid = np.ones(points.shape[:2], dtype=bool)
+        return points, normals, valid
+
+    def predict(
+        self,
+        rgb: npt.NDArray[np.uint8],
+        focal_px: float,
+        device: torch.device,
+    ) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32]]:
+        """Predict metric 3D points and surface normals from an RGB image."""
+        points, normals, _ = self.predict_with_mask(rgb, focal_px, device)
+        return points, normals
 
     def unload(self) -> None:
         """Release the MoGe model from memory and clear CUDA cache."""
