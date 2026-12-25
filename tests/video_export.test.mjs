@@ -2,10 +2,13 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  WEBCODECS_H264_CODECS,
   exportVideoSize,
   loopOrbitAngles,
   pickVideoMimeType,
   pickWebCodecsConfig,
+  presetOrbitAngles,
+  recommendedVideoBitrate,
   recordLoopVideo,
 } from "../web/video_export.js";
 
@@ -318,4 +321,29 @@ test("recordLoopVideo falls back to MediaRecorder + MP4 transcode when WebCodecs
   } finally {
     globalThis.requestAnimationFrame = prevRaf;
   }
+});
+
+test("H.264 High Level 5.1/5.2 probing, bitrate scaling, and presetOrbitAngles", async () => {
+  assert.ok(WEBCODECS_H264_CODECS.includes("avc1.640034"));
+  assert.ok(WEBCODECS_H264_CODECS.includes("avc1.640033"));
+
+  const b1080 = recommendedVideoBitrate(1920, 1080, 30, "high");
+  const b4k = recommendedVideoBitrate(3840, 2160, 30, "high");
+  assert.ok(b1080 >= 20_000_000 && b1080 <= 30_000_000);
+  assert.ok(b4k > b1080 * 2);
+
+  const highCfg = await pickWebCodecsConfig(3840, 2160, 30, b4k, async cfg => ({
+    supported: cfg.codec === "avc1.640033" && cfg.bitrateMode === undefined,
+    config: { ...cfg },
+  }));
+  assert.equal(highCfg?.codec, "avc1.640033");
+
+  const maxAngle = 0.16;
+  assert.deepEqual(presetOrbitAngles(0.3, maxAngle, { preset: "living_still" }), [0, 0]);
+  const s0 = presetOrbitAngles(0, maxAngle, { preset: "subtle_drift", intensity: 0.35 });
+  const s1 = presetOrbitAngles(1, maxAngle, { preset: "subtle_drift", intensity: 0.35 });
+  assert.ok(Math.abs(s0[0] - s1[0]) < 1e-12);
+  assert.ok(Math.abs(s0[1] - s1[1]) < 1e-12);
+  const peak = presetOrbitAngles(0.25, maxAngle, { preset: "subtle_drift", intensity: 0.35 });
+  assert.ok(Math.abs(peak[0]) < maxAngle * 0.4);
 });

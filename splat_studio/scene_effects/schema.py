@@ -22,21 +22,15 @@ WATER_PRESETS: tuple[str, ...] = (
     "rippling_river",
     "waterfall_cascade",
 )
-
-
-@dataclass(frozen=True)
-class SkyEffect:
-    """Configuration for perspective-matched far sky dome and near-sky clip."""
-
-    enabled: bool = False
-    texture_file: str | None = None
-    mask_file: str | None = None
-    clip_enabled: bool = True
-    clip_depth_m: float = 120.0
-    horizon_blend: float = 0.25
-    drift_speed: float = 0.0
-    zenith_rgb: tuple[float, float, float] = (0.04, 0.08, 0.14)
-    horizon_rgb: tuple[float, float, float] = (0.08, 0.12, 0.18)
+CAMERA_MOTION_MODES: tuple[str, ...] = ("preset", "custom_path")
+CAMERA_MOTION_PRESETS: tuple[str, ...] = (
+    "subtle_drift",
+    "living_still",
+    "slow_push",
+    "gentle_arc",
+    "ken_burns",
+)
+CAMERA_LOOP_MODES: tuple[str, ...] = ("ping_pong", "closed", "one_way")
 
 
 @dataclass(frozen=True)
@@ -91,16 +85,37 @@ class MistEffect:
 
 
 @dataclass(frozen=True)
+class CameraKeyframe:
+    """Single camera keyframe in glTF Y-up world coordinates."""
+
+    id: str
+    position: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    target: tuple[float, float, float] = (0.0, 0.0, -20.0)
+    fov: float = 45.0
+
+
+@dataclass(frozen=True)
+class CameraMotion:
+    """Camera animation preset or custom keyframe spline settings."""
+
+    mode: str = "preset"
+    preset: str = "subtle_drift"
+    intensity: float = 0.35
+    loop_mode: str = "ping_pong"
+    keyframes: tuple[CameraKeyframe, ...] = ()
+
+
+@dataclass(frozen=True)
 class SceneEffects:
     """Top-level ``hybrid/effects.json`` document."""
 
     schema_version: int = EFFECTS_SCHEMA_VERSION
     loop_duration_s: float = DEFAULT_LOOP_DURATION_S
     wind_sway: float = 1.0
-    sky: SkyEffect = field(default_factory=SkyEffect)
     lights: tuple[LightEmitter, ...] = ()
     water: WaterEffect = field(default_factory=WaterEffect)
     mist: MistEffect = field(default_factory=MistEffect)
+    camera_motion: CameraMotion = field(default_factory=CameraMotion)
 
     def to_dict(self) -> dict[str, object]:
         """Serialize to a JSON-compatible dictionary."""
@@ -108,10 +123,10 @@ class SceneEffects:
             "schema_version": self.schema_version,
             "loop_duration_s": self.loop_duration_s,
             "wind_sway": self.wind_sway,
-            "sky": asdict(self.sky),
             "lights": [asdict(item) for item in self.lights],
             "water": asdict(self.water),
             "mist": asdict(self.mist),
+            "camera_motion": asdict(self.camera_motion),
         }
 
 
@@ -121,22 +136,6 @@ def _tuple3(
     if isinstance(raw, (list, tuple)) and len(raw) == 3:
         return (float(raw[0]), float(raw[1]), float(raw[2]))
     return default
-
-
-def _parse_sky(raw: dict[str, Any] | None) -> SkyEffect:
-    if not raw:
-        return SkyEffect()
-    return SkyEffect(
-        enabled=bool(raw.get("enabled", False)),
-        texture_file=raw.get("texture_file"),
-        mask_file=raw.get("mask_file"),
-        clip_enabled=bool(raw.get("clip_enabled", True)),
-        clip_depth_m=float(raw.get("clip_depth_m", 120.0)),
-        horizon_blend=float(raw.get("horizon_blend", 0.25)),
-        drift_speed=float(raw.get("drift_speed", 0.0)),
-        zenith_rgb=_tuple3(raw.get("zenith_rgb"), (0.04, 0.08, 0.14)),
-        horizon_rgb=_tuple3(raw.get("horizon_rgb"), (0.08, 0.12, 0.18)),
-    )
 
 
 def _parse_light(raw: dict[str, Any], index: int) -> LightEmitter:
@@ -197,6 +196,44 @@ def _parse_mist(raw: dict[str, Any] | None) -> MistEffect:
     )
 
 
+def _parse_keyframe(raw: dict[str, Any], index: int) -> CameraKeyframe:
+    fov = max(5.0, min(140.0, float(raw.get("fov", 45.0))))
+    return CameraKeyframe(
+        id=str(raw.get("id", f"kf_{index + 1:02d}")),
+        position=_tuple3(raw.get("position"), (0.0, 0.0, 0.0)),
+        target=_tuple3(raw.get("target"), (0.0, 0.0, -20.0)),
+        fov=fov,
+    )
+
+
+def _parse_camera_motion(raw: dict[str, Any] | None) -> CameraMotion:
+    if not raw:
+        return CameraMotion()
+    mode = str(raw.get("mode", "preset"))
+    if mode not in CAMERA_MOTION_MODES:
+        mode = "preset"
+    preset = str(raw.get("preset", "subtle_drift"))
+    if preset not in CAMERA_MOTION_PRESETS:
+        preset = "subtle_drift"
+    loop_mode = str(raw.get("loop_mode", "ping_pong"))
+    if loop_mode not in CAMERA_LOOP_MODES:
+        loop_mode = "ping_pong"
+    intensity = max(0.0, min(1.0, float(raw.get("intensity", 0.35))))
+    raw_kfs = raw.get("keyframes")
+    kfs: list[CameraKeyframe] = []
+    if isinstance(raw_kfs, (list, tuple)):
+        for idx, item in enumerate(raw_kfs):
+            if isinstance(item, dict):
+                kfs.append(_parse_keyframe(item, idx))
+    return CameraMotion(
+        mode=mode,
+        preset=preset,
+        intensity=intensity,
+        loop_mode=loop_mode,
+        keyframes=tuple(kfs),
+    )
+
+
 def scene_effects_from_dict(raw: dict[str, Any]) -> SceneEffects:
     """Parse a JSON dictionary into a validated ``SceneEffects`` instance."""
     raw_lights = raw.get("lights")
@@ -205,19 +242,21 @@ def scene_effects_from_dict(raw: dict[str, Any]) -> SceneEffects:
         for idx, item in enumerate(raw_lights):
             if isinstance(item, dict):
                 lights.append(_parse_light(item, idx))
-    sky_raw = raw.get("sky")
     water_raw = raw.get("water")
     mist_raw = raw.get("mist")
+    cam_raw = raw.get("camera_motion")
     return SceneEffects(
         schema_version=int(raw.get("schema_version", EFFECTS_SCHEMA_VERSION)),
         loop_duration_s=max(
             0.5, float(raw.get("loop_duration_s", DEFAULT_LOOP_DURATION_S))
         ),
         wind_sway=max(0.0, float(raw.get("wind_sway", 1.0))),
-        sky=_parse_sky(sky_raw if isinstance(sky_raw, dict) else None),
         lights=tuple(lights),
         water=_parse_water(water_raw if isinstance(water_raw, dict) else None),
         mist=_parse_mist(mist_raw if isinstance(mist_raw, dict) else None),
+        camera_motion=_parse_camera_motion(
+            cam_raw if isinstance(cam_raw, dict) else None
+        ),
     )
 
 

@@ -174,14 +174,6 @@ export async function saveSceneEffects(sceneRef, effects) {
   return parseJsonResponse(resp);
 }
 
-export async function triggerAutoSky(sceneRef) {
-  const resp = await fetch(
-    `/api/scenes/${encodeURIComponent(sceneRef)}/effects/auto-sky`,
-    { method: "POST" },
-  );
-  return parseJsonResponse(resp);
-}
-
 export async function triggerAutoLights(sceneRef) {
   const resp = await fetch(
     `/api/scenes/${encodeURIComponent(sceneRef)}/effects/auto-lights`,
@@ -230,4 +222,53 @@ export async function uploadFlowMapPng(sceneRef, pngBlob) {
   if (!resp.ok) {
     throw new Error(`Failed saving flow_map.png (HTTP ${resp.status})`);
   }
+}
+
+export async function createVideoSession({
+  width,
+  height,
+  fps,
+  crf = 14,
+  preset = "slow",
+}) {
+  const resp = await fetch("/api/video/sessions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ width, height, fps, crf, preset }),
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function uploadVideoFrame(sessionId, index, pngBlob, signal) {
+  const resp = await fetch(
+    `/api/video/sessions/${encodeURIComponent(sessionId)}/frames/${index}`,
+    {
+      method: "PUT",
+      headers: { "Content-Type": "image/png" },
+      body: pngBlob,
+      signal,
+    },
+  );
+  if (!resp.ok) {
+    const data = await resp.json().catch(() => ({}));
+    throw new Error(data.detail || `Failed uploading frame ${index}.`);
+  }
+}
+
+export async function finalizeVideoSession(sessionId, signal) {
+  const resp = await fetch(
+    `/api/video/sessions/${encodeURIComponent(sessionId)}/finalize`,
+    {
+      method: "POST",
+      signal,
+    },
+  );
+  return parseBlobResponse(resp);
+}
+
+export function cancelVideoSession(sessionId) {
+  if (!sessionId) return Promise.resolve();
+  return fetch(`/api/video/sessions/${encodeURIComponent(sessionId)}`, {
+    method: "DELETE",
+  }).catch(() => {});
 }

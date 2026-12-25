@@ -7,9 +7,14 @@ import {
 } from "../../../web/mask_editor.js";
 import { stageNamesForMode } from "../../../web/workflow.js";
 import {
+  DEFAULT_CAMERA_MOTION,
+  normalizeCameraMotion,
+} from "@/engines/cameraPath";
+import {
   parseStandaloneHybridParam,
   resolveHybridSceneUrl,
 } from "@/engines/hybridHelpers";
+import { exportHybridVideo } from "@/engines/hybridVideoExport";
 import {
   createGenerationJob,
   deleteJob,
@@ -33,7 +38,6 @@ import {
   saveSceneEffects,
   triggerAiWaterFlow,
   triggerAutoLights,
-  triggerAutoSky,
   triggerAutoWater,
   triggerExtractProps,
   uploadAutosaveFolder,
@@ -377,6 +381,25 @@ export function useStudioStore() {
   });
   const hybridEngineRef = useRef(null);
   const hybridEffectsRef = useRef(null);
+  const videoAbortRef = useRef(null);
+  const [videoExport, setVideoExport] = useState({
+    source: "auto",
+    resolution: 1920,
+    fps: 30,
+    quality: "high",
+    durationSec: 6,
+    exporting: false,
+    phase: "",
+    frame: 0,
+    totalFrames: 0,
+    width: 0,
+    height: 0,
+    progress: 0,
+    previewingCamera: false,
+    showPathOverlay: true,
+  });
+  const videoExportRef = useRef(videoExport);
+  videoExportRef.current = videoExport;
   useEffect(() => {
     hybridEffectsRef.current = hybridState.effects;
   }, [hybridState.effects]);
@@ -1347,43 +1370,167 @@ export function useStudioStore() {
     }
   }, [announce, syncSources]);
 
+  const setVideoExportOption = useCallback((key, value) => {
+    setVideoExport((prev) => ({ ...prev, [key]: value }));
+    if (key === "durationSec") {
+      const sec = Math.max(1, Number(value) || 6);
+      const cur = hybridEffectsRef.current;
+      if (cur) {
+        const next = { ...cur, loop_duration_s: sec };
+        hybridEffectsRef.current = next;
+        setHybridState((prev) => ({ ...prev, effects: next }));
+        hybridEngineRef.current?.applyEffects(next);
+      }
+    }
+  }, []);
+
+  const cancelVideoExport = useCallback(() => {
+    videoAbortRef.current?.abort();
+  }, []);
+
   const downloadVideo = useCallback(async () => {
     const entry = sourcesRef.current.get(selectedIdRef.current);
-    if (!entry?.result || entry.exportingVideo) return;
-    if (viewTab !== "scene") {
-      setViewTab("scene");
-      await new Promise((r) => setTimeout(r, 60));
-    }
-    if (!viewerRef.current?.scene) return;
+    if (!entry || videoExportRef.current.exporting) return;
+    const hasHybrid = Boolean(
+      entry.standaloneHybridUrl || resolveHybridSceneUrl(entry.result?.scene),
+    );
+    const hasScene = Boolean(entry.result);
+    if (!hasHybrid && !hasScene) return;
+
+    const opts = videoExportRef.current;
+    const useHybrid =
+      hasHybrid && (opts.source !== "scene" || !hasScene);
+
+    const abortController = new AbortController();
+    videoAbortRef.current = abortController;
     entry.exportingVideo = true;
     entry.videoProgress = 0;
+    setVideoExport((prev) => ({
+      ...prev,
+      exporting: true,
+      phase: "rendering",
+      frame: 0,
+      totalFrames: Math.max(2, Math.round(opts.durationSec * opts.fps)),
+      width: 0,
+      height: 0,
+      progress: 0,
+    }));
     syncSources();
-    announce("Exporting looping MP4 video…", false);
+
+    const baseName = (entry.name || "scene").replace(/\.[^.]+$/, "") || "scene";
     try {
-      const { recordLoopVideo } = await import("../../../web/video_export.js");
-      const { blob, ext } = await recordLoopVideo(viewerRef.current, {
-        onProgress: (p) => {
-          entry.videoProgress = p;
-          syncSources();
-        },
-      });
-      const url = URL.createObjectURL(blob);
+      let result;
+      if (useHybrid) {
+        if (viewTab !== "hybrid") {
+          setViewTab("hybrid");
+          await new Promise((r) => setTimeout(r, 120));
+        }
+        const engine = hybridEngineRef.current;
+        if (!engine) {
+          throw new Error("Hybrid 3D viewport is not ready yet.");
+        }
+        const motion = normalizeCameraMotion(
+          hybridEffectsRef.current?.camera_motion || DEFAULT_CAMERA_MOTION,
+        );
+        announce(
+          `Exporting ${opts.durationSec}s Hybrid 3D MP4 (${opts.quality === "ultra" ? "Ultra CRF 14" : "High"})…`,
+          false,
+        );
+        result = await exportHybridVideo(engine, {
+          cameraMotion: motion,
+          durationSec: opts.durationSec,
+          fps: opts.fps,
+          resolution: opts.resolution,
+          quality: opts.quality,
+          ffmpegAvailable: Boolean(server.ffmpeg_available),
+          signal: abortController.signal,
+          onProgress: (info) => {
+            entry.videoProgress = info.progress ?? 0;
+            setVideoExport((prev) => ({
+              ...prev,
+              phase: info.phase || "rendering",
+              frame: info.frame ?? 0,
+              totalFrames: info.totalFrames ?? prev.totalFrames,
+              width: info.width ?? prev.width,
+              height: info.height ?? prev.height,
+              progress: info.progress ?? prev.progress,
+            }));
+            syncSources();
+          },
+        });
+      } else {
+        if (viewTab !== "scene") {
+          setViewTab("scene");
+          await new Promise((r) => setTimeout(r, 80));
+        }
+        if (!viewerRef.current?.scene) {
+          throw new Error("Load a 3D scene before exporting a video.");
+        }
+        const motion = normalizeCameraMotion(
+          hybridEffectsRef.current?.camera_motion || DEFAULT_CAMERA_MOTION,
+        );
+        announce(`Exporting ${opts.durationSec}s 3D Splat MP4…`, false);
+        result = await (await import("../../../web/video_export.js")).recordLoopVideo(
+          viewerRef.current,
+          {
+            durationMs: opts.durationSec * 1000,
+            fps: opts.fps,
+            maxEdge: opts.resolution,
+            preset: motion.mode === "preset" ? motion.preset : "subtle_drift",
+            intensity: motion.intensity,
+            signal: abortController.signal,
+            onProgress: (p) => {
+              entry.videoProgress = p;
+              setVideoExport((prev) => ({
+                ...prev,
+                phase: "rendering",
+                progress: p,
+              }));
+              syncSources();
+            },
+          },
+        );
+      }
+
+      const url = URL.createObjectURL(result.blob);
       const link = document.createElement("a");
       link.href = url;
-      link.download = `${entry.name.replace(/\.[^.]+$/, "") || "scene"}-loop.${ext}`;
+      link.download = `${baseName}-loop.${result.ext}`;
       document.body.append(link);
       link.click();
       link.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
-      announce("Looping MP4 download started.", false);
+      announce(`Exported ${baseName}-loop.${result.ext}.`, false);
+      setHybridState((prev) => ({
+        ...prev,
+        status: `Exported ${baseName}-loop.${result.ext}`,
+        statusError: false,
+      }));
     } catch (err) {
-      announce(err.message, true);
+      const msg =
+        err?.name === "AbortError"
+          ? "Video export cancelled."
+          : err?.message || "Video export failed.";
+      announce(msg, err?.name !== "AbortError");
+      setHybridState((prev) => ({
+        ...prev,
+        status: msg,
+        statusError: err?.name !== "AbortError",
+      }));
     } finally {
+      videoAbortRef.current = null;
       entry.exportingVideo = false;
       entry.videoProgress = 0;
+      setVideoExport((prev) => ({
+        ...prev,
+        exporting: false,
+        phase: "",
+        frame: 0,
+        progress: 0,
+      }));
       syncSources();
     }
-  }, [announce, syncSources, viewTab]);
+  }, [announce, server.ffmpeg_available, syncSources, viewTab]);
 
   const exportFocusImage = useCallback(async () => {
     const entry = sourcesRef.current.get(selectedIdRef.current);
@@ -1713,9 +1860,19 @@ export function useStudioStore() {
         hybridEngineRef.current?.setCameraPreset(preset);
       },
       setEffects: (fx) => {
-        hybridEffectsRef.current = fx;
-        setHybridState((prev) => ({ ...prev, effects: fx }));
-        hybridEngineRef.current?.applyEffects(fx);
+        const normalized = {
+          ...fx,
+          camera_motion: normalizeCameraMotion(
+            fx?.camera_motion || DEFAULT_CAMERA_MOTION,
+          ),
+        };
+        hybridEffectsRef.current = normalized;
+        setHybridState((prev) => ({ ...prev, effects: normalized }));
+        hybridEngineRef.current?.applyEffects(normalized);
+        hybridEngineRef.current?.setCameraPathOverlay(
+          normalized.camera_motion,
+          videoExportRef.current.showPathOverlay,
+        );
       },
       loadSceneEffects: async () => {
         const ref = resolveCurrentSceneRef();
@@ -1723,13 +1880,32 @@ export function useStudioStore() {
         try {
           const data = await fetchSceneEffects(ref);
           const aiOk = Boolean(data.ai_water_flow_available);
-          hybridEffectsRef.current = data;
+          const normalized = {
+            ...data,
+            camera_motion: normalizeCameraMotion(
+              data?.camera_motion || DEFAULT_CAMERA_MOTION,
+            ),
+          };
+          hybridEffectsRef.current = normalized;
           setHybridState((prev) => ({
             ...prev,
-            effects: data,
+            effects: normalized,
             aiWaterFlowAvailable: aiOk,
           }));
-          hybridEngineRef.current?.applyEffects(data);
+          if (Number.isFinite(Number(normalized.loop_duration_s))) {
+            setVideoExport((prev) => ({
+              ...prev,
+              durationSec: Math.max(
+                4,
+                Math.min(12, Math.round(Number(normalized.loop_duration_s))),
+              ),
+            }));
+          }
+          hybridEngineRef.current?.applyEffects(normalized);
+          hybridEngineRef.current?.setCameraPathOverlay(
+            normalized.camera_motion,
+            videoExportRef.current.showPathOverlay,
+          );
         } catch {
           // Optional effects endpoint absent or scene has no hybrid dir yet.
         }
@@ -1751,35 +1927,6 @@ export function useStudioStore() {
           setHybridState((prev) => ({
             ...prev,
             status: `Save failed: ${err.message}`,
-            statusError: true,
-          }));
-        } finally {
-          setHybridState((prev) => ({ ...prev, effectsBusyTask: null }));
-        }
-      },
-      runAutoSky: async () => {
-        const ref = resolveCurrentSceneRef();
-        if (!ref) return;
-        setHybridState((prev) => ({
-          ...prev,
-          effectsBusyTask: "sky",
-          status: "Synthesizing building-free LaMa sky dome…",
-          statusError: false,
-        }));
-        try {
-          const fx = await triggerAutoSky(ref);
-          hybridEffectsRef.current = fx;
-          setHybridState((prev) => ({
-            ...prev,
-            effects: fx,
-            status: fx.sky?.enabled ? "Sky dome ready" : "No sky detected",
-            statusError: false,
-          }));
-          hybridEngineRef.current?.applyEffects(fx);
-        } catch (err) {
-          setHybridState((prev) => ({
-            ...prev,
-            status: `Sky fill failed: ${err.message}`,
             statusError: true,
           }));
         } finally {
@@ -1961,7 +2108,6 @@ export function useStudioStore() {
           schema_version: 1,
           loop_duration_s: 4.0,
           wind_sway: 1.0,
-          sky: {},
           lights: [],
           water: {},
           mist: {},
@@ -1999,82 +2145,171 @@ export function useStudioStore() {
       setFlowBrushOpen: (open) => {
         setHybridState((prev) => ({ ...prev, flowBrushOpen: Boolean(open) }));
       },
-      exportHybridLoopMp4: async () => {
-        const engine = hybridEngineRef.current;
-        if (!engine) return;
-        const canvas = engine.getCanvas();
-        const dur = Math.max(
-          1,
-          Number(hybridEffectsRef.current?.loop_duration_s) || 4,
+      setCameraMotion: (patch) => {
+        const cur = hybridEffectsRef.current || {
+          schema_version: 1,
+          loop_duration_s: videoExportRef.current.durationSec || 6.0,
+          wind_sway: 1.0,
+          lights: [],
+          water: {},
+          mist: {},
+          camera_motion: DEFAULT_CAMERA_MOTION,
+        };
+        const nextMotion = normalizeCameraMotion({
+          ...(cur.camera_motion || DEFAULT_CAMERA_MOTION),
+          ...patch,
+        });
+        const next = { ...cur, camera_motion: nextMotion };
+        hybridEffectsRef.current = next;
+        setHybridState((prev) => ({ ...prev, effects: next }));
+        hybridEngineRef.current?.setCameraPathOverlay(
+          nextMotion,
+          videoExportRef.current.showPathOverlay,
         );
-        setHybridState((prev) => ({
-          ...prev,
-          effectsBusyTask: "mp4",
-          status: `Recording ${dur}s seamless loop video…`,
-        }));
-        try {
-          const stream = canvas.captureStream(30);
-          const mime = MediaRecorder.isTypeSupported("video/webm;codecs=vp9")
-            ? "video/webm;codecs=vp9"
-            : "video/webm";
-          const recorder = new MediaRecorder(stream, {
-            mimeType: mime,
-            videoBitsPerSecond: 10_000_000,
-          });
-          const chunks = [];
-          recorder.ondataavailable = (e) => {
-            if (e.data && e.data.size > 0) chunks.push(e.data);
-          };
-          const stopped = new Promise((res) => {
-            recorder.onstop = res;
-          });
-          engine.setPlaying(false);
-          recorder.start();
-          const totalFrames = Math.round(dur * 30);
-          for (let i = 0; i < totalFrames; i += 1) {
-            engine.stepAnimationTime((i / totalFrames) * dur);
-            await new Promise((r) => setTimeout(r, 33));
-          }
-          recorder.stop();
-          await stopped;
-          engine.setPlaying(true);
-          const webmBlob = new Blob(chunks, { type: mime });
-          let outBlob = webmBlob;
-          let ext = "webm";
-          try {
-            const resp = await fetch("/api/video/mp4", {
-              method: "POST",
-              body: webmBlob,
-            });
-            if (resp.ok) {
-              outBlob = await resp.blob();
-              ext = "mp4";
-            }
-          } catch {
-            // Fall back to direct WebM download if ffmpeg unavailable.
-          }
-          const a = document.createElement("a");
-          a.href = URL.createObjectURL(outBlob);
-          a.download = `splat-loop.${ext}`;
-          a.click();
-          URL.revokeObjectURL(a.href);
-          setHybridState((prev) => ({
-            ...prev,
-            status: `Exported splat-loop.${ext}`,
-            statusError: false,
-          }));
-        } catch (err) {
-          setHybridState((prev) => ({
-            ...prev,
-            status: `Video export failed: ${err.message}`,
-            statusError: true,
-          }));
-        } finally {
-          setHybridState((prev) => ({ ...prev, effectsBusyTask: null }));
+        if (videoExportRef.current.previewingCamera) {
+          hybridEngineRef.current?.setCameraPreview(nextMotion, true);
         }
       },
+      addCameraKeyframe: () => {
+        const engine = hybridEngineRef.current;
+        if (!engine) return;
+        const pose = engine.getCameraPose();
+        const cur = hybridEffectsRef.current || {
+          schema_version: 1,
+          loop_duration_s: videoExportRef.current.durationSec || 6.0,
+          wind_sway: 1.0,
+          lights: [],
+          water: {},
+          mist: {},
+          camera_motion: DEFAULT_CAMERA_MOTION,
+        };
+        const prevMotion = normalizeCameraMotion(cur.camera_motion);
+        const id = `kf_${Date.now().toString(36).slice(-4)}`;
+        const kf = {
+          id,
+          position: pose.position,
+          target: pose.target,
+          fov: pose.fov,
+        };
+        const nextMotion = {
+          ...prevMotion,
+          mode: "custom_path",
+          keyframes: [...prevMotion.keyframes, kf],
+        };
+        const next = { ...cur, camera_motion: nextMotion };
+        hybridEffectsRef.current = next;
+        setHybridState((prev) => ({
+          ...prev,
+          effects: next,
+          status: `Added keyframe #${nextMotion.keyframes.length}`,
+          statusError: false,
+        }));
+        engine.setCameraPathOverlay(
+          nextMotion,
+          videoExportRef.current.showPathOverlay,
+        );
+      },
+      updateCameraKeyframe: (id) => {
+        const engine = hybridEngineRef.current;
+        const cur = hybridEffectsRef.current;
+        if (!engine || !cur) return;
+        const pose = engine.getCameraPose();
+        const prevMotion = normalizeCameraMotion(cur.camera_motion);
+        const nextMotion = {
+          ...prevMotion,
+          keyframes: prevMotion.keyframes.map((kf) =>
+            kf.id === id
+              ? { ...kf, position: pose.position, target: pose.target, fov: pose.fov }
+              : kf,
+          ),
+        };
+        const next = { ...cur, camera_motion: nextMotion };
+        hybridEffectsRef.current = next;
+        setHybridState((prev) => ({ ...prev, effects: next }));
+        engine.setCameraPathOverlay(
+          nextMotion,
+          videoExportRef.current.showPathOverlay,
+        );
+      },
+      jumpToCameraKeyframe: (id) => {
+        const cur = hybridEffectsRef.current;
+        if (!cur) return;
+        const kf = normalizeCameraMotion(cur.camera_motion).keyframes.find(
+          (k) => k.id === id,
+        );
+        if (kf) hybridEngineRef.current?.jumpToKeyframe(kf);
+      },
+      deleteCameraKeyframe: (id) => {
+        const cur = hybridEffectsRef.current;
+        if (!cur) return;
+        const prevMotion = normalizeCameraMotion(cur.camera_motion);
+        const nextMotion = {
+          ...prevMotion,
+          keyframes: prevMotion.keyframes.filter((k) => k.id !== id),
+        };
+        const next = { ...cur, camera_motion: nextMotion };
+        hybridEffectsRef.current = next;
+        setHybridState((prev) => ({ ...prev, effects: next }));
+        hybridEngineRef.current?.setCameraPathOverlay(
+          nextMotion,
+          videoExportRef.current.showPathOverlay,
+        );
+      },
+      moveCameraKeyframe: (id, delta) => {
+        const cur = hybridEffectsRef.current;
+        if (!cur) return;
+        const prevMotion = normalizeCameraMotion(cur.camera_motion);
+        const kfs = [...prevMotion.keyframes];
+        const idx = kfs.findIndex((k) => k.id === id);
+        const target = idx + delta;
+        if (idx < 0 || target < 0 || target >= kfs.length) return;
+        const [item] = kfs.splice(idx, 1);
+        kfs.splice(target, 0, item);
+        const nextMotion = { ...prevMotion, keyframes: kfs };
+        const next = { ...cur, camera_motion: nextMotion };
+        hybridEffectsRef.current = next;
+        setHybridState((prev) => ({ ...prev, effects: next }));
+        hybridEngineRef.current?.setCameraPathOverlay(
+          nextMotion,
+          videoExportRef.current.showPathOverlay,
+        );
+      },
+      clearCameraKeyframes: () => {
+        const cur = hybridEffectsRef.current;
+        if (!cur) return;
+        const prevMotion = normalizeCameraMotion(cur.camera_motion);
+        const nextMotion = { ...prevMotion, keyframes: [] };
+        const next = { ...cur, camera_motion: nextMotion };
+        hybridEffectsRef.current = next;
+        setHybridState((prev) => ({ ...prev, effects: next }));
+        hybridEngineRef.current?.setCameraPathOverlay(nextMotion, false);
+      },
+      toggleCameraPreview: () => {
+        const motion = normalizeCameraMotion(
+          hybridEffectsRef.current?.camera_motion || DEFAULT_CAMERA_MOTION,
+        );
+        setVideoExport((prev) => {
+          const next = !prev.previewingCamera;
+          hybridEngineRef.current?.setCameraPreview(motion, next);
+          if (next) {
+            setHybridState((h) => ({ ...h, effectsPlaying: true }));
+          }
+          return { ...prev, previewingCamera: next };
+        });
+      },
+      setShowPathOverlay: (visible) => {
+        const show = Boolean(visible);
+        setVideoExport((prev) => ({ ...prev, showPathOverlay: show }));
+        const motion = normalizeCameraMotion(
+          hybridEffectsRef.current?.camera_motion || DEFAULT_CAMERA_MOTION,
+        );
+        hybridEngineRef.current?.setCameraPathOverlay(motion, show);
+      },
+      exportHybridLoopMp4: () => {
+        void downloadVideo();
+      },
     }),
-    [resolveCurrentSceneRef],
+    [downloadVideo, resolveCurrentSceneRef],
   );
 
   // Switching between Photo / Mask / 3D Splat / Hybrid 3D tabs
@@ -2297,6 +2532,10 @@ export function useStudioStore() {
     runSamText,
     downloadPly,
     downloadVideo,
+    cancelVideoExport,
+    videoExport,
+    setVideoExport,
+    setVideoExportOption,
     splatCanvasRef,
     maskCanvasRef,
     viewerRef,

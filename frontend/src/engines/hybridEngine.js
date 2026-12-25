@@ -3,12 +3,15 @@ import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import {
+  evaluateCameraMotion,
+  sampleCameraPathPositions,
+} from "./cameraPath.js";
+import {
   computeFlyToCameraPose,
   computeFrontAnchoredZ,
   normalizeDisplayMode,
 } from "./hybridHelpers.js";
 import { LightFx, gltfToCvPosition } from "./lightFx.js";
-import { SkyDomeFx } from "./skyDomeFx.js";
 import {
   buildSplatEffectsModifier,
   createSplatEffectsUniforms,
@@ -97,6 +100,10 @@ export class HybridEngine {
     this.controls.dampingFactor = 0.08;
     this.controls.addEventListener("start", () => {
       this.tween = null;
+      if (this.cameraPreview) {
+        this.cameraPreview = null;
+        this.callbacks.onCameraPreviewChange?.(false);
+      }
     });
 
     this.ambientLight = new THREE.AmbientLight(0xffffff, 0.55);
@@ -113,12 +120,8 @@ export class HybridEngine {
     // Scene effects & animation subsystems (Phase 1-4)
     this.dynoFxA = createSplatEffectsUniforms(0.0);
     this.dynoFxB = createSplatEffectsUniforms(0.5);
-    this.skyDomeFx = new SkyDomeFx(this.scene);
     this.lightFx = new LightFx(this.scene);
     this.waterFx = new WaterFx(this.scene);
-    this.skyMaskLoader = new THREE.TextureLoader();
-    this.skyMaskTex = null;
-    this.skyMaskUrl = null;
     this.instancesGroup = new THREE.Group();
     this.instancesGroup.name = "splat-studio-instances";
     this.scene.add(this.instancesGroup);
@@ -151,6 +154,16 @@ export class HybridEngine {
     this.hoverHelper.material.opacity = 0.48;
     this.hoverHelper.renderOrder = 19;
     this.scene.add(this.hoverHelper);
+
+    this.cameraPathGroup = new THREE.Group();
+    this.cameraPathGroup.name = "splat-studio-camera-path";
+    this.cameraPathGroup.renderOrder = 22;
+    this.cameraPathGroup.visible = false;
+    this.scene.add(this.cameraPathGroup);
+    this.cameraPathMotion = null;
+    this.cameraPathVisible = true;
+    this.cameraPreview = null;
+    this.offlineExportState = null;
 
     this.raycaster = new THREE.Raycaster();
     this.pointerNdc = new THREE.Vector2();
@@ -393,7 +406,6 @@ export class HybridEngine {
       fx.uTime.value = t;
       fx.uLoopDuration.value = loopDur;
     }
-    this.skyDomeFx.update(this.camera, t, loopDur);
     this.lightFx.update(this.camera, t, loopDur, this.dynoFxA);
     this.waterFx.update(t, loopDur);
     const wind = Number(this.effects?.wind_sway ?? 1.0);
@@ -440,11 +452,27 @@ export class HybridEngine {
           this.tween.toTarget,
           eased,
         );
+        if (Number.isFinite(this.tween.toFov) && Number.isFinite(this.tween.fromFov)) {
+          this.camera.fov =
+            this.tween.fromFov + (this.tween.toFov - this.tween.fromFov) * eased;
+          this.camera.updateProjectionMatrix();
+        }
         if (t >= 1) this.tween = null;
       }
 
-      this.controls.update();
       this._updateEffectsFrame(dtSec);
+      if (this.cameraPreview) {
+        const loopDur = Math.max(0.5, Number(this.effects?.loop_duration_s) || 6.0);
+        const u = ((this.animTime % loopDur) + loopDur) % loopDur / loopDur;
+        const pose = evaluateCameraMotion(
+          this.cameraPreview,
+          this.getHomeCameraPose(),
+          u,
+        );
+        this.applyCameraPose(pose);
+      } else {
+        this.controls.update();
+      }
       this.renderer.render(this.scene, this.camera);
       this._emitProjectedTag();
       this._emitOrientation();
@@ -483,6 +511,10 @@ export class HybridEngine {
     this.accentHex = hex;
     this.selectedHelper.material.color.setHex(hex);
     this.hoverHelper.material.color.setHex(hex);
+    this.lightFx?.setAccentHex?.(hex);
+    if (this.cameraPathMotion) {
+      this.setCameraPathOverlay(this.cameraPathMotion, this.cameraPathVisible);
+    }
   }
 
   setBackgroundHex(hex) {
@@ -692,25 +724,6 @@ export class HybridEngine {
     for (const fx of [this.dynoFxA, this.dynoFxB]) {
       fx.uFocalPx.value = focal;
       fx.uImageSize.value.set(Math.max(1, hw[1]), Math.max(1, hw[0]));
-      fx.uSkyClipEnabled.value =
-        effects.sky?.enabled && effects.sky?.clip_enabled ? 1.0 : 0.0;
-      fx.uSkyClipDepth.value = Number(effects.sky?.clip_depth_m ?? 120.0);
-    }
-    this.skyDomeFx.configure(effects.sky, cam, this.baseUrl);
-    if (effects.sky?.mask_file && this.baseUrl) {
-      const mUrl = this.baseUrl + effects.sky.mask_file;
-      if (mUrl !== this.skyMaskUrl) {
-        this.skyMaskUrl = mUrl;
-        this.skyMaskLoader.load(mUrl, (tex) => {
-          tex.flipY = false;
-          tex.minFilter = THREE.LinearFilter;
-          tex.magFilter = THREE.LinearFilter;
-          if (this.skyMaskTex) this.skyMaskTex.dispose();
-          this.skyMaskTex = tex;
-          this.dynoFxA.uSkyMaskTex.value = tex;
-          this.dynoFxB.uSkyMaskTex.value = tex;
-        });
-      }
     }
     this.lightFx.configure(effects.lights || []);
     this.waterFx.configureFlow(effects.water, this.baseUrl, [
@@ -752,6 +765,229 @@ export class HybridEngine {
 
   getCanvas() {
     return this.renderer.domElement;
+  }
+
+  getHomeCameraPose() {
+    return {
+      position: [0, 0, 0],
+      target: [
+        this.state.defaultTarget.x,
+        this.state.defaultTarget.y,
+        this.state.defaultTarget.z,
+      ],
+      fov: this.state.defaultFov,
+    };
+  }
+
+  getCameraPose() {
+    return {
+      position: [
+        this.camera.position.x,
+        this.camera.position.y,
+        this.camera.position.z,
+      ],
+      target: [
+        this.controls.target.x,
+        this.controls.target.y,
+        this.controls.target.z,
+      ],
+      fov: this.camera.fov,
+    };
+  }
+
+  applyCameraPose(pose) {
+    if (!pose) return;
+    if (Array.isArray(pose.position) && pose.position.length === 3) {
+      this.camera.position.set(pose.position[0], pose.position[1], pose.position[2]);
+    }
+    if (Array.isArray(pose.target) && pose.target.length === 3) {
+      this.controls.target.set(pose.target[0], pose.target[1], pose.target[2]);
+    }
+    if (Number.isFinite(pose.fov) && pose.fov > 0) {
+      this.camera.fov = pose.fov;
+      this.camera.updateProjectionMatrix();
+    }
+    this.camera.lookAt(this.controls.target);
+    this.camera.updateMatrixWorld(true);
+  }
+
+  jumpToKeyframe(kf) {
+    if (!kf) return;
+    this.cameraPreview = null;
+    this.callbacks.onCameraPreviewChange?.(false);
+    this._startTween(kf.position, kf.target, kf.fov);
+  }
+
+  _clearCameraPathOverlay() {
+    while (this.cameraPathGroup.children.length > 0) {
+      const child = this.cameraPathGroup.children.pop();
+      if (child.geometry) child.geometry.dispose();
+      if (child.material) child.material.dispose();
+    }
+  }
+
+  setCameraPathOverlay(cameraMotion, visible = true) {
+    this.cameraPathMotion = cameraMotion || null;
+    this.cameraPathVisible = Boolean(visible);
+    this._clearCameraPathOverlay();
+    const kfs = Array.isArray(cameraMotion?.keyframes)
+      ? cameraMotion.keyframes
+      : [];
+    const show =
+      this.cameraPathVisible &&
+      cameraMotion?.mode === "custom_path" &&
+      kfs.length > 0;
+    this.cameraPathGroup.visible = show;
+    if (!show) return;
+
+    const accent = new THREE.Color(this.accentHex);
+    if (kfs.length >= 2) {
+      const pts = sampleCameraPathPositions(
+        cameraMotion,
+        this.getHomeCameraPose(),
+        Math.max(64, kfs.length * 32),
+      );
+      const verts = new Float32Array(pts.length * 3);
+      for (let i = 0; i < pts.length; i += 1) {
+        verts[i * 3] = pts[i][0];
+        verts[i * 3 + 1] = pts[i][1];
+        verts[i * 3 + 2] = pts[i][2];
+      }
+      const lineGeom = new THREE.BufferGeometry();
+      lineGeom.setAttribute("position", new THREE.BufferAttribute(verts, 3));
+      const lineMat = new THREE.LineBasicMaterial({
+        color: accent,
+        transparent: true,
+        opacity: 0.9,
+        depthTest: false,
+      });
+      const line = new THREE.Line(lineGeom, lineMat);
+      line.renderOrder = 22;
+      this.cameraPathGroup.add(line);
+    }
+
+    const baseDist = Math.max(4, this.state.cameraMeta?.pivot_depth_m || 20);
+    const radius = Math.max(0.08, Math.min(0.65, baseDist * 0.014));
+    for (let i = 0; i < kfs.length; i += 1) {
+      const kf = kfs[i];
+      const sphereGeom = new THREE.SphereGeometry(radius, 12, 12);
+      const sphereMat = new THREE.MeshBasicMaterial({
+        color: i === 0 ? 0x34d399 : accent,
+        depthTest: false,
+        transparent: true,
+        opacity: 0.95,
+      });
+      const marker = new THREE.Mesh(sphereGeom, sphereMat);
+      marker.position.set(kf.position[0], kf.position[1], kf.position[2]);
+      marker.renderOrder = 23;
+      this.cameraPathGroup.add(marker);
+    }
+  }
+
+  setCameraPreview(cameraMotion, enabled) {
+    this.tween = null;
+    this.cameraPreview = enabled ? cameraMotion : null;
+    if (enabled && !this.playing) {
+      this.playing = true;
+    }
+  }
+
+  beginOfflineExport(width, height) {
+    if (this.offlineExportState) return;
+    if (this.rafId) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = 0;
+    }
+    const size = new THREE.Vector2();
+    this.renderer.getSize(size);
+    this.offlineExportState = {
+      paused: this.paused,
+      playing: this.playing,
+      animTime: this.animTime,
+      cameraPreview: this.cameraPreview,
+      cameraPose: this.getCameraPose(),
+      aspect: this.camera.aspect,
+      pixelRatio: this.renderer.getPixelRatio(),
+      sizeW: size.x,
+      sizeH: size.y,
+      sparkAutoUpdate: this.spark.autoUpdate,
+      sparkMinSort: this.spark.minSortIntervalMs,
+      sparkReadPause: this.spark.readPause,
+      sparkSortPause: this.spark.sortPause,
+      sparkSortDelay: this.spark.sortDelay,
+      selectedHelperVisible: this.selectedHelper.visible,
+      hoverHelperVisible: this.hoverHelper.visible,
+      pathGroupVisible: this.cameraPathGroup.visible,
+    };
+
+    this.tween = null;
+    this.cameraPreview = null;
+    this.playing = false;
+    this.selectedHelper.visible = false;
+    this.hoverHelper.visible = false;
+    this.cameraPathGroup.visible = false;
+    this.lightFx.setSelectRingHidden(true);
+
+    this.renderer.setPixelRatio(1);
+    this.renderer.setSize(width, height, false);
+    this.camera.aspect = width / height;
+    this.camera.updateProjectionMatrix();
+
+    this.spark.autoUpdate = false;
+    this.spark.minSortIntervalMs = 0;
+    this.spark.readPause = 0;
+    this.spark.sortPause = 0;
+    this.spark.sortDelay = 0;
+  }
+
+  async renderOfflineFrame(timeSec, cameraPose) {
+    if (cameraPose) {
+      this.applyCameraPose(cameraPose);
+    }
+    this.animTime = Math.max(0, Number(timeSec) || 0);
+    this._updateEffectsFrame(0);
+
+    // Wait briefly if a background Spark sort is still finishing so update()
+    // runs cleanly for this exact frame pose.
+    const waitStart = performance.now();
+    while (this.spark.sorting && performance.now() - waitStart < 500) {
+      await new Promise((resolve) => setTimeout(resolve, 4));
+    }
+    await this.spark.update({ scene: this.scene, camera: this.camera });
+    this.renderer.render(this.scene, this.camera);
+  }
+
+  endOfflineExport() {
+    const saved = this.offlineExportState;
+    if (!saved) return;
+    this.offlineExportState = null;
+
+    this.spark.autoUpdate = saved.sparkAutoUpdate;
+    this.spark.minSortIntervalMs = saved.sparkMinSort;
+    this.spark.readPause = saved.sparkReadPause;
+    this.spark.sortPause = saved.sparkSortPause;
+    this.spark.sortDelay = saved.sparkSortDelay;
+
+    this.renderer.setPixelRatio(saved.pixelRatio);
+    this.renderer.setSize(saved.sizeW, saved.sizeH, false);
+    this.camera.aspect = saved.aspect;
+    this.applyCameraPose(saved.cameraPose);
+    this._handleResize();
+
+    this.selectedHelper.visible = saved.selectedHelperVisible;
+    this.hoverHelper.visible = saved.hoverHelperVisible;
+    this.cameraPathGroup.visible = saved.pathGroupVisible;
+    this.lightFx.setSelectRingHidden(false);
+
+    this.playing = saved.playing;
+    this.animTime = saved.animTime;
+    this.cameraPreview = saved.cameraPreview;
+    this.paused = saved.paused;
+    if (!this.paused && !this.disposed) {
+      this.lastFpsTime = performance.now();
+      this.frames = 0;
+      this._startLoop();
+    }
   }
 
   async loadScene(sceneUrl) {
@@ -1007,13 +1243,15 @@ export class HybridEngine {
     this._emitObjects();
   }
 
-  _startTween(toPos, toTarget) {
+  _startTween(toPos, toTarget, toFov = null) {
     this.tween = {
       startTime: performance.now(),
       fromPos: this.camera.position.clone(),
       fromTarget: this.controls.target.clone(),
+      fromFov: this.camera.fov,
       toPos: new THREE.Vector3(toPos[0], toPos[1], toPos[2]),
       toTarget: new THREE.Vector3(toTarget[0], toTarget[1], toTarget[2]),
+      toFov: Number.isFinite(toFov) ? toFov : null,
     };
   }
 
@@ -1078,12 +1316,14 @@ export class HybridEngine {
     this.selectedHelper.material?.dispose?.();
     this.hoverHelper.geometry?.dispose?.();
     this.hoverHelper.material?.dispose?.();
-    this.skyDomeFx?.dispose?.();
+    this._clearCameraPathOverlay();
+    if (this.cameraPathGroup?.parent) {
+      this.cameraPathGroup.parent.remove(this.cameraPathGroup);
+    }
     this.lightFx?.dispose?.();
     this.waterFx?.dispose?.();
     this.dynoFxA?.dispose?.();
     this.dynoFxB?.dispose?.();
-    if (this.skyMaskTex) this.skyMaskTex.dispose();
     if (this.spark?.parent) this.spark.parent.remove(this.spark);
     this.controls.dispose();
     this.renderer.dispose();

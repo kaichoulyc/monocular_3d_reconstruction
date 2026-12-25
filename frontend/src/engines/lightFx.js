@@ -136,6 +136,7 @@ export class LightFx {
     this.items = [];
     this.lights = [];
     this.selectedId = null;
+    this.selectRingHidden = false;
 
     // Selection indicator ring in glTF space
     const ringGeom = new THREE.RingGeometry(0.45, 0.56, 28);
@@ -174,6 +175,13 @@ export class LightFx {
 
   setSelectedId(id) {
     this.selectedId = id || null;
+  }
+
+  setSelectRingHidden(hidden) {
+    this.selectRingHidden = Boolean(hidden);
+    if (this.selectRingHidden) {
+      this.selectRing.visible = false;
+    }
   }
 
   setAccentHex(hex) {
@@ -303,7 +311,9 @@ export class LightFx {
     }
 
     // Update selection ring facing camera
-    const sel = this.items.find((it) => it.light.id === this.selectedId);
+    const sel = this.selectRingHidden
+      ? null
+      : this.items.find((it) => it.light.id === this.selectedId);
     if (sel) {
       this.selectRing.visible = true;
       this.selectRing.position.copy(sel.sprite.position);

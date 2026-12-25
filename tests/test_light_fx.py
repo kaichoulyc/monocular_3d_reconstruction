@@ -43,3 +43,39 @@ def test_deduplicate_emitters_merges_close_same_kind() -> None:
     c = LightEmitter(id="l3", kind="headlight", position_cv=(1.05, 0.0, 20.0))
     kept = _deduplicate_emitters([a, b, c])
     assert [k.id for k in kept] == ["l1", "l3"]
+
+
+def test_camera_motion_schema_roundtrip() -> None:
+    """Camera motion presets and keyframes round-trip through effects JSON."""
+    from splat_studio.scene_effects.schema import (
+        CameraKeyframe,
+        CameraMotion,
+        SceneEffects,
+        scene_effects_from_dict,
+    )
+
+    fx = SceneEffects(
+        loop_duration_s=6.0,
+        camera_motion=CameraMotion(
+            mode="custom_path",
+            preset="gentle_arc",
+            intensity=0.4,
+            loop_mode="closed",
+            keyframes=(
+                CameraKeyframe(
+                    id="kf_1",
+                    position=(0.0, 0.0, 0.0),
+                    target=(0.0, 0.0, -20.0),
+                    fov=45.0,
+                ),
+                CameraKeyframe(
+                    id="kf_2",
+                    position=(2.0, 0.5, -1.0),
+                    target=(0.0, 0.0, -20.0),
+                    fov=40.0,
+                ),
+            ),
+        ),
+    )
+    loaded = scene_effects_from_dict(fx.to_dict())
+    assert loaded.camera_motion == fx.camera_motion

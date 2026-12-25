@@ -1,5 +1,10 @@
 export const VIDEO_CANDIDATES = [
+  { mimeType: "video/mp4;codecs=avc1.640034", ext: "mp4" },
+  { mimeType: "video/mp4;codecs=avc1.640033", ext: "mp4" },
+  { mimeType: "video/mp4;codecs=avc1.64002a", ext: "mp4" },
   { mimeType: "video/mp4;codecs=avc1.640028", ext: "mp4" },
+  { mimeType: "video/mp4;codecs=avc1.4d0033", ext: "mp4" },
+  { mimeType: "video/mp4;codecs=avc1.4d002a", ext: "mp4" },
   { mimeType: "video/mp4;codecs=avc1.4d0028", ext: "mp4" },
   { mimeType: "video/mp4;codecs=avc1.420028", ext: "mp4" },
   { mimeType: "video/mp4;codecs=avc1.42E01F", ext: "mp4" },
@@ -12,11 +17,31 @@ export const VIDEO_CANDIDATES = [
 ];
 
 export const WEBCODECS_H264_CODECS = [
+  "avc1.640034",
+  "avc1.640033",
+  "avc1.64002a",
   "avc1.640028",
+  "avc1.4d0033",
+  "avc1.4d002a",
   "avc1.4d0028",
   "avc1.420028",
   "avc1.42E01F",
 ];
+
+export function recommendedVideoBitrate(
+  width,
+  height,
+  fps = 30,
+  quality = "high",
+) {
+  const safeW = Math.max(2, Number(width) || 1920);
+  const safeH = Math.max(2, Number(height) || 1080);
+  const safeFps = Math.max(10, Number(fps) || 30);
+  const pixels = safeW * safeH;
+  const bpp = quality === "ultra" ? 0.55 : 0.39;
+  const raw = Math.round(pixels * safeFps * bpp);
+  return Math.max(8_000_000, Math.min(90_000_000, raw));
+}
 
 export function pickVideoMimeType(isTypeSupported) {
   if (typeof isTypeSupported === "function") {
@@ -38,21 +63,34 @@ export async function pickWebCodecsConfig(
 ) {
   if (typeof isConfigSupported !== "function") return null;
   for (const codec of WEBCODECS_H264_CODECS) {
-    const config = {
-      codec,
-      width,
-      height,
-      bitrate,
-      framerate: fps,
-      avc: { format: "avc" },
-    };
-    try {
-      const result = await isConfigSupported(config);
-      if (result?.supported) {
-        return { ...config, ...(result.config || {}), codec };
+    const candidates = [
+      {
+        codec,
+        width,
+        height,
+        bitrate,
+        bitrateMode: "variable",
+        framerate: fps,
+        avc: { format: "avc" },
+      },
+      {
+        codec,
+        width,
+        height,
+        bitrate,
+        framerate: fps,
+        avc: { format: "avc" },
+      },
+    ];
+    for (const config of candidates) {
+      try {
+        const result = await isConfigSupported(config);
+        if (result?.supported) {
+          return { ...config, ...(result.config || {}), codec };
+        }
+      } catch {
+        // Probe the next H.264 profile/level or drop bitrateMode.
       }
-    } catch {
-      // Probe the next H.264 profile/level.
     }
   }
   return null;
@@ -74,6 +112,39 @@ export function loopOrbitAngles(progress, maxAngle, verticalRatio = 0.5) {
   const rx = maxAngle * 0.9;
   const ry = rx * verticalRatio;
   return [rx * Math.sin(theta), -ry * Math.cos(theta)];
+}
+
+export function presetOrbitAngles(
+  progress,
+  maxAngle,
+  { preset = "subtle_drift", intensity = 0.35 } = {},
+) {
+  const t = Math.max(0, Math.min(1, Number(progress) || 0));
+  const k = Math.max(0, Math.min(1, Number.isFinite(Number(intensity)) ? Number(intensity) : 0.35));
+  if (preset === "living_still" || k <= 0) return [0, 0];
+  if (preset === "classic_orbit") return loopOrbitAngles(t, maxAngle);
+  const theta = t * Math.PI * 2;
+  const rx = maxAngle * k;
+  if (preset === "gentle_arc") {
+    return [rx * Math.sin(theta), -rx * 0.18 * (Math.cos(theta) - 1)];
+  }
+  if (preset === "ken_burns") {
+    const s = 0.5 - 0.5 * Math.cos(theta);
+    return [(s - 0.5) * rx * 1.2, 0];
+  }
+  if (preset === "slow_push") {
+    return [0, rx * 0.08 * (1 - Math.cos(theta))];
+  }
+  // subtle_drift
+  return [rx * Math.sin(theta), rx * 0.08 * (1 - Math.cos(theta))];
+}
+
+function throwIfAborted(signal) {
+  if (signal?.aborted) {
+    const err = new Error("Video export cancelled.");
+    err.name = "AbortError";
+    throw err;
+  }
 }
 
 export async function transcodeToMp4(blob, fetchImpl = globalThis.fetch) {
@@ -106,6 +177,7 @@ async function recordWithWebCodecs({
   fps,
   codecConfig,
   onProgress,
+  signal,
   loadMuxer = () => import("mp4-muxer"),
   VideoEncoderCtor = globalThis.VideoEncoder,
   VideoFrameCtor = globalThis.VideoFrame,
@@ -141,6 +213,7 @@ async function recordWithWebCodecs({
   try {
     encoder.configure(codecConfig);
     for (let frameIndex = 0; frameIndex < totalFrames; frameIndex += 1) {
+      throwIfAborted(signal);
       if (encoderError) throw encoderError;
       viewer.setExportAngles(angleForProgress(frameIndex / totalFrames));
       const frame = new VideoFrameCtor(viewer.canvas, {
@@ -159,6 +232,7 @@ async function recordWithWebCodecs({
         await new Promise(resolve => setTimeout(resolve, 0));
       }
     }
+    throwIfAborted(signal);
     await encoder.flush();
     if (encoderError) throw encoderError;
     if (chunksReceived === 0 || !hasDecoderConfig) {
@@ -192,6 +266,7 @@ async function recordWithMediaRecorder({
   fps,
   bitrate,
   onProgress,
+  signal,
   MediaRecorderCtor = globalThis.MediaRecorder,
 }) {
   if (
@@ -241,6 +316,7 @@ async function recordWithMediaRecorder({
     await new Promise((resolve, reject) => {
       const step = now => {
         try {
+          throwIfAborted(signal);
           const elapsed = Math.max(0, now - startTime);
           const progress = Math.min(1, elapsed / durationMs);
           viewer.setExportAngles(angleForProgress(progress));
@@ -280,8 +356,11 @@ export async function recordLoopVideo(
   {
     durationMs,
     fps = 30,
-    maxEdge = 1280,
-    bitrate = 8_000_000,
+    maxEdge = 1920,
+    bitrate,
+    preset = "subtle_drift",
+    intensity = 0.35,
+    signal,
     onProgress,
     loadMuxer,
     VideoEncoderCtor = globalThis.VideoEncoder,
@@ -299,9 +378,11 @@ export async function recordLoopVideo(
     viewer.scene.height,
     maxEdge,
   );
-  const effectiveDurationMs = durationMs ?? 4000;
+  const effectiveDurationMs = durationMs ?? 6000;
+  const effectiveBitrate = bitrate ?? recommendedVideoBitrate(width, height, fps);
   const maxAngle = viewer.maxTiltForSize(width, height);
-  const angleForProgress = progress => loopOrbitAngles(progress, maxAngle);
+  const angleForProgress = progress =>
+    presetOrbitAngles(progress, maxAngle, { preset, intensity });
 
   if (
     VideoEncoderCtor &&
@@ -312,7 +393,7 @@ export async function recordLoopVideo(
       width,
       height,
       fps,
-      bitrate,
+      effectiveBitrate,
       cfg => VideoEncoderCtor.isConfigSupported(cfg),
     );
     if (codecConfig) {
@@ -327,11 +408,13 @@ export async function recordLoopVideo(
           fps,
           codecConfig,
           onProgress,
+          signal,
           loadMuxer,
           VideoEncoderCtor,
           VideoFrameCtor,
         });
-      } catch {
+      } catch (err) {
+        if (err?.name === "AbortError") throw err;
         // Fall back to MediaRecorder + MP4 transcode below.
       }
     }
@@ -345,8 +428,9 @@ export async function recordLoopVideo(
     angleForProgress,
     durationMs: effectiveDurationMs,
     fps,
-    bitrate,
+    bitrate: effectiveBitrate,
     onProgress,
+    signal,
     MediaRecorderCtor,
   });
   if (recorded.ext === "mp4") {

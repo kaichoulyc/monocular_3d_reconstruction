@@ -81,7 +81,6 @@ class RefineConfig:
     mesh_tex_size: int = 2048
     max_mesh_faces: int = 50_000
     object_preset: str | None = None
-    sky_fill: bool = True
 
 
 @dataclass(frozen=True)
@@ -144,10 +143,6 @@ class GeometryData:
     object_union_mask: NDArray[np.bool_] | None = None
     bg_init_rgb: NDArray[np.uint8] | None = None
     object_depth_ref: NDArray[np.float32] | None = None
-    sky_mask: NDArray[np.bool_] | None = None
-    sky_points: NDArray[np.float32] | None = None
-    sky_normals: NDArray[np.float32] | None = None
-    sky_rgb: NDArray[np.uint8] | None = None
 
 
 @dataclass(frozen=True)

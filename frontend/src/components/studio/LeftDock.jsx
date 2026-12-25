@@ -44,6 +44,8 @@ export function LeftDock({ studio }) {
     hasActiveGeneration,
     downloadPly,
     downloadVideo,
+    cancelVideoExport,
+    videoExport,
   } = studio;
 
   const fileInputRef = useRef(null);
@@ -467,21 +469,40 @@ export function LeftDock({ studio }) {
                 </span>
               </button>
             )}
-            {currentSource.hasScene && (
-              <button
-                id="download-video"
-                type="button"
-                disabled={currentSource.exportingVideo}
-                onClick={() => void downloadVideo()}
-                className="flex h-7 items-center gap-2 rounded-md border border-[var(--studio-border)] bg-[var(--studio-elevated)] px-2.5 text-[11.5px] font-medium text-[var(--studio-text)] transition-colors hover:border-[var(--studio-border-strong)] disabled:opacity-50"
-              >
-                <Film className="size-3.5 text-[var(--studio-muted)]" />
-                <span id="download-video-label">
-                  {currentSource.exportingVideo
-                    ? `Exporting ${Math.round(currentSource.videoProgress * 100)}%`
-                    : "Export Loop MP4"}
-                </span>
-              </button>
+            {(currentSource.hasScene || currentSource.hasHybrid) && (
+              <div className="flex items-center gap-1">
+                <button
+                  id="download-video"
+                  type="button"
+                  disabled={videoExport?.exporting || currentSource.exportingVideo}
+                  onClick={() => void downloadVideo()}
+                  className="flex h-7 flex-1 items-center gap-2 rounded-md border border-[var(--studio-border)] bg-[var(--studio-elevated)] px-2.5 text-[11.5px] font-medium text-[var(--studio-text)] transition-colors hover:border-[var(--studio-border-strong)] disabled:opacity-50"
+                >
+                  <Film className="size-3.5 text-[var(--studio-muted)]" />
+                  <span id="download-video-label" className="truncate">
+                    {videoExport?.exporting
+                      ? videoExport.phase === "encoding"
+                        ? "Encoding MP4…"
+                        : videoExport.totalFrames > 0
+                          ? `Frame ${videoExport.frame}/${videoExport.totalFrames}`
+                          : `Exporting ${Math.round((videoExport.progress || 0) * 100)}%`
+                      : currentSource.hasHybrid
+                        ? "Export Hybrid MP4"
+                        : "Export Loop MP4"}
+                  </span>
+                </button>
+                {videoExport?.exporting && (
+                  <button
+                    type="button"
+                    aria-label="Cancel video export"
+                    title="Cancel video export"
+                    onClick={cancelVideoExport}
+                    className="flex h-7 items-center rounded-md border border-[var(--studio-border)] bg-[var(--studio-elevated)] px-2 text-[11px] font-medium text-[var(--studio-muted)] hover:border-red-400 hover:text-red-400"
+                  >
+                    Stop
+                  </button>
+                )}
+              </div>
             )}
           </section>
         )}

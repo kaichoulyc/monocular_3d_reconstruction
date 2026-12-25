@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `562a502` (+ Phases 1–5 Scene Effects & Animations)
+Verified against: `3e4a1e4` (+ sky functionality removed)
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -589,3 +589,8 @@ Verified against: `562a502` (+ Phases 1–5 Scene Effects & Animations)
   - **`DSC_2427-waterfx`**: `gs-refine` High 2560px (`1,499,944` splats, `330.8s`), `water_mask.png` excluding heron/legs/stones/rocks, `preset = "waterfall_cascade"`, `water_splats_b.ply`, LTX-Video (`7s` @ `768×512`, `25` frames, `20` steps) + RAFT `flow_map.png` (`flow_source = "ai_ltx_raft"`).
   - **`DSC_2691-waterfx`**: `gs-refine` High 2560px (`1,499,973` splats, `270.7s`), `water_mask.png` excluding both boats/boatman/oar/ducks/wall, LTX-Video + RAFT `flow_map.png`, `preset = "rippling_river"`.
   - **`DSC_3698-waterfx`**: `gs-refine` High 2560px, `sky_dome.jpg` enabled, `water_mask.png` excluding swan boats/pier/dock, `preset = "calm_lake"`, `mist.enabled = True`, LTX-Video + RAFT `flow_map.png` (`34.7s`).
+
+## Sky Functionality Removal
+- Removed **Sky Dome Fill** (`splat_studio/scene_effects/sky_fill.py`, `POST /api/scenes/{scene_ref}/effects/auto-sky`, `SkyEffect`, `frontend/src/engines/skyDomeFx.js`, near-sky `dyno` clip uniforms/shader block, `EffectsPanel` Sky card, `runAutoSky`/`triggerAutoSky`) and **`gs-refine` Stage 1 far-sphere sky synthesis** (`--no-sky-fill`, `sky_fill`, `GeometryData.sky_*`, `geom.py` sky mask/shell/LaMa helpers, `init.py` `build_sky_gaussians`, `cli.py` `_attach_sky_gaussians`).
+- Restored `predict` directly on `ForegroundGeometryModel` and `MogeGeometryModel` (removing `predict_with_mask`), while preserving empty-object `--hybrid-dir` export, Lights, 3D Props/Lanterns, Water & Mist, and AI Water Flow.
+- Replaced `tests/test_sky_fill.py` with `tests/test_scene_effects.py` (including legacy `"sky"` JSON key backward-compatibility test) and deleted `tools/gs_refine/tests/test_sky_layer.py`.

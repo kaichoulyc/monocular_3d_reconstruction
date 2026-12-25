@@ -1,6 +1,5 @@
 import { useState } from "react";
 import {
-  Cloud,
   Droplets,
   Flame,
   Lamp,
@@ -10,10 +9,10 @@ import {
   Plus,
   Save,
   Trash2,
-  Video,
 } from "lucide-react";
 import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
+import VideoExportPanel from "./VideoExportPanel";
 
 const LIGHT_PRESETS = [
   "lantern_flicker",
@@ -54,7 +53,6 @@ export default function EffectsPanel({
   onSelectLight,
   onChangeEffects,
   onSaveEffects,
-  onAutoSky,
   onAutoLights,
   onExtractProps,
   onAutoWater,
@@ -62,18 +60,31 @@ export default function EffectsPanel({
   onOpenFlowBrush,
   onExportLoopMp4,
   instanceCount,
+  videoExport,
+  hasHybrid,
+  hasScene,
+  ffmpegAvailable,
+  onChangeCameraMotion,
+  onAddKeyframe,
+  onUpdateKeyframe,
+  onJumpKeyframe,
+  onDeleteKeyframe,
+  onMoveKeyframe,
+  onClearKeyframes,
+  onToggleCameraPreview,
+  onSetShowPathOverlay,
+  onSetVideoExportOption,
+  onCancelExport,
 }) {
   const [propPrompt, setPropPrompt] = useState("red paper lantern,japanese lantern");
   const [heroes, setHeroes] = useState(2);
 
   if (!effects) return null;
-  const sky = effects.sky || {};
   const lights = Array.isArray(effects.lights) ? effects.lights : [];
   const water = effects.water || {};
   const mist = effects.mist || {};
   const busy = Boolean(busyTask);
 
-  const patchSky = (p) => onChangeEffects({ ...effects, sky: { ...sky, ...p } });
   const patchWater = (p) =>
     onChangeEffects({ ...effects, water: { ...water, ...p } });
   const patchMist = (p) =>
@@ -88,117 +99,48 @@ export default function EffectsPanel({
 
   return (
     <div className="flex flex-1 flex-col gap-3 overflow-y-auto px-3 pt-2 pb-4 text-[11px]">
-      {/* Playback & Looping MP4 */}
-      <div className="flex flex-col gap-2 rounded-lg border border-[var(--studio-border)] bg-[var(--studio-elevated)] p-2.5">
-        <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            onClick={onTogglePlay}
-            className="flex h-7 flex-1 items-center justify-center gap-1.5 rounded border border-[var(--studio-border)] bg-[var(--studio-bg)] font-medium hover:border-[var(--accent-border)]"
-          >
-            {playing ? <Pause className="size-3" /> : <Play className="size-3" />}
-            {playing ? "Pause" : "Play"}
-          </button>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={onSaveEffects}
-            title="Save effects.json"
-            className="flex h-7 items-center gap-1 rounded border border-[var(--studio-border)] bg-[var(--studio-bg)] px-2 hover:border-[var(--accent-border)] disabled:opacity-45"
-          >
-            <Save className="size-3" />
-            Save
-          </button>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={onExportLoopMp4}
-            title="Export seamless looping MP4"
-            className="flex h-7 items-center gap-1 rounded bg-[var(--accent)] px-2 font-semibold text-black disabled:opacity-45"
-          >
-            <Video className="size-3" />
-            MP4
-          </button>
-        </div>
-        <div className="flex items-center justify-between gap-2">
-          <span className="text-[var(--studio-muted)]">Loop duration</span>
-          <div className="flex gap-1">
-            {[4, 6, 8].map((sec) => (
-              <button
-                key={sec}
-                type="button"
-                data-active={Math.round(effects.loop_duration_s || 4) === sec}
-                onClick={() => onChangeEffects({ ...effects, loop_duration_s: sec })}
-                className="seg-btn h-5 rounded border border-[var(--studio-border)] px-2 text-[10px]"
-              >
-                {sec}s
-              </button>
-            ))}
-          </div>
-        </div>
-      </div>
-
-      {/* Sky Fill */}
-      <div className="flex flex-col gap-2 rounded-lg border border-[var(--studio-border)] bg-[var(--studio-elevated)] p-2.5">
-        <div className="flex items-center justify-between">
-          <span className="flex items-center gap-1.5 font-semibold text-[var(--studio-text)]">
-            <Cloud className="size-3.5 text-[var(--accent)]" />
-            Sky Dome Fill
-          </span>
-          <Switch
-            checked={Boolean(sky.enabled)}
-            onCheckedChange={(v) => patchSky({ enabled: v })}
-          />
-        </div>
+      {/* Playback & Save */}
+      <div className="flex items-center gap-1.5 rounded-lg border border-[var(--studio-border)] bg-[var(--studio-elevated)] p-2">
+        <button
+          type="button"
+          onClick={onTogglePlay}
+          className="flex h-7 flex-1 items-center justify-center gap-1.5 rounded border border-[var(--studio-border)] bg-[var(--studio-bg)] font-medium hover:border-[var(--accent-border)]"
+        >
+          {playing ? <Pause className="size-3" /> : <Play className="size-3" />}
+          {playing ? "Pause" : "Play"}
+        </button>
         <button
           type="button"
           disabled={busy}
-          onClick={onAutoSky}
-          className="flex h-7 w-full items-center justify-center gap-1.5 rounded border border-[var(--studio-border-strong)] bg-[var(--studio-bg)] font-medium disabled:opacity-45"
+          onClick={onSaveEffects}
+          title="Save effects.json"
+          className="flex h-7 items-center gap-1 rounded border border-[var(--studio-border)] bg-[var(--studio-bg)] px-2.5 hover:border-[var(--accent-border)] disabled:opacity-45"
         >
-          {busyTask === "sky" && <Loader2 className="size-3 animate-spin" />}
-          Auto-Fill Sky (LaMa + SAM 3)
+          <Save className="size-3" />
+          Save
         </button>
-        {sky.enabled && (
-          <>
-            <label className="flex flex-col gap-1">
-              <span className="flex justify-between text-[var(--studio-muted)]">
-                <span>Horizon Blend</span>
-                <span className="font-mono-num">{Number(sky.horizon_blend ?? 0.25).toFixed(2)}</span>
-              </span>
-              <Slider
-                min={0}
-                max={100}
-                step={5}
-                value={[Math.round((sky.horizon_blend ?? 0.25) * 100)]}
-                onValueChange={([v]) => patchSky({ horizon_blend: v / 100 })}
-              />
-            </label>
-            <div className="flex items-center justify-between">
-              <span className="text-[var(--studio-muted)]">Clip near-sky splats</span>
-              <Switch
-                checked={Boolean(sky.clip_enabled)}
-                onCheckedChange={(v) => patchSky({ clip_enabled: v })}
-              />
-            </div>
-            {sky.clip_enabled && (
-              <label className="flex flex-col gap-1">
-                <span className="flex justify-between text-[var(--studio-muted)]">
-                  <span>Clip depth</span>
-                  <span className="font-mono-num">{Math.round(sky.clip_depth_m ?? 120)}m</span>
-                </span>
-                <Slider
-                  min={20}
-                  max={400}
-                  step={5}
-                  value={[Math.round(sky.clip_depth_m ?? 120)]}
-                  onValueChange={([v]) => patchSky({ clip_depth_m: v })}
-                />
-              </label>
-            )}
-          </>
-        )}
       </div>
+
+      {/* Camera Motion & Video Export */}
+      <VideoExportPanel
+        effects={effects}
+        videoExport={videoExport}
+        hasHybrid={hasHybrid}
+        hasScene={hasScene}
+        ffmpegAvailable={ffmpegAvailable}
+        onChangeCameraMotion={onChangeCameraMotion}
+        onAddKeyframe={onAddKeyframe}
+        onUpdateKeyframe={onUpdateKeyframe}
+        onJumpKeyframe={onJumpKeyframe}
+        onDeleteKeyframe={onDeleteKeyframe}
+        onMoveKeyframe={onMoveKeyframe}
+        onClearKeyframes={onClearKeyframes}
+        onToggleCameraPreview={onToggleCameraPreview}
+        onSetShowPathOverlay={onSetShowPathOverlay}
+        onSetVideoExportOption={onSetVideoExportOption}
+        onExportVideo={onExportLoopMp4}
+        onCancelExport={onCancelExport}
+      />
 
       {/* Lights */}
       <div className="flex flex-col gap-2 rounded-lg border border-[var(--studio-border)] bg-[var(--studio-elevated)] p-2.5">
