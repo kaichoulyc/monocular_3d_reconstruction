@@ -240,12 +240,14 @@ export function buildSplatEffectsModifier(fx) {
                 vec3 d = fxCenter - pr.xyz;
                 float r2 = pr.w * pr.w;
                 float d2 = dot(d, d);
-                if (d2 < r2 * 9.0) {
-                  float att = exp(-0.5 * d2 / max(r2, 0.0001));
-                  fxAdd += ca.rgb * (ca.a * att);
+                if (d2 < r2 * 12.25) {
+                  float invR2 = 1.0 / max(r2, 0.0001);
+                  float attCore = exp(-1.1 * d2 * invR2);
+                  float attBounce = 0.42 * exp(-0.22 * d2 * invR2);
+                  fxAdd += ca.rgb * (ca.a * (attCore + attBounce));
                 }
               }
-              fxRgb += fxAdd;
+              fxRgb += fxAdd * (0.45 + 0.55 * (1.0 - fxRgb));
             }
 
             ${outputs.gsplat}.center = fxCenter;

@@ -126,6 +126,7 @@ export class HybridEngine {
     this.waterPhaseBMesh = null;
     this.waterPhaseBPly = null;
     this.effects = null;
+    this.lightBoost = 1.0;
     this.playing = true;
     this.placingLight = false;
     this.animTime = 0;
@@ -394,16 +395,44 @@ export class HybridEngine {
       fx.uLoopDuration.value = loopDur;
     }
     this.skyDomeFx.update(this.camera, t, loopDur);
-    this.lightFx.update(this.camera, t, loopDur, this.dynoFxA);
+    this.lightFx.update(
+      this.camera,
+      t,
+      loopDur,
+      [this.dynoFxA, this.dynoFxB],
+      this.lightBoost,
+    );
     this.waterFx.update(t, loopDur);
     const wind = Number(this.effects?.wind_sway ?? 1.0);
     const omega = (2 * Math.PI) / loopDur;
+    const useUnlit = this.state.shading === "unlit" || this.state.wireframe;
     for (const inst of this.instanceItems) {
       if (!inst.group.visible) continue;
       const amp = inst.swayAmp * wind;
       inst.group.rotation.z = Math.sin(omega * t + inst.swayPhase) * amp;
       inst.group.rotation.x =
         Math.cos(omega * t + inst.swayPhase * 1.3) * amp * 0.5;
+      if (inst.glowMeshes?.length) {
+        const wave =
+          0.55 * Math.sin(omega * 2 * t + inst.swayPhase) +
+          0.3 * Math.sin(omega * 4 * t + inst.swayPhase * 1.7) +
+          0.15 * Math.cos(omega * 6 * t);
+        const pulse = Math.max(0.75, 1.0 + 0.34 * wave) * Math.min(1.8, this.lightBoost);
+        const glowAmt = Math.max(0.0, (pulse - 0.65) * 0.55);
+        for (const gm of inst.glowMeshes) {
+          if (gm.node) {
+          const mat = useUnlit ? gm.unlitMat : gm.litMat;
+          mat.wireframe = this.state.wireframe;
+          gm.node.material = mat;
+        }
+        if (useUnlit) {
+            gm.unlitMat.color.copy(gm.baseUnlitColor).multiplyScalar(this.state.brightness * (0.95 + 0.25 * pulse));
+          } else {
+            gm.litMat.emissive.copy(gm.tintColor);
+            gm.litMat.emissiveIntensity = glowAmt * this.state.brightness;
+          }
+        }
+      }
     }
   }
 
@@ -483,6 +512,7 @@ export class HybridEngine {
     this.accentHex = hex;
     this.selectedHelper.material.color.setHex(hex);
     this.hoverHelper.material.color.setHex(hex);
+    this.lightFx.setAccentHex(hex);
   }
 
   setBackgroundHex(hex) {
@@ -492,6 +522,12 @@ export class HybridEngine {
 
   _clearInstances() {
     for (const inst of this.instanceItems) {
+      if (inst.glowMeshes?.length) {
+        for (const gm of inst.glowMeshes) {
+          gm.unlitMat?.dispose?.();
+          gm.litMat?.dispose?.();
+        }
+      }
       this.instancesGroup.remove(inst.group);
     }
     this.instanceItems = [];
@@ -646,6 +682,31 @@ export class HybridEngine {
       const heroRoot = heroCache.get(heroPath);
       if (!heroRoot) continue;
       const clone = heroRoot.clone(true);
+      const tintArr = Array.isArray(entry.tint_rgb) ? entry.tint_rgb : [1.0, 0.45, 0.18];
+      const tintColor = new THREE.Color().setRGB(
+        Number(tintArr[0]) || 1.0,
+        Number(tintArr[1]) || 0.45,
+        Number(tintArr[2]) || 0.18,
+      );
+      const glowMeshes = [];
+      clone.traverse((node) => {
+        if (!node.isMesh || !node.userData?.unlitMat || !node.userData?.litMat) return;
+        const unlitMat = node.userData.unlitMat.clone();
+        const litMat = node.userData.litMat.clone();
+        litMat.emissive = tintColor.clone();
+        litMat.emissiveIntensity = 0.25;
+        node.userData.unlitMat = unlitMat;
+        node.userData.litMat = litMat;
+        node.material =
+          this.state.shading === "unlit" || this.state.wireframe ? unlitMat : litMat;
+        glowMeshes.push({
+          node,
+          unlitMat,
+          litMat,
+          baseUnlitColor: unlitMat.color.clone(),
+          tintColor: tintColor.clone(),
+        });
+      });
       const group = new THREE.Group();
       group.name = entry.id || "instance";
       const pos = entry.position_gltf || [0, 0, -20];
@@ -659,6 +720,7 @@ export class HybridEngine {
       this.instanceItems.push({
         id: entry.id,
         group,
+        glowMeshes,
         swayPhase: Number(entry.sway_phase) || 0,
         swayAmp: Number(entry.sway_amp) || 0.04,
       });
@@ -712,7 +774,11 @@ export class HybridEngine {
         });
       }
     }
-    this.lightFx.configure(effects.lights || []);
+    this.lightBoost = Math.max(
+      0.1,
+      Math.min(3.0, Number(effects.light_boost ?? 1.0) || 1.0),
+    );
+    this.lightFx.configure(effects.lights || [], this.lightBoost);
     this.waterFx.configureFlow(effects.water, this.baseUrl, [
       this.dynoFxA,
       this.dynoFxB,
@@ -878,7 +944,11 @@ export class HybridEngine {
     if (!this.state.fusedPromise) {
       this.state.fusedLoading = true;
       this.callbacks.onStatus?.(`Loading ${this.state.fusedPly}…`, false);
-      this.state.fusedPromise = this._loadSplat(this.state.fusedPly, token)
+      this.state.fusedPromise = this._loadSplat(
+        this.state.fusedPly,
+        token,
+        this.dynoFxA,
+      )
         .then((mesh) => {
           if (!mesh) return;
           this.state.fusedMesh = mesh;
