@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `562a502` (+ Phases 1–5 Scene Effects & Animations)
+Verified against: `3e4a1e4` (+ Multi-Item 3D Transformation & Cutout/Inpainting)
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -589,3 +589,16 @@ Verified against: `562a502` (+ Phases 1–5 Scene Effects & Animations)
   - **`DSC_2427-waterfx`**: `gs-refine` High 2560px (`1,499,944` splats, `330.8s`), `water_mask.png` excluding heron/legs/stones/rocks, `preset = "waterfall_cascade"`, `water_splats_b.ply`, LTX-Video (`7s` @ `768×512`, `25` frames, `20` steps) + RAFT `flow_map.png` (`flow_source = "ai_ltx_raft"`).
   - **`DSC_2691-waterfx`**: `gs-refine` High 2560px (`1,499,973` splats, `270.7s`), `water_mask.png` excluding both boats/boatman/oar/ducks/wall, LTX-Video + RAFT `flow_map.png`, `preset = "rippling_river"`.
   - **`DSC_3698-waterfx`**: `gs-refine` High 2560px, `sky_dome.jpg` enabled, `water_mask.png` excluding swan boats/pier/dock, `preset = "calm_lake"`, `mist.enabled = True`, LTX-Video + RAFT `flow_map.png` (`34.7s`).
+
+## Multi-Item 3D Transformation, Unified Outliner & Non-Destructive Cutout/Inpainting
+- **Implementation**:
+  - Added `splat_studio/scene_objects/prop_inpaint.py` (hardlink-safe `street_3dgs_base.ply` backup/restore, depth-gated foreground splat cutout, per-item `_splat.ply` fallback export for instanced items, LaMa + MoGe-3 Poisson `1/Z` alignment scaled to PLY depth, schema-preserving Full-SH/SH-0 PLY lifting, and `save_metric_gaussians_ply`).
+  - Upgraded `splat_studio/scene_objects/lantern_assets.py` (multi-prompt parsing/slugging, light/sway gating, cross-prompt IoU deduplication, single-batch SAM 3D supporting `unique` and `instanced` modes, additive `scene.json` merging preserving cars and prior prompts, `update_manifest_visibility`, `remove_manifest_props`, and optional `cutout_inpaint`).
+  - Updated `splat_studio/scene_effects/routes.py` (`extract-props` multi-prompt upgrade plus `PATCH /props/visibility`, `POST /props/remove`, `POST /props/cutout-inpaint`, and `POST /props/restore-street`) and `splat_studio/server.py` (`Cache-Control: no-cache` for `.json`, `.ply`, and `.glb` hybrid assets).
+  - Updated `frontend/src/engines/hybridEngine.js`, `hybridHelpers.js`, `lib/api.js`, `state/useStudioStore.js`, `components/studio/EffectsPanel.jsx`, and `components/studio/RightInspector.jsx` to unify cars, unique props, and hero instances in one Scene Outliner with 3D picking, per-item `Mesh | Splat | Off` persistence, category toggles/removal, multi-item prompt queue, and non-destructive cutout/restore controls.
+- **Quality gates**:
+  - `ruff format --check` (`71` files), `ruff check`, strict `mypy` (`71` source files): `FMT=0 LINT=0 MYPY=0`.
+  - `pytest -q`: **`180 passed, 1 skipped`** (`tests/test_prop_inpaint.py` + `tests/test_lantern_assets.py` re-verified `12 passed` after strict typing edits).
+  - `node --test` (all 7 suites): **`49 passed, 0 failed`**.
+  - `npm --prefix frontend run build`: succeeded (`5.33s`, `1772` modules).
+  - *Note*: Live GPU inference was not re-run in this worktree (isolated tests mock LaMa/MoGe-3/SAM 3/SAM 3D).

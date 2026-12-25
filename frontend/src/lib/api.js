@@ -202,6 +202,50 @@ export async function triggerExtractProps(sceneRef, payload) {
   return parseJsonResponse(resp);
 }
 
+export async function patchPropsVisibility(sceneRef, updates) {
+  const resp = await fetch(
+    `/api/scenes/${encodeURIComponent(sceneRef)}/props/visibility`,
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ updates: updates || {} }),
+    },
+  );
+  return parseJsonResponse(resp);
+}
+
+export async function removeSceneProps(sceneRef, payload) {
+  const resp = await fetch(
+    `/api/scenes/${encodeURIComponent(sceneRef)}/props/remove`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload || {}),
+    },
+  );
+  return parseJsonResponse(resp);
+}
+
+export async function triggerCutoutInpaintProps(sceneRef, payload) {
+  const resp = await fetch(
+    `/api/scenes/${encodeURIComponent(sceneRef)}/props/cutout-inpaint`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload || {}),
+    },
+  );
+  return parseJsonResponse(resp);
+}
+
+export async function triggerRestoreStreet(sceneRef) {
+  const resp = await fetch(
+    `/api/scenes/${encodeURIComponent(sceneRef)}/props/restore-street`,
+    { method: "POST" },
+  );
+  return parseJsonResponse(resp);
+}
+
 export async function triggerAutoWater(sceneRef) {
   const resp = await fetch(
     `/api/scenes/${encodeURIComponent(sceneRef)}/effects/auto-water`,

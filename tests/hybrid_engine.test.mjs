@@ -2,14 +2,17 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  appendCacheBust,
   computeFlyToCameraPose,
   computeFrontAnchoredZ,
   filterHybridObjects,
   getAccentThreeHex,
   normalizeDisplayMode,
+  parsePromptList,
   parseStandaloneHybridParam,
   resolveHybridSceneUrl,
   summarizeObjectClasses,
+  summarizePromptGroups,
 } from "../frontend/src/engines/hybridHelpers.js";
 
 test("getAccentThreeHex maps known accents and defaults to amber", () => {
@@ -106,4 +109,76 @@ test("normalizeDisplayMode falls back cleanly when splat is missing", () => {
   assert.equal(normalizeDisplayMode("splat", true), "splat");
   assert.equal(normalizeDisplayMode("off", false), "off");
   assert.equal(normalizeDisplayMode("invalid", true), "mesh");
+});
+
+test("parsePromptList splits commas/newlines and deduplicates case-insensitively", () => {
+  assert.deepEqual(parsePromptList("Lantern, bench\nlantern, Vending Machine "), [
+    "Lantern",
+    "bench",
+    "Vending Machine",
+  ]);
+  assert.deepEqual(parsePromptList(["Red Lantern, bench", "red lantern"]), [
+    "Red Lantern",
+    "bench",
+  ]);
+  assert.deepEqual(parsePromptList(""), []);
+});
+
+test("summarizePromptGroups groups prompt-sourced items and ignores cars", () => {
+  const objects = [
+    { id: "obj_00_car", label: "car", source: "auto", display: "mesh" },
+    {
+      id: "prop_bench_000",
+      label: "bench",
+      prompt: "bench",
+      source: "prompt",
+      reconMode: "unique",
+      display: "mesh",
+      cutoutApplied: true,
+    },
+    {
+      id: "prop_bench_001",
+      label: "bench",
+      prompt: "bench",
+      source: "prompt",
+      reconMode: "unique",
+      display: "off",
+      cutoutApplied: false,
+    },
+    {
+      id: "prop_lantern_000",
+      label: "red paper lantern",
+      prompt: "red paper lantern",
+      source: "prompt",
+      isInstance: true,
+      reconMode: "instanced",
+      display: "mesh",
+      cutoutApplied: false,
+    },
+  ];
+  assert.deepEqual(summarizePromptGroups(objects), [
+    {
+      key: "bench",
+      label: "bench",
+      total: 2,
+      enabledCount: 1,
+      cutoutCount: 1,
+      reconMode: "unique",
+    },
+    {
+      key: "red paper lantern",
+      label: "red paper lantern",
+      total: 1,
+      enabledCount: 1,
+      cutoutCount: 0,
+      reconMode: "instanced",
+    },
+  ]);
+});
+
+test("appendCacheBust adds or appends version query parameter", () => {
+  assert.equal(appendCacheBust("street_3dgs.ply", 3), "street_3dgs.ply?v=3");
+  assert.equal(appendCacheBust("a.ply?foo=1", 4), "a.ply?foo=1&v=4");
+  assert.equal(appendCacheBust("street_3dgs.ply", 0), "street_3dgs.ply");
+  assert.equal(appendCacheBust("street_3dgs.ply", null), "street_3dgs.ply");
 });

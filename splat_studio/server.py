@@ -581,11 +581,17 @@ def _serve_hybrid_file(base_dir: Path, rel_path: str) -> FileResponse:
         ".webp": "image/webp",
         ".ply": "application/octet-stream",
     }
-    media_type = mime_map.get(target.suffix.lower(), "application/octet-stream")
+    suffix = target.suffix.lower()
+    media_type = mime_map.get(suffix, "application/octet-stream")
+    cache_hdr = (
+        "no-cache"
+        if suffix in {".json", ".ply", ".glb"}
+        else "private, max-age=300"
+    )
     return FileResponse(
         target,
         media_type=media_type,
-        headers={"Cache-Control": "private, max-age=300"},
+        headers={"Cache-Control": cache_hdr},
     )
 
 

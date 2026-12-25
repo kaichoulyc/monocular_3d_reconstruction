@@ -23,6 +23,7 @@ import {
   fetchSceneEffects,
   fetchStatus,
   importSplatFile,
+  patchPropsVisibility,
   predictSamPoints,
   predictSamText,
   preparePlyExport,
@@ -30,12 +31,15 @@ import {
   reconstructJobMultipart,
   refineMaskBiRefNetJson,
   refineMaskBiRefNetMultipart,
+  removeSceneProps,
   saveSceneEffects,
   triggerAiWaterFlow,
   triggerAutoLights,
   triggerAutoSky,
   triggerAutoWater,
+  triggerCutoutInpaintProps,
   triggerExtractProps,
+  triggerRestoreStreet,
   uploadAutosaveFolder,
   uploadFlowMapPng,
 } from "@/lib/api";
@@ -377,9 +381,14 @@ export function useStudioStore() {
   });
   const hybridEngineRef = useRef(null);
   const hybridEffectsRef = useRef(null);
+  const visPendingRef = useRef({});
+  const visTimerRef = useRef(null);
   useEffect(() => {
     hybridEffectsRef.current = hybridState.effects;
   }, [hybridState.effects]);
+  useEffect(() => () => {
+    if (visTimerRef.current) clearTimeout(visTimerRef.current);
+  }, []);
 
   const resolveCurrentSceneRef = useCallback(() => {
     const entry = sourcesRef.current.get(selectedIdRef.current);
@@ -1671,6 +1680,27 @@ export function useStudioStore() {
     ],
   );
 
+  const queueVisibilityPersist = useCallback(
+    (updates) => {
+      if (!updates || typeof updates !== "object") return;
+      const keys = Object.keys(updates);
+      if (keys.length === 0 || !serverRef.current.ready) return;
+      Object.assign(visPendingRef.current, updates);
+      if (visTimerRef.current) clearTimeout(visTimerRef.current);
+      visTimerRef.current = setTimeout(() => {
+        const ref = resolveCurrentSceneRef();
+        const batch = visPendingRef.current;
+        visPendingRef.current = {};
+        visTimerRef.current = null;
+        if (!ref || Object.keys(batch).length === 0) return;
+        void patchPropsVisibility(ref, batch).catch(() => {
+          // Non-fatal in static/read-only sessions.
+        });
+      }, 250);
+    },
+    [resolveCurrentSceneRef],
+  );
+
   // Hybrid engine actions
   const hybridActions = useMemo(
     () => ({
@@ -1695,10 +1725,19 @@ export function useStudioStore() {
         hybridEngineRef.current?.selectObject(id);
       },
       setObjectDisplay: (id, mode) => {
-        hybridEngineRef.current?.setObjectDisplay(id, mode);
+        const updates = hybridEngineRef.current?.setObjectDisplay(id, mode);
+        queueVisibilityPersist(updates);
+      },
+      setPromptGroupDisplay: (promptKey, mode) => {
+        const updates = hybridEngineRef.current?.setPromptGroupDisplay(
+          promptKey,
+          mode,
+        );
+        queueVisibilityPersist(updates);
       },
       setAllObjectsDisplay: (mode) => {
-        hybridEngineRef.current?.setAllObjectsDisplay(mode);
+        const updates = hybridEngineRef.current?.setAllObjectsDisplay(mode);
+        queueVisibilityPersist(updates);
       },
       setObjectLength: (id, factor) => {
         hybridEngineRef.current?.setObjectLength(id, factor);
@@ -1815,23 +1854,49 @@ export function useStudioStore() {
           setHybridState((prev) => ({ ...prev, effectsBusyTask: null }));
         }
       },
-      runExtractProps: async (prompt, heroes) => {
+      runExtractProps: async (optsOrPrompt, legacyHeroes) => {
         const ref = resolveCurrentSceneRef();
         if (!ref) return;
+        const isObj = optsOrPrompt && typeof optsOrPrompt === "object";
+        const payload = isObj
+          ? {
+              prompts: optsOrPrompt.prompts,
+              mode: optsOrPrompt.mode || "unique",
+              heroes: optsOrPrompt.heroes ?? 2,
+              max_per_prompt: optsOrPrompt.maxPerPrompt ?? 8,
+              cutout_inpaint: Boolean(optsOrPrompt.cutoutInpaint),
+            }
+          : {
+              prompt: optsOrPrompt,
+              mode: "instanced",
+              heroes: legacyHeroes ?? 2,
+            };
+        const label = Array.isArray(payload.prompts)
+          ? payload.prompts.join(", ")
+          : String(payload.prompt || "props");
         setHybridState((prev) => ({
           ...prev,
           effectsBusyTask: "props",
-          status: `Reconstructing hero + instanced 3D props (${prompt})…`,
+          status: `Transforming ${label} to 3D (${payload.mode})…`,
           statusError: false,
         }));
         try {
-          const res = await triggerExtractProps(ref, { prompt, heroes });
+          const res = await triggerExtractProps(ref, payload);
+          const cutNote = res.cutout
+            ? ` · cut ${res.cutout.removed_splats?.toLocaleString() ?? 0} splats`
+            : "";
           if (res.effects) {
             hybridEffectsRef.current = res.effects;
             setHybridState((prev) => ({
               ...prev,
               effects: res.effects,
-              status: `Instanced ${res.count} 3D prop(s)`,
+              status: `Added ${res.count} 3D item(s)${cutNote}`,
+              statusError: false,
+            }));
+          } else {
+            setHybridState((prev) => ({
+              ...prev,
+              status: `Added ${res.count} 3D item(s)${cutNote}`,
               statusError: false,
             }));
           }
@@ -1845,6 +1910,106 @@ export function useStudioStore() {
           setHybridState((prev) => ({
             ...prev,
             status: `Prop extraction failed: ${err.message}`,
+            statusError: true,
+          }));
+        } finally {
+          setHybridState((prev) => ({ ...prev, effectsBusyTask: null }));
+        }
+      },
+      removePromptGroup: async (promptKey) => {
+        const ref = resolveCurrentSceneRef();
+        if (!ref) return;
+        setHybridState((prev) => ({
+          ...prev,
+          effectsBusyTask: "props",
+          status: `Removing "${promptKey}" items…`,
+          statusError: false,
+        }));
+        try {
+          const res = await removeSceneProps(ref, { prompt: promptKey });
+          if (res.effects) {
+            hybridEffectsRef.current = res.effects;
+            setHybridState((prev) => ({
+              ...prev,
+              effects: res.effects,
+              status: `Removed ${res.removed_count ?? 0} "${promptKey}" item(s)`,
+              statusError: false,
+            }));
+          }
+          const hUrl =
+            sourcesRef.current.get(selectedIdRef.current)?.standaloneHybridUrl ||
+            resolveHybridSceneUrl(
+              sourcesRef.current.get(selectedIdRef.current)?.result?.scene,
+            );
+          if (hUrl) void hybridEngineRef.current?.loadScene(hUrl);
+        } catch (err) {
+          setHybridState((prev) => ({
+            ...prev,
+            status: `Remove failed: ${err.message}`,
+            statusError: true,
+          }));
+        } finally {
+          setHybridState((prev) => ({ ...prev, effectsBusyTask: null }));
+        }
+      },
+      runCutoutInpaintProps: async () => {
+        const ref = resolveCurrentSceneRef();
+        if (!ref) return;
+        setHybridState((prev) => ({
+          ...prev,
+          effectsBusyTask: "cutout",
+          status: "Cutting out active 3D items & inpainting street (LaMa + MoGe-3)…",
+          statusError: false,
+        }));
+        try {
+          const res = await triggerCutoutInpaintProps(ref, {});
+          setHybridState((prev) => ({
+            ...prev,
+            status: `Cut out ${res.cutout_ids?.length ?? 0} item(s) · -${(res.removed_splats ?? 0).toLocaleString()} / +${(res.added_splats ?? 0).toLocaleString()} splats`,
+            statusError: false,
+          }));
+          const hUrl =
+            sourcesRef.current.get(selectedIdRef.current)?.standaloneHybridUrl ||
+            resolveHybridSceneUrl(
+              sourcesRef.current.get(selectedIdRef.current)?.result?.scene,
+            );
+          if (hUrl) void hybridEngineRef.current?.loadScene(hUrl);
+        } catch (err) {
+          setHybridState((prev) => ({
+            ...prev,
+            status: `Cutout & inpaint failed: ${err.message}`,
+            statusError: true,
+          }));
+        } finally {
+          setHybridState((prev) => ({ ...prev, effectsBusyTask: null }));
+        }
+      },
+      runRestoreStreet: async () => {
+        const ref = resolveCurrentSceneRef();
+        if (!ref) return;
+        setHybridState((prev) => ({
+          ...prev,
+          effectsBusyTask: "restore",
+          status: "Restoring original street splat cloud…",
+          statusError: false,
+        }));
+        try {
+          const res = await triggerRestoreStreet(ref);
+          setHybridState((prev) => ({
+            ...prev,
+            status: `Restored street (${(res.total_street_splats ?? 0).toLocaleString()} splats)`,
+            statusError: false,
+          }));
+          const hUrl =
+            sourcesRef.current.get(selectedIdRef.current)?.standaloneHybridUrl ||
+            resolveHybridSceneUrl(
+              sourcesRef.current.get(selectedIdRef.current)?.result?.scene,
+            );
+          if (hUrl) void hybridEngineRef.current?.loadScene(hUrl);
+        } catch (err) {
+          setHybridState((prev) => ({
+            ...prev,
+            status: `Restore failed: ${err.message}`,
             statusError: true,
           }));
         } finally {
@@ -2074,7 +2239,7 @@ export function useStudioStore() {
         }
       },
     }),
-    [resolveCurrentSceneRef],
+    [queueVisibilityPersist, resolveCurrentSceneRef],
   );
 
   // Switching between Photo / Mask / 3D Splat / Hybrid 3D tabs

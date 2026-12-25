@@ -3,6 +3,7 @@ import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import {
+  appendCacheBust,
   computeFlyToCameraPose,
   computeFrontAnchoredZ,
   normalizeDisplayMode,
@@ -27,12 +28,11 @@ function disposeMaterial(mat) {
   }
 }
 
-function disposeObjectTree(root) {
+function disposeObjectTree(root, seenGeoms = new Set(), seenMats = new Set()) {
   if (!root) return;
-  const seenMats = new Set();
   root.traverse((node) => {
     if (node.geometry && typeof node.geometry.dispose === "function") {
-      node.geometry.dispose();
+      seenGeoms.add(node.geometry);
     }
     if (node.userData?.unlitMat) seenMats.add(node.userData.unlitMat);
     if (node.userData?.litMat) seenMats.add(node.userData.litMat);
@@ -41,7 +41,6 @@ function disposeObjectTree(root) {
       for (const m of mats) seenMats.add(m);
     }
   });
-  for (const mat of seenMats) disposeMaterial(mat);
 }
 
 function disposeSplatMesh(splat) {
@@ -119,10 +118,6 @@ export class HybridEngine {
     this.skyMaskLoader = new THREE.TextureLoader();
     this.skyMaskTex = null;
     this.skyMaskUrl = null;
-    this.instancesGroup = new THREE.Group();
-    this.instancesGroup.name = "splat-studio-instances";
-    this.scene.add(this.instancesGroup);
-    this.instanceItems = [];
     this.waterPhaseBMesh = null;
     this.waterPhaseBPly = null;
     this.effects = null;
@@ -398,12 +393,12 @@ export class HybridEngine {
     this.waterFx.update(t, loopDur);
     const wind = Number(this.effects?.wind_sway ?? 1.0);
     const omega = (2 * Math.PI) / loopDur;
-    for (const inst of this.instanceItems) {
-      if (!inst.group.visible) continue;
-      const amp = inst.swayAmp * wind;
-      inst.group.rotation.z = Math.sin(omega * t + inst.swayPhase) * amp;
-      inst.group.rotation.x =
-        Math.cos(omega * t + inst.swayPhase * 1.3) * amp * 0.5;
+    for (const item of this.state.objects) {
+      if (!item.swayAmp || !item.root.visible) continue;
+      const amp = item.swayAmp * wind;
+      item.root.rotation.z = Math.sin(omega * t + item.swayPhase) * amp;
+      item.root.rotation.x =
+        Math.cos(omega * t + item.swayPhase * 1.3) * amp * 0.5;
     }
   }
 
@@ -490,26 +485,22 @@ export class HybridEngine {
     this.scene.background = new THREE.Color(hex);
   }
 
-  _clearInstances() {
-    for (const inst of this.instanceItems) {
-      this.instancesGroup.remove(inst.group);
-    }
-    this.instanceItems = [];
-    this.callbacks.onInstancesChange?.(0);
-  }
-
   _clearSceneObjects() {
     disposeSplatMesh(this.state.streetMesh);
     disposeSplatMesh(this.state.fusedMesh);
     disposeSplatMesh(this.waterPhaseBMesh);
     this.waterPhaseBMesh = null;
     this.waterPhaseBPly = null;
-    this._clearInstances();
+    const seenGeoms = new Set();
+    const seenMats = new Set();
     for (const item of this.state.objects) {
       disposeSplatMesh(item.splatMesh);
       if (item.root.parent) item.root.parent.remove(item.root);
-      disposeObjectTree(item.root);
+      disposeObjectTree(item.root, seenGeoms, seenMats);
     }
+    for (const geom of seenGeoms) geom.dispose();
+    for (const mat of seenMats) disposeMaterial(mat);
+    this.callbacks.onInstancesChange?.(0);
     this.state.streetMesh = null;
     this.state.fusedMesh = null;
     this.state.fusedPly = null;
@@ -525,15 +516,25 @@ export class HybridEngine {
   }
 
   _emitObjects() {
+    const promptCount = this.state.objects.filter(
+      (o) => o.source === "prompt" || o.isInstance,
+    ).length;
+    this.callbacks.onInstancesChange?.(promptCount);
     this.callbacks.onObjectsChange?.(
       this.state.objects.map((o) => ({
         id: o.id,
         label: o.label,
+        prompt: o.prompt || null,
+        source: o.source || "auto",
+        reconMode: o.reconMode || "unique",
+        isInstance: Boolean(o.isInstance),
         depth_m: o.depth_m,
         display: o.display,
         hasSplat: Boolean(o.splat_file),
         splatLoading: Boolean(o.splatLoading),
         lengthFactor: o.lengthFactor,
+        cutoutApplied: Boolean(o.cutoutApplied),
+        hasMask: Boolean(o.hasMask),
       })),
     );
   }
@@ -626,7 +627,6 @@ export class HybridEngine {
   }
 
   async _loadInstances(instances, loader, token) {
-    this._clearInstances();
     if (!Array.isArray(instances) || instances.length === 0) return;
     const heroCache = new Map();
     for (const entry of instances) {
@@ -635,7 +635,9 @@ export class HybridEngine {
       if (!heroPath) continue;
       if (!heroCache.has(heroPath)) {
         try {
-          const gltf = await loader.loadAsync(this.baseUrl + heroPath);
+          const gltf = await loader.loadAsync(
+            appendCacheBust(this.baseUrl + heroPath, Date.now()),
+          );
           this._prepareMeshMaterials(gltf.scene);
           heroCache.set(heroPath, gltf.scene);
         } catch (err) {
@@ -647,23 +649,42 @@ export class HybridEngine {
       if (!heroRoot) continue;
       const clone = heroRoot.clone(true);
       const group = new THREE.Group();
-      group.name = entry.id || "instance";
+      const entryId = entry.id || "instance";
+      group.name = entryId;
       const pos = entry.position_gltf || [0, 0, -20];
       const sc = entry.scale || [1, 1, 1];
       group.position.set(pos[0], pos[1], pos[2]);
       group.scale.set(sc[0], sc[1], sc[2]);
       group.rotation.y = Number(entry.rotation_y) || 0;
-      group.visible = entry.visible !== false;
       group.add(clone);
-      this.instancesGroup.add(group);
-      this.instanceItems.push({
-        id: entry.id,
-        group,
+      group.traverse((node) => {
+        node.userData.hybridObjectId = entryId;
+      });
+      this.scene.add(group);
+      const rawDisplay = entry.display ?? (entry.visible === false ? "off" : "mesh");
+      const display = normalizeDisplayMode(rawDisplay, Boolean(entry.splat_file));
+      this.state.objects.push({
+        id: entryId,
+        label: entry.label || "prop",
+        prompt: entry.prompt || entry.label || "prop",
+        source: entry.source || "prompt",
+        reconMode: "instanced",
+        isInstance: true,
+        depth_m: Number(entry.depth_m) || 0,
+        display,
+        splat_file: entry.splat_file || null,
+        splatMesh: null,
+        splatPromise: null,
+        splatLoading: false,
+        frontMaxZ: 0,
+        lengthFactor: 1.0,
         swayPhase: Number(entry.sway_phase) || 0,
-        swayAmp: Number(entry.sway_amp) || 0.04,
+        swayAmp: Number(entry.sway_amp) || 0,
+        cutoutApplied: Boolean(entry.cutout_applied),
+        hasMask: Boolean(entry.mask_file),
+        root: group,
       });
     }
-    this.callbacks.onInstancesChange?.(this.instanceItems.length);
   }
 
   async _ensureWaterPhaseB(relPly, token) {
@@ -761,7 +782,7 @@ export class HybridEngine {
     this.callbacks.onStatus?.("Loading hybrid manifest…", false);
     this.callbacks.onLoading?.(true);
     try {
-      const resp = await fetch(sceneUrl);
+      const resp = await fetch(sceneUrl, { cache: "no-store" });
       if (!resp.ok) {
         const hint =
           resp.status === 404
@@ -783,6 +804,8 @@ export class HybridEngine {
         pivot_depth_m: pivotZ,
         hasFused: Boolean(manifest.fused_ply),
         streetSplats: Number(manifest.street_splats) || null,
+        streetHasBackup: Boolean(manifest.street_has_backup),
+        streetRev: Number(manifest.street_rev) || 0,
       };
       this.callbacks.onCameraMeta?.(this.state.cameraMeta);
       this.resetCamera();
@@ -791,8 +814,12 @@ export class HybridEngine {
 
       if (manifest.street_ply) {
         this.callbacks.onStatus?.(`Loading ${manifest.street_ply}…`, false);
-        const streetMesh = await this._loadSplat(
+        const streetRel = appendCacheBust(
           manifest.street_ply,
+          manifest.street_rev || null,
+        );
+        const streetMesh = await this._loadSplat(
+          streetRel,
           token,
           this.dynoFxA,
         );
@@ -806,9 +833,18 @@ export class HybridEngine {
         if (this.disposed || token !== this.loadToken) return;
         try {
           this.callbacks.onStatus?.(`Loading mesh ${entry.id}…`, false);
-          const gltf = await loader.loadAsync(this.baseUrl + entry.glb_file);
+          const gltf = await loader.loadAsync(
+            appendCacheBust(
+              this.baseUrl + entry.glb_file,
+              manifest.street_rev || null,
+            ),
+          );
           if (this.disposed || token !== this.loadToken) {
-            disposeObjectTree(gltf.scene);
+            const geoms = new Set();
+            const mats = new Set();
+            disposeObjectTree(gltf.scene, geoms, mats);
+            for (const g of geoms) g.dispose();
+            for (const m of mats) disposeMaterial(m);
             return;
           }
           const root = gltf.scene;
@@ -818,18 +854,32 @@ export class HybridEngine {
           this._prepareMeshMaterials(root);
           const box = new THREE.Box3().setFromObject(root);
           const frontMaxZ = Number.isFinite(box.max.z) ? box.max.z : 0;
+          const rawDisplay =
+            entry.display ?? (entry.visible === false ? "off" : "mesh");
+          const display = normalizeDisplayMode(
+            rawDisplay,
+            Boolean(entry.splat_file),
+          );
           this.scene.add(root);
           this.state.objects.push({
             id: entry.id,
             label: entry.label || "object",
+            prompt: entry.prompt || null,
+            source: entry.source || "auto",
+            reconMode: entry.recon_mode || "unique",
+            isInstance: false,
             depth_m: Number(entry.depth_m) || 0,
-            display: entry.visible === false ? "off" : "mesh",
+            display,
             splat_file: entry.splat_file || null,
             splatMesh: null,
             splatPromise: null,
             splatLoading: false,
             frontMaxZ,
             lengthFactor: 1.0,
+            swayPhase: 0,
+            swayAmp: 0,
+            cutoutApplied: Boolean(entry.cutout_applied),
+            hasMask: Boolean(entry.mask_file),
             root,
           });
         } catch (err) {
@@ -964,7 +1014,7 @@ export class HybridEngine {
 
   setObjectDisplay(id, mode) {
     const item = this.state.objects.find((o) => o.id === id);
-    if (!item) return;
+    if (!item) return {};
     const next = normalizeDisplayMode(mode, Boolean(item.splat_file));
     item.display = next;
     this._applyMode();
@@ -972,18 +1022,43 @@ export class HybridEngine {
     if (next === "splat") {
       void this._ensureObjectSplatLoaded(item);
     }
+    return { [item.id]: next };
+  }
+
+  setPromptGroupDisplay(promptKey, mode) {
+    const normKey = String(promptKey || "").trim().toLowerCase();
+    const updates = {};
+    for (const item of this.state.objects) {
+      const isPrompt = item.source === "prompt" || Boolean(item.isInstance);
+      const itemKey = String(item.prompt || item.label || "").trim().toLowerCase();
+      if (!isPrompt || itemKey !== normKey) continue;
+      const next = normalizeDisplayMode(mode, Boolean(item.splat_file));
+      item.display = next;
+      updates[item.id] = next;
+      if (next === "splat") {
+        void this._ensureObjectSplatLoaded(item);
+      }
+    }
+    if (Object.keys(updates).length > 0) {
+      this._applyMode();
+      this._emitObjects();
+    }
+    return updates;
   }
 
   setAllObjectsDisplay(mode) {
+    const updates = {};
     for (const item of this.state.objects) {
       const next = normalizeDisplayMode(mode, Boolean(item.splat_file));
       item.display = next;
+      updates[item.id] = next;
       if (next === "splat") {
         void this._ensureObjectSplatLoaded(item);
       }
     }
     this._applyMode();
     this._emitObjects();
+    return updates;
   }
 
   setObjectLength(id, factor) {

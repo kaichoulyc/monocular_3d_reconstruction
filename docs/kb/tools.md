@@ -1,6 +1,6 @@
 # Tools & Architecture
 
-Verified against: `562a502` (+ Phases 1–5 Scene Effects & Animations)
+Verified against: `3e4a1e4` (+ Multi-Item 3D Transformation & Cutout/Inpainting)
 
 ## Windows Launcher (`run.ps1`, `run.bat`)
 
@@ -30,7 +30,8 @@ Verified against: `562a502` (+ Phases 1–5 Scene Effects & Animations)
   - `POST /api/jobs/{identifier}/sam-text` & `GET /api/jobs/{identifier}/sam-instances/{index}`: Runs SAM 3 (`Sam3Model`) text/concept instance segmentation (`<= 20` instances sorted by descending score), caches PNG masks on the paused job, and serves individual instance masks.
   - `POST /api/jobs/{identifier}/refine-birefnet`: Unloads SAM 3, crops tightly around the supplied multipart `mask` (or stored `{id}.mask.png`), blurs far distractors outside a dilated edge band, reruns BiRefNet (`SubjectMattingModel`) at `1024×1024`, gates with the outer dilation and solid inner erosion envelopes (`splat_studio/layered/matting.py:refine_mask_with_birefnet`), and returns lossless grayscale `image/png` (`Cache-Control: private, no-store`) without mutating `{id}.mask.png` or leaving `awaiting_mask`.
   - `POST /api/jobs/{identifier}/focus-image`: Renders and downloads a full-resolution lossless RGB PNG (`<stem>-focus.png`, `Cache-Control: private, no-store`) of the sharp subject over a halo-free defocused background (`splat_studio/layered/defocus.py`). Accepts JSON or multipart with optional edited `mask` (`<= MAX_UPLOAD`), `defocus_strength` (`[0.0, 1.0]`), `edge_grow`, and `edge_feather`. Refreshes `_paused_at` without mutating `{id}.mask.png` or advancing the job out of `awaiting_mask`.
-  - `GET /api/jobs/{identifier}/hybrid/{rel_path:path}`: Safely serves hybrid FlexiCubes mesh + 3DGS viewer assets (`.glb`, `.ply`, `.png`, `scene.json`) from the job's hybrid directory.
+  - `GET /api/jobs/{identifier}/hybrid/{rel_path:path}`: Safely serves hybrid FlexiCubes mesh + 3DGS viewer assets (`.glb`, `.ply`, `.png`, `scene.json`) from the job's hybrid directory (`Cache-Control: no-cache` on mutable `.json`, `.ply`, and `.glb`).
+  - `/api/scenes/{scene_ref}/effects*` & `/api/scenes/{scene_ref}/props/*` (`splat_studio/scene_effects/routes.py`): Sky fill, light detection, water & AI flow, multi-prompt additive prop extraction (`extract-props` supporting `unique` or `instanced` mode and optional cutout/inpaint), visibility persistence (`PATCH /props/visibility`), category/ID removal (`POST /props/remove`), non-destructive cutout & LaMa/MoGe-3 inpainting (`POST /props/cutout-inpaint`), and lossless backup rollback (`POST /props/restore-street`).
   - `POST /api/jobs/{identifier}/reconstruct`: Resumes a paused `awaiting_mask` job into Phase 2 `layered` (accepting multipart edited `mask`, `edge_grow`, `edge_feather`, `inpaint_bg`, or JSON) or switches to `full` mode (`202 Accepted`).
   - `DELETE /api/jobs/{identifier}`: Cancels or removes a paused (`awaiting_mask`) or finished (`ready`/`error`) job and deletes its temporary files.
   - `GET /api/jobs/{identifier}/scene`: Streams the 32-byte-per-splat legacy `.splat` preview file.
