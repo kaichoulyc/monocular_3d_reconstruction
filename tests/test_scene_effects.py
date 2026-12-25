@@ -17,6 +17,7 @@ from splat_studio.scene_effects.schema import (
     WaterEffect,
     load_effects,
     save_effects,
+    scene_effects_from_dict,
 )
 
 
@@ -24,6 +25,7 @@ def test_effects_schema_roundtrip(tmp_path: Path) -> None:
     fx = SceneEffects(
         loop_duration_s=6.0,
         wind_sway=0.8,
+        light_boost=1.6,
         lights=(
             LightEmitter(
                 id="lamp_01",
@@ -31,6 +33,10 @@ def test_effects_schema_roundtrip(tmp_path: Path) -> None:
                 preset="lantern_flicker",
                 position_cv=(1.0, -2.0, 42.0),
                 color_rgb=(1.0, 0.3, 0.1),
+                cone=True,
+                cone_yaw_deg=-24.0,
+                cone_pitch_deg=8.0,
+                ray_intensity=1.75,
             ),
         ),
         water=WaterEffect(
@@ -45,8 +51,12 @@ def test_effects_schema_roundtrip(tmp_path: Path) -> None:
     assert "sky" not in raw
     loaded = load_effects(tmp_path)
     assert loaded.loop_duration_s == 6.0
+    assert loaded.light_boost == 1.6
     assert len(loaded.lights) == 1
     assert loaded.lights[0].id == "lamp_01"
+    assert loaded.lights[0].cone_yaw_deg == -24.0
+    assert loaded.lights[0].cone_pitch_deg == 8.0
+    assert loaded.lights[0].ray_intensity == 1.75
     assert loaded.water.preset == "waterfall_cascade"
     assert loaded.mist.enabled is True
 
@@ -69,6 +79,25 @@ def test_effects_schema_ignores_legacy_sky_key(tmp_path: Path) -> None:
     save_effects(tmp_path, loaded)
     saved = json.loads(target.read_text(encoding="utf-8"))
     assert "sky" not in saved
+
+
+def test_effects_schema_legacy_defaults() -> None:
+    legacy = {
+        "schema_version": 1,
+        "lights": [
+            {
+                "id": "car_01",
+                "kind": "headlight",
+                "preset": "headlight_flare",
+                "cone": True,
+            }
+        ],
+    }
+    parsed = scene_effects_from_dict(legacy)
+    assert parsed.light_boost == 1.0
+    assert parsed.lights[0].cone_yaw_deg == 0.0
+    assert parsed.lights[0].cone_pitch_deg == 0.0
+    assert parsed.lights[0].ray_intensity == 1.0
 
 
 def test_ensure_hybrid_manifest_creates_minimal_bundle(tmp_path: Path) -> None:

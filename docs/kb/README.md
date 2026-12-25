@@ -1,6 +1,6 @@
 # System Knowledge Base
 
-Verified against: `cb1d511` (+ Multi-Item 3D Transformation & Cutout/Inpainting)
+Verified against: `e4caeb7` (+ merge `enhance_light_beam_animations` `459bd35`)
 
 This knowledge base documents the architecture, tooling, standing decisions, and verified run history for **Splat Studio**, tracked in [`kaichoulyc/monocular_gausian_splatting`](https://github.com/kaichoulyc/monocular_gausian_splatting).
 

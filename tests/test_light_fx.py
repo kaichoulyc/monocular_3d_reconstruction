@@ -32,7 +32,12 @@ def test_extract_peaks_unprojects_headlight_and_lantern() -> None:
     assert "lantern" in by_kind
     assert by_kind["headlight"].preset == "headlight_flare"
     assert by_kind["headlight"].cone is True
+    assert by_kind["headlight"].cone_length_m >= 10.0
+    assert by_kind["headlight"].ray_intensity >= 1.0
+    assert by_kind["headlight"].amplitude >= 0.3
     assert by_kind["lantern"].preset == "lantern_flicker"
+    assert by_kind["lantern"].amplitude >= 0.3
+    assert by_kind["lantern"].halo_size >= 2.5
     assert by_kind["lantern"].position_cv[0] > 0.0
     assert by_kind["headlight"].position_cv[0] < 0.0
 

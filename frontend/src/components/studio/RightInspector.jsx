@@ -85,6 +85,7 @@ function HybridInspector({ studio }) {
               schema_version: 1,
               loop_duration_s: 4.0,
               wind_sway: 1.0,
+              light_boost: 1.0,
               lights: [],
               water: {},
               mist: {},
@@ -92,12 +93,14 @@ function HybridInspector({ studio }) {
           }
           playing={hybridState.effectsPlaying}
           placingLight={hybridState.placingLight}
+          placeLightKind={hybridState.placeLightKind}
           busyTask={hybridState.effectsBusyTask}
           aiAvailable={hybridState.aiWaterFlowAvailable}
           selectedLightId={hybridState.selectedLightId}
           instanceCount={hybridState.instanceCount}
           onTogglePlay={hybridActions.togglePlay}
           onTogglePlaceLight={hybridActions.togglePlaceLight}
+          onChangePlaceLightKind={hybridActions.setPlaceLightKind}
           onSelectLight={hybridActions.selectLight}
           onChangeEffects={hybridActions.setEffects}
           onSaveEffects={hybridActions.saveEffects}
