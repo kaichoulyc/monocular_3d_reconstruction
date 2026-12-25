@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `cb1d511` (+ Multi-Item 3D Transformation & Cutout/Inpainting)
+Verified against: `e4caeb7` (+ merge `enhance_light_beam_animations` `459bd35`)
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -607,3 +607,14 @@ Verified against: `cb1d511` (+ Multi-Item 3D Transformation & Cutout/Inpainting)
   - `node --test` (all 7 suites): **`49 passed, 0 failed`**.
   - `npm --prefix frontend run build`: succeeded (`5.33s`, `1772` modules).
   - *Note*: Live GPU inference was not re-run in this worktree (isolated tests mock LaMa/MoGe-3/SAM 3/SAM 3D).
+
+## 2026-12-25 — Animated Volumetric Car Headlight Rays & Vivid Light FX (merged into `main`)
+- **Root causes fixed**:
+  - `LightFx` sprites and cones previously used `renderOrder = 0` at `z = -15..-60m` behind `SparkRenderer` (`z = 0`, `renderOrder = 0`), causing 3DGS splats to paint over additive lighting effects. Fixed with `renderOrder = 12` (volumetric ray cones & crossed axial blades) and `renderOrder = 14` (procedural GLSL glow/starburst billboards) plus a subtle camera-ward depth bias.
+  - Headlight cones previously rotated `(0, -1, 0)` by `rotation.x = +π/2`, aiming **backwards** (`-Z`) into the car body instead of `+Z` toward the camera/road. Fixed via `computeBeamDirectionGltf(light)` + `Quaternion.setFromUnitVectors`.
+  - Upgraded static faint shaders to animated dual-shell volumetric ray cones + crossed axial crepuscular ray blades (strictly `2π`-periodic in `evalLightPhase`), procedural GLSL starburst/bloom billboards with distance-aware size floor, dual-lobe highlight-preserving splat emissive bounce in `splatEffectsDyno.js` (now also wired to `fusedMesh` and `dynoFxB`), synchronized warm glow pulsing on swaying 3D lantern props, stronger defaults in `lights.py`/`lantern_assets.py`, backward-compatible schema fields (`light_boost`, `cone_yaw_deg`, `cone_pitch_deg`, `ray_intensity`), and expanded **Effects & FX** controls (`Light Visibility`, place-kind selector, per-light flicker/speed/halo/ray/yaw/pitch sliders).
+- **Post-merge quality gates (`main`)**:
+  - `ruff format --check`, `ruff check`, strict `mypy` (`70` source files): passed (`0` issues).
+  - `uv run --no-sync pytest -v`: **`183 passed, 1 skipped`** (`21.89s`).
+  - JS `node --test` (all 8 suites): **`58 passed, 0 failed`**.
+  - `npm --prefix frontend run build`: succeeded (`5.28s`, `1774` modules).
