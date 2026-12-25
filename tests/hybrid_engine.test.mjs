@@ -182,3 +182,26 @@ test("appendCacheBust adds or appends version query parameter", () => {
   assert.equal(appendCacheBust("street_3dgs.ply", 0), "street_3dgs.ply");
   assert.equal(appendCacheBust("street_3dgs.ply", null), "street_3dgs.ply");
 });
+
+test("Three.js Object3D.clone strips userData material methods unless prepared after cloning", async () => {
+  const THREE = await import("../frontend/node_modules/three/build/three.module.js");
+  const root = new THREE.Group();
+  const baseMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+  const mesh = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), baseMat);
+  mesh.userData.unlitMat = baseMat.clone();
+  root.add(mesh);
+
+  // Confirm why preparing before clone breaks instance glow setup.
+  const preClone = root.clone(true);
+  assert.equal(typeof preClone.children[0].userData.unlitMat.clone, "undefined");
+
+  // Preparing after clone keeps genuine independent THREE.Material instances.
+  const rawRoot = new THREE.Group();
+  rawRoot.add(new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), baseMat));
+  const clone = rawRoot.clone(true);
+  const clonedMesh = clone.children[0];
+  clonedMesh.userData.unlitMat = clonedMesh.material.clone();
+  clonedMesh.userData.litMat = new THREE.MeshStandardMaterial({ color: 0xffffff });
+  assert.equal(typeof clonedMesh.userData.unlitMat.color.multiplyScalar, "function");
+  assert.notEqual(clonedMesh.userData.unlitMat, baseMat);
+});

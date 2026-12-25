@@ -22,11 +22,16 @@ import { WaterFx } from "./waterFx.js";
 const TWEEN_DURATION_MS = 420;
 const CLICK_DRAG_THRESHOLD_PX = 5;
 
-function disposeMaterial(mat) {
+function disposeMaterial(mat, seenTextures = null) {
   if (!mat) return;
   const list = Array.isArray(mat) ? mat : [mat];
   for (const m of list) {
-    if (m.map && typeof m.map.dispose === "function") m.map.dispose();
+    if (m.map && typeof m.map.dispose === "function") {
+      if (!seenTextures || !seenTextures.has(m.map)) {
+        if (seenTextures) seenTextures.add(m.map);
+        m.map.dispose();
+      }
+    }
     if (typeof m.dispose === "function") m.dispose();
   }
 }
@@ -557,13 +562,14 @@ export class HybridEngine {
     this.waterPhaseBPly = null;
     const seenGeoms = new Set();
     const seenMats = new Set();
+    const seenTextures = new Set();
     for (const item of this.state.objects) {
       disposeSplatMesh(item.splatMesh);
       if (item.root.parent) item.root.parent.remove(item.root);
       disposeObjectTree(item.root, seenGeoms, seenMats);
     }
     for (const geom of seenGeoms) geom.dispose();
-    for (const mat of seenMats) disposeMaterial(mat);
+    for (const mat of seenMats) disposeMaterial(mat, seenTextures);
     this.callbacks.onInstancesChange?.(0);
     this.state.streetMesh = null;
     this.state.fusedMesh = null;
@@ -616,7 +622,7 @@ export class HybridEngine {
         tex.needsUpdate = true;
       }
       const unlitMat = base.isMeshBasicMaterial
-        ? base
+        ? base.clone()
         : new THREE.MeshBasicMaterial({
             map: tex,
             color: base.color ? base.color.clone() : new THREE.Color(0xffffff),
@@ -702,7 +708,6 @@ export class HybridEngine {
           const gltf = await loader.loadAsync(
             appendCacheBust(this.baseUrl + heroPath, Date.now()),
           );
-          this._prepareMeshMaterials(gltf.scene);
           heroCache.set(heroPath, gltf.scene);
         } catch (err) {
           console.error(`Failed loading hero ${heroPath}:`, err);
@@ -711,69 +716,73 @@ export class HybridEngine {
       }
       const heroRoot = heroCache.get(heroPath);
       if (!heroRoot) continue;
-      const clone = heroRoot.clone(true);
-      const tintArr = Array.isArray(entry.tint_rgb) ? entry.tint_rgb : [1.0, 0.45, 0.18];
-      const tintColor = new THREE.Color().setRGB(
-        Number(tintArr[0]) || 1.0,
-        Number(tintArr[1]) || 0.45,
-        Number(tintArr[2]) || 0.18,
-      );
-      const glowMeshes = [];
-      clone.traverse((node) => {
-        if (!node.isMesh || !node.userData?.unlitMat || !node.userData?.litMat) return;
-        const unlitMat = node.userData.unlitMat.clone();
-        const litMat = node.userData.litMat.clone();
-        litMat.emissive = tintColor.clone();
-        litMat.emissiveIntensity = 0.25;
-        node.userData.unlitMat = unlitMat;
-        node.userData.litMat = litMat;
-        node.material =
-          this.state.shading === "unlit" || this.state.wireframe ? unlitMat : litMat;
-        glowMeshes.push({
-          node,
-          unlitMat,
-          litMat,
-          baseUnlitColor: unlitMat.color.clone(),
-          tintColor: tintColor.clone(),
+      try {
+        const clone = heroRoot.clone(true);
+        // Prepare materials after clone(): Three.js JSON-serializes userData during copy().
+        this._prepareMeshMaterials(clone);
+        const tintArr = Array.isArray(entry.tint_rgb) ? entry.tint_rgb : [1.0, 0.45, 0.18];
+        const tintColor = new THREE.Color().setRGB(
+          Number(tintArr[0]) || 1.0,
+          Number(tintArr[1]) || 0.45,
+          Number(tintArr[2]) || 0.18,
+        );
+        const glowMeshes = [];
+        clone.traverse((node) => {
+          if (!node.isMesh || !node.userData?.unlitMat || !node.userData?.litMat) return;
+          const unlitMat = node.userData.unlitMat;
+          const litMat = node.userData.litMat;
+          litMat.emissive = tintColor.clone();
+          litMat.emissiveIntensity = 0.25;
+          node.material =
+            this.state.shading === "unlit" || this.state.wireframe ? unlitMat : litMat;
+          glowMeshes.push({
+            node,
+            unlitMat,
+            litMat,
+            baseUnlitColor: unlitMat.color.clone(),
+            tintColor: tintColor.clone(),
+          });
         });
-      });
-      const group = new THREE.Group();
-      const entryId = entry.id || "instance";
-      group.name = entryId;
-      const pos = entry.position_gltf || [0, 0, -20];
-      const sc = entry.scale || [1, 1, 1];
-      group.position.set(pos[0], pos[1], pos[2]);
-      group.scale.set(sc[0], sc[1], sc[2]);
-      group.rotation.y = Number(entry.rotation_y) || 0;
-      group.add(clone);
-      group.traverse((node) => {
-        node.userData.hybridObjectId = entryId;
-      });
-      this.scene.add(group);
-      const rawDisplay = entry.display ?? (entry.visible === false ? "off" : "mesh");
-      const display = normalizeDisplayMode(rawDisplay, Boolean(entry.splat_file));
-      this.state.objects.push({
-        id: entryId,
-        label: entry.label || "prop",
-        prompt: entry.prompt || entry.label || "prop",
-        source: entry.source || "prompt",
-        reconMode: "instanced",
-        isInstance: true,
-        depth_m: Number(entry.depth_m) || 0,
-        display,
-        splat_file: entry.splat_file || null,
-        splatMesh: null,
-        splatPromise: null,
-        splatLoading: false,
-        frontMaxZ: 0,
-        lengthFactor: 1.0,
-        glowMeshes,
-        swayPhase: Number(entry.sway_phase) || 0,
-        swayAmp: Number(entry.sway_amp) || 0,
-        cutoutApplied: Boolean(entry.cutout_applied),
-        hasMask: Boolean(entry.mask_file),
-        root: group,
-      });
+        const group = new THREE.Group();
+        const entryId = entry.id || "instance";
+        group.name = entryId;
+        const pos = entry.position_gltf || [0, 0, -20];
+        const sc = entry.scale || [1, 1, 1];
+        group.position.set(pos[0], pos[1], pos[2]);
+        group.scale.set(sc[0], sc[1], sc[2]);
+        group.rotation.y = Number(entry.rotation_y) || 0;
+        group.add(clone);
+        group.traverse((node) => {
+          node.userData.hybridObjectId = entryId;
+        });
+        this.scene.add(group);
+        const rawDisplay = entry.display ?? (entry.visible === false ? "off" : "mesh");
+        const display = normalizeDisplayMode(rawDisplay, Boolean(entry.splat_file));
+        this.state.objects.push({
+          id: entryId,
+          label: entry.label || "prop",
+          prompt: entry.prompt || entry.label || "prop",
+          source: entry.source || "prompt",
+          reconMode: "instanced",
+          isInstance: true,
+          depth_m: Number(entry.depth_m) || 0,
+          display,
+          splat_file: entry.splat_file || null,
+          splatMesh: null,
+          splatPromise: null,
+          splatLoading: false,
+          frontMaxZ: 0,
+          lengthFactor: 1.0,
+          glowMeshes,
+          swayPhase: Number(entry.sway_phase) || 0,
+          swayAmp: Number(entry.sway_amp) || 0,
+          cutoutApplied: Boolean(entry.cutout_applied),
+          hasMask: Boolean(entry.mask_file),
+          root: group,
+        });
+      } catch (err) {
+        console.error(`Failed instantiating ${entry.id || heroPath}:`, err);
+      }
     }
   }
 
@@ -1183,6 +1192,9 @@ export class HybridEngine {
         } catch (err) {
           console.error(`Failed loading ${entry.glb_file}:`, err);
         }
+      }
+      if (this.state.objects.length > 0) {
+        this._emitObjects();
       }
       if (Array.isArray(manifest.instances) && manifest.instances.length > 0) {
         this.callbacks.onStatus?.("Loading instanced 3D props…", false);
