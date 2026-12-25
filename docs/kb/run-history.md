@@ -618,3 +618,7 @@ Verified against: `e4caeb7` (+ merge `enhance_light_beam_animations` `459bd35`)
   - `uv run --no-sync pytest -v`: **`183 passed, 1 skipped`** (`21.89s`).
   - JS `node --test` (all 8 suites): **`58 passed, 0 failed`**.
   - `npm --prefix frontend run build`: succeeded (`5.28s`, `1774` modules).
+
+## 2026-12-25 — Fix Empty Scene Outliner After Merging Light Glow + Unified Instances
+- **Root cause**: `_loadInstances` in `frontend/src/engines/hybridEngine.js` called `_prepareMeshMaterials(gltf.scene)` on cached `heroRoot` *before* `heroRoot.clone(true)`. Because Three.js `Object3D.copy()` JSON-serializes `userData`, `node.userData.unlitMat.clone()` threw `TypeError` on the first instanced lantern, aborting `loadScene` after `manifest.objects` were added to the scene and before `_emitObjects()` ran — leaving 3D objects visible while `Scene Outliner (0)` stayed empty.
+- **Fix**: Prepare materials *after* `clone(true)`, clone `MeshBasicMaterial` inside `_prepareMeshMaterials` for per-instance color isolation, wrap per-instance setup in `try/catch`, deduplicate texture disposal via `seenTextures`, and emit `_emitObjects()` after `manifest.objects` load as well. Added regression test in `tests/hybrid_engine.test.mjs`.
