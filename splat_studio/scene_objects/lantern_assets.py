@@ -73,7 +73,7 @@ _LIGHT_KEYWORDS: tuple[str, ...] = (
     "headlight",
     "taillight",
 )
-_SWAY_KEYWORDS: tuple[str, ...] = (
+_HANGING_SWAY_KEYWORDS: tuple[str, ...] = (
     "lantern",
     "lamp",
     "flag",
@@ -85,6 +85,24 @@ _SWAY_KEYWORDS: tuple[str, ...] = (
     "streamer",
     "tassel",
     "garland",
+)
+_GROUND_SWAY_KEYWORDS: tuple[str, ...] = (
+    "tree",
+    "plant",
+    "bush",
+    "foliage",
+    "leaf",
+    "leaves",
+    "branch",
+    "flower",
+    "grass",
+    "palm",
+    "shrub",
+    "vine",
+)
+_SWAY_KEYWORDS: tuple[str, ...] = (
+    *_HANGING_SWAY_KEYWORDS,
+    *_GROUND_SWAY_KEYWORDS,
 )
 _MIN_PROP_BBOX_PX = 14
 _MIN_PROP_AREA_RATIO = 0.000015
@@ -195,8 +213,14 @@ def prompt_is_light_source(prompt: str) -> bool:
     return any(tok in low for tok in _LIGHT_KEYWORDS)
 
 
+def prompt_is_hanging_sway(prompt: str) -> bool:
+    """Return True if a prompt should sway from a top-center pivot."""
+    low = prompt.lower()
+    return any(tok in low for tok in _HANGING_SWAY_KEYWORDS)
+
+
 def prompt_supports_sway(prompt: str) -> bool:
-    """Return True if a prompt represents a hanging/swaying prop."""
+    """Return True if a prompt represents a hanging or foliage swaying prop."""
     low = prompt.lower()
     return any(tok in low for tok in _SWAY_KEYWORDS)
 
@@ -807,6 +831,7 @@ def _finalize_unique_plan(
 ) -> list[dict[str, object]]:
     obj_dir = req.hybrid_dir / "objects"
     obj_dir.mkdir(parents=True, exist_ok=True)
+    sway_ok = prompt_supports_sway(plan.prompt)
     out: list[dict[str, object]] = []
     for idx, (place, pred) in enumerate(
         zip(plan.selected_targets, preds, strict=True)
@@ -822,6 +847,11 @@ def _finalize_unique_plan(
             save_metric_gaussians_ply(sub_gs, req.hybrid_dir / splat_rel)
         mask_rel = _save_prop_mask(req.hybrid_dir, item_id, place.det.mask)
         png_path = obj_dir / f"{item_id}_albedo.png"
+        sway_amp = (
+            round(0.035 + 0.02 * ((idx * 37) % 10) / 10.0, 4)
+            if sway_ok
+            else 0.0
+        )
         out.append(
             {
                 "id": item_id,
@@ -841,6 +871,8 @@ def _finalize_unique_plan(
                 ),
                 "texture_size": req.mesh_tex_size,
                 "depth_m": round(place.depth_m, 3),
+                "sway_phase": round((idx * 1.6180339) % (2.0 * math.pi), 4),
+                "sway_amp": sway_amp,
                 "visible": True,
                 "display": "mesh",
                 "cutout_applied": False,
@@ -858,7 +890,7 @@ def _finalize_instanced_plan(
     obj_dir = req.hybrid_dir / "objects"
     obj_dir.mkdir(parents=True, exist_ok=True)
     sway_ok = prompt_supports_sway(plan.prompt)
-    anchor = "top" if sway_ok else "bottom"
+    anchor = "top" if prompt_is_hanging_sway(plan.prompt) else "bottom"
     heroes_info: list[tuple[str, float, tuple[float, float, float]]] = []
     for hidx, (hero, pred) in enumerate(
         zip(plan.selected_targets, preds, strict=True)

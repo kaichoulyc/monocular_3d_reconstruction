@@ -16,7 +16,12 @@ import {
 } from "lucide-react";
 import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
-import { parsePromptList, summarizePromptGroups } from "@/engines/hybridHelpers";
+import {
+  parsePromptList,
+  resolveActiveWindTypes,
+  summarizeObjectClasses,
+  summarizePromptGroups,
+} from "@/engines/hybridHelpers";
 import VideoExportPanel from "./VideoExportPanel";
 
 const LIGHT_PRESETS = [
@@ -43,6 +48,7 @@ const KIND_DEFAULT_PATCH = {
     cone_length_m: 11.0,
     cone_angle_rad: 0.42,
     ray_intensity: 1.25,
+    ray_speed: 1.0,
     halo_size: 3.2,
   },
   lantern: {
@@ -61,6 +67,7 @@ const KIND_DEFAULT_PATCH = {
     cone_length_m: 10.0,
     cone_angle_rad: 0.45,
     ray_intensity: 1.0,
+    ray_speed: 1.0,
     halo_size: 3.4,
   },
   traffic_light: {
@@ -142,6 +149,14 @@ export default function EffectsPanel({
   const promptGroups = useMemo(
     () => summarizePromptGroups(objects),
     [objects],
+  );
+  const objectClasses = useMemo(
+    () => summarizeObjectClasses(objects),
+    [objects],
+  );
+  const activeWindTypes = useMemo(
+    () => resolveActiveWindTypes(objects, effects?.wind_object_types),
+    [objects, effects?.wind_object_types],
   );
 
   if (!effects) return null;
@@ -255,6 +270,25 @@ export default function EffectsPanel({
             value={[Math.round((effects.light_boost ?? 1) * 100)]}
             onValueChange={([v]) =>
               onChangeEffects({ ...effects, light_boost: v / 100 })
+            }
+          />
+        </label>
+        <label className="flex flex-col gap-0.5">
+          <span className="flex justify-between text-[10px] text-[var(--studio-muted)]">
+            <span>Light Rays Speed</span>
+            <span className="font-mono-num">
+              {Number(effects.ray_speed ?? 1) <= 0.001
+                ? "Paused"
+                : `${Number(effects.ray_speed ?? 1).toFixed(2)}×`}
+            </span>
+          </span>
+          <Slider
+            min={0}
+            max={400}
+            step={5}
+            value={[Math.round((effects.ray_speed ?? 1) * 100)]}
+            onValueChange={([v]) =>
+              onChangeEffects({ ...effects, ray_speed: v / 100 })
             }
           />
         </label>
@@ -458,6 +492,25 @@ export default function EffectsPanel({
                             value={[Math.round((light.ray_intensity ?? 1) * 100)]}
                             onValueChange={([v]) =>
                               patchLight(light.id, { ray_intensity: v / 100 })
+                            }
+                          />
+                        </label>
+                        <label className="flex flex-col gap-0.5">
+                          <span className="flex justify-between text-[10px] text-[var(--studio-muted)]">
+                            <span>Ray Speed</span>
+                            <span className="font-mono-num">
+                              {Number(light.ray_speed ?? 1) <= 0.001
+                                ? "Paused"
+                                : `${Number(light.ray_speed ?? 1).toFixed(2)}×`}
+                            </span>
+                          </span>
+                          <Slider
+                            min={0}
+                            max={400}
+                            step={5}
+                            value={[Math.round((light.ray_speed ?? 1) * 100)]}
+                            onValueChange={([v]) =>
+                              patchLight(light.id, { ray_speed: v / 100 })
                             }
                           />
                         </label>
@@ -796,6 +849,87 @@ export default function EffectsPanel({
             onValueChange={([v]) => onChangeEffects({ ...effects, wind_sway: v / 100 })}
           />
         </label>
+
+        <div className="flex flex-col gap-1.5 border-t border-[var(--studio-border)] pt-2">
+          <div className="flex items-center justify-between gap-1">
+            <span className="text-[10px] text-[var(--studio-muted)]">
+              Wind targets
+            </span>
+            <div className="flex gap-1">
+              <button
+                type="button"
+                data-active={effects.wind_object_types == null}
+                onClick={() =>
+                  onChangeEffects({ ...effects, wind_object_types: null })
+                }
+                className="seg-btn h-5 rounded border border-[var(--studio-border)] px-1.5 text-[9.5px]"
+              >
+                Auto
+              </button>
+              <button
+                type="button"
+                disabled={objectClasses.length === 0}
+                data-active={
+                  Array.isArray(effects.wind_object_types) &&
+                  objectClasses.length > 0 &&
+                  objectClasses.every((c) => activeWindTypes.has(c.label))
+                }
+                onClick={() =>
+                  onChangeEffects({
+                    ...effects,
+                    wind_object_types: objectClasses.map((c) => c.label),
+                  })
+                }
+                className="seg-btn h-5 rounded border border-[var(--studio-border)] px-1.5 text-[9.5px] disabled:opacity-40"
+              >
+                All
+              </button>
+              <button
+                type="button"
+                data-active={
+                  Array.isArray(effects.wind_object_types) &&
+                  effects.wind_object_types.length === 0
+                }
+                onClick={() =>
+                  onChangeEffects({ ...effects, wind_object_types: [] })
+                }
+                className="seg-btn h-5 rounded border border-[var(--studio-border)] px-1.5 text-[9.5px]"
+              >
+                None
+              </button>
+            </div>
+          </div>
+          {objectClasses.length > 0 ? (
+            <div className="flex flex-wrap gap-1">
+              {objectClasses.map((c) => {
+                const active = activeWindTypes.has(c.label);
+                return (
+                  <button
+                    key={c.label}
+                    type="button"
+                    data-active={active}
+                    onClick={() => {
+                      const nextSet = new Set(activeWindTypes);
+                      if (nextSet.has(c.label)) nextSet.delete(c.label);
+                      else nextSet.add(c.label);
+                      onChangeEffects({
+                        ...effects,
+                        wind_object_types: [...nextSet],
+                      });
+                    }}
+                    className="seg-btn h-5 rounded-full border border-[var(--studio-border)] px-2 text-[10px] capitalize"
+                  >
+                    {c.label} ({c.count})
+                  </button>
+                );
+              })}
+            </div>
+          ) : (
+            <p className="text-[10px] text-[var(--studio-muted)]">
+              No 3D objects in scene yet.
+            </p>
+          )}
+        </div>
       </div>
 
       {/* Water & Mist */}

@@ -47,6 +47,7 @@ class LightPresetDefaults:
     intensity: float = 1.2
     cone_angle_rad: float = 0.40
     ray_intensity: float = 1.0
+    ray_speed: float = 1.0
 
 
 _KIND_DEFAULTS: dict[str, LightPresetDefaults] = {
@@ -232,6 +233,7 @@ def extract_peaks_from_masks(
                 cone_length_m=defaults.cone_length_m,
                 cone_angle_rad=defaults.cone_angle_rad,
                 ray_intensity=defaults.ray_intensity,
+                ray_speed=defaults.ray_speed,
                 source_label=f"auto:{kind}",
             )
             score = area / max(z_med, 1.0)

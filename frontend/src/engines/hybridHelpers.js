@@ -140,6 +140,107 @@ export function summarizePromptGroups(objects) {
   return [...groups.values()].sort((a, b) => a.label.localeCompare(b.label));
 }
 
+export const HANGING_SWAY_KEYWORDS = [
+  "lantern",
+  "lamp",
+  "flag",
+  "banner",
+  "curtain",
+  "hanging",
+  "pendant",
+  "chime",
+  "streamer",
+  "tassel",
+  "garland",
+];
+
+export const GROUND_SWAY_KEYWORDS = [
+  "tree",
+  "plant",
+  "bush",
+  "foliage",
+  "leaf",
+  "leaves",
+  "branch",
+  "flower",
+  "grass",
+  "palm",
+  "shrub",
+  "vine",
+];
+
+export const LIGHT_PROP_KEYWORDS = [
+  "lantern",
+  "lamp",
+  "light",
+  "neon",
+  "candle",
+  "torch",
+  "bulb",
+  "chandelier",
+  "glow",
+  "headlight",
+  "taillight",
+];
+
+export function normalizeObjectTypeKey(item) {
+  return String(item?.label || item?.prompt || "object").trim().toLowerCase() || "object";
+}
+
+export function isHangingSwayType(text) {
+  const low = String(text || "").toLowerCase();
+  return HANGING_SWAY_KEYWORDS.some((tok) => low.includes(tok));
+}
+
+export function isDefaultWindType(text) {
+  const low = String(text || "").toLowerCase();
+  return (
+    HANGING_SWAY_KEYWORDS.some((tok) => low.includes(tok)) ||
+    GROUND_SWAY_KEYWORDS.some((tok) => low.includes(tok))
+  );
+}
+
+export function isLightPropType(text) {
+  const low = String(text || "").toLowerCase();
+  return LIGHT_PROP_KEYWORDS.some((tok) => low.includes(tok));
+}
+
+export function defaultSwayParams(index = 0) {
+  const idx = Math.max(0, Number(index) || 0);
+  const amp = Number((0.035 + (0.02 * ((idx * 37) % 10)) / 10).toFixed(4));
+  const phase = Number(((idx * 1.6180339) % (2 * Math.PI)).toFixed(4));
+  return { amp, phase };
+}
+
+export function isObjectWindEnabled(item, windObjectTypes) {
+  if (Array.isArray(windObjectTypes)) {
+    const allowed = new Set(
+      windObjectTypes.map((t) => String(t).trim().toLowerCase()).filter(Boolean),
+    );
+    return allowed.has(normalizeObjectTypeKey(item));
+  }
+  return (
+    Number(item?.manifestSwayAmp) > 0 ||
+    isDefaultWindType(item?.prompt || item?.label || "")
+  );
+}
+
+export function resolveActiveWindTypes(objects, windObjectTypes) {
+  if (Array.isArray(windObjectTypes)) {
+    return new Set(
+      windObjectTypes.map((t) => String(t).trim().toLowerCase()).filter(Boolean),
+    );
+  }
+  const active = new Set();
+  if (!Array.isArray(objects)) return active;
+  for (const item of objects) {
+    if (isObjectWindEnabled(item, null)) {
+      active.add(normalizeObjectTypeKey(item));
+    }
+  }
+  return active;
+}
+
 export function appendCacheBust(url, rev) {
   if (!url || !rev) return url;
   const sep = url.includes("?") ? "&" : "?";

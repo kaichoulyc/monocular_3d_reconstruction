@@ -26,6 +26,7 @@ from splat_studio.scene_objects.lantern_assets import (
     normalize_glb_to_pivot,
     normalize_glb_to_top_pivot,
     parse_prompts,
+    prompt_is_hanging_sway,
     prompt_is_light_source,
     prompt_supports_sway,
     remove_manifest_props,
@@ -94,7 +95,13 @@ def test_prompt_helpers_and_gating() -> None:
     assert slugify_prompt("Red Paper Lantern!") == "red_paper_lantern"
     assert prompt_is_light_source("red paper lantern") is True
     assert prompt_is_light_source("wooden bench") is False
+    assert prompt_is_hanging_sway("red paper lantern") is True
+    assert prompt_is_hanging_sway("festival banner") is True
+    assert prompt_is_hanging_sway("tree") is False
+    assert prompt_is_hanging_sway("mailbox") is False
     assert prompt_supports_sway("festival banner") is True
+    assert prompt_supports_sway("tree") is True
+    assert prompt_supports_sway("red paper lantern") is True
     assert prompt_supports_sway("mailbox") is False
 
 

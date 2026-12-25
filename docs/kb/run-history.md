@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `e4caeb7` (+ merge `enhance_light_beam_animations` `459bd35`)
+Verified against: `bef5b08` (+ ray speed & wind object-type controls)
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -622,3 +622,13 @@ Verified against: `e4caeb7` (+ merge `enhance_light_beam_animations` `459bd35`)
 ## 2026-12-25 — Fix Empty Scene Outliner After Merging Light Glow + Unified Instances
 - **Root cause**: `_loadInstances` in `frontend/src/engines/hybridEngine.js` called `_prepareMeshMaterials(gltf.scene)` on cached `heroRoot` *before* `heroRoot.clone(true)`. Because Three.js `Object3D.copy()` JSON-serializes `userData`, `node.userData.unlitMat.clone()` threw `TypeError` on the first instanced lantern, aborting `loadScene` after `manifest.objects` were added to the scene and before `_emitObjects()` ran — leaving 3D objects visible while `Scene Outliner (0)` stayed empty.
 - **Fix**: Prepare materials *after* `clone(true)`, clone `MeshBasicMaterial` inside `_prepareMeshMaterials` for per-instance color isolation, wrap per-instance setup in `try/catch`, deduplicate texture disposal via `seenTextures`, and emit `_emitObjects()` after `manifest.objects` load as well. Added regression test in `tests/hybrid_engine.test.mjs`.
+
+## 2026-12-25 — Light Rays Speed Regulation, Wind Sway Pivot Fix & Object-Type Filtering
+- **Light rays speed**: Added backward-compatible `ray_speed` (`0.0`–`4.0`, default `1.0`) to both `SceneEffects` (global multiplier) and `LightEmitter` (per-light multiplier), exposed **Light Rays Speed** and per-light **Ray Speed** sliders (`0.00×`–`4.00×`, `Paused` at `0`) in `EffectsPanel.jsx`, switched `HybridEngine` live playback to a continuous `animTime` clock (wrapping `dyno` water `uTime` modulo `loop_duration_s` and GLSL `uPhase` uniforms modulo `2π`), and added `evalRayPhase` in `lightFx.js` driving cones, blades, and headlight starbursts.
+- **Wind sway fix**: Wrapped world-space `manifest.objects[]` GLB meshes in local `swayGroup -> pivotOffset -> meshRoot` pivot hierarchies (`top` for hanging props, `bottom` for foliage/grounded objects) while keeping front-anchored `lengthRoot` stretching intact, populated deterministic `baseSwayAmp`/`swayPhase` defaults for both `objects[]` and `instances[]`, reset `rotation.x/z` cleanly to `0` when wind is disabled, emitted `sway_amp`/`sway_phase` in `_finalize_unique_plan()`, split hanging vs. foliage sway keywords in `lantern_assets.py`, skipped `isInstance` entries in `resetAllLengths()`, and decoupled instanced lantern glow pulsing (`hasGlow = isLightPropType(...)`) from wind sway.
+- **Wind object-type filtering**: Added `wind_object_types: tuple[str, ...] | None = None` to `SceneEffects` (`None` = Auto, explicit list = selected types only, `[]` = None), pure helpers in `hybridHelpers.js`, and **Wind targets** (`Auto` / `All` / `None` + per-class toggle chips) in `EffectsPanel.jsx`.
+- **Quality gates**:
+  - `ruff format --check`, `ruff check`, strict `mypy` (`70` source files, via main repo `.venv` with `PYTHONPATH` pointing to this worktree): passed (`FMT=0 LINT=0 MYPY=0`).
+  - `pytest -v`: **`184 passed, 1 skipped`** (`25.04s`).
+  - `node --test` (all 8 `.mjs` suites): **`62 passed, 0 failed`**.
+  - `npm --prefix frontend run build`: succeeded (`5.74s`, `1774` modules) and synced into `web/`.

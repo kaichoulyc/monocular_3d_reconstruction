@@ -2282,7 +2282,9 @@ export function useStudioStore() {
           schema_version: 1,
           loop_duration_s: 4.0,
           wind_sway: 1.0,
+          wind_object_types: null,
           light_boost: 1.0,
+          ray_speed: 1.0,
           lights: [],
           water: {},
           mist: {},
@@ -2303,6 +2305,7 @@ export function useStudioStore() {
             cone_yaw_deg: 0,
             cone_pitch_deg: 0,
             ray_intensity: 1.25,
+            ray_speed: 1.0,
           },
           lantern: {
             preset: "lantern_flicker",
@@ -2318,6 +2321,7 @@ export function useStudioStore() {
             cone_yaw_deg: 0,
             cone_pitch_deg: 0,
             ray_intensity: 1.0,
+            ray_speed: 1.0,
           },
           taillight: {
             preset: "taillight_glow",
@@ -2333,6 +2337,7 @@ export function useStudioStore() {
             cone_yaw_deg: 0,
             cone_pitch_deg: 0,
             ray_intensity: 1.0,
+            ray_speed: 1.0,
           },
           streetlight: {
             preset: "streetlight_shimmer",
@@ -2348,6 +2353,7 @@ export function useStudioStore() {
             cone_yaw_deg: 0,
             cone_pitch_deg: 0,
             ray_intensity: 1.0,
+            ray_speed: 1.0,
           },
           traffic_light: {
             preset: "traffic_blink",
@@ -2363,6 +2369,7 @@ export function useStudioStore() {
             cone_yaw_deg: 0,
             cone_pitch_deg: 0,
             ray_intensity: 1.0,
+            ray_speed: 1.0,
           },
         };
         const cfg = presetsByKind[kind] || presetsByKind.headlight;
@@ -2397,6 +2404,8 @@ export function useStudioStore() {
           schema_version: 1,
           loop_duration_s: videoExportRef.current.durationSec || 6.0,
           wind_sway: 1.0,
+          wind_object_types: null,
+          ray_speed: 1.0,
           lights: [],
           water: {},
           mist: {},
@@ -2425,6 +2434,8 @@ export function useStudioStore() {
           schema_version: 1,
           loop_duration_s: videoExportRef.current.durationSec || 6.0,
           wind_sway: 1.0,
+          wind_object_types: null,
+          ray_speed: 1.0,
           lights: [],
           water: {},
           mist: {},

@@ -193,7 +193,8 @@ export class WaterFx {
     if (!this.mistConfig?.enabled) return;
     const dur = Math.max(0.5, Number(loopDurationSec) || 4.0);
     const cycles = Math.max(1, Math.round(Number(this.mistConfig.speed) || 1));
-    const phase = (2 * Math.PI * cycles * timeSec) / dur;
+    const twoPi = Math.PI * 2;
+    const phase = ((((twoPi * cycles * timeSec) / dur) % twoPi) + twoPi) % twoPi;
     for (const plane of this.mistPlanes) {
       plane.material.uniforms.uPhase.value = phase;
     }

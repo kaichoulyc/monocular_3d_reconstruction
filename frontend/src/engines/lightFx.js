@@ -2,8 +2,13 @@ import * as THREE from "three";
 import { MAX_DYNO_LIGHTS } from "./splatEffectsDyno.js";
 
 const MAX_POINT_LIGHTS = 4;
+const TWO_PI = Math.PI * 2;
 const DOWN_VEC = new THREE.Vector3(0, -1, 0);
 const ANTIPARALLEL_AXIS = new THREE.Vector3(1, 0, 0);
+
+function wrapRadians(angle) {
+  return ((angle % TWO_PI) + TWO_PI) % TWO_PI;
+}
 
 /**
  * Return a strictly 2*PI-periodic phase angle for a light emitter so looping
@@ -14,6 +19,31 @@ export function evalLightPhase(light, timeSec, loopDurationSec = 4.0) {
   const cycles = Math.max(1, Math.round(Number(light?.speed) || 1));
   const p = Number(light?.phase) || 0;
   return (2 * Math.PI * cycles * timeSec) / dur + p;
+}
+
+/**
+ * Return phase angle for volumetric light rays and headlight starburst streaks,
+ * scaled by per-light `ray_speed` and global `globalRaySpeed` multipliers.
+ * Setting either multiplier to 0 freezes ray motion at `light.phase`.
+ */
+export function evalRayPhase(
+  light,
+  timeSec,
+  loopDurationSec = 4.0,
+  globalRaySpeed = 1.0,
+) {
+  const dur = Math.max(0.5, Number(loopDurationSec) || 4.0);
+  const baseCycles = Math.max(1, Math.round(Number(light?.speed) || 1));
+  const localRay =
+    light?.ray_speed != null && Number.isFinite(Number(light.ray_speed))
+      ? Math.max(0, Number(light.ray_speed))
+      : 1.0;
+  const globalMul =
+    globalRaySpeed != null && Number.isFinite(Number(globalRaySpeed))
+      ? Math.max(0, Number(globalRaySpeed))
+      : 1.0;
+  const p = Number(light?.phase) || 0;
+  return (2 * Math.PI * baseCycles * localRay * globalMul * timeSec) / dur + p;
 }
 
 /**
@@ -330,6 +360,7 @@ export class LightFx {
     this.selectedId = null;
     this.selectRingHidden = false;
     this.lightBoost = 1.0;
+    this.raySpeed = 1.0;
 
     // Reusable scratch vectors/quaternions (avoid per-frame GC)
     this._camDir = new THREE.Vector3();
@@ -472,10 +503,14 @@ export class LightFx {
     return { beamGroup, outerCone, innerCone, blades };
   }
 
-  configure(lights, lightBoost = 1.0) {
+  configure(lights, lightBoost = 1.0, raySpeed = 1.0) {
     this._clearItems();
     this.lights = Array.isArray(lights) ? lights : [];
     this.lightBoost = Math.max(0.1, Math.min(3.0, Number(lightBoost) || 1.0));
+    this.raySpeed =
+      raySpeed != null && Number.isFinite(Number(raySpeed))
+        ? Math.max(0.0, Math.min(4.0, Number(raySpeed)))
+        : 1.0;
 
     for (const light of this.lights) {
       const kindMode = kindToMode(light);
@@ -541,10 +576,14 @@ export class LightFx {
     }
   }
 
-  update(camera, timeSec, loopDurationSec, dynoTargets, lightBoost) {
+  update(camera, timeSec, loopDurationSec, dynoTargets, lightBoost, raySpeed) {
     const boostMul = Number.isFinite(Number(lightBoost))
       ? Math.max(0.1, Math.min(3.0, Number(lightBoost)))
       : this.lightBoost;
+    const raySpeedMul =
+      raySpeed != null && Number.isFinite(Number(raySpeed))
+        ? Math.max(0.0, Math.min(4.0, Number(raySpeed)))
+        : this.raySpeed;
     const targets = Array.isArray(dynoTargets)
       ? dynoTargets.filter(Boolean)
       : dynoTargets
@@ -572,6 +611,8 @@ export class LightFx {
 
       const factor = evalLightFactor(light, timeSec, loopDurationSec);
       const phase = evalLightPhase(light, timeSec, loopDurationSec);
+      const rayPhase = evalRayPhase(light, timeSec, loopDurationSec, raySpeedMul);
+      const wrappedRayPhase = wrapRadians(rayPhase);
       const visible = light.enabled !== false && factor > 0.001;
       billboard.visible = visible;
       if (beamGroup) beamGroup.visible = visible && Boolean(light.cone);
@@ -595,7 +636,7 @@ export class LightFx {
 
         const hu = billboard.material.uniforms;
         hu.uFactor.value = factor;
-        hu.uPhase.value = phase;
+        hu.uPhase.value = wrapRadians(isHeadlight ? rayPhase : phase);
         hu.uOpacity.value = Math.min(1.85, (0.62 + 0.52 * factor) * boostMul);
 
         if (beamGroup) {
@@ -605,12 +646,12 @@ export class LightFx {
           const kindScale = isHeadlight ? 1.0 : 0.62;
           const beamPower = factor * rayInt * boostMul * kindScale;
 
-          outerCone.material.uniforms.uPhase.value = phase;
+          outerCone.material.uniforms.uPhase.value = wrappedRayPhase;
           outerCone.material.uniforms.uOpacity.value = Math.min(0.65, 0.26 * beamPower);
-          innerCone.material.uniforms.uPhase.value = phase;
+          innerCone.material.uniforms.uPhase.value = wrappedRayPhase;
           innerCone.material.uniforms.uOpacity.value = Math.min(0.95, 0.44 * beamPower);
           if (blades) {
-            blades.material.uniforms.uPhase.value = phase;
+            blades.material.uniforms.uPhase.value = wrappedRayPhase;
             blades.material.uniforms.uOpacity.value = Math.min(1.0, 0.48 * beamPower);
           }
         }

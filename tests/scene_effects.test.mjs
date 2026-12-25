@@ -5,6 +5,7 @@ import {
   cvToGltfPosition,
   evalLightFactor,
   evalLightPhase,
+  evalRayPhase,
   gltfToCvPosition,
 } from "../frontend/src/engines/lightFx.js";
 import { dualPhaseWeights } from "../frontend/src/engines/waterFx.js";
@@ -78,6 +79,35 @@ test("evalLightPhase is strictly 2*PI periodic at t=0 and t=T", () => {
     assert.ok(Math.abs(Math.sin(p0) - Math.sin(pT)) < 1e-6);
     assert.ok(Math.abs(Math.cos(p0) - Math.cos(pT)) < 1e-6);
   }
+});
+
+test("evalRayPhase scales smoothly and freezes cleanly at speed 0", () => {
+  const T = 4.0;
+  const baseLight = { speed: 2, phase: 0.5 };
+  assert.ok(
+    Math.abs(
+      evalRayPhase(baseLight, 1.3, T, 1.0) - evalLightPhase(baseLight, 1.3, T),
+    ) < 1e-9,
+  );
+  assert.equal(
+    evalRayPhase({ ...baseLight, ray_speed: 0 }, 2.7, T, 2.0),
+    baseLight.phase,
+  );
+  assert.equal(
+    evalRayPhase({ ...baseLight, ray_speed: 2.5 }, 2.7, T, 0),
+    baseLight.phase,
+  );
+  const slowDelta =
+    evalRayPhase({ ...baseLight, ray_speed: 0.25 }, 1.0, T, 1.0) -
+    baseLight.phase;
+  const fullDelta =
+    evalRayPhase({ ...baseLight, ray_speed: 1.0 }, 1.0, T, 1.0) -
+    baseLight.phase;
+  assert.ok(Math.abs(slowDelta - fullDelta * 0.25) < 1e-9);
+  const comboDelta =
+    evalRayPhase({ ...baseLight, ray_speed: 0.5 }, 1.0, T, 2.5) -
+    baseLight.phase;
+  assert.ok(Math.abs(comboDelta - fullDelta * 1.25) < 1e-9);
 });
 
 test("dualPhaseWeights sums to 1.0 across full loop period", () => {
