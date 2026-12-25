@@ -1,17 +1,22 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import {
   Droplets,
   Flame,
   Lamp,
+  ListFilter,
   Loader2,
   Pause,
   Play,
   Plus,
+  RotateCcw,
   Save,
+  Scissors,
   Trash2,
+  X,
 } from "lucide-react";
 import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
+import { parsePromptList, summarizePromptGroups } from "@/engines/hybridHelpers";
 import VideoExportPanel from "./VideoExportPanel";
 
 const LIGHT_PRESETS = [
@@ -75,11 +80,53 @@ export default function EffectsPanel({
   onSetShowPathOverlay,
   onSetVideoExportOption,
   onCancelExport,
+  objects,
+  streetHasBackup,
+  onTogglePromptGroup,
+  onInspectCategory,
+  onRemovePromptGroup,
+  onCutoutInpaintProps,
+  onRestoreStreet,
 }) {
-  const [propPrompt, setPropPrompt] = useState("red paper lantern,japanese lantern");
+  const [promptList, setPromptList] = useState(["red paper lantern"]);
+  const [draftPrompt, setDraftPrompt] = useState("");
+  const [reconMode, setReconMode] = useState("unique");
   const [heroes, setHeroes] = useState(2);
+  const [maxPerPrompt, setMaxPerPrompt] = useState(8);
+  const [cutoutInpaint, setCutoutInpaint] = useState(false);
+
+  const promptGroups = useMemo(
+    () => summarizePromptGroups(objects),
+    [objects],
+  );
 
   if (!effects) return null;
+
+  const addDraftPrompts = (rawText) => {
+    const incoming = parsePromptList(rawText ?? draftPrompt);
+    if (!incoming.length) return;
+    setPromptList((prev) => parsePromptList([...prev, ...incoming]));
+    setDraftPrompt("");
+  };
+
+  const removeQueuedPrompt = (target) => {
+    const low = target.toLowerCase();
+    setPromptList((prev) => prev.filter((p) => p.toLowerCase() !== low));
+  };
+
+  const runTransformList = () => {
+    const combined = parsePromptList([...promptList, ...parsePromptList(draftPrompt)]);
+    if (!combined.length) return;
+    setPromptList(combined);
+    setDraftPrompt("");
+    onExtractProps({
+      prompts: combined,
+      mode: reconMode,
+      heroes,
+      maxPerPrompt,
+      cutoutInpaint,
+    });
+  };
   const lights = Array.isArray(effects.lights) ? effects.lights : [];
   const water = effects.water || {};
   const mist = effects.mist || {};
@@ -270,46 +317,244 @@ export default function EffectsPanel({
         </div>
       </div>
 
-      {/* 3D Props / Japanese Red Lanterns */}
+      {/* Multi-Item 3D Objects & Props */}
       <div className="flex flex-col gap-2 rounded-lg border border-[var(--studio-border)] bg-[var(--studio-elevated)] p-2.5">
         <div className="flex items-center justify-between">
           <span className="flex items-center gap-1.5 font-semibold text-[var(--studio-text)]">
             <Lamp className="size-3.5 text-[var(--accent)]" />
-            3D Props ({instanceCount || 0})
+            3D Objects &amp; Props ({instanceCount || 0})
           </span>
+          {promptList.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setPromptList([])}
+              className="text-[10px] text-[var(--studio-muted)] hover:text-[var(--studio-text)]"
+            >
+              Clear list
+            </button>
+          )}
         </div>
-        <input
-          type="text"
-          value={propPrompt}
-          onChange={(e) => setPropPrompt(e.target.value)}
-          placeholder="red paper lantern,japanese lantern"
-          className="h-7 rounded border border-[var(--studio-border)] bg-[var(--studio-bg)] px-2 text-[10.5px]"
-        />
-        <div className="flex items-center justify-between gap-2 text-[10.5px]">
-          <span className="text-[var(--studio-muted)]">Hero SAM 3D models</span>
-          <div className="flex gap-1">
-            {[1, 2, 3].map((n) => (
-              <button
-                key={n}
-                type="button"
-                data-active={heroes === n}
-                onClick={() => setHeroes(n)}
-                className="seg-btn h-5 w-6 rounded border border-[var(--studio-border)] text-[10px]"
+
+        {/* Prompt queue input */}
+        <div className="flex gap-1">
+          <input
+            type="text"
+            value={draftPrompt}
+            onChange={(e) => setDraftPrompt(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                addDraftPrompts();
+              }
+            }}
+            onPaste={(e) => {
+              const txt = e.clipboardData?.getData("text") || "";
+              if (/[\r\n,]/.test(txt)) {
+                e.preventDefault();
+                addDraftPrompts(txt);
+              }
+            }}
+            placeholder="Add item (e.g. bench, lantern)…"
+            aria-label="Add item prompt to 3D queue"
+            className="h-7 min-w-0 flex-1 rounded border border-[var(--studio-border)] bg-[var(--studio-bg)] px-2 text-[10.5px]"
+          />
+          <button
+            type="button"
+            onClick={() => addDraftPrompts()}
+            disabled={!draftPrompt.trim()}
+            className="flex h-7 shrink-0 items-center gap-0.5 rounded border border-[var(--studio-border-strong)] bg-[var(--studio-bg)] px-2 font-medium disabled:opacity-40"
+          >
+            <Plus className="size-3" />
+            Add
+          </button>
+        </div>
+
+        {/* Queued prompt chips */}
+        {promptList.length > 0 && (
+          <div className="flex flex-wrap gap-1">
+            {promptList.map((item) => (
+              <span
+                key={item.toLowerCase()}
+                className="inline-flex items-center gap-1 rounded-full border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] text-[var(--accent)]"
               >
-                {n}
-              </button>
+                <span className="max-w-[140px] truncate">{item}</span>
+                <button
+                  type="button"
+                  aria-label={`Remove ${item} from queue`}
+                  onClick={() => removeQueuedPrompt(item)}
+                  className="hover:opacity-70"
+                >
+                  <X className="size-2.5" />
+                </button>
+              </span>
             ))}
           </div>
+        )}
+
+        {/* Unique 3D vs Instanced Hero toggle */}
+        <div className="seg-track grid w-full grid-cols-2">
+          <button
+            type="button"
+            data-active={reconMode === "unique"}
+            onClick={() => setReconMode("unique")}
+            className="seg-btn w-full text-[10.5px]"
+          >
+            Unique 3D
+          </button>
+          <button
+            type="button"
+            data-active={reconMode === "instanced"}
+            onClick={() => setReconMode("instanced")}
+            className="seg-btn w-full text-[10.5px]"
+          >
+            Instanced Hero
+          </button>
         </div>
+
+        {reconMode === "unique" ? (
+          <div className="flex items-center justify-between gap-2 text-[10.5px]">
+            <span className="text-[var(--studio-muted)]">Max per item</span>
+            <div className="flex gap-1">
+              {[4, 8, 12].map((n) => (
+                <button
+                  key={n}
+                  type="button"
+                  data-active={maxPerPrompt === n}
+                  onClick={() => setMaxPerPrompt(n)}
+                  className="seg-btn h-5 w-7 rounded border border-[var(--studio-border)] text-[10px]"
+                >
+                  {n}
+                </button>
+              ))}
+            </div>
+          </div>
+        ) : (
+          <div className="flex items-center justify-between gap-2 text-[10.5px]">
+            <span className="text-[var(--studio-muted)]">Hero models / item</span>
+            <div className="flex gap-1">
+              {[1, 2, 3].map((n) => (
+                <button
+                  key={n}
+                  type="button"
+                  data-active={heroes === n}
+                  onClick={() => setHeroes(n)}
+                  className="seg-btn h-5 w-6 rounded border border-[var(--studio-border)] text-[10px]"
+                >
+                  {n}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        <label className="flex cursor-pointer items-center justify-between gap-2 text-[10.5px]">
+          <span className="text-[var(--studio-muted)]">Cut out &amp; inpaint behind</span>
+          <Switch
+            checked={cutoutInpaint}
+            onCheckedChange={setCutoutInpaint}
+          />
+        </label>
+
         <button
           type="button"
-          disabled={busy}
-          onClick={() => onExtractProps(propPrompt, heroes)}
-          className="flex h-7 w-full items-center justify-center gap-1.5 rounded border border-[var(--studio-border-strong)] bg-[var(--studio-bg)] font-medium disabled:opacity-45"
+          disabled={busy || (!promptList.length && !draftPrompt.trim())}
+          onClick={runTransformList}
+          className="flex h-7 w-full items-center justify-center gap-1.5 rounded bg-[var(--accent)] font-semibold text-black disabled:opacity-45"
         >
           {busyTask === "props" && <Loader2 className="size-3 animate-spin" />}
-          Extract Hero + Instanced GLBs
+          Transform List to 3D
         </button>
+
+        {/* Extracted Categories manager */}
+        {promptGroups.length > 0 && (
+          <div className="flex flex-col gap-1.5 border-t border-[var(--studio-border)] pt-2">
+            <span className="text-[10px] font-medium text-[var(--studio-muted)]">
+              Extracted categories (disable by group or inspect 1-by-1)
+            </span>
+            <div className="flex flex-col gap-1">
+              {promptGroups.map((group) => (
+                <div
+                  key={group.key}
+                  className="flex items-center justify-between gap-1.5 rounded border border-[var(--studio-border)] bg-[var(--studio-bg)] px-2 py-1"
+                >
+                  <button
+                    type="button"
+                    onClick={() => onInspectCategory?.(group.label.toLowerCase())}
+                    title="Inspect items 1-by-1 in Objects tab"
+                    className="flex min-w-0 flex-1 items-center gap-1.5 text-left hover:text-[var(--accent)]"
+                  >
+                    <ListFilter className="size-3 shrink-0 text-[var(--studio-muted)]" />
+                    <span className="truncate text-[10.5px] font-medium capitalize">
+                      {group.label}
+                    </span>
+                    <span className="font-mono-num shrink-0 text-[9.5px] text-[var(--studio-muted)]">
+                      {group.enabledCount}/{group.total}
+                    </span>
+                    {group.cutoutCount > 0 && (
+                      <span className="shrink-0 rounded bg-[var(--accent-soft)] px-1 py-px text-[8.5px] font-semibold uppercase text-[var(--accent)]">
+                        Cut
+                      </span>
+                    )}
+                  </button>
+                  <div className="flex shrink-0 items-center gap-1">
+                    <Switch
+                      checked={group.enabledCount > 0}
+                      onCheckedChange={(v) =>
+                        onTogglePromptGroup?.(group.key, v ? "mesh" : "off")
+                      }
+                    />
+                    <button
+                      type="button"
+                      disabled={busy}
+                      title={`Remove all "${group.label}" items`}
+                      onClick={() => onRemovePromptGroup?.(group.key)}
+                      className="text-[var(--studio-muted)] hover:text-red-400 disabled:opacity-40"
+                    >
+                      <Trash2 className="size-3" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Non-destructive cutout & restore actions */}
+        {(promptGroups.length > 0 || streetHasBackup) && (
+          <div className="flex flex-col gap-1 border-t border-[var(--studio-border)] pt-2">
+            {promptGroups.length > 0 && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => onCutoutInpaintProps?.()}
+                className="flex h-7 w-full items-center justify-center gap-1.5 rounded border border-[var(--accent-border)] bg-[var(--accent-soft)] font-medium text-[var(--accent)] disabled:opacity-45"
+              >
+                {busyTask === "cutout" ? (
+                  <Loader2 className="size-3 animate-spin" />
+                ) : (
+                  <Scissors className="size-3" />
+                )}
+                Cut out &amp; Inpaint Active
+              </button>
+            )}
+            {streetHasBackup && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => onRestoreStreet?.()}
+                className="flex h-6 w-full items-center justify-center gap-1.5 rounded border border-[var(--studio-border)] bg-[var(--studio-bg)] text-[10.5px] font-medium text-[var(--studio-muted)] hover:text-[var(--studio-text)] disabled:opacity-45"
+              >
+                {busyTask === "restore" ? (
+                  <Loader2 className="size-3 animate-spin" />
+                ) : (
+                  <RotateCcw className="size-3" />
+                )}
+                Restore Street
+              </button>
+            )}
+          </div>
+        )}
+
         <label className="flex flex-col gap-0.5">
           <span className="flex justify-between text-[10px] text-[var(--studio-muted)]">
             <span>Wind Sway</span>

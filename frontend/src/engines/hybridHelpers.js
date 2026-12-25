@@ -98,3 +98,50 @@ export function normalizeDisplayMode(mode, hasSplat) {
   if (mode === "mesh" || mode === "splat" || mode === "off") return mode;
   return "mesh";
 }
+
+export function parsePromptList(raw) {
+  if (!raw) return [];
+  const pieces = Array.isArray(raw)
+    ? raw.flatMap((item) => String(item ?? "").split(/[\r\n,]+/))
+    : String(raw).split(/[\r\n,]+/);
+  const seen = new Set();
+  const out = [];
+  for (const piece of pieces) {
+    const cleaned = piece.trim();
+    const key = cleaned.toLowerCase();
+    if (!cleaned || seen.has(key)) continue;
+    seen.add(key);
+    out.push(cleaned);
+  }
+  return out;
+}
+
+export function summarizePromptGroups(objects) {
+  if (!Array.isArray(objects) || objects.length === 0) return [];
+  const groups = new Map();
+  for (const item of objects) {
+    const isPrompt = item?.source === "prompt" || Boolean(item?.isInstance);
+    if (!isPrompt) continue;
+    const label = String(item?.prompt || item?.label || "prop").trim();
+    const key = label.toLowerCase();
+    const existing = groups.get(key) ?? {
+      key,
+      label,
+      total: 0,
+      enabledCount: 0,
+      cutoutCount: 0,
+      reconMode: item?.reconMode || (item?.isInstance ? "instanced" : "unique"),
+    };
+    existing.total += 1;
+    if (item.display !== "off") existing.enabledCount += 1;
+    if (item.cutoutApplied) existing.cutoutCount += 1;
+    groups.set(key, existing);
+  }
+  return [...groups.values()].sort((a, b) => a.label.localeCompare(b.label));
+}
+
+export function appendCacheBust(url, rev) {
+  if (!url || !rev) return url;
+  const sep = url.includes("?") ? "&" : "?";
+  return `${url}${sep}v=${encodeURIComponent(String(rev))}`;
+}

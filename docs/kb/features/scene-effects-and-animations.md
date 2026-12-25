@@ -1,15 +1,16 @@
 # Scene Effects, 3D Props, Light & Water Animations
 
-Verified against: `3e4a1e4` (+ sky functionality removed)
+Verified against: `cb1d511` (+ Multi-Item 3D Transformation & Cutout/Inpainting)
 
 ## Purpose
 
 This subsystem extends Splat Studio's **Hybrid 3D** viewer (`Spark + Three.js`) and `gs-refine` reconstruction pipeline with:
 
 1. **Real-Time 3D Light-Source Animation** — Auto-detects headlights, taillights, red paper lanterns, streetlights, and traffic signals via SAM 3 + luminance/color peak clustering, unprojects them to metric 3D, and animates them at 60 FPS with a composable SparkJS `dyno` splat emissive shader, depth-tested additive halos, soft Fresnel volumetric cones, dynamic `PointLight` bounce, and click-to-place hand editing.
-2. **Hero SAM 3D + 3D Instanced Props (`lantern_assets.py`)** — Detects repeated architectural/festival props (such as Kyoto *chochin* red paper lanterns) via tiled open-vocabulary SAM 3, reconstructs `1–3` sharpest hero `.glb` meshes with top-pivot normalization for pendulum wind sway, places metric-depth 3D instances in `hybrid/scene.json`, and links warm `lantern_flicker` emitters in `hybrid/effects.json`.
-3. **GPU Water Animation & Flow Brush** — Auto-segments water via SAM 3 while subtracting dilated static subjects (birds, boats, people, rocks, piers), initializes an RGBA flow map from MoGe-3 surface slopes (`R = vx`, `G = vy`, `B = turbulence/foam`, `A = water_mask`), renders `Calm Lake`, `Rippling River`, and *Make It Flow* dual-phase Eulerian `Waterfall Cascade` animations inside SparkJS `dyno`, adds optional periodic drifting lake mist planes, and provides an interactive 2D Flow Brush editor.
-4. **Isolated AI Water Flow Extractor (`tools/water_flow/`)** — Optional isolated Python 3.12 CUDA 12.8 subproject running **LTX-Video** (`Lightricks/LTX-Video`, BF16 with CPU offload & tiled VAE) followed by `torchvision` **RAFT** dense optical flow to populate `flow_map.png` automatically.
+2. **Multi-Item Prompt-to-3D Transformation & Instanced Props (`lantern_assets.py`, `prop_inpaint.py`)** — Accepts a multi-item prompt list (comma/newline-separated queue) and **merges additively** into `hybrid/scene.json` without deleting existing cars or prior prompt categories. Each prompt is segmented separately via tiled open-vocabulary SAM 3 (with cross-prompt IoU deduplication `>= 0.55`) and reconstructed in a single stage-batched SAM 3D call in either **`Unique 3D`** mode (individual world-space `.glb` + `_splat.ply` per detected item inside `objects[]`) or **`Instanced Hero`** mode (`1–3` hero `.glb` assets per category inside `instances[]`, top-pivot for swaying props / bottom-center for ground props). Auto-lights (`auto_prop:<slug>`) and wind sway are gated to matching prompt keywords so benches, mailboxes, and statues stay grounded and unlit.
+3. **Non-Destructive 3D Splat Cutout & Background Inpainting (`prop_inpaint.py`)** — Optionally cuts out active prompt items from `street_3dgs.ply` during extraction or on demand after disabling unwanted items 1-by-1. Creates a true copy `street_3dgs_base.ply` (hardlink-safe, never mutating `../scene.ply`), removes depth-gated foreground splats inside each active item's dilated `prop_masks/<id>.png` (preserving deeper background/sky splats and exporting removed splats as per-item `_splat.ply` fallbacks for instanced entries), inpaints holes via LaMa + MoGe-3 Poisson `1/Z` alignment scaled to the PLY's depth range, lifts hole pixels using the exact vertex `dtype` of `street_3dgs_base.ply` (`sh_degree=0` or `sh_degree=3` with `f_rest_*`), and supports one-click **Restore Street** rollback.
+4. **GPU Water Animation & Flow Brush** — Auto-segments water via SAM 3 while subtracting dilated static subjects (birds, boats, people, rocks, piers), initializes an RGBA flow map from MoGe-3 surface slopes (`R = vx`, `G = vy`, `B = turbulence/foam`, `A = water_mask`), renders `Calm Lake`, `Rippling River`, and *Make It Flow* dual-phase Eulerian `Waterfall Cascade` animations inside SparkJS `dyno`, adds optional periodic drifting lake mist planes, and provides an interactive 2D Flow Brush editor.
+5. **Isolated AI Water Flow Extractor (`tools/water_flow/`)** — Optional isolated Python 3.12 CUDA 12.8 subproject running **LTX-Video** (`Lightricks/LTX-Video`, BF16 with CPU offload & tiled VAE) followed by `torchvision` **RAFT** dense optical flow to populate `flow_map.png` automatically.
 
 ## Coordinate Conventions
 
@@ -26,7 +27,7 @@ This subsystem extends Splat Studio's **Hybrid 3D** viewer (`Spark + Three.js`) 
   - `water.py` — SAM 3 water minus static subjects, MoGe-3 slope classification & RGBA flow encoding, and `water_splats_b.ply` extraction for dual-phase advection.
   - `ai_water_flow.py` — Subprocess bridge invoking `tools/water_flow/.venv` (strips `VIRTUAL_ENV`).
   - `routes.py` — FastAPI `/api/scenes/{scene_ref}/effects*` endpoints supporting both live `job_id` and `autosave:<folder>`.
-- **`splat_studio/scene_objects/lantern_assets.py`** & **`segmenter.py` (`Sam3ConceptSegmenter`)**: Global + tiled SAM 3 prompt segmentation, SAM 3D hero `.glb` baking, top-pivot normalization (`y = max_y`), metric instancing into `scene.json` `instances[]`, and linked light emitters.
+- **`splat_studio/scene_objects/lantern_assets.py`**, **`prop_inpaint.py`** & **`segmenter.py` (`Sam3ConceptSegmenter`)**: Per-prompt tiled SAM 3 segmentation + cross-prompt IoU dedup, single-batch SAM 3D reconstruction (`unique` or `instanced` mode), additive `scene.json` merging, visibility persistence, category/ID removal with light cleanup, and non-destructive `street_3dgs_base.ply` cutout + LaMa/MoGe-3 PLY lifting.
 - **`tools/water_flow/`**: Isolated Python 3.12 subproject (`LTXImageToVideoPipeline` + `raft_large`).
 - **`frontend/src/engines/{splatEffectsDyno, lightFx, waterFx, hybridEngine}.js`**: Single composable SparkJS `dyno` `objectModifier` handling light emissive boost (`RGBA32F` `MAX_DYNO_LIGHTS × 2` `DataTexture`) and water modes (`calm_lake`, `rippling_river`, dual-phase `waterfall_cascade`), paired with Three.js halos, volumetric cones, mist planes, and top-pivot wind sway.
 - **`frontend/src/components/studio/{EffectsPanel, FlowBrushEditor}.jsx`**: Inspector **Objects | Effects & FX** tab, click-to-place light editing, deterministic looping MP4 export (`stepAnimationTime`), and 2D Flow Brush editor.
@@ -36,7 +37,11 @@ This subsystem extends Splat Studio's **Hybrid 3D** viewer (`Spark + Three.js`) 
 - **REST API:**
   - `GET / PUT /api/scenes/{scene_ref}/effects`
   - `POST /api/scenes/{scene_ref}/effects/auto-lights`
-  - `POST /api/scenes/{scene_ref}/effects/extract-props`
+  - `POST /api/scenes/{scene_ref}/effects/extract-props` (`prompts[]`, `mode: "unique"|"instanced"`, `heroes`, `max_per_prompt`, `cutout_inpaint`, `replace_existing`)
+  - `PATCH /api/scenes/{scene_ref}/props/visibility` (persists per-item `mesh|splat|off` into `scene.json`)
+  - `POST /api/scenes/{scene_ref}/props/remove` (removes by `prompt` slug or `ids[]`, cleaning linked `auto_prop:*` lights & masks)
+  - `POST /api/scenes/{scene_ref}/props/cutout-inpaint` (depth-gated cutout + LaMa/MoGe-3 hole lifting with `street_3dgs_base.ply` backup)
+  - `POST /api/scenes/{scene_ref}/props/restore-street` (lossless rollback from `street_3dgs_base.ply`)
   - `POST /api/scenes/{scene_ref}/effects/auto-water`
   - `POST /api/scenes/{scene_ref}/effects/ai-water-flow`
   - `PUT /api/scenes/{scene_ref}/effects/flow-map`
