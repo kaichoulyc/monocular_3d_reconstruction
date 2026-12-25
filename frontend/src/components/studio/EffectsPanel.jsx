@@ -24,6 +24,48 @@ const LIGHT_PRESETS = [
   "steady",
 ];
 
+const LIGHT_KINDS = [
+  { value: "headlight", label: "Headlight" },
+  { value: "lantern", label: "Lantern" },
+  { value: "taillight", label: "Taillight" },
+  { value: "streetlight", label: "Streetlight" },
+  { value: "traffic_light", label: "Traffic Light" },
+];
+
+const KIND_DEFAULT_PATCH = {
+  headlight: {
+    preset: "headlight_flare",
+    cone: true,
+    cone_length_m: 11.0,
+    cone_angle_rad: 0.42,
+    ray_intensity: 1.25,
+    halo_size: 3.2,
+  },
+  lantern: {
+    preset: "lantern_flicker",
+    cone: false,
+    halo_size: 3.0,
+  },
+  taillight: {
+    preset: "taillight_glow",
+    cone: false,
+    halo_size: 2.6,
+  },
+  streetlight: {
+    preset: "streetlight_shimmer",
+    cone: true,
+    cone_length_m: 10.0,
+    cone_angle_rad: 0.45,
+    ray_intensity: 1.0,
+    halo_size: 3.4,
+  },
+  traffic_light: {
+    preset: "traffic_blink",
+    cone: false,
+    halo_size: 2.4,
+  },
+};
+
 function rgbToHex(rgb) {
   const c = (v) =>
     Math.max(0, Math.min(255, Math.round((Number(v) || 0) * 255)))
@@ -46,11 +88,13 @@ export default function EffectsPanel({
   effects,
   playing,
   placingLight,
+  placeLightKind = "headlight",
   busyTask,
   aiAvailable,
   selectedLightId,
   onTogglePlay,
   onTogglePlaceLight,
+  onChangePlaceLightKind,
   onSelectLight,
   onChangeEffects,
   onSaveEffects,
@@ -208,16 +252,45 @@ export default function EffectsPanel({
             Light Emitters ({lights.length})
           </span>
         </div>
+        <label className="flex flex-col gap-0.5">
+          <span className="flex justify-between text-[10px] text-[var(--studio-muted)]">
+            <span>Light Visibility</span>
+            <span className="font-mono-num">
+              {Number(effects.light_boost ?? 1).toFixed(2)}×
+            </span>
+          </span>
+          <Slider
+            min={20}
+            max={300}
+            step={5}
+            value={[Math.round((effects.light_boost ?? 1) * 100)]}
+            onValueChange={([v]) =>
+              onChangeEffects({ ...effects, light_boost: v / 100 })
+            }
+          />
+        </label>
+        <button
+          type="button"
+          disabled={busy}
+          onClick={onAutoLights}
+          className="flex h-7 w-full items-center justify-center gap-1 rounded border border-[var(--studio-border-strong)] bg-[var(--studio-bg)] font-medium disabled:opacity-45"
+        >
+          {busyTask === "lights" && <Loader2 className="size-3 animate-spin" />}
+          Auto-Detect Lights
+        </button>
         <div className="grid grid-cols-2 gap-1.5">
-          <button
-            type="button"
-            disabled={busy}
-            onClick={onAutoLights}
-            className="flex h-7 items-center justify-center gap-1 rounded border border-[var(--studio-border-strong)] bg-[var(--studio-bg)] font-medium disabled:opacity-45"
+          <select
+            value={placeLightKind}
+            onChange={(e) => onChangePlaceLightKind?.(e.target.value)}
+            aria-label="Light kind to place"
+            className="h-7 rounded border border-[var(--studio-border)] bg-[var(--studio-bg)] px-1.5 text-[10.5px]"
           >
-            {busyTask === "lights" && <Loader2 className="size-3 animate-spin" />}
-            Auto-Detect
-          </button>
+            {LIGHT_KINDS.map((k) => (
+              <option key={k.value} value={k.value}>
+                {k.label}
+              </option>
+            ))}
+          </select>
           <button
             type="button"
             data-active={placingLight}
@@ -229,7 +302,7 @@ export default function EffectsPanel({
           </button>
         </div>
 
-        <div className="flex max-h-48 flex-col gap-1 overflow-y-auto pr-0.5">
+        <div className="flex max-h-72 flex-col gap-1 overflow-y-auto pr-0.5">
           {lights.map((light) => {
             const sel = selectedLightId === light.id;
             return (
@@ -276,17 +349,38 @@ export default function EffectsPanel({
                     className="flex flex-col gap-1.5 border-t border-[var(--studio-border)] pt-1.5"
                     onClick={(e) => e.stopPropagation()}
                   >
-                    <select
-                      value={light.preset}
-                      onChange={(e) => patchLight(light.id, { preset: e.target.value })}
-                      className="h-6 rounded border border-[var(--studio-border)] bg-[var(--studio-elevated)] px-1.5 text-[10.5px]"
-                    >
-                      {LIGHT_PRESETS.map((p) => (
-                        <option key={p} value={p}>
-                          {p}
-                        </option>
-                      ))}
-                    </select>
+                    <div className="grid grid-cols-2 gap-1">
+                      <select
+                        value={light.kind || "lantern"}
+                        onChange={(e) => {
+                          const nextKind = e.target.value;
+                          patchLight(light.id, {
+                            kind: nextKind,
+                            ...(KIND_DEFAULT_PATCH[nextKind] || {}),
+                          });
+                        }}
+                        aria-label="Light kind"
+                        className="h-6 rounded border border-[var(--studio-border)] bg-[var(--studio-elevated)] px-1 text-[10px]"
+                      >
+                        {LIGHT_KINDS.map((k) => (
+                          <option key={k.value} value={k.value}>
+                            {k.label}
+                          </option>
+                        ))}
+                      </select>
+                      <select
+                        value={light.preset}
+                        onChange={(e) => patchLight(light.id, { preset: e.target.value })}
+                        aria-label="Animation preset"
+                        className="h-6 rounded border border-[var(--studio-border)] bg-[var(--studio-elevated)] px-1 text-[10px]"
+                      >
+                        {LIGHT_PRESETS.map((p) => (
+                          <option key={p} value={p}>
+                            {p}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
                     <label className="flex flex-col gap-0.5">
                       <span className="flex justify-between text-[10px] text-[var(--studio-muted)]">
                         <span>Intensity</span>
@@ -294,10 +388,36 @@ export default function EffectsPanel({
                       </span>
                       <Slider
                         min={10}
-                        max={300}
+                        max={400}
                         step={5}
                         value={[Math.round((light.intensity ?? 1) * 100)]}
                         onValueChange={([v]) => patchLight(light.id, { intensity: v / 100 })}
+                      />
+                    </label>
+                    <label className="flex flex-col gap-0.5">
+                      <span className="flex justify-between text-[10px] text-[var(--studio-muted)]">
+                        <span>Flicker / Pulse</span>
+                        <span className="font-mono-num">{Number(light.amplitude ?? 0.25).toFixed(2)}</span>
+                      </span>
+                      <Slider
+                        min={0}
+                        max={85}
+                        step={5}
+                        value={[Math.round((light.amplitude ?? 0.25) * 100)]}
+                        onValueChange={([v]) => patchLight(light.id, { amplitude: v / 100 })}
+                      />
+                    </label>
+                    <label className="flex flex-col gap-0.5">
+                      <span className="flex justify-between text-[10px] text-[var(--studio-muted)]">
+                        <span>Speed (cycles/loop)</span>
+                        <span className="font-mono-num">{Math.max(1, Math.round(light.speed ?? 1))}×</span>
+                      </span>
+                      <Slider
+                        min={1}
+                        max={4}
+                        step={1}
+                        value={[Math.max(1, Math.round(light.speed ?? 1))]}
+                        onValueChange={([v]) => patchLight(light.id, { speed: v })}
                       />
                     </label>
                     <label className="flex flex-col gap-0.5">
@@ -313,13 +433,121 @@ export default function EffectsPanel({
                         onValueChange={([v]) => patchLight(light.id, { radius_m: v / 100 })}
                       />
                     </label>
+                    <label className="flex flex-col gap-0.5">
+                      <span className="flex justify-between text-[10px] text-[var(--studio-muted)]">
+                        <span>Halo Size</span>
+                        <span className="font-mono-num">{Number(light.halo_size ?? 2.5).toFixed(2)}×</span>
+                      </span>
+                      <Slider
+                        min={50}
+                        max={600}
+                        step={10}
+                        value={[Math.round((light.halo_size ?? 2.5) * 100)]}
+                        onValueChange={([v]) => patchLight(light.id, { halo_size: v / 100 })}
+                      />
+                    </label>
                     <div className="flex items-center justify-between text-[10px]">
-                      <span className="text-[var(--studio-muted)]">Volumetric cone</span>
+                      <span className="text-[var(--studio-muted)]">Volumetric rays</span>
                       <Switch
                         checked={Boolean(light.cone)}
                         onCheckedChange={(v) => patchLight(light.id, { cone: v })}
                       />
                     </div>
+                    {light.cone && (
+                      <div className="flex flex-col gap-1.5 rounded border border-[var(--studio-border)] bg-[var(--studio-elevated)] p-1.5">
+                        <label className="flex flex-col gap-0.5">
+                          <span className="flex justify-between text-[10px] text-[var(--studio-muted)]">
+                            <span>Ray Strength</span>
+                            <span className="font-mono-num">
+                              {Number(light.ray_intensity ?? 1).toFixed(2)}×
+                            </span>
+                          </span>
+                          <Slider
+                            min={20}
+                            max={300}
+                            step={5}
+                            value={[Math.round((light.ray_intensity ?? 1) * 100)]}
+                            onValueChange={([v]) =>
+                              patchLight(light.id, { ray_intensity: v / 100 })
+                            }
+                          />
+                        </label>
+                        <label className="flex flex-col gap-0.5">
+                          <span className="flex justify-between text-[10px] text-[var(--studio-muted)]">
+                            <span>Ray Length (m)</span>
+                            <span className="font-mono-num">
+                              {Number(light.cone_length_m ?? 10).toFixed(1)}m
+                            </span>
+                          </span>
+                          <Slider
+                            min={20}
+                            max={300}
+                            step={5}
+                            value={[Math.round((light.cone_length_m ?? 10) * 10)]}
+                            onValueChange={([v]) =>
+                              patchLight(light.id, { cone_length_m: v / 10 })
+                            }
+                          />
+                        </label>
+                        <label className="flex flex-col gap-0.5">
+                          <span className="flex justify-between text-[10px] text-[var(--studio-muted)]">
+                            <span>Spread Angle</span>
+                            <span className="font-mono-num">
+                              {Math.round(((Number(light.cone_angle_rad) || 0.42) * 180) / Math.PI)}°
+                            </span>
+                          </span>
+                          <Slider
+                            min={8}
+                            max={55}
+                            step={1}
+                            value={[
+                              Math.round(
+                                ((Number(light.cone_angle_rad) || 0.42) * 180) / Math.PI,
+                              ),
+                            ]}
+                            onValueChange={([v]) =>
+                              patchLight(light.id, {
+                                cone_angle_rad: Number(((v * Math.PI) / 180).toFixed(4)),
+                              })
+                            }
+                          />
+                        </label>
+                        <label className="flex flex-col gap-0.5">
+                          <span className="flex justify-between text-[10px] text-[var(--studio-muted)]">
+                            <span>Aim Yaw</span>
+                            <span className="font-mono-num">
+                              {Math.round(Number(light.cone_yaw_deg) || 0)}°
+                            </span>
+                          </span>
+                          <Slider
+                            min={-180}
+                            max={180}
+                            step={2}
+                            value={[Math.round(Number(light.cone_yaw_deg) || 0)]}
+                            onValueChange={([v]) =>
+                              patchLight(light.id, { cone_yaw_deg: v })
+                            }
+                          />
+                        </label>
+                        <label className="flex flex-col gap-0.5">
+                          <span className="flex justify-between text-[10px] text-[var(--studio-muted)]">
+                            <span>Aim Pitch</span>
+                            <span className="font-mono-num">
+                              {Math.round(Number(light.cone_pitch_deg) || 0)}°
+                            </span>
+                          </span>
+                          <Slider
+                            min={-60}
+                            max={60}
+                            step={2}
+                            value={[Math.round(Number(light.cone_pitch_deg) || 0)]}
+                            onValueChange={([v]) =>
+                              patchLight(light.id, { cone_pitch_deg: v })
+                            }
+                          />
+                        </label>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>

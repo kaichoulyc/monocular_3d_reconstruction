@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `562a502` (+ Phases 1–5 Scene Effects & Animations)
+Verified against: `3e4a1e4` (+ Animated Headlight Rays & Vivid Light FX)
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -589,3 +589,15 @@ Verified against: `562a502` (+ Phases 1–5 Scene Effects & Animations)
   - **`DSC_2427-waterfx`**: `gs-refine` High 2560px (`1,499,944` splats, `330.8s`), `water_mask.png` excluding heron/legs/stones/rocks, `preset = "waterfall_cascade"`, `water_splats_b.ply`, LTX-Video (`7s` @ `768×512`, `25` frames, `20` steps) + RAFT `flow_map.png` (`flow_source = "ai_ltx_raft"`).
   - **`DSC_2691-waterfx`**: `gs-refine` High 2560px (`1,499,973` splats, `270.7s`), `water_mask.png` excluding both boats/boatman/oar/ducks/wall, LTX-Video + RAFT `flow_map.png`, `preset = "rippling_river"`.
   - **`DSC_3698-waterfx`**: `gs-refine` High 2560px, `sky_dome.jpg` enabled, `water_mask.png` excluding swan boats/pier/dock, `preset = "calm_lake"`, `mist.enabled = True`, LTX-Video + RAFT `flow_map.png` (`34.7s`).
+
+## 2026-12-25 — Animated Volumetric Car Headlight Rays & Vivid Light FX
+- **Root causes fixed**:
+  - `LightFx` sprites and cones previously used `renderOrder = 0` at `z = -15..-60m` behind `SparkRenderer` (`z = 0`, `renderOrder = 0`), causing 3DGS splats to paint over additive lighting effects. Fixed with `renderOrder = 12` (volumetric ray cones & crossed axial blades) and `renderOrder = 14` (procedural GLSL glow/starburst billboards) plus a subtle camera-ward depth bias.
+  - Headlight cones previously rotated `(0, -1, 0)` by `rotation.x = +π/2`, aiming **backwards** (`-Z`) into the car body instead of `+Z` toward the camera/road. Fixed via `computeBeamDirectionGltf(light)` + `Quaternion.setFromUnitVectors`.
+  - Upgraded static faint shaders to animated dual-shell volumetric ray cones + crossed axial crepuscular ray blades (strictly `2π`-periodic in `evalLightPhase`), procedural GLSL starburst/bloom billboards with distance-aware size floor, dual-lobe highlight-preserving splat emissive bounce in `splatEffectsDyno.js` (now also wired to `fusedMesh` and `dynoFxB`), synchronized warm glow pulsing on instanced 3D lantern GLBs, stronger defaults in `lights.py`/`lantern_assets.py`, backward-compatible schema fields (`light_boost`, `cone_yaw_deg`, `cone_pitch_deg`, `ray_intensity`), and expanded **Effects & FX** controls (`Light Visibility`, place-kind selector, per-light flicker/speed/halo/ray/yaw/pitch sliders).
+- **Quality gates**:
+  - Root Python (`ruff format --check`, `ruff check`, `mypy` strict across `69` source files): passed (`0` issues).
+  - `uv run --no-sync pytest -v`: **`171 passed, 1 skipped`** (`18.43s`).
+  - JS `node --test` (all 7 suites, incl. new `computeBeamDirectionGltf` & `evalLightPhase` tests): **`48 passed`** (`43` + `5` in `scene_effects.test.mjs`).
+  - Frontend `npm --prefix frontend run build`: succeeded (`5.55s`, `1772` modules).
+

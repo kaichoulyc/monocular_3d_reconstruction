@@ -369,6 +369,7 @@ export function useStudioStore() {
     effects: null,
     effectsPlaying: true,
     placingLight: false,
+    placeLightKind: "headlight",
     selectedLightId: null,
     instanceCount: 0,
     effectsBusyTask: null,
@@ -377,9 +378,13 @@ export function useStudioStore() {
   });
   const hybridEngineRef = useRef(null);
   const hybridEffectsRef = useRef(null);
+  const placeLightKindRef = useRef("headlight");
   useEffect(() => {
     hybridEffectsRef.current = hybridState.effects;
   }, [hybridState.effects]);
+  useEffect(() => {
+    placeLightKindRef.current = hybridState.placeLightKind;
+  }, [hybridState.placeLightKind]);
 
   const resolveCurrentSceneRef = useCallback(() => {
     const entry = sourcesRef.current.get(selectedIdRef.current);
@@ -1952,6 +1957,10 @@ export function useStudioStore() {
           return { ...prev, placingLight: next };
         });
       },
+      setPlaceLightKind: (kind) => {
+        placeLightKindRef.current = kind;
+        setHybridState((prev) => ({ ...prev, placeLightKind: kind }));
+      },
       selectLight: (id) => {
         setHybridState((prev) => ({ ...prev, selectedLightId: id }));
         hybridEngineRef.current?.setSelectedLightId(id);
@@ -1961,27 +1970,100 @@ export function useStudioStore() {
           schema_version: 1,
           loop_duration_s: 4.0,
           wind_sway: 1.0,
+          light_boost: 1.0,
           sky: {},
           lights: [],
           water: {},
           mist: {},
         };
-        const id = `manual_${Date.now().toString(36).slice(-4)}`;
+        const kind = placeLightKindRef.current || "headlight";
+        const presetsByKind = {
+          headlight: {
+            preset: "headlight_flare",
+            color_rgb: [1.0, 0.96, 0.86],
+            radius_m: 1.0,
+            intensity: 1.3,
+            amplitude: 0.32,
+            speed: 2.0,
+            halo_size: 3.2,
+            cone: true,
+            cone_length_m: 11.0,
+            cone_angle_rad: 0.42,
+            cone_yaw_deg: 0,
+            cone_pitch_deg: 0,
+            ray_intensity: 1.25,
+          },
+          lantern: {
+            preset: "lantern_flicker",
+            color_rgb: [1.0, 0.42, 0.16],
+            radius_m: 1.0,
+            intensity: 1.3,
+            amplitude: 0.38,
+            speed: 2.0,
+            halo_size: 3.0,
+            cone: false,
+            cone_length_m: 6.0,
+            cone_angle_rad: 0.35,
+            cone_yaw_deg: 0,
+            cone_pitch_deg: 0,
+            ray_intensity: 1.0,
+          },
+          taillight: {
+            preset: "taillight_glow",
+            color_rgb: [1.0, 0.14, 0.1],
+            radius_m: 0.8,
+            intensity: 1.25,
+            amplitude: 0.28,
+            speed: 1.0,
+            halo_size: 2.6,
+            cone: false,
+            cone_length_m: 6.0,
+            cone_angle_rad: 0.35,
+            cone_yaw_deg: 0,
+            cone_pitch_deg: 0,
+            ray_intensity: 1.0,
+          },
+          streetlight: {
+            preset: "streetlight_shimmer",
+            color_rgb: [1.0, 0.88, 0.65],
+            radius_m: 1.2,
+            intensity: 1.25,
+            amplitude: 0.22,
+            speed: 1.0,
+            halo_size: 3.4,
+            cone: true,
+            cone_length_m: 10.0,
+            cone_angle_rad: 0.45,
+            cone_yaw_deg: 0,
+            cone_pitch_deg: 0,
+            ray_intensity: 1.0,
+          },
+          traffic_light: {
+            preset: "traffic_blink",
+            color_rgb: [0.2, 1.0, 0.35],
+            radius_m: 0.8,
+            intensity: 1.3,
+            amplitude: 0.45,
+            speed: 1.0,
+            halo_size: 2.4,
+            cone: false,
+            cone_length_m: 6.0,
+            cone_angle_rad: 0.35,
+            cone_yaw_deg: 0,
+            cone_pitch_deg: 0,
+            ray_intensity: 1.0,
+          },
+        };
+        const cfg = presetsByKind[kind] || presetsByKind.headlight;
+        const id = `${kind}_${Date.now().toString(36).slice(-4)}`;
         const newLight = {
           id,
-          kind: "lantern",
-          preset: "lantern_flicker",
+          kind,
           position_cv: posCv,
-          color_rgb: [1.0, 0.55, 0.25],
-          radius_m: 1.0,
-          intensity: 1.2,
-          amplitude: 0.22,
-          speed: 1.0,
           phase: 0,
-          halo_size: 2.2,
-          cone: false,
           enabled: true,
           source_label: "manual",
+          ...cfg,
         };
         const next = { ...cur, lights: [...(cur.lights || []), newLight] };
         hybridEffectsRef.current = next;

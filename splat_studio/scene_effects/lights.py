@@ -44,45 +44,57 @@ class LightPresetDefaults:
     halo_size: float
     cone: bool
     cone_length_m: float = 6.0
+    intensity: float = 1.2
+    cone_angle_rad: float = 0.40
+    ray_intensity: float = 1.0
 
 
 _KIND_DEFAULTS: dict[str, LightPresetDefaults] = {
     "headlight": LightPresetDefaults(
         preset="headlight_flare",
-        amplitude=0.18,
-        speed=1.0,
-        halo_size=2.4,
+        amplitude=0.32,
+        speed=2.0,
+        halo_size=3.2,
         cone=True,
-        cone_length_m=6.0,
+        cone_length_m=11.0,
+        intensity=1.25,
+        cone_angle_rad=0.42,
+        ray_intensity=1.25,
     ),
     "taillight": LightPresetDefaults(
         preset="taillight_glow",
-        amplitude=0.15,
-        speed=0.5,
-        halo_size=1.8,
+        amplitude=0.28,
+        speed=1.0,
+        halo_size=2.6,
         cone=False,
+        intensity=1.25,
     ),
     "lantern": LightPresetDefaults(
         preset="lantern_flicker",
-        amplitude=0.22,
-        speed=1.5,
-        halo_size=2.0,
+        amplitude=0.38,
+        speed=2.0,
+        halo_size=3.0,
         cone=False,
+        intensity=1.30,
     ),
     "streetlight": LightPresetDefaults(
         preset="streetlight_shimmer",
-        amplitude=0.10,
-        speed=0.75,
-        halo_size=2.8,
+        amplitude=0.22,
+        speed=1.0,
+        halo_size=3.4,
         cone=True,
-        cone_length_m=8.0,
+        cone_length_m=10.0,
+        intensity=1.25,
+        cone_angle_rad=0.45,
+        ray_intensity=1.0,
     ),
     "traffic_light": LightPresetDefaults(
         preset="traffic_blink",
-        amplitude=0.30,
-        speed=0.5,
-        halo_size=1.6,
+        amplitude=0.45,
+        speed=1.0,
+        halo_size=2.4,
         cone=False,
+        intensity=1.30,
     ),
 }
 
@@ -211,13 +223,15 @@ def extract_peaks_from_masks(
                 position_cv=pos_cv,
                 color_rgb=color,
                 radius_m=round(radius_m, 3),
-                intensity=1.0,
+                intensity=defaults.intensity,
                 amplitude=defaults.amplitude,
                 speed=defaults.speed,
                 phase=phase,
                 halo_size=defaults.halo_size,
                 cone=defaults.cone,
                 cone_length_m=defaults.cone_length_m,
+                cone_angle_rad=defaults.cone_angle_rad,
+                ray_intensity=defaults.ray_intensity,
                 source_label=f"auto:{kind}",
             )
             score = area / max(z_med, 1.0)
