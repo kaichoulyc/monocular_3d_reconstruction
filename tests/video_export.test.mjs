@@ -347,3 +347,88 @@ test("H.264 High Level 5.1/5.2 probing, bitrate scaling, and presetOrbitAngles",
   const peak = presetOrbitAngles(0.25, maxAngle, { preset: "subtle_drift", intensity: 0.35 });
   assert.ok(Math.abs(peak[0]) < maxAngle * 0.4);
 });
+
+test("recordLoopVideo extends duration additively with startHoldSec and endHoldSec", async () => {
+  const anglesLog = [];
+
+  class FakeVideoFrame {
+    constructor(_canvas, init) {
+      this.timestamp = init.timestamp;
+    }
+    close() {}
+  }
+
+  class FakeVideoEncoder {
+    static async isConfigSupported(cfg) {
+      return { supported: cfg.codec === "avc1.42E01F", config: cfg };
+    }
+    constructor({ output }) {
+      this.output = output;
+      this.state = "unconfigured";
+      this.encodeQueueSize = 0;
+    }
+    configure() {
+      this.state = "configured";
+    }
+    encode() {
+      this.output(
+        { byteLength: 4 },
+        { decoderConfig: { codec: "avc1.42E01F", description: new Uint8Array([1, 66, 0, 31]) } },
+      );
+    }
+    async flush() {}
+    close() {
+      this.state = "closed";
+    }
+  }
+
+  class FakeMuxer {
+    constructor({ target }) {
+      this.target = target;
+    }
+    addVideoChunk() {}
+    finalize() {
+      this.target.buffer = new Uint8Array([0, 0, 0, 24]).buffer;
+    }
+  }
+
+  class FakeArrayBufferTarget {
+    constructor() {
+      this.buffer = new ArrayBuffer(0);
+    }
+  }
+
+  const viewer = {
+    scene: { width: 800, height: 600 },
+    canvas: {},
+    maxTiltForSize: () => Math.PI / 20,
+    beginExport: () => {},
+    setExportAngles: angles => anglesLog.push(angles),
+    endExport: () => {},
+  };
+
+  await recordLoopVideo(viewer, {
+    durationMs: 1000,
+    startHoldSec: 0.5,
+    endHoldSec: 0.5,
+    fps: 10,
+    preset: "subtle_drift",
+    intensity: 0.5,
+    VideoEncoderCtor: FakeVideoEncoder,
+    VideoFrameCtor: FakeVideoFrame,
+    loadMuxer: async () => ({ Muxer: FakeMuxer, ArrayBufferTarget: FakeArrayBufferTarget }),
+  });
+
+  // 0.5s + 1.0s + 0.5s = 2.0s @ 10fps => 20 frames
+  assert.equal(anglesLog.length, 20);
+  // First 5 frames (t = 0.0..0.4s <= 0.5s) held at [0, 0]
+  for (let i = 0; i <= 5; i += 1) {
+    assert.ok(Math.hypot(anglesLog[i][0], anglesLog[i][1]) < 1e-12, `frame ${i} should hold start`);
+  }
+  // Last 5 frames (t = 1.5..1.9s >= 1.5s) held at [0, 0]
+  for (let i = 15; i < 20; i += 1) {
+    assert.ok(Math.hypot(anglesLog[i][0], anglesLog[i][1]) < 1e-12, `frame ${i} should hold end`);
+  }
+  // Middle frame should move smoothly away from origin
+  assert.ok(Math.abs(anglesLog[8][0]) > 1e-3);
+});

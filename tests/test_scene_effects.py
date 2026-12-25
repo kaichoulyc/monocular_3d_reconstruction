@@ -11,8 +11,11 @@ from splat_studio.scene_effects.manifest import (
     read_camera_meta_from_scene,
 )
 from splat_studio.scene_effects.schema import (
+    CameraKeyframe,
+    CameraMotion,
     LightEmitter,
     MistEffect,
+    OverlayTransition,
     SceneEffects,
     WaterEffect,
     load_effects,
@@ -153,3 +156,85 @@ def test_ensure_hybrid_manifest_creates_minimal_bundle(tmp_path: Path) -> None:
     assert f == 1200.0
     assert hw == (800, 600)
     assert pivot == 30.0
+
+
+def test_camera_motion_smoothing_holds_and_overlay_roundtrip(
+    tmp_path: Path,
+) -> None:
+    fx = SceneEffects(
+        loop_duration_s=6.0,
+        camera_motion=CameraMotion(
+            mode="custom_path",
+            loop_mode="one_way",
+            smoothness=0.75,
+            start_hold_s=1.5,
+            end_hold_s=2.0,
+            overlay_transition=OverlayTransition(
+                enabled=True,
+                intro_s=1.4,
+                outro_enabled=True,
+                outro_s=1.1,
+            ),
+            keyframes=(
+                CameraKeyframe(
+                    id="kf_1",
+                    position=(0.0, 0.0, 0.0),
+                    target=(0.0, 0.0, -20.0),
+                    fov=45.0,
+                ),
+            ),
+        ),
+    )
+    save_effects(tmp_path, fx)
+    loaded = load_effects(tmp_path)
+    cm = loaded.camera_motion
+    assert cm.smoothness == 0.75
+    assert cm.start_hold_s == 1.5
+    assert cm.end_hold_s == 2.0
+    assert cm.overlay_transition.enabled is True
+    assert cm.overlay_transition.intro_s == 1.4
+    assert cm.overlay_transition.outro_enabled is True
+    assert cm.overlay_transition.outro_s == 1.1
+
+
+def test_camera_motion_legacy_defaults_and_clamping() -> None:
+    legacy = scene_effects_from_dict(
+        {
+            "schema_version": 1,
+            "camera_motion": {
+                "mode": "custom_path",
+                "preset": "subtle_drift",
+                "intensity": 0.4,
+                "loop_mode": "closed",
+                "keyframes": [],
+            },
+        }
+    )
+    cm = legacy.camera_motion
+    assert cm.smoothness == 0.5
+    assert cm.start_hold_s == 0.0
+    assert cm.end_hold_s == 0.0
+    assert cm.overlay_transition.enabled is False
+    assert cm.overlay_transition.intro_s == 1.2
+
+    clamped = scene_effects_from_dict(
+        {
+            "schema_version": 1,
+            "camera_motion": {
+                "smoothness": 2.5,
+                "start_hold_s": -1.0,
+                "end_hold_s": 50.0,
+                "overlay_transition": {
+                    "enabled": True,
+                    "intro_s": 0.05,
+                    "outro_enabled": True,
+                    "outro_s": 99.0,
+                },
+            },
+        }
+    )
+    assert clamped.camera_motion.smoothness == 1.0
+    assert clamped.camera_motion.start_hold_s == 0.0
+    assert clamped.camera_motion.end_hold_s == 10.0
+    assert clamped.camera_motion.overlay_transition.intro_s == 0.2
+    assert clamped.camera_motion.overlay_transition.outro_s == 6.0

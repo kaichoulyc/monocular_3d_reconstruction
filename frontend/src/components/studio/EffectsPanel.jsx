@@ -119,9 +119,11 @@ export default function EffectsPanel({
   videoExport,
   hasHybrid,
   hasScene,
+  hasPhoto,
   ffmpegAvailable,
   onChangeCameraMotion,
   onAddKeyframe,
+  onInsertHomeKeyframe,
   onUpdateKeyframe,
   onJumpKeyframe,
   onDeleteKeyframe,
@@ -233,9 +235,11 @@ export default function EffectsPanel({
         videoExport={videoExport}
         hasHybrid={hasHybrid}
         hasScene={hasScene}
+        hasPhoto={hasPhoto}
         ffmpegAvailable={ffmpegAvailable}
         onChangeCameraMotion={onChangeCameraMotion}
         onAddKeyframe={onAddKeyframe}
+        onInsertHomeKeyframe={onInsertHomeKeyframe}
         onUpdateKeyframe={onUpdateKeyframe}
         onJumpKeyframe={onJumpKeyframe}
         onDeleteKeyframe={onDeleteKeyframe}

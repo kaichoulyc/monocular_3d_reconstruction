@@ -37,11 +37,22 @@ export const PATH_LOOP_MODES = [
   { id: "one_way", label: "One-Way" },
 ];
 
+export const DEFAULT_OVERLAY_TRANSITION = {
+  enabled: false,
+  intro_s: 1.2,
+  outro_enabled: false,
+  outro_s: 1.2,
+};
+
 export const DEFAULT_CAMERA_MOTION = {
   mode: "preset",
   preset: "subtle_drift",
   intensity: 0.35,
   loop_mode: "ping_pong",
+  smoothness: 0.5,
+  start_hold_s: 0,
+  end_hold_s: 0,
+  overlay_transition: { ...DEFAULT_OVERLAY_TRANSITION },
   keyframes: [],
 };
 
@@ -121,17 +132,59 @@ function clonePose(pose) {
   };
 }
 
+function clampFinite(raw, fallback, lo, hi) {
+  const num = Number(raw);
+  return Number.isFinite(num) ? clamp(num, lo, hi) : fallback;
+}
+
+export function normalizeOverlayTransition(raw) {
+  if (!raw || typeof raw !== "object") {
+    return { ...DEFAULT_OVERLAY_TRANSITION };
+  }
+  return {
+    enabled: Boolean(raw.enabled),
+    intro_s: clampFinite(raw.intro_s, DEFAULT_OVERLAY_TRANSITION.intro_s, 0.2, 6),
+    outro_enabled: Boolean(raw.outro_enabled),
+    outro_s: clampFinite(raw.outro_s, DEFAULT_OVERLAY_TRANSITION.outro_s, 0.2, 6),
+  };
+}
+
 export function normalizeCameraMotion(raw) {
   if (!raw || typeof raw !== "object") {
-    return { ...DEFAULT_CAMERA_MOTION, keyframes: [] };
+    return {
+      ...DEFAULT_CAMERA_MOTION,
+      overlay_transition: { ...DEFAULT_OVERLAY_TRANSITION },
+      keyframes: [],
+    };
   }
   const mode = VALID_MODES.has(raw.mode) ? raw.mode : "preset";
   const preset = VALID_PRESETS.has(raw.preset) ? raw.preset : "subtle_drift";
   const loopMode = VALID_LOOPS.has(raw.loop_mode) ? raw.loop_mode : "ping_pong";
-  const intensityRaw = Number(raw.intensity);
-  const intensity = Number.isFinite(intensityRaw)
-    ? clamp(intensityRaw, 0, 1)
-    : DEFAULT_CAMERA_MOTION.intensity;
+  const intensity = clampFinite(
+    raw.intensity,
+    DEFAULT_CAMERA_MOTION.intensity,
+    0,
+    1,
+  );
+  const smoothness = clampFinite(
+    raw.smoothness,
+    DEFAULT_CAMERA_MOTION.smoothness,
+    0,
+    1,
+  );
+  const startHoldS = clampFinite(
+    raw.start_hold_s,
+    DEFAULT_CAMERA_MOTION.start_hold_s,
+    0,
+    10,
+  );
+  const endHoldS = clampFinite(
+    raw.end_hold_s,
+    DEFAULT_CAMERA_MOTION.end_hold_s,
+    0,
+    10,
+  );
+  const overlayTransition = normalizeOverlayTransition(raw.overlay_transition);
   const keyframes = Array.isArray(raw.keyframes)
     ? raw.keyframes
         .filter((kf) => kf && typeof kf === "object")
@@ -142,7 +195,17 @@ export function normalizeCameraMotion(raw) {
           fov: clamp(Number(kf.fov) || 45, 5, 140),
         }))
     : [];
-  return { mode, preset, intensity, loop_mode: loopMode, keyframes };
+  return {
+    mode,
+    preset,
+    intensity,
+    loop_mode: loopMode,
+    smoothness,
+    start_hold_s: startHoldS,
+    end_hold_s: endHoldS,
+    overlay_transition: overlayTransition,
+    keyframes,
+  };
 }
 
 function computeBasis(homePose) {
@@ -192,7 +255,8 @@ export function evaluatePresetPose(homePose, opts = {}, u = 0) {
   const fovRad = (home.fov * Math.PI) / 180;
   const baseMaxAngle = Math.min(0.14, fovRad * 0.16);
   const amp = baseMaxAngle * intensity;
-  const theta = t * Math.PI * 2;
+  const easedPhase = opts.easeEndpoints ? smootherstep(t) : t;
+  const theta = easedPhase * Math.PI * 2;
 
   if (preset === "subtle_drift") {
     const yaw = amp * Math.sin(theta);
@@ -205,7 +269,7 @@ export function evaluatePresetPose(homePose, opts = {}, u = 0) {
   }
 
   if (preset === "slow_push") {
-    const s = 0.5 - 0.5 * Math.cos(theta);
+    const s = 0.5 - 0.5 * Math.cos(t * Math.PI * 2);
     const offset = basis.dist * 0.14 * intensity * s;
     return {
       position: add3(home.position, scale3(basis.forward, offset)),
@@ -225,7 +289,10 @@ export function evaluatePresetPose(homePose, opts = {}, u = 0) {
   }
 
   // ken_burns
-  const s = loopMode === "one_way" ? smootherstep(t) : 0.5 - 0.5 * Math.cos(theta);
+  const s =
+    loopMode === "one_way"
+      ? smootherstep(t)
+      : 0.5 - 0.5 * Math.cos(t * Math.PI * 2);
   const yaw = (s - 0.5) * amp * 1.2;
   const push = basis.dist * 0.06 * intensity * s;
   const orbited = orbitAroundTarget(home.target, basis, yaw, 0);
@@ -236,99 +303,190 @@ export function evaluatePresetPose(homePose, opts = {}, u = 0) {
   };
 }
 
-function knotStep(p0, p1) {
-  return Math.max(1e-4, Math.sqrt(len3(sub3(p1, p0))));
+function solveTridiagonal(lower, diag, upper, rhs) {
+  const n = diag.length;
+  const cPrime = new Array(n);
+  const dPrime = new Array(n);
+  cPrime[0] = n > 1 ? upper[0] / diag[0] : 0;
+  dPrime[0] = rhs[0] / diag[0];
+  for (let i = 1; i < n; i += 1) {
+    const denom = diag[i] - lower[i] * cPrime[i - 1];
+    cPrime[i] = i < n - 1 ? upper[i] / denom : 0;
+    dPrime[i] = (rhs[i] - lower[i] * dPrime[i - 1]) / denom;
+  }
+  const x = new Array(n);
+  x[n - 1] = dPrime[n - 1];
+  for (let i = n - 2; i >= 0; i -= 1) {
+    x[i] = dPrime[i] - cPrime[i] * x[i + 1];
+  }
+  return x;
 }
 
-function catmullRomCentripetal3(p0, p1, p2, p3, u) {
-  const t0 = 0;
-  const t1 = t0 + knotStep(p0, p1);
-  const t2 = t1 + knotStep(p1, p2);
-  const t3 = t2 + knotStep(p2, p3);
-  const t = t1 + clamp(u, 0, 1) * (t2 - t1);
-
-  const a1 = add3(
-    scale3(p0, (t1 - t) / (t1 - t0)),
-    scale3(p1, (t - t0) / (t1 - t0)),
-  );
-  const a2 = add3(
-    scale3(p1, (t2 - t) / (t2 - t1)),
-    scale3(p2, (t - t1) / (t2 - t1)),
-  );
-  const a3 = add3(
-    scale3(p2, (t3 - t) / (t3 - t2)),
-    scale3(p3, (t - t2) / (t3 - t2)),
-  );
-
-  const b1 = add3(
-    scale3(a1, (t2 - t) / (t2 - t0)),
-    scale3(a2, (t - t0) / (t2 - t0)),
-  );
-  const b2 = add3(
-    scale3(a2, (t3 - t) / (t3 - t1)),
-    scale3(a3, (t - t1) / (t3 - t1)),
-  );
-
-  return add3(
-    scale3(b1, (t2 - t) / (t2 - t1)),
-    scale3(b2, (t - t1) / (t2 - t1)),
-  );
+function solveNaturalBSplineControlPoints(values) {
+  const n = values.length;
+  if (n < 3) return [...values];
+  const m = n - 2;
+  const lower = new Array(m).fill(1);
+  const diag = new Array(m).fill(4);
+  const upper = new Array(m).fill(1);
+  const rhs = new Array(m);
+  for (let k = 0; k < m; k += 1) {
+    rhs[k] = 6 * values[k + 1];
+  }
+  rhs[0] -= values[0];
+  rhs[m - 1] -= values[n - 1];
+  const interior = solveTridiagonal(lower, diag, upper, rhs);
+  return [values[0], ...interior, values[n - 1]];
 }
 
-function catmullRomScalar(v0, v1, v2, v3, u) {
+function solvePeriodicBSplineControlPoints(values) {
+  const n = values.length;
+  if (n < 3) return [...values];
+  const lower = new Array(n).fill(1);
+  const diag = new Array(n).fill(4);
+  const upper = new Array(n).fill(1);
+  diag[0] = 3;
+  diag[n - 1] = 3;
+  const rhs = values.map((v) => 6 * v);
+  const u = new Array(n).fill(0);
+  u[0] = 1;
+  u[n - 1] = 1;
+  const y = solveTridiagonal(lower, diag, upper, rhs);
+  const z = solveTridiagonal(lower, diag, upper, u);
+  const factor = (y[0] + y[n - 1]) / (1 + z[0] + z[n - 1]);
+  return y.map((yi, i) => yi - factor * z[i]);
+}
+
+function buildSmoothedControlPoints1D(values, closed, smoothness) {
+  const n = values.length;
+  if (n < 3) return [...values];
+  const s = clamp(smoothness, 0, 1);
+  const qInterp = closed
+    ? solvePeriodicBSplineControlPoints(values)
+    : solveNaturalBSplineControlPoints(values);
+  const q = values.map((v, i) => qInterp[i] * (1 - s) + v * s);
+  if (closed) {
+    // Pin B(0) = B(1) = values[0] while keeping exact C2 periodicity.
+    q[0] = (6 * values[0] - q[n - 1] - q[1]) / 4;
+  }
+  return q;
+}
+
+function ctrlAt1D(q, i, closed) {
+  const n = q.length;
+  if (closed) return q[((i % n) + n) % n];
+  if (i < 0) return 2 * q[0] - q[1];
+  if (i >= n) return 2 * q[n - 1] - q[n - 2];
+  return q[i];
+}
+
+function evalCubicBSpline1D(q, closed, seg, u) {
   const t = clamp(u, 0, 1);
   const t2 = t * t;
   const t3 = t2 * t;
+  const inv = 1 - t;
+  const b0 = (inv * inv * inv) / 6;
+  const b1 = (3 * t3 - 6 * t2 + 4) / 6;
+  const b2 = (-3 * t3 + 3 * t2 + 3 * t + 1) / 6;
+  const b3 = t3 / 6;
   return (
-    0.5 *
-    (2 * v1 +
-      (-v0 + v2) * t +
-      (2 * v0 - 5 * v1 + 4 * v2 - v3) * t2 +
-      (-v0 + 3 * v1 - 3 * v2 + v3) * t3)
+    b0 * ctrlAt1D(q, seg - 1, closed) +
+    b1 * ctrlAt1D(q, seg, closed) +
+    b2 * ctrlAt1D(q, seg + 1, closed) +
+    b3 * ctrlAt1D(q, seg + 2, closed)
   );
 }
 
-function sampleRawSpline(keyframes, closed, segIndex, localU) {
-  const n = keyframes.length;
-  const idx = (i) => {
-    if (closed) return ((i % n) + n) % n;
-    return clamp(i, 0, n - 1);
-  };
-  const k0 = keyframes[idx(segIndex - 1)];
-  const k1 = keyframes[idx(segIndex)];
-  const k2 = keyframes[idx(segIndex + 1)];
-  const k3 = keyframes[idx(segIndex + 2)];
-  return {
-    position: catmullRomCentripetal3(k0.position, k1.position, k2.position, k3.position, localU),
-    target: catmullRomCentripetal3(k0.target, k1.target, k2.target, k3.target, localU),
-    fov: clamp(catmullRomScalar(k0.fov, k1.fov, k2.fov, k3.fov, localU), 5, 140),
-  };
+function sampleRawBSpline(controls, closed, segIndex, localU, fallbackDir) {
+  const position = [
+    evalCubicBSpline1D(controls.posX, closed, segIndex, localU),
+    evalCubicBSpline1D(controls.posY, closed, segIndex, localU),
+    evalCubicBSpline1D(controls.posZ, closed, segIndex, localU),
+  ];
+  let target = [
+    evalCubicBSpline1D(controls.tgtX, closed, segIndex, localU),
+    evalCubicBSpline1D(controls.tgtY, closed, segIndex, localU),
+    evalCubicBSpline1D(controls.tgtZ, closed, segIndex, localU),
+  ];
+  if (len3(sub3(target, position)) < 1e-3) {
+    target = add3(position, scale3(fallbackDir, 1e-2));
+  }
+  const fov = clamp(
+    evalCubicBSpline1D(controls.fov, closed, segIndex, localU),
+    5,
+    140,
+  );
+  return { position, target, fov };
 }
 
-export function buildArcLengthSpline(keyframes, closed = false) {
+function computePoseStepDistance(prev, next, refDist) {
+  const dp = len3(sub3(next.position, prev.position));
+  const dirPrev = norm3(sub3(prev.target, prev.position));
+  const dirNext = norm3(sub3(next.target, next.position));
+  const dAngle = Math.acos(clamp(dot3(dirPrev, dirNext), -1, 1));
+  const dFovRad = (Math.abs(next.fov - prev.fov) * Math.PI) / 180;
+  return Math.hypot(dp, dAngle * refDist * 0.55, dFovRad * refDist * 0.45);
+}
+
+export function buildArcLengthSpline(keyframes, closed = false, smoothness = 0.5) {
   const list = Array.isArray(keyframes) ? keyframes.map(clonePose) : [];
   const isClosed = Boolean(closed) && list.length >= 3;
+  const smooth = clampFinite(smoothness, DEFAULT_CAMERA_MOTION.smoothness, 0, 1);
   const segCount = list.length < 2 ? 0 : isClosed ? list.length : list.length - 1;
   const cumulative = [0];
   let totalLength = 0;
 
+  let controls = null;
+  let fallbackDir = [0, 0, -1];
+  if (list.length >= 1) {
+    fallbackDir = norm3(sub3(list[0].target, list[0].position), [0, 0, -1]);
+  }
   if (segCount > 0) {
-    let prev = list[0].position;
+    controls = {
+      posX: buildSmoothedControlPoints1D(list.map((k) => k.position[0]), isClosed, smooth),
+      posY: buildSmoothedControlPoints1D(list.map((k) => k.position[1]), isClosed, smooth),
+      posZ: buildSmoothedControlPoints1D(list.map((k) => k.position[2]), isClosed, smooth),
+      tgtX: buildSmoothedControlPoints1D(list.map((k) => k.target[0]), isClosed, smooth),
+      tgtY: buildSmoothedControlPoints1D(list.map((k) => k.target[1]), isClosed, smooth),
+      tgtZ: buildSmoothedControlPoints1D(list.map((k) => k.target[2]), isClosed, smooth),
+      fov: buildSmoothedControlPoints1D(list.map((k) => k.fov), isClosed, smooth),
+    };
+    const meanDist =
+      list.reduce((sum, kf) => sum + len3(sub3(kf.target, kf.position)), 0) /
+      list.length;
+    const refDist = Math.max(1.0, meanDist);
+    let prev = sampleRawBSpline(controls, isClosed, 0, 0, fallbackDir);
     for (let seg = 0; seg < segCount; seg += 1) {
       for (let s = 1; s <= ARC_SAMPLES_PER_SEG; s += 1) {
-        const pt = sampleRawSpline(list, isClosed, seg, s / ARC_SAMPLES_PER_SEG).position;
-        totalLength += len3(sub3(pt, prev));
+        const pt = sampleRawBSpline(
+          controls,
+          isClosed,
+          seg,
+          s / ARC_SAMPLES_PER_SEG,
+          fallbackDir,
+        );
+        totalLength += computePoseStepDistance(prev, pt, refDist);
         cumulative.push(totalLength);
         prev = pt;
       }
     }
   }
 
-  return { keyframes: list, closed: isClosed, segCount, cumulative, totalLength };
+  return {
+    keyframes: list,
+    closed: isClosed,
+    smoothness: smooth,
+    controls,
+    fallbackDir,
+    segCount,
+    cumulative,
+    totalLength,
+  };
 }
 
 function evaluateSplineAtFraction(spline, s) {
-  const { keyframes, closed, segCount, cumulative, totalLength } = spline;
+  const { keyframes, closed, controls, fallbackDir, segCount, cumulative, totalLength } =
+    spline;
   if (keyframes.length === 0) return null;
   if (keyframes.length === 1) return clonePose(keyframes[0]);
   const f = clamp(s, 0, 1);
@@ -345,8 +503,6 @@ function evaluateSplineAtFraction(spline, s) {
     };
   }
 
-  // Fallback to uniform parameter spacing when camera position doesn't move
-  // (e.g., pure pan/zoom keyframes at the same tripod point).
   let param = f * segCount;
   if (totalLength > 1e-4) {
     const targetDist = f * totalLength;
@@ -360,41 +516,156 @@ function evaluateSplineAtFraction(spline, s) {
     const d0 = cumulative[lo];
     const d1 = cumulative[hi];
     const alpha = d1 > d0 ? (targetDist - d0) / (d1 - d0) : 0;
-    param = ((lo + alpha) / ARC_SAMPLES_PER_SEG);
+    param = (lo + alpha) / ARC_SAMPLES_PER_SEG;
   }
 
   const seg = Math.min(segCount - 1, Math.floor(param));
   const localU = clamp(param - seg, 0, 1);
-  return sampleRawSpline(keyframes, closed, seg, localU);
+  return sampleRawBSpline(controls, closed, seg, localU, fallbackDir);
 }
 
-export function evaluateKeyframePath(keyframes, loopMode, u, homePose) {
+function mapLoopFraction(effectiveMode, u, easeLoopEndpoints) {
+  const t = clamp(u, 0, 1);
+  if (effectiveMode === "ping_pong") {
+    return 0.5 - 0.5 * Math.cos(t * Math.PI * 2);
+  }
+  if (effectiveMode === "one_way" || easeLoopEndpoints) {
+    return smootherstep(t);
+  }
+  return t;
+}
+
+export function evaluateKeyframePath(keyframes, loopMode, u, homePose, opts = {}) {
   const home = clonePose(homePose);
   const list = Array.isArray(keyframes) ? keyframes.map(clonePose) : [];
   if (list.length === 0) return home;
   if (list.length === 1) return clonePose(list[0]);
 
+  const smoothness =
+    typeof opts === "number"
+      ? clampFinite(opts, DEFAULT_CAMERA_MOTION.smoothness, 0, 1)
+      : clampFinite(opts?.smoothness, DEFAULT_CAMERA_MOTION.smoothness, 0, 1);
+  const easeLoopEndpoints =
+    typeof opts === "object" && opts !== null ? Boolean(opts.easeLoopEndpoints) : false;
+
   const effectiveMode =
     loopMode === "closed" && list.length < 3 ? "ping_pong" : loopMode;
   const closed = effectiveMode === "closed";
-  const spline = buildArcLengthSpline(list, closed);
-  const t = clamp(u, 0, 1);
-
-  let s = t;
-  if (effectiveMode === "ping_pong") {
-    s = 0.5 - 0.5 * Math.cos(t * Math.PI * 2);
-  } else if (effectiveMode === "one_way") {
-    s = smootherstep(t);
-  }
+  const spline = buildArcLengthSpline(list, closed, smoothness);
+  const s = mapLoopFraction(effectiveMode, u, easeLoopEndpoints);
 
   return evaluateSplineAtFraction(spline, s) || home;
+}
+
+export function resolveMotionTimeline(motionDurationSec, cameraMotion) {
+  const motion = normalizeCameraMotion(cameraMotion);
+  const motionSec = Math.max(0.5, Number(motionDurationSec) || 6);
+  const startHoldSec = motion.start_hold_s;
+  const endHoldSec = motion.end_hold_s;
+  return {
+    motionSec,
+    startHoldSec,
+    endHoldSec,
+    totalDurationSec: startHoldSec + motionSec + endHoldSec,
+  };
+}
+
+export function remapHoldTimeToCameraU(tSec, timeline) {
+  const startHoldSec = Math.max(0, Number(timeline?.startHoldSec) || 0);
+  const motionSec = Math.max(0.5, Number(timeline?.motionSec) || 6);
+  const t = Number(tSec) || 0;
+  if (t <= startHoldSec) return 0;
+  if (t >= startHoldSec + motionSec) return 1;
+  return (t - startHoldSec) / motionSec;
+}
+
+export function evaluateOverlayOpacity(tSec, timeline, overlayTransition) {
+  const ov = normalizeOverlayTransition(overlayTransition);
+  if (!ov.enabled) return 0;
+  const t = Math.max(0, Number(tSec) || 0);
+  const startHoldSec = Math.max(0, Number(timeline?.startHoldSec) || 0);
+  const endHoldSec = Math.max(0, Number(timeline?.endHoldSec) || 0);
+  const totalSec = Math.max(
+    0.5,
+    Number(timeline?.totalDurationSec) || startHoldSec + 6 + endHoldSec,
+  );
+
+  const introS = ov.intro_s;
+  const introStart = Math.max(0, startHoldSec - introS);
+  const introEnd = introStart + introS;
+  let introAlpha = 0;
+  if (t <= introStart) introAlpha = 1;
+  else if (t < introEnd) introAlpha = 1 - smootherstep((t - introStart) / introS);
+
+  let outroAlpha = 0;
+  if (ov.outro_enabled) {
+    const outroS = ov.outro_s;
+    const outroStart = Math.max(0, Math.min(totalSec - outroS, totalSec - endHoldSec));
+    const outroEnd = outroStart + outroS;
+    if (t >= outroEnd) outroAlpha = 1;
+    else if (t > outroStart) outroAlpha = smootherstep((t - outroStart) / outroS);
+  }
+
+  return clamp(Math.max(introAlpha, outroAlpha), 0, 1);
+}
+
+export function createCameraMotionSampler(
+  cameraMotion,
+  homePose,
+  motionDurationSec = 6,
+) {
+  const motion = normalizeCameraMotion(cameraMotion);
+  const home = clonePose(homePose);
+  const timeline = resolveMotionTimeline(motionDurationSec, motion);
+  const hasHolds = timeline.startHoldSec > 0 || timeline.endHoldSec > 0;
+  const useCustom = motion.mode === "custom_path" && motion.keyframes.length > 0;
+  const effectiveMode =
+    motion.loop_mode === "closed" && motion.keyframes.length < 3
+      ? "ping_pong"
+      : motion.loop_mode;
+  const isOneWay =
+    effectiveMode === "one_way" &&
+    (useCustom || motion.preset === "ken_burns");
+  const spline =
+    useCustom && motion.keyframes.length >= 2
+      ? buildArcLengthSpline(
+          motion.keyframes,
+          effectiveMode === "closed",
+          motion.smoothness,
+        )
+      : null;
+
+  const evaluateAtU = (u) => {
+    if (useCustom) {
+      if (motion.keyframes.length === 1) return clonePose(motion.keyframes[0]);
+      const s = mapLoopFraction(effectiveMode, u, hasHolds);
+      return evaluateSplineAtFraction(spline, s) || home;
+    }
+    return evaluatePresetPose(
+      home,
+      { ...motion, easeEndpoints: hasHolds },
+      u,
+    );
+  };
+
+  return {
+    motion,
+    timeline,
+    isOneWay,
+    evaluateAtU,
+    evaluateAtTime: (tSec) => evaluateAtU(remapHoldTimeToCameraU(tSec, timeline)),
+    overlayOpacityAtTime: (tSec) =>
+      evaluateOverlayOpacity(tSec, timeline, motion.overlay_transition),
+  };
 }
 
 export function evaluateCameraMotion(cameraMotion, homePose, u) {
   const motion = normalizeCameraMotion(cameraMotion);
   const home = clonePose(homePose);
   if (motion.mode === "custom_path" && motion.keyframes.length > 0) {
-    return evaluateKeyframePath(motion.keyframes, motion.loop_mode, u, home);
+    return evaluateKeyframePath(motion.keyframes, motion.loop_mode, u, home, {
+      smoothness: motion.smoothness,
+    });
   }
   return evaluatePresetPose(home, motion, u);
 }
@@ -404,7 +675,7 @@ export function sampleCameraPathPositions(cameraMotion, homePose, sampleCount = 
   const count = Math.max(2, Math.round(sampleCount));
   if (motion.mode === "custom_path" && motion.keyframes.length >= 2) {
     const closed = motion.loop_mode === "closed" && motion.keyframes.length >= 3;
-    const spline = buildArcLengthSpline(motion.keyframes, closed);
+    const spline = buildArcLengthSpline(motion.keyframes, closed, motion.smoothness);
     const pts = [];
     for (let i = 0; i <= count; i += 1) {
       const pose = evaluateSplineAtFraction(spline, i / count);

@@ -3,6 +3,7 @@ import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import {
+  createCameraMotionSampler,
   evaluateCameraMotion,
   sampleCameraPathPositions,
 } from "./cameraPath.js";
@@ -110,6 +111,8 @@ export class HybridEngine {
       this.tween = null;
       if (this.cameraPreview) {
         this.cameraPreview = null;
+        this.cameraPreviewSampler = null;
+        this.callbacks.onPreviewOverlayOpacity?.(null);
         this.callbacks.onCameraPreviewChange?.(false);
       }
     });
@@ -169,6 +172,9 @@ export class HybridEngine {
     this.cameraPathMotion = null;
     this.cameraPathVisible = true;
     this.cameraPreview = null;
+    this.cameraPreviewSampler = null;
+    this.previewMotionDurationSec = 6;
+    this.exportLoopDurationOverride = null;
     this.offlineExportState = null;
 
     this.raycaster = new THREE.Raycaster();
@@ -403,7 +409,10 @@ export class HybridEngine {
   }
 
   _updateEffectsFrame(dtSec) {
-    const loopDur = Math.max(0.5, Number(this.effects?.loop_duration_s) || 4.0);
+    const loopDur =
+      this.exportLoopDurationOverride ??
+      this.cameraPreviewSampler?.timeline?.totalDurationSec ??
+      Math.max(0.5, Number(this.effects?.loop_duration_s) || 4.0);
     if (this.playing) {
       this.animTime += dtSec;
     }
@@ -512,9 +521,17 @@ export class HybridEngine {
       }
 
       this._updateEffectsFrame(dtSec);
-      if (this.cameraPreview) {
+      if (this.cameraPreviewSampler) {
+        const loopDur = this.cameraPreviewSampler.timeline.totalDurationSec;
+        const t = ((this.animTime % loopDur) + loopDur) % loopDur;
+        this.applyCameraPose(this.cameraPreviewSampler.evaluateAtTime(t));
+        const ov = this.cameraPreviewSampler.motion.overlay_transition.enabled
+          ? this.cameraPreviewSampler.overlayOpacityAtTime(t)
+          : null;
+        this.callbacks.onPreviewOverlayOpacity?.(ov);
+      } else if (this.cameraPreview) {
         const loopDur = Math.max(0.5, Number(this.effects?.loop_duration_s) || 6.0);
-        const u = ((this.animTime % loopDur) + loopDur) % loopDur / loopDur;
+        const u = (((this.animTime % loopDur) + loopDur) % loopDur) / loopDur;
         const pose = evaluateCameraMotion(
           this.cameraPreview,
           this.getHomeCameraPose(),
@@ -944,6 +961,8 @@ export class HybridEngine {
   jumpToKeyframe(kf) {
     if (!kf) return;
     this.cameraPreview = null;
+    this.cameraPreviewSampler = null;
+    this.callbacks.onPreviewOverlayOpacity?.(null);
     this.callbacks.onCameraPreviewChange?.(false);
     this._startTween(kf.position, kf.target, kf.fov);
   }
@@ -1014,15 +1033,35 @@ export class HybridEngine {
     }
   }
 
-  setCameraPreview(cameraMotion, enabled) {
+  setCameraPreview(cameraMotion, enabled, motionDurationSec = 6) {
     this.tween = null;
-    this.cameraPreview = enabled ? cameraMotion : null;
-    if (enabled && !this.playing) {
-      this.playing = true;
+    if (enabled && cameraMotion) {
+      const wasPreviewing = Boolean(this.cameraPreview);
+      const dur = Math.max(0.5, Number(motionDurationSec) || this.previewMotionDurationSec || 6);
+      this.previewMotionDurationSec = dur;
+      this.cameraPreview = cameraMotion;
+      this.cameraPreviewSampler = createCameraMotionSampler(
+        cameraMotion,
+        this.getHomeCameraPose(),
+        dur,
+      );
+      if (!wasPreviewing) {
+        this.animTime = 0;
+      } else {
+        const total = this.cameraPreviewSampler.timeline.totalDurationSec;
+        this.animTime = ((this.animTime % total) + total) % total;
+      }
+      if (!this.playing) {
+        this.playing = true;
+      }
+    } else {
+      this.cameraPreview = null;
+      this.cameraPreviewSampler = null;
+      this.callbacks.onPreviewOverlayOpacity?.(null);
     }
   }
 
-  beginOfflineExport(width, height) {
+  beginOfflineExport(width, height, opts = {}) {
     if (this.offlineExportState) return;
     if (this.rafId) {
       cancelAnimationFrame(this.rafId);
@@ -1035,6 +1074,8 @@ export class HybridEngine {
       playing: this.playing,
       animTime: this.animTime,
       cameraPreview: this.cameraPreview,
+      cameraPreviewSampler: this.cameraPreviewSampler,
+      exportLoopDurationOverride: this.exportLoopDurationOverride,
       cameraPose: this.getCameraPose(),
       aspect: this.camera.aspect,
       pixelRatio: this.renderer.getPixelRatio(),
@@ -1052,6 +1093,12 @@ export class HybridEngine {
 
     this.tween = null;
     this.cameraPreview = null;
+    this.cameraPreviewSampler = null;
+    this.exportLoopDurationOverride =
+      Number.isFinite(opts?.loopDurationSec) && opts.loopDurationSec > 0
+        ? Number(opts.loopDurationSec)
+        : null;
+    this.callbacks.onPreviewOverlayOpacity?.(null);
     this.playing = false;
     this.selectedHelper.visible = false;
     this.hoverHelper.visible = false;
@@ -1112,6 +1159,8 @@ export class HybridEngine {
     this.playing = saved.playing;
     this.animTime = saved.animTime;
     this.cameraPreview = saved.cameraPreview;
+    this.cameraPreviewSampler = saved.cameraPreviewSampler;
+    this.exportLoopDurationOverride = saved.exportLoopDurationOverride;
     this.paused = saved.paused;
     if (!this.paused && !this.disposed) {
       this.lastFpsTime = performance.now();
