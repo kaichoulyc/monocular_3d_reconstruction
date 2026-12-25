@@ -10,6 +10,10 @@ import {
   appendCacheBust,
   computeFlyToCameraPose,
   computeFrontAnchoredZ,
+  defaultSwayParams,
+  isHangingSwayType,
+  isLightPropType,
+  isObjectWindEnabled,
   normalizeDisplayMode,
 } from "./hybridHelpers.js";
 import { LightFx, gltfToCvPosition } from "./lightFx.js";
@@ -130,6 +134,7 @@ export class HybridEngine {
     this.waterPhaseBPly = null;
     this.effects = null;
     this.lightBoost = 1.0;
+    this.raySpeed = 1.0;
     this.playing = true;
     this.placingLight = false;
     this.animTime = 0;
@@ -400,11 +405,12 @@ export class HybridEngine {
   _updateEffectsFrame(dtSec) {
     const loopDur = Math.max(0.5, Number(this.effects?.loop_duration_s) || 4.0);
     if (this.playing) {
-      this.animTime = (this.animTime + dtSec) % loopDur;
+      this.animTime += dtSec;
     }
     const t = this.animTime;
+    const dynoT = ((t % loopDur) + loopDur) % loopDur;
     for (const fx of [this.dynoFxA, this.dynoFxB]) {
-      fx.uTime.value = t;
+      fx.uTime.value = dynoT;
       fx.uLoopDuration.value = loopDur;
     }
     this.lightFx.update(
@@ -413,18 +419,31 @@ export class HybridEngine {
       loopDur,
       [this.dynoFxA, this.dynoFxB],
       this.lightBoost,
+      this.raySpeed,
     );
     this.waterFx.update(t, loopDur);
-    const wind = Number(this.effects?.wind_sway ?? 1.0);
+    const wind = Math.max(0, Number(this.effects?.wind_sway ?? 1.0));
+    const windTypes = Array.isArray(this.effects?.wind_object_types)
+      ? this.effects.wind_object_types
+      : null;
     const omega = (2 * Math.PI) / loopDur;
     const useUnlit = this.state.shading === "unlit" || this.state.wireframe;
     for (const item of this.state.objects) {
-      if (!item.swayAmp || !item.root.visible) continue;
-      const amp = item.swayAmp * wind;
-      item.root.rotation.z = Math.sin(omega * t + item.swayPhase) * amp;
-      item.root.rotation.x =
-        Math.cos(omega * t + item.swayPhase * 1.3) * amp * 0.5;
-      if (item.glowMeshes?.length) {
+      if (!item.root.visible) continue;
+      const windOn =
+        wind > 0.0001 &&
+        item.baseSwayAmp > 0 &&
+        isObjectWindEnabled(item, windTypes);
+      if (windOn) {
+        const amp = item.baseSwayAmp * wind;
+        item.root.rotation.z = Math.sin(omega * t + item.swayPhase) * amp;
+        item.root.rotation.x =
+          Math.cos(omega * t + item.swayPhase * 1.3) * amp * 0.5;
+      } else if (item.root.rotation.z !== 0 || item.root.rotation.x !== 0) {
+        item.root.rotation.z = 0;
+        item.root.rotation.x = 0;
+      }
+      if (item.hasGlow && item.glowMeshes?.length) {
         const wave =
           0.55 * Math.sin(omega * 2 * t + item.swayPhase) +
           0.3 * Math.sin(omega * 4 * t + item.swayPhase * 1.7) +
@@ -605,6 +624,7 @@ export class HybridEngine {
         lengthFactor: o.lengthFactor,
         cutoutApplied: Boolean(o.cutoutApplied),
         hasMask: Boolean(o.hasMask),
+        manifestSwayAmp: Number(o.manifestSwayAmp) || 0,
       })),
     );
   }
@@ -699,7 +719,8 @@ export class HybridEngine {
   async _loadInstances(instances, loader, token) {
     if (!Array.isArray(instances) || instances.length === 0) return;
     const heroCache = new Map();
-    for (const entry of instances) {
+    for (let instIdx = 0; instIdx < instances.length; instIdx += 1) {
+      const entry = instances[instIdx];
       if (this.disposed || token !== this.loadToken) return;
       const heroPath = entry.hero_glb;
       if (!heroPath) continue;
@@ -720,6 +741,7 @@ export class HybridEngine {
         const clone = heroRoot.clone(true);
         // Prepare materials after clone(): Three.js JSON-serializes userData during copy().
         this._prepareMeshMaterials(clone);
+        const hasGlow = isLightPropType(entry.prompt || entry.label || "");
         const tintArr = Array.isArray(entry.tint_rgb) ? entry.tint_rgb : [1.0, 0.45, 0.18];
         const tintColor = new THREE.Color().setRGB(
           Number(tintArr[0]) || 1.0,
@@ -731,17 +753,19 @@ export class HybridEngine {
           if (!node.isMesh || !node.userData?.unlitMat || !node.userData?.litMat) return;
           const unlitMat = node.userData.unlitMat;
           const litMat = node.userData.litMat;
-          litMat.emissive = tintColor.clone();
-          litMat.emissiveIntensity = 0.25;
+          if (hasGlow) {
+            litMat.emissive = tintColor.clone();
+            litMat.emissiveIntensity = 0.25;
+            glowMeshes.push({
+              node,
+              unlitMat,
+              litMat,
+              baseUnlitColor: unlitMat.color.clone(),
+              tintColor: tintColor.clone(),
+            });
+          }
           node.material =
             this.state.shading === "unlit" || this.state.wireframe ? unlitMat : litMat;
-          glowMeshes.push({
-            node,
-            unlitMat,
-            litMat,
-            baseUnlitColor: unlitMat.color.clone(),
-            tintColor: tintColor.clone(),
-          });
         });
         const group = new THREE.Group();
         const entryId = entry.id || "instance";
@@ -758,6 +782,12 @@ export class HybridEngine {
         this.scene.add(group);
         const rawDisplay = entry.display ?? (entry.visible === false ? "off" : "mesh");
         const display = normalizeDisplayMode(rawDisplay, Boolean(entry.splat_file));
+        const defSway = defaultSwayParams(instIdx);
+        const manifestSwayAmp = Number(entry.sway_amp) || 0;
+        const baseSwayAmp = manifestSwayAmp > 0 ? manifestSwayAmp : defSway.amp;
+        const rawPhase = Number(entry.sway_phase);
+        const swayPhase =
+          Number.isFinite(rawPhase) && rawPhase !== 0 ? rawPhase : defSway.phase;
         this.state.objects.push({
           id: entryId,
           label: entry.label || "prop",
@@ -773,12 +803,16 @@ export class HybridEngine {
           splatLoading: false,
           frontMaxZ: 0,
           lengthFactor: 1.0,
+          hasGlow,
           glowMeshes,
-          swayPhase: Number(entry.sway_phase) || 0,
-          swayAmp: Number(entry.sway_amp) || 0,
+          manifestSwayAmp,
+          baseSwayAmp,
+          swayPhase,
+          swayAmp: baseSwayAmp,
           cutoutApplied: Boolean(entry.cutout_applied),
           hasMask: Boolean(entry.mask_file),
           root: group,
+          lengthRoot: null,
         });
       } catch (err) {
         console.error(`Failed instantiating ${entry.id || heroPath}:`, err);
@@ -817,7 +851,11 @@ export class HybridEngine {
       0.1,
       Math.min(3.0, Number(effects.light_boost ?? 1.0) || 1.0),
     );
-    this.lightFx.configure(effects.lights || [], this.lightBoost);
+    this.raySpeed =
+      effects.ray_speed != null && Number.isFinite(Number(effects.ray_speed))
+        ? Math.max(0.0, Math.min(4.0, Number(effects.ray_speed)))
+        : 1.0;
+    this.lightFx.configure(effects.lights || [], this.lightBoost, this.raySpeed);
     this.waterFx.configureFlow(effects.water, this.baseUrl, [
       this.dynoFxA,
       this.dynoFxB,
@@ -1136,7 +1174,8 @@ export class HybridEngine {
 
       const loader = new GLTFLoader();
       const objs = Array.isArray(manifest.objects) ? manifest.objects : [];
-      for (const entry of objs) {
+      for (let objIdx = 0; objIdx < objs.length; objIdx += 1) {
+        const entry = objs[objIdx];
         if (this.disposed || token !== this.loadToken) return;
         try {
           this.callbacks.onStatus?.(`Loading mesh ${entry.id}…`, false);
@@ -1154,20 +1193,42 @@ export class HybridEngine {
             for (const m of mats) disposeMaterial(m);
             return;
           }
-          const root = gltf.scene;
-          root.traverse((node) => {
+          const meshRoot = gltf.scene;
+          meshRoot.traverse((node) => {
             node.userData.hybridObjectId = entry.id;
           });
-          this._prepareMeshMaterials(root);
-          const box = new THREE.Box3().setFromObject(root);
+          this._prepareMeshMaterials(meshRoot);
+          const box = new THREE.Box3().setFromObject(meshRoot);
           const frontMaxZ = Number.isFinite(box.max.z) ? box.max.z : 0;
+          const hanging = isHangingSwayType(entry.prompt || entry.label || "");
+          const hasBounds = !box.isEmpty();
+          const pivotX = hasBounds ? (box.min.x + box.max.x) * 0.5 : 0;
+          const pivotY = hasBounds ? (hanging ? box.max.y : box.min.y) : 0;
+          const pivotZ = hasBounds ? (box.min.z + box.max.z) * 0.5 : 0;
+          const swayGroup = new THREE.Group();
+          swayGroup.name = entry.id || "object";
+          swayGroup.position.set(pivotX, pivotY, pivotZ);
+          swayGroup.userData.hybridObjectId = entry.id;
+          const pivotOffset = new THREE.Group();
+          pivotOffset.position.set(-pivotX, -pivotY, -pivotZ);
+          pivotOffset.add(meshRoot);
+          swayGroup.add(pivotOffset);
           const rawDisplay =
             entry.display ?? (entry.visible === false ? "off" : "mesh");
           const display = normalizeDisplayMode(
             rawDisplay,
             Boolean(entry.splat_file),
           );
-          this.scene.add(root);
+          this.scene.add(swayGroup);
+          const defSway = defaultSwayParams(objIdx);
+          const manifestSwayAmp = Number(entry.sway_amp) || 0;
+          const baseSwayAmp =
+            manifestSwayAmp > 0 ? manifestSwayAmp : defSway.amp;
+          const rawPhase = Number(entry.sway_phase);
+          const swayPhase =
+            Number.isFinite(rawPhase) && rawPhase !== 0
+              ? rawPhase
+              : defSway.phase;
           this.state.objects.push({
             id: entry.id,
             label: entry.label || "object",
@@ -1183,11 +1244,15 @@ export class HybridEngine {
             splatLoading: false,
             frontMaxZ,
             lengthFactor: 1.0,
-            swayPhase: 0,
-            swayAmp: 0,
+            hasGlow: false,
+            manifestSwayAmp,
+            baseSwayAmp,
+            swayPhase,
+            swayAmp: baseSwayAmp,
             cutoutApplied: Boolean(entry.cutout_applied),
             hasMask: Boolean(entry.mask_file),
-            root,
+            root: swayGroup,
+            lengthRoot: meshRoot,
           });
         } catch (err) {
           console.error(`Failed loading ${entry.glb_file}:`, err);
@@ -1380,17 +1445,20 @@ export class HybridEngine {
     if (!item) return;
     const next = Math.max(0.5, Math.min(2.5, Number(factor) || 1));
     item.lengthFactor = next;
-    item.root.scale.z = next;
-    item.root.position.z = computeFrontAnchoredZ(item.frontMaxZ, next);
+    const target = item.lengthRoot || item.root;
+    target.scale.z = next;
+    target.position.z = computeFrontAnchoredZ(item.frontMaxZ, next);
     this._updateHelpers();
     this._emitObjects();
   }
 
   resetAllLengths() {
     for (const item of this.state.objects) {
+      if (item.isInstance) continue;
       item.lengthFactor = 1.0;
-      item.root.scale.z = 1.0;
-      item.root.position.z = 0;
+      const target = item.lengthRoot || item.root;
+      target.scale.z = 1.0;
+      target.position.z = 0;
     }
     this._updateHelpers();
     this._emitObjects();

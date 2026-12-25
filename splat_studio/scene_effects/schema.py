@@ -54,6 +54,7 @@ class LightEmitter:
     cone_yaw_deg: float = 0.0
     cone_pitch_deg: float = 0.0
     ray_intensity: float = 1.0
+    ray_speed: float = 1.0
     enabled: bool = True
     source_label: str = "manual"
 
@@ -115,7 +116,9 @@ class SceneEffects:
     schema_version: int = EFFECTS_SCHEMA_VERSION
     loop_duration_s: float = DEFAULT_LOOP_DURATION_S
     wind_sway: float = 1.0
+    wind_object_types: tuple[str, ...] | None = None
     light_boost: float = 1.0
+    ray_speed: float = 1.0
     lights: tuple[LightEmitter, ...] = ()
     water: WaterEffect = field(default_factory=WaterEffect)
     mist: MistEffect = field(default_factory=MistEffect)
@@ -127,7 +130,13 @@ class SceneEffects:
             "schema_version": self.schema_version,
             "loop_duration_s": self.loop_duration_s,
             "wind_sway": self.wind_sway,
+            "wind_object_types": (
+                None
+                if self.wind_object_types is None
+                else list(self.wind_object_types)
+            ),
             "light_boost": self.light_boost,
+            "ray_speed": self.ray_speed,
             "lights": [asdict(item) for item in self.lights],
             "water": asdict(self.water),
             "mist": asdict(self.mist),
@@ -169,6 +178,7 @@ def _parse_light(raw: dict[str, Any], index: int) -> LightEmitter:
             -60.0, min(60.0, float(raw.get("cone_pitch_deg", 0.0)))
         ),
         ray_intensity=max(0.0, min(4.0, float(raw.get("ray_intensity", 1.0)))),
+        ray_speed=max(0.0, min(4.0, float(raw.get("ray_speed", 1.0)))),
         enabled=bool(raw.get("enabled", True)),
         source_label=str(raw.get("source_label", "manual")),
     )
@@ -246,6 +256,20 @@ def _parse_camera_motion(raw: dict[str, Any] | None) -> CameraMotion:
     )
 
 
+def _parse_wind_object_types(raw: object) -> tuple[str, ...] | None:
+    if raw is None or not isinstance(raw, (list, tuple)):
+        return None
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in raw:
+        key = str(item).strip().lower()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        out.append(key)
+    return tuple(out)
+
+
 def scene_effects_from_dict(raw: dict[str, Any]) -> SceneEffects:
     """Parse a JSON dictionary into a validated ``SceneEffects`` instance."""
     raw_lights = raw.get("lights")
@@ -263,7 +287,11 @@ def scene_effects_from_dict(raw: dict[str, Any]) -> SceneEffects:
             0.5, float(raw.get("loop_duration_s", DEFAULT_LOOP_DURATION_S))
         ),
         wind_sway=max(0.0, float(raw.get("wind_sway", 1.0))),
+        wind_object_types=_parse_wind_object_types(
+            raw.get("wind_object_types")
+        ),
         light_boost=max(0.1, min(3.0, float(raw.get("light_boost", 1.0)))),
+        ray_speed=max(0.0, min(4.0, float(raw.get("ray_speed", 1.0)))),
         lights=tuple(lights),
         water=_parse_water(water_raw if isinstance(water_raw, dict) else None),
         mist=_parse_mist(mist_raw if isinstance(mist_raw, dict) else None),

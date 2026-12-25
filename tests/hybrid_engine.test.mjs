@@ -5,11 +5,18 @@ import {
   appendCacheBust,
   computeFlyToCameraPose,
   computeFrontAnchoredZ,
+  defaultSwayParams,
   filterHybridObjects,
   getAccentThreeHex,
+  isDefaultWindType,
+  isHangingSwayType,
+  isLightPropType,
+  isObjectWindEnabled,
   normalizeDisplayMode,
+  normalizeObjectTypeKey,
   parsePromptList,
   parseStandaloneHybridParam,
+  resolveActiveWindTypes,
   resolveHybridSceneUrl,
   summarizeObjectClasses,
   summarizePromptGroups,
@@ -204,4 +211,85 @@ test("Three.js Object3D.clone strips userData material methods unless prepared a
   clonedMesh.userData.litMat = new THREE.MeshStandardMaterial({ color: 0xffffff });
   assert.equal(typeof clonedMesh.userData.unlitMat.color.multiplyScalar, "function");
   assert.notEqual(clonedMesh.userData.unlitMat, baseMat);
+});
+
+test("wind classification and object-type filtering helpers behave consistently", () => {
+  assert.equal(normalizeObjectTypeKey({ label: "Red Paper Lantern" }), "red paper lantern");
+  assert.equal(normalizeObjectTypeKey({ prompt: "Palm Tree" }), "palm tree");
+  assert.equal(isHangingSwayType("red paper lantern"), true);
+  assert.equal(isHangingSwayType("tree"), false);
+  assert.equal(isDefaultWindType("red paper lantern"), true);
+  assert.equal(isDefaultWindType("palm tree"), true);
+  assert.equal(isDefaultWindType("car"), false);
+  assert.equal(isLightPropType("red paper lantern"), true);
+  assert.equal(isLightPropType("tree"), false);
+
+  const s0 = defaultSwayParams(0);
+  const s1 = defaultSwayParams(1);
+  assert.ok(s0.amp >= 0.035 && s0.amp <= 0.055);
+  assert.notEqual(s0.phase, s1.phase);
+
+  const objs = [
+    { id: "c1", label: "car", manifestSwayAmp: 0 },
+    { id: "l1", label: "red paper lantern", manifestSwayAmp: 0.04 },
+    { id: "t1", label: "tree", manifestSwayAmp: 0 },
+    { id: "b1", label: "bench", manifestSwayAmp: 0 },
+  ];
+
+  // Auto mode (null/undefined)
+  assert.equal(isObjectWindEnabled(objs[0], null), false);
+  assert.equal(isObjectWindEnabled(objs[1], null), true);
+  assert.equal(isObjectWindEnabled(objs[2], null), true);
+  assert.equal(isObjectWindEnabled(objs[3], null), false);
+  assert.deepEqual([...resolveActiveWindTypes(objs, null)].sort(), [
+    "red paper lantern",
+    "tree",
+  ]);
+
+  // Explicit list mode (only car)
+  assert.equal(isObjectWindEnabled(objs[0], ["Car"]), true);
+  assert.equal(isObjectWindEnabled(objs[1], ["Car"]), false);
+  assert.deepEqual([...resolveActiveWindTypes(objs, ["Car"])], ["car"]);
+
+  // None mode (empty array)
+  assert.equal(isObjectWindEnabled(objs[1], []), false);
+  assert.deepEqual([...resolveActiveWindTypes(objs, [])], []);
+});
+
+test("world-space mesh pivot wrapper sways in place and preserves front-anchored stretching", async () => {
+  const THREE = await import("../frontend/node_modules/three/build/three.module.js");
+  // Simulate a Unique 3D mesh whose vertices live in world space around (3, 2, -25)
+  const geom = new THREE.BoxGeometry(1, 2, 2);
+  geom.translate(3, 2, -25);
+  const meshRoot = new THREE.Group();
+  meshRoot.add(new THREE.Mesh(geom, new THREE.MeshBasicMaterial()));
+  const box = new THREE.Box3().setFromObject(meshRoot);
+  const frontMaxZ = box.max.z; // -24
+  const pivotX = (box.min.x + box.max.x) * 0.5;
+  const pivotY = box.max.y; // top-pivot hanging lantern
+  const pivotZ = (box.min.z + box.max.z) * 0.5;
+
+  const swayGroup = new THREE.Group();
+  swayGroup.position.set(pivotX, pivotY, pivotZ);
+  const pivotOffset = new THREE.Group();
+  pivotOffset.position.set(-pivotX, -pivotY, -pivotZ);
+  pivotOffset.add(meshRoot);
+  swayGroup.add(pivotOffset);
+
+  // Rotating swayGroup moves bottom tip slightly (<= height), NOT orbiting 25m around origin
+  const bottomPt = new THREE.Vector3(3, 1, -25);
+  swayGroup.rotation.z = 0.2;
+  swayGroup.updateMatrixWorld(true);
+  const bottomLocal = new THREE.Vector3(0, -2, 0).applyMatrix4(swayGroup.matrixWorld);
+  assert.ok(bottomLocal.distanceTo(bottomPt) < 0.6, `expected local sway, got ${bottomLocal.distanceTo(bottomPt)}`);
+
+  // Reset sway and test front-anchored length stretching on meshRoot
+  swayGroup.rotation.z = 0;
+  const factor = 1.5;
+  meshRoot.scale.z = factor;
+  meshRoot.position.z = computeFrontAnchoredZ(frontMaxZ, factor);
+  swayGroup.updateMatrixWorld(true);
+  const stretchedBox = new THREE.Box3().setFromObject(swayGroup);
+  assert.ok(Math.abs(stretchedBox.max.z - frontMaxZ) < 1e-5);
+  assert.ok(Math.abs((stretchedBox.max.z - stretchedBox.min.z) - 3.0) < 1e-5);
 });
