@@ -1,4 +1,4 @@
-"""FastAPI routes for scene effects, sky fill, lights, props, and water."""
+"""FastAPI routes for scene effects, lights, props, and water."""
 
 from __future__ import annotations
 
@@ -35,10 +35,6 @@ from splat_studio.scene_effects.schema import (
     load_effects,
     save_effects,
     scene_effects_from_dict,
-)
-from splat_studio.scene_effects.sky_fill import (
-    SkyDomeRequest,
-    generate_sky_dome,
 )
 from splat_studio.scene_effects.water import (
     WaterDetectRequest,
@@ -150,36 +146,6 @@ async def put_scene_effects(
     except (TypeError, ValueError) as exc:
         raise HTTPException(400, f"Invalid effects payload: {exc}") from exc
     save_effects(resolved.hybrid_dir, fx)
-    return fx.to_dict()
-
-
-@router.post("/{scene_ref}/effects/auto-sky")
-async def post_auto_sky(scene_ref: str, request: Request) -> dict[str, object]:
-    """Synthesize building-free LaMa sky dome and near-sky clip depth."""
-    resolved = _resolve_scene_ref(request, scene_ref, _repo_root())
-    src = _require_source(resolved)
-    focal, hw, pivot = read_camera_meta_from_scene(
-        resolved.hybrid_dir, resolved.autosave_dir
-    )
-    ensure_hybrid_manifest(
-        EnsureManifestRequest(
-            hybrid_dir=resolved.hybrid_dir,
-            source_path=src,
-            scene_ply=resolved.scene_ply,
-            focal_px=focal,
-            image_hw=hw,
-            pivot_depth_m=pivot,
-        )
-    )
-    req = SkyDomeRequest(
-        source_path=src,
-        hybrid_dir=resolved.hybrid_dir,
-        device=device_for(),
-        focal_px=focal,
-    )
-    fx = await asyncio.get_running_loop().run_in_executor(
-        request.app.state.pool, generate_sky_dome, req
-    )
     return fx.to_dict()
 
 

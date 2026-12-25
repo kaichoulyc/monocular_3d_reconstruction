@@ -328,60 +328,6 @@ def initialize_gaussians(
     return build_gaussians_from_points(batch, device)
 
 
-def build_sky_gaussians(
-    geom: GeometryData,
-    config: RefineConfig,
-    device: torch.device,
-) -> GaussianParams | None:
-    """Lift far-sphere protected sky Gaussians from ``GeometryData``.
-
-    Returns ``None`` when no sky shell was synthesized.
-    """
-    if (
-        geom.sky_points is None
-        or geom.sky_normals is None
-        or geom.sky_rgb is None
-        or geom.sky_points.size == 0
-    ):
-        return None
-    pts = geom.sky_points.reshape(-1, 3).astype(np.float32, copy=False)
-    nrm = geom.sky_normals.reshape(-1, 3).astype(np.float32, copy=False)
-    rgb = geom.sky_rgb.reshape(-1, 3)
-    valid = (
-        np.isfinite(pts).all(axis=-1)
-        & (pts[:, 2] > 0.0)
-        & np.isfinite(nrm).all(axis=-1)
-    )
-    pts, nrm, rgb = pts[valid], nrm[valid], rgb[valid]
-    if pts.shape[0] == 0:
-        return None
-    sky_cap = max(1, min(80_000, config.init_splats // 6))
-    radius_scale = 1.6
-    if pts.shape[0] > sky_cap:
-        rng = np.random.default_rng(config.seed + 7)
-        idx = np.sort(rng.choice(pts.shape[0], size=sky_cap, replace=False))
-        pts, nrm, rgb = pts[idx], nrm[idx], rgb[idx]
-        radius_scale *= math.sqrt(valid.sum() / float(sky_cap))
-    batch = PointLiftInput(
-        points_3d=pts,
-        normals=nrm,
-        rgb=rgb,
-        focal_px=geom.focal_px,
-        sh_degree=config.sh_degree,
-        radius_scale=radius_scale,
-    )
-    sky_g = build_gaussians_from_points(batch, device)
-    logit = math.log(0.98 / 0.02)
-    return GaussianParams(
-        means=sky_g.means,
-        quats=sky_g.quats,
-        log_scales=sky_g.log_scales,
-        opacity_logits=torch.full_like(sky_g.opacity_logits, logit),
-        sh0=sky_g.sh0,
-        sh_n=sky_g.sh_n,
-    )
-
-
 def concatenate_gaussians(
     first: GaussianParams, second: GaussianParams
 ) -> GaussianParams:

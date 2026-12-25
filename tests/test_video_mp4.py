@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 from splat_studio.layered.video import (
     MAX_VIDEO_BYTES,
     FfmpegUnavailableError,
+    VideoSessionManager,
     transcode_to_mp4,
 )
 from splat_studio.server import app
@@ -23,7 +24,7 @@ def test_transcode_to_mp4_validates_payload_and_missing_ffmpeg() -> None:
     with pytest.raises(ValueError, match="empty"):
         transcode_to_mp4(b"")
 
-    with pytest.raises(ValueError, match="64 MB"):
+    with pytest.raises(ValueError, match="256 MB"):
         transcode_to_mp4(b"x" * (MAX_VIDEO_BYTES + 1))
 
     with (
@@ -87,3 +88,77 @@ def test_video_mp4_endpoint_handles_empty_missing_and_success() -> None:
     assert ok.status_code == 200
     assert ok.headers["content-type"].startswith("video/mp4")
     assert ok.content == fake_mp4
+
+
+def test_video_session_manager_validation_and_roundtrip() -> None:
+    """Validate session config, frame uploads, cancel cleanup, and ffmpeg."""
+    manager = VideoSessionManager()
+    with pytest.raises(ValueError, match="even"):
+        manager.create_session(width=63, height=64, fps=30)
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin is None:
+        pytest.skip("ffmpeg binary not available on PATH")
+
+    sid = manager.create_session(
+        width=64, height=64, fps=24, crf=14, preset="fast"
+    )
+    png_bytes = subprocess.run(
+        [
+            ffmpeg_bin,
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:s=64x64:d=0.05:r=20",
+            "-frames:v",
+            "1",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "png",
+            "-",
+        ],
+        check=True,
+        capture_output=True,
+        timeout=15,
+    ).stdout
+    manager.add_frame(sid, 0, png_bytes)
+    manager.add_frame(sid, 1, png_bytes)
+    manager.add_frame(sid, 2, png_bytes)
+    mp4_bytes = manager.finalize_session(sid)
+    assert len(mp4_bytes) > 200
+    assert b"ftyp" in mp4_bytes[:64]
+
+    sid_cancel = manager.create_session(width=64, height=64, fps=24)
+    manager.cancel_session(sid_cancel)
+    with pytest.raises(KeyError):
+        manager.add_frame(sid_cancel, 0, png_bytes)
+
+
+def test_video_sessions_endpoints() -> None:
+    """Verify HTTP routes for creating, uploading, finalizing, and canceling."""
+    client = TestClient(app)
+    bad = client.post(
+        "/api/video/sessions", json={"width": 63, "height": 64, "fps": 30}
+    )
+    assert bad.status_code == 400
+
+    with patch(
+        "splat_studio.layered.video.shutil.which", return_value="ffmpeg"
+    ):
+        created = client.post(
+            "/api/video/sessions", json={"width": 64, "height": 64, "fps": 30}
+        )
+        assert created.status_code == 200
+        sid = created.json()["session_id"]
+
+        put_ok = client.put(
+            f"/api/video/sessions/{sid}/frames/0", content=b"png-frame"
+        )
+        assert put_ok.status_code == 200
+
+        deleted = client.delete(f"/api/video/sessions/{sid}")
+        assert deleted.status_code == 200
+
+        missing = client.post(f"/api/video/sessions/{sid}/finalize")
+        assert missing.status_code == 404

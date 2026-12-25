@@ -46,6 +46,7 @@ export function ViewportStage({ studio }) {
     hybridState,
     setHybridState,
     hybridActions,
+    setVideoExport,
     maskUi,
     maskAction,
     samBusy,
@@ -103,6 +104,8 @@ export function ViewportStage({ studio }) {
         onInstancesChange: (instanceCount) =>
           setHybridState((prev) => ({ ...prev, instanceCount })),
         onPlaceLight: (posCv) => hybridActions.placeLightAtCv(posCv),
+        onCameraPreviewChange: (previewingCamera) =>
+          setVideoExport((prev) => ({ ...prev, previewingCamera })),
       });
     }
 
@@ -123,7 +126,15 @@ export function ViewportStage({ studio }) {
         .loadScene(hybridSceneUrl)
         .then(() => hybridActions.loadSceneEffects());
     }
-  }, [accent, dark, hybridActions, hybridEngineRef, hybridSceneUrl, setHybridState]);
+  }, [
+    accent,
+    dark,
+    hybridActions,
+    hybridEngineRef,
+    hybridSceneUrl,
+    setHybridState,
+    setVideoExport,
+  ]);
 
   // Pause HybridEngine rAF when another tab is active.
   useEffect(() => {

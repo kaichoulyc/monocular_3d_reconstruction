@@ -33,10 +33,9 @@ export function createLightDataTexture() {
 
 /**
  * Shared uniform bag powering the composable SparkJS `dyno` modifier
- * (sky near-clip, light emissive modulation, and water ripple / advection).
+ * (light emissive modulation and water ripple / advection).
  */
 export function createSplatEffectsUniforms(phaseOffset = 0.0) {
-  const dummySky = createDummyTexture(0, 0, 0, 255);
   const dummyFlow = createDummyTexture(128, 128, 0, 0);
   const lightTex = createLightDataTexture();
 
@@ -47,11 +46,6 @@ export function createSplatEffectsUniforms(phaseOffset = 0.0) {
     new THREE.Vector2(1024, 1024),
     "fxImageSize",
   );
-
-  // Sky near-clip uniforms (removes broken legacy near-sky splats)
-  const uSkyClipEnabled = dyno.dynoFloat(0.0, "fxSkyClipEnabled");
-  const uSkyClipDepth = dyno.dynoFloat(120.0, "fxSkyClipDepth");
-  const uSkyMaskTex = dyno.dynoSampler2D(dummySky, "fxSkyMaskTex");
 
   // Dynamic light emitters (RGBA32F DataTexture: MAX_DYNO_LIGHTS x 2)
   const uLightCount = dyno.dynoInt(0, "fxLightCount");
@@ -69,16 +63,12 @@ export function createSplatEffectsUniforms(phaseOffset = 0.0) {
   const uFlowTex = dyno.dynoSampler2D(dummyFlow, "fxFlowTex");
 
   return {
-    dummySky,
     dummyFlow,
     lightTex,
     uTime,
     uLoopDuration,
     uFocalPx,
     uImageSize,
-    uSkyClipEnabled,
-    uSkyClipDepth,
-    uSkyMaskTex,
     uLightCount,
     uLightTex,
     uWaterEnabled,
@@ -90,7 +80,6 @@ export function createSplatEffectsUniforms(phaseOffset = 0.0) {
     uPhaseOffset,
     uFlowTex,
     dispose() {
-      dummySky.dispose();
       dummyFlow.dispose();
       lightTex.dispose();
     },
@@ -114,9 +103,6 @@ export function buildSplatEffectsModifier(fx) {
           uLoopDuration: "float",
           uFocalPx: "float",
           uImageSize: "vec2",
-          uSkyClipEnabled: "float",
-          uSkyClipDepth: "float",
-          uSkyMaskTex: "sampler2D",
           uLightCount: "int",
           uLightTex: "sampler2D",
           uWaterEnabled: "float",
@@ -135,9 +121,6 @@ export function buildSplatEffectsModifier(fx) {
           uLoopDuration: fx.uLoopDuration,
           uFocalPx: fx.uFocalPx,
           uImageSize: fx.uImageSize,
-          uSkyClipEnabled: fx.uSkyClipEnabled,
-          uSkyClipDepth: fx.uSkyClipDepth,
-          uSkyMaskTex: fx.uSkyMaskTex,
           uLightCount: fx.uLightCount,
           uLightTex: fx.uLightTex,
           uWaterEnabled: fx.uWaterEnabled,
@@ -161,15 +144,7 @@ export function buildSplatEffectsModifier(fx) {
             fxUv.y = (fxCenter.y / fxZ) * (${inputs.uFocalPx} / max(${inputs.uImageSize}.y, 1.0)) + 0.5;
             bool fxInImg = fxCenter.z > 0.05 && fxUv.x >= 0.0 && fxUv.x <= 1.0 && fxUv.y >= 0.0 && fxUv.y <= 1.0;
 
-            // 1. Legacy near-sky splat clip
-            if (${inputs.uSkyClipEnabled} > 0.5 && fxInImg) {
-              float skyM = texture(${inputs.uSkyMaskTex}, fxUv).r;
-              if (skyM > 0.5 && fxCenter.z < ${inputs.uSkyClipDepth}) {
-                fxAlpha = 0.0;
-              }
-            }
-
-            // 2. Water ripples & dual-phase Make-It-Flow Eulerian advection
+            // 1. Water ripples & dual-phase Make-It-Flow Eulerian advection
             if (${inputs.uWaterEnabled} > 0.5 && fxInImg) {
               vec4 flowSample = texture(${inputs.uFlowTex}, fxUv);
               float wMask = flowSample.a;
@@ -228,7 +203,7 @@ export function buildSplatEffectsModifier(fx) {
               fxAlpha = 0.0;
             }
 
-            // 3. Dynamic light emissive glow on nearby splats
+            // 2. Dynamic light emissive glow on nearby splats
             int fxLc = min(${inputs.uLightCount}, ${MAX_DYNO_LIGHTS});
             if (fxLc > 0 && fxAlpha > 0.004) {
               vec3 fxAdd = vec3(0.0);

@@ -25,7 +25,15 @@ import { predictInferenceSeconds } from "@/state/useStudioStore";
 import EffectsPanel from "./EffectsPanel";
 
 function HybridInspector({ studio }) {
-  const { hybridState, hybridActions } = studio;
+  const {
+    hybridState,
+    hybridActions,
+    videoExport,
+    setVideoExportOption,
+    cancelVideoExport,
+    currentSource,
+    server,
+  } = studio;
   const [subTab, setSubTab] = useState("effects");
   const [query, setQuery] = useState("");
   const [classFilter, setClassFilter] = useState("all");
@@ -71,7 +79,6 @@ function HybridInspector({ studio }) {
               schema_version: 1,
               loop_duration_s: 4.0,
               wind_sway: 1.0,
-              sky: {},
               lights: [],
               water: {},
               mist: {},
@@ -88,13 +95,27 @@ function HybridInspector({ studio }) {
           onSelectLight={hybridActions.selectLight}
           onChangeEffects={hybridActions.setEffects}
           onSaveEffects={hybridActions.saveEffects}
-          onAutoSky={hybridActions.runAutoSky}
           onAutoLights={hybridActions.runAutoLights}
           onExtractProps={hybridActions.runExtractProps}
           onAutoWater={hybridActions.runAutoWater}
           onAiWaterFlow={hybridActions.runAiWaterFlow}
           onOpenFlowBrush={() => hybridActions.setFlowBrushOpen(true)}
           onExportLoopMp4={hybridActions.exportHybridLoopMp4}
+          videoExport={videoExport}
+          hasHybrid={Boolean(currentSource?.hasHybrid)}
+          hasScene={Boolean(currentSource?.hasScene)}
+          ffmpegAvailable={Boolean(server?.ffmpeg_available)}
+          onChangeCameraMotion={hybridActions.setCameraMotion}
+          onAddKeyframe={hybridActions.addCameraKeyframe}
+          onUpdateKeyframe={hybridActions.updateCameraKeyframe}
+          onJumpKeyframe={hybridActions.jumpToCameraKeyframe}
+          onDeleteKeyframe={hybridActions.deleteCameraKeyframe}
+          onMoveKeyframe={hybridActions.moveCameraKeyframe}
+          onClearKeyframes={hybridActions.clearCameraKeyframes}
+          onToggleCameraPreview={hybridActions.toggleCameraPreview}
+          onSetShowPathOverlay={hybridActions.setShowPathOverlay}
+          onSetVideoExportOption={setVideoExportOption}
+          onCancelExport={cancelVideoExport}
         />
       ) : (
         <div className="flex flex-1 flex-col gap-4 overflow-hidden">

@@ -40,14 +40,18 @@ The interactive **WebGL 2** viewer (`web/viewer.js`, `web/sort_worker.js`) deliv
 - `.splat` and `.spv1` files are validated with `inspect_splat_file` / `inspect_spv1_file` and served directly without re-packing.
 - Disables the `Photo` view toggle when no source photograph exists and shows a placeholder `.splat-thumb` icon in the source list.
 
-### 4. Guaranteed H.264 Looping MP4 Export (`web/video_export.js`, `splat_studio/layered/video.py`)
+### 4. Unified High-Quality H.264 MP4 Export (`hybridVideoExport.js`, `cameraPath.js`, `video_export.js`, `splat_studio/layered/video.py`)
 
-- Generates a seamless 4-second elliptical parallax orbit (`loopOrbitAngles`).
-- Always targets H.264 `.mp4` through a 3-tier fallback chain:
-  1. **WebCodecs `VideoEncoder` + `mp4-muxer`** (primary; validates `chunksReceived > 0` and non-empty `meta.decoderConfig.description` before finalizing).
-  2. **Native `MediaRecorder` MP4** (where supported by the browser).
-  3. **Server-side `ffmpeg` transcode** (`POST /api/video/mp4`, `<= 64 MB` WebM upload -> `libx264`, `yuv420p`, `+faststart`).
-- Saves and restores active camera/zoom state around export so the interactive view is undisturbed.
+- **Default Target = Hybrid 3D:** Clicking **Export Hybrid MP4** in the left dock or **Export MP4** in `Effects & FX` renders directly from `HybridEngine` (GLB meshes, instanced swaying props, animated lights/halos/cones, GPU water flow, and drifting mist) whenever a hybrid bundle is available. When both exist, users can toggle **Source: Hybrid 3D | 3D Splat**.
+- **Deterministic Offline SparkJS Stepping:** Pauses live `requestAnimationFrame`, hides UI/debug overlays (`selectedHelper`, `hoverHelper`, `cameraPathGroup`, `lightFx.selectRing`), resizes the drawing buffer cleanly via `renderer.setSize(w, h, false)` at `pixelRatio = 1`, sets `spark.autoUpdate = false` with zero sort pauses, awaits `spark.update({ scene, camera })` for every exact frame pose/timestamp, and restores live state in `finally`.
+- **Immersive Camera Motion (`frontend/src/engines/cameraPath.js`):**
+  - **Auto Presets:** `Subtle Drift` (default), `Living Still`, `Slow Push-In`, `Gentle Arc`, and `Ken Burns`, scaled by **Motion Intensity** (`0–100%`, default `35%`) and clip **Duration** (`4s / 6s / 8s / 10s / 12s`, default `6s`).
+  - **Custom Keyframe Path:** Capture `{ position, target, fov }` keyframes from the 3D viewport, toggle **Ping-Pong | Closed Loop | One-Way** modes, preview the 3D Catmull-Rom spline + markers in the viewport, jump/overwrite/reorder/delete keyframes, and persist `camera_motion` in `hybrid/effects.json`. Uses arc-length parameterization for smooth constant-speed motion.
+- **Two Quality Tiers (`1080p` / `1440p` / `4K`, `24` / `30` / `60 fps`):**
+  1. **High (WebCodecs H.264 High Profile + `mp4-muxer`):** Probes Levels `5.2 / 5.1 / 4.2 / 4.0` (`avc1.640034`..`avc1.42E01F`) with resolution- and FPS-scaled bitrates (`~24 Mbps` @ 1080p30, `~60 Mbps` @ 4K30).
+  2. **Ultra (Server FFmpeg `libx264 -crf 14 -preset slow`):** Streams lossless PNG frames to `POST /api/video/sessions` -> `PUT .../frames/{index}` -> `POST .../finalize` (with cancelable `DELETE .../sessions/{id}`) for clean dark-scene gradients without hardware-encoder banding.
+  3. **Fallback Transcode (`POST /api/video/mp4`):** Up to `256 MB` WebM -> `libx264 -crf 15 -preset medium -pix_fmt yuv420p -movflags +faststart`.
+- Saves and restores active camera/zoom/export state around export so the interactive view is undisturbed.
 
 ## Key Invariants & Edge Cases
 
@@ -57,8 +61,8 @@ The interactive **WebGL 2** viewer (`web/viewer.js`, `web/sort_worker.js`) deliv
 
 ## Controls, API & Environment Variables
 
-- **UI:** Unified **`Photo | Mask | 3D Splat | Hybrid 3D`** mode bar, **Photo** / **Splat** / **Folder** (autosave) source buttons, **Saved scenes** list, **Framed | Free 3D**, zoom controls (`- / 100% / +`), **Photo Overlay** (`0–100%`, `C` toggles `50%`), **Phone motion**, **Reset** (`R`), **Zen mode** (`Z`), **Shortcuts** (`?`), **Appearance** accent/theme popover, **Download .splat**, **Download .ply**, **Export Loop MP4**.
-- **API:** `GET /api/jobs/{id}/viewer`, `GET /api/jobs/{id}/scene`, `POST /api/scenes/import?filename=...`, `POST /api/video/mp4`.
+- **UI:** Unified **`Photo | Mask | 3D Splat | Hybrid 3D`** mode bar, **Photo** / **Splat** / **Folder** (autosave) source buttons, **Saved scenes** list, **Framed | Free 3D**, zoom controls (`- / 100% / +`), **Photo Overlay** (`0–100%`, `C` toggles `50%`), **Phone motion**, **Reset** (`R`), **Zen mode** (`Z`), **Shortcuts** (`?`), **Appearance** accent/theme popover, **Download .splat**, **Download .ply**, **Export Hybrid MP4 / Export Loop MP4** (with cancelable progress), plus the **`Camera Motion` & `Video Export`** section inside `Effects & FX`.
+- **API:** `GET /api/jobs/{id}/viewer`, `GET /api/jobs/{id}/scene`, `POST /api/scenes/import?filename=...`, `POST /api/video/mp4`, `POST /api/video/sessions`, `PUT /api/video/sessions/{id}/frames/{idx}`, `POST /api/video/sessions/{id}/finalize`, `DELETE /api/video/sessions/{id}`.
 - **Env vars:** `SPLAT_VIEW_SPLATS` (default `2500000`).
 
 ## Fallbacks & Failure Modes

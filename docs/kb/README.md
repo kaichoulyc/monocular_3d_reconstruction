@@ -1,6 +1,6 @@
 # System Knowledge Base
 
-Verified against: `562a502` (+ Phases 1–5 Scene Effects & Animations)
+Verified against: `3e4a1e4` (+ sky functionality removed)
 
 This knowledge base documents the architecture, tooling, standing decisions, and verified run history for **Splat Studio**, tracked in [`kaichoulyc/monocular_gausian_splatting`](https://github.com/kaichoulyc/monocular_gausian_splatting).
 
@@ -24,7 +24,7 @@ Check each file's **Verified against** commit against `HEAD` before relying on i
 | [features/multi-object-and-hybrid-meshes.md](features/multi-object-and-hybrid-meshes.md) | Multi-object extraction (`splat_studio/scene_objects/`), tiled Mask2Former, watertight FlexiCubes `.glb` meshes, `2048×2048` UV PNG baking, Spark + Three.js Hybrid 3D viewer |
 | [features/viewer-import-and-video.md](features/viewer-import-and-video.md) | SuperSplat-parity WebGL 2 viewer, `SPV1` binary format, off-thread depth sorting, `Framed \| Free 3D` navigation, `.ply`/`.splat`/`.spv1` import, H.264 looping MP4 export |
 | [features/desktop-app.md](features/desktop-app.md) | Standalone native Rust desktop app (`desktop/`), ONNX export & parity gate, DirectML vs. Apple Silicon CPU policies, NSIS & `.dmg` packaging |
-| [features/scene-effects-and-animations.md](features/scene-effects-and-animations.md) | Sky depth fix & LaMa sky dome, real-time 3D light animations & editor, hero/instanced 3D lanterns (`lantern_assets.py`), GPU water animations + Flow Brush, and isolated `tools/water_flow` (LTX-Video + RAFT) |
+| [features/scene-effects-and-animations.md](features/scene-effects-and-animations.md) | Real-time 3D light animations & editor, hero/instanced 3D lanterns (`lantern_assets.py`), GPU water animations + Flow Brush, and isolated `tools/water_flow` (LTX-Video + RAFT) |
 
 ## Quick Commands (Windows)
 

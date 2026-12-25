@@ -461,6 +461,7 @@ async def status():
     from splat_studio.layered.gs_refine_bridge import gs_refine_status
     from splat_studio.layered.sam3_refine import sam3_status
     from splat_studio.layered.sam3d import sam3d_status
+    from splat_studio.layered.video import is_ffmpeg_available
 
     gs_refine_available, gs_refine_detail = gs_refine_status()
     sam3d_available, sam3d_detail = sam3d_status()
@@ -479,6 +480,7 @@ async def status():
         "sam3d_detail": sam3d_detail,
         "sam3_available": sam3_available,
         "sam3_detail": sam3_detail,
+        "ffmpeg_available": is_ffmpeg_available(),
     }
 
 
@@ -1459,7 +1461,7 @@ async def convert_video_mp4(request: Request):
     if not payload:
         raise HTTPException(400, "Video payload is empty.")
     if len(payload) > MAX_VIDEO_BYTES:
-        raise HTTPException(413, "Video payload exceeds the 64 MB limit.")
+        raise HTTPException(413, "Video payload exceeds the 256 MB limit.")
     try:
         mp4_bytes = await asyncio.to_thread(transcode_to_mp4, payload)
     except FfmpegUnavailableError as exc:
@@ -1471,6 +1473,95 @@ async def convert_video_mp4(request: Request):
         media_type="video/mp4",
         headers={"Cache-Control": "private, no-store"},
     )
+
+
+def _get_video_sessions():
+    from splat_studio.layered.video import VideoSessionManager
+
+    manager = getattr(app.state, "video_sessions", None)
+    if manager is None:
+        manager = VideoSessionManager()
+        app.state.video_sessions = manager
+    return manager
+
+
+@app.post("/api/video/sessions")
+async def create_video_session(request: Request):
+    from splat_studio.layered.video import (
+        FfmpegUnavailableError,
+        VideoTranscodeError,
+    )
+
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(400, "Expected JSON object.")
+    try:
+        session_id = _get_video_sessions().create_session(
+            width=int(body.get("width", 0)),
+            height=int(body.get("height", 0)),
+            fps=int(body.get("fps", 30)),
+            crf=int(body.get("crf", 14)),
+            preset=str(body.get("preset", "slow")),
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except FfmpegUnavailableError as exc:
+        raise HTTPException(503, str(exc)) from exc
+    except VideoTranscodeError as exc:
+        raise HTTPException(429, str(exc)) from exc
+    return {"session_id": session_id}
+
+
+@app.put("/api/video/sessions/{session_id}/frames/{frame_index}")
+async def upload_video_frame(
+    session_id: str, frame_index: int, request: Request
+):
+    from splat_studio.layered.video import MAX_FRAME_BYTES
+
+    payload = await request.body()
+    if not payload:
+        raise HTTPException(400, "Frame payload is empty.")
+    if len(payload) > MAX_FRAME_BYTES:
+        raise HTTPException(413, "Frame payload exceeds the 32 MB limit.")
+    try:
+        await asyncio.to_thread(
+            _get_video_sessions().add_frame, session_id, frame_index, payload
+        )
+    except KeyError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"ok": True, "index": frame_index}
+
+
+@app.post("/api/video/sessions/{session_id}/finalize")
+async def finalize_video_session(session_id: str):
+    from splat_studio.layered.video import (
+        FfmpegUnavailableError,
+        VideoTranscodeError,
+    )
+
+    try:
+        mp4_bytes = await asyncio.to_thread(
+            _get_video_sessions().finalize_session, session_id
+        )
+    except KeyError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except FfmpegUnavailableError as exc:
+        raise HTTPException(503, str(exc)) from exc
+    except VideoTranscodeError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return Response(
+        content=mp4_bytes,
+        media_type="video/mp4",
+        headers={"Cache-Control": "private, no-store"},
+    )
+
+
+@app.delete("/api/video/sessions/{session_id}")
+async def cancel_video_session(session_id: str):
+    _get_video_sessions().cancel_session(session_id)
+    return {"ok": True}
 
 
 def _resolve_autosave_request_dir(folder: str) -> Path:
