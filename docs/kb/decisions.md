@@ -1,6 +1,6 @@
 # Standing Decisions
 
-Verified against: `3e4a1e4` (+ sky functionality removed)
+Verified against: `cb1d511` (+ Multi-Item 3D Transformation & Cutout/Inpainting)
 
 1. **Pure MoGe-2 + Self-Contained Gaussian Math (`Splat Studio`)**:
    - All Apple ML-SHARP checkpoints/sources (`third_party/ml-sharp/`), RK3588/RKNN NPU tooling (`tools/`, `rknn*.py`, `Dockerfile.compiler`, `run.sh`), and `push_bg_behind` ("move background to back") options were removed.
@@ -104,3 +104,8 @@ Verified against: `3e4a1e4` (+ sky functionality removed)
     - **Hero SAM 3D + 3D Instancing (`lantern_assets.py`)**: Mask2Former COCO-80 lacks lantern classes. Tiled open-vocabulary SAM 3 detects repeated festival lanterns across the entire street arcade, reconstructs `1–3` sharpest heroes into top-pivot-normalized `.glb` assets, and places metric-depth instances (`scene.json` `instances[]`) linked to warm `lantern_flicker` light emitters.
     - **Composable SparkJS `dyno` Effects & Periodic Looping (`frontend/src/engines/`)**: One `dynoBlock` `objectModifier` handles dynamic light emissive glow (`RGBA32F` `MAX_DYNO_LIGHTS × 2` `DataTexture`) and water modes (`calm_lake`, `rippling_river`, dual-phase *Make It Flow* `waterfall_cascade`). All light, mist, wind-sway, and advection curves use integer harmonic frequencies of `2π / loop_duration_s` for seamless MP4 looping.
     - **Isolated Phase 5 `tools/water_flow/`**: Keeps `diffusers>=0.32` + `transformers>=4.48,<5` (`Lightricks/LTX-Video`, Apache-2.0) + `torchvision` `raft_large` (BSD-3-Clause) isolated from root `.venv` (`transformers>=5.0` for SAM 3) and `tools/gs_refine/.venv` (`diffusers==0.25.1` for Difix3D+), invoked via subprocess with `VIRTUAL_ENV` stripped.
+
+22. **Additive Multi-Item 3D Props, Unified Outliner & Non-Destructive Cutout/Inpainting (`lantern_assets.py`, `prop_inpaint.py`, `hybridEngine.js`)**:
+    - Prompt extraction merges additively by `prompt_slug` into `hybrid/scene.json` (preserving auto-extracted cars and prior prompts), supports both `unique` (`objects[]`, world-space `.glb` + `_splat.ply`) and `instanced` (`instances[]`, `1–3` heroes per category, top-pivot for swaying props / bottom-center for ground props) modes in one stage-batched SAM 3D call, and gates auto-lights and wind sway by prompt keywords.
+    - `HybridEngine` unifies `objects[]` and `instances[]` in one Scene Outliner with 3D picking, hover/select highlight, per-item `Mesh | Splat | Off` persistence (`PATCH /api/scenes/{ref}/props/visibility`), and category-level enable/disable & removal.
+    - Non-destructive cutout/inpainting copies `street_3dgs.ply` to `street_3dgs_base.ply` (hardlink-safe, never mutating `../scene.ply`), removes depth-gated foreground splats inside active `prop_masks/<id>.png` (preserving deep background/sky splats and saving fallback `_splat.ply` for instanced items), lifts LaMa + MoGe-3 Poisson `1/Z` hole pixels matching the exact vertex `dtype` (`sh_degree=0` or `sh_degree=3`), uses `no-cache` headers on mutable `.json`/`.ply`/`.glb` hybrid assets + `street_rev` cache-busting, and provides one-click **Restore Street** rollback.

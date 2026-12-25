@@ -42,8 +42,18 @@ from splat_studio.scene_effects.water import (
 )
 from splat_studio.scene_objects.lantern_assets import (
     DEFAULT_LANTERN_PROMPTS,
+    VALID_DISPLAY_MODES,
+    VALID_RECON_MODES,
     PropExtractRequest,
-    extract_instanced_props,
+    extract_props_bundle,
+    parse_prompts,
+    remove_manifest_props,
+    update_manifest_visibility,
+)
+from splat_studio.scene_objects.prop_inpaint import (
+    CutoutInpaintRequest,
+    apply_prop_cutout_inpaint,
+    restore_street_from_backup,
 )
 
 MAX_FLOW_PNG_BYTES = 20 * 1024 * 1024
@@ -175,18 +185,29 @@ async def post_auto_lights(
 async def post_extract_props(
     scene_ref: str, request: Request
 ) -> dict[str, object]:
-    """Run tiled SAM 3 + SAM 3D hero baking + metric 3D instancing."""
+    """Run multi-prompt SAM 3 + SAM 3D extraction and merge into manifest."""
     resolved = _resolve_scene_ref(request, scene_ref, _repo_root())
     src = _require_source(resolved)
     body = await _read_json_dict(request)
-    raw_prompt = str(body.get("prompt", "")).strip()
-    prompts = (
-        tuple(p.strip() for p in raw_prompt.split(",") if p.strip())
-        if raw_prompt
-        else DEFAULT_LANTERN_PROMPTS
-    )
+    raw_prompts = body.get("prompts")
+    has_prompts_list = isinstance(raw_prompts, list) and len(raw_prompts) > 0
+    if isinstance(raw_prompts, list) and len(raw_prompts) > 0:
+        prompts = parse_prompts([str(x) for x in raw_prompts])
+    else:
+        prompts = parse_prompts(str(body.get("prompt", "")))
+    if not prompts:
+        prompts = DEFAULT_LANTERN_PROMPTS
+    default_mode = "unique" if has_prompts_list else "instanced"
+    mode = str(body.get("mode", default_mode)).strip().lower()
+    if mode not in VALID_RECON_MODES:
+        raise HTTPException(
+            400, f"Invalid mode {mode!r}; expected one of {VALID_RECON_MODES}."
+        )
     num_heroes = max(1, min(3, int(body.get("heroes", 2))))
+    max_per_prompt = max(1, min(24, int(body.get("max_per_prompt", 8))))
     score_thresh = float(body.get("score_threshold", 0.30))
+    cutout_inpaint = bool(body.get("cutout_inpaint", False))
+    replace_existing = bool(body.get("replace_existing", False))
     focal, hw, pivot = read_camera_meta_from_scene(
         resolved.hybrid_dir, resolved.autosave_dir
     )
@@ -205,18 +226,119 @@ async def post_extract_props(
         hybrid_dir=resolved.hybrid_dir,
         device=device_for(),
         prompts=prompts,
+        recon_mode=mode,
         num_heroes=num_heroes,
+        max_per_prompt=max_per_prompt,
         focal_px=focal,
         score_threshold=score_thresh,
+        cutout_inpaint=cutout_inpaint,
+        replace_existing=replace_existing,
     )
-    instances = await asyncio.get_running_loop().run_in_executor(
-        request.app.state.pool, extract_instanced_props, req
+    res = await asyncio.get_running_loop().run_in_executor(
+        request.app.state.pool, extract_props_bundle, req
     )
     return {
-        "count": len(instances),
-        "instances": instances,
+        "count": res.total_prompt_items,
+        "objects_added": len(res.objects_added),
+        "instances_added": len(res.instances_added),
+        "objects": list(res.objects_added),
+        "instances": list(res.instances_added),
+        "cutout": (res.cutout_result.to_dict() if res.cutout_result else None),
         "effects": load_effects(resolved.hybrid_dir).to_dict(),
     }
+
+
+@router.patch("/{scene_ref}/props/visibility")
+async def patch_props_visibility(
+    scene_ref: str, request: Request
+) -> dict[str, object]:
+    """Persist per-item ``mesh | splat | off`` display state in manifest."""
+    resolved = _resolve_scene_ref(request, scene_ref, _repo_root())
+    body = await _read_json_dict(request)
+    raw_updates = body.get("updates")
+    if not isinstance(raw_updates, dict):
+        raise HTTPException(400, "Field 'updates' must be an object.")
+    cleaned: dict[str, str] = {}
+    for k, v in raw_updates.items():
+        mode = str(v).strip().lower()
+        if mode not in VALID_DISPLAY_MODES:
+            raise HTTPException(400, f"Invalid display mode: {v!r}.")
+        cleaned[str(k)] = mode
+    try:
+        updated = update_manifest_visibility(resolved.hybrid_dir, cleaned)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return {"updated": updated}
+
+
+@router.post("/{scene_ref}/props/remove")
+async def post_remove_props(
+    scene_ref: str, request: Request
+) -> dict[str, object]:
+    """Remove prompt-extracted items by category prompt or explicit IDs."""
+    resolved = _resolve_scene_ref(request, scene_ref, _repo_root())
+    body = await _read_json_dict(request)
+    prompt = str(body["prompt"]) if body.get("prompt") is not None else None
+    raw_ids = body.get("ids")
+    ids = [str(x) for x in raw_ids] if isinstance(raw_ids, list) else []
+    if not prompt and not ids:
+        raise HTTPException(400, "Provide 'prompt' or 'ids' to remove.")
+    try:
+        summary = remove_manifest_props(
+            resolved.hybrid_dir, prompt=prompt, ids=ids
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return {
+        **summary,
+        "effects": load_effects(resolved.hybrid_dir).to_dict(),
+    }
+
+
+@router.post("/{scene_ref}/props/cutout-inpaint")
+async def post_cutout_inpaint_props(
+    scene_ref: str, request: Request
+) -> dict[str, object]:
+    """Cut out active prompt items from street PLY and inpaint holes."""
+    resolved = _resolve_scene_ref(request, scene_ref, _repo_root())
+    src = _require_source(resolved)
+    body = await _read_json_dict(request)
+    raw_ids = body.get("item_ids")
+    item_ids = (
+        tuple(str(x) for x in raw_ids) if isinstance(raw_ids, list) else None
+    )
+    dilate_px = max(0, min(24, int(body.get("dilate_px", 6))))
+    focal, _, _ = read_camera_meta_from_scene(
+        resolved.hybrid_dir, resolved.autosave_dir
+    )
+    req = CutoutInpaintRequest(
+        source_path=src,
+        hybrid_dir=resolved.hybrid_dir,
+        device=device_for(),
+        focal_px=focal,
+        item_ids=item_ids,
+        dilate_px=dilate_px,
+    )
+    try:
+        res = await asyncio.get_running_loop().run_in_executor(
+            request.app.state.pool, apply_prop_cutout_inpaint, req
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return res.to_dict()
+
+
+@router.post("/{scene_ref}/props/restore-street")
+async def post_restore_street(
+    scene_ref: str, request: Request
+) -> dict[str, object]:
+    """Restore ``street_3dgs.ply`` losslessly from ``street_3dgs_base.ply``."""
+    resolved = _resolve_scene_ref(request, scene_ref, _repo_root())
+    try:
+        res = restore_street_from_backup(resolved.hybrid_dir)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return res.to_dict()
 
 
 @router.post("/{scene_ref}/effects/auto-water")
