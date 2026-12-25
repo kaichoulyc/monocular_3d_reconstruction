@@ -1,6 +1,6 @@
 # System Knowledge Base
 
-Verified against: `bef5b08` (+ ray speed & wind object-type controls)
+Verified against: `ed323f0` (+ merge `custom_path_camera_smoother`)
 
 This knowledge base documents the architecture, tooling, standing decisions, and verified run history for **Splat Studio**, tracked in [`kaichoulyc/monocular_gausian_splatting`](https://github.com/kaichoulyc/monocular_gausian_splatting).
 

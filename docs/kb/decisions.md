@@ -1,6 +1,6 @@
 # Standing Decisions
 
-Verified against: `cb1d511` (+ Multi-Item 3D Transformation & Cutout/Inpainting)
+Verified against: `bef5b08` (+ C2 custom path smoothing, additive holds & photo overlay transition)
 
 1. **Pure MoGe-2 + Self-Contained Gaussian Math (`Splat Studio`)**:
    - All Apple ML-SHARP checkpoints/sources (`third_party/ml-sharp/`), RK3588/RKNN NPU tooling (`tools/`, `rknn*.py`, `Dockerfile.compiler`, `run.sh`), and `push_bg_behind` ("move background to back") options were removed.
@@ -109,3 +109,9 @@ Verified against: `cb1d511` (+ Multi-Item 3D Transformation & Cutout/Inpainting)
     - Prompt extraction merges additively by `prompt_slug` into `hybrid/scene.json` (preserving auto-extracted cars and prior prompts), supports both `unique` (`objects[]`, world-space `.glb` + `_splat.ply`) and `instanced` (`instances[]`, `1–3` heroes per category, top-pivot for swaying props / bottom-center for ground props) modes in one stage-batched SAM 3D call, and gates auto-lights and wind sway by prompt keywords.
     - `HybridEngine` unifies `objects[]` and `instances[]` in one Scene Outliner with 3D picking, hover/select highlight, per-item `Mesh | Splat | Off` persistence (`PATCH /api/scenes/{ref}/props/visibility`), and category-level enable/disable & removal.
     - Non-destructive cutout/inpainting copies `street_3dgs.ply` to `street_3dgs_base.ply` (hardlink-safe, never mutating `../scene.ply`), removes depth-gated foreground splats inside active `prop_masks/<id>.png` (preserving deep background/sky splats and saving fallback `_splat.ply` for instanced items), lifts LaMa + MoGe-3 Poisson `1/Z` hole pixels matching the exact vertex `dtype` (`sh_degree=0` or `sh_degree=3`), uses `no-cache` headers on mutable `.json`/`.ply`/`.glb` hybrid assets + `street_rev` cache-busting, and provides one-click **Restore Street** rollback.
+
+23. **C2 Cubic B-Spline Camera Smoothing, Additive Holds & Photo Overlay Crossfade (`cameraPath.js`, `hybridVideoExport.js`, `web/video_export.js`, `schema.py`)**:
+    - Replaces C1 Catmull-Rom (which introduced acceleration kicks at keyframes and clamped-endpoint kinks) with a globally **C2-continuous uniform cubic B-spline** solved in `O(n)` via Thomas (natural open paths with reflected phantom endpoints) and Sherman-Morrison (periodic closed loops). A **Path Smoothness (`0..1`)** slider blends control points between exact keyframe interpolation (`0%`) and corner-rounding B-spline smoothing (`100%`) while strictly pinning Keyframe #1 and Keyframe #N (including the closed-loop seam).
+    - Arc-length reparameterization integrates **translation + viewing-angle rotation + FOV change** simultaneously (`hypot(dp, dAngle * refDist * 0.55, dFovRad * refDist * 0.45)`) so pure pans and zooms do not whip past keyframes.
+    - **Start Hold** and **End Hold** extend total duration **additively** (`Total = Start Hold + Motion + End Hold`) so holds never compress motion speed; scene effects loop smoothly across `Total` duration while `smootherstep` boundary easing guarantees zero velocity leaving/entering holds.
+    - **Photo Overlay Transition** composites the vertical-FOV-aligned source photograph onto a reusable offscreen 2D canvas whenever `alpha > 0` across WebCodecs High, FFmpeg Ultra CRF 14, and 3D Splat exports, and drives live viewport preview via direct `img.style.opacity` updates (avoiding per-frame React state updates).

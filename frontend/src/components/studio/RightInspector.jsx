@@ -115,9 +115,11 @@ function HybridInspector({ studio }) {
           videoExport={videoExport}
           hasHybrid={Boolean(currentSource?.hasHybrid)}
           hasScene={Boolean(currentSource?.hasScene)}
+          hasPhoto={Boolean(currentSource?.url && currentSource?.kind !== "splat")}
           ffmpegAvailable={Boolean(server?.ffmpeg_available)}
           onChangeCameraMotion={hybridActions.setCameraMotion}
           onAddKeyframe={hybridActions.addCameraKeyframe}
+          onInsertHomeKeyframe={hybridActions.insertHomeCameraKeyframe}
           onUpdateKeyframe={hybridActions.updateCameraKeyframe}
           onJumpKeyframe={hybridActions.jumpToCameraKeyframe}
           onDeleteKeyframe={hybridActions.deleteCameraKeyframe}

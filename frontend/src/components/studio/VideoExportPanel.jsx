@@ -14,11 +14,13 @@ import {
   X,
 } from "lucide-react";
 import { Slider } from "@/components/ui/slider";
+import { Switch } from "@/components/ui/switch";
 import {
   CAMERA_PRESETS,
   DEFAULT_CAMERA_MOTION,
   PATH_LOOP_MODES,
   normalizeCameraMotion,
+  resolveMotionTimeline,
 } from "@/engines/cameraPath";
 
 const DURATIONS = [4, 6, 8, 10, 12];
@@ -34,9 +36,11 @@ export default function VideoExportPanel({
   videoExport,
   hasHybrid,
   hasScene,
+  hasPhoto = false,
   ffmpegAvailable,
   onChangeCameraMotion,
   onAddKeyframe,
+  onInsertHomeKeyframe,
   onUpdateKeyframe,
   onJumpKeyframe,
   onDeleteKeyframe,
@@ -52,6 +56,22 @@ export default function VideoExportPanel({
     effects?.camera_motion || DEFAULT_CAMERA_MOTION,
   );
   const keyframes = cameraMotion.keyframes;
+  const overlay = cameraMotion.overlay_transition;
+  const motionDur = Math.round(videoExport?.durationSec || 6);
+  const timeline = resolveMotionTimeline(motionDur, cameraMotion);
+  const hasHolds = timeline.startHoldSec > 0 || timeline.endHoldSec > 0;
+  const totalLabel = `${timeline.totalDurationSec.toFixed(1).replace(/\.0$/, "")}s`;
+  const kf0Dist =
+    keyframes.length > 0
+      ? Math.hypot(...keyframes[0].position)
+      : Number.POSITIVE_INFINITY;
+  const showInsertHomeHelper =
+    overlay.enabled &&
+    hasPhoto &&
+    cameraMotion.mode === "custom_path" &&
+    (keyframes.length === 0 || kf0Dist > 0.15);
+  const patchOverlay = (patch) =>
+    onChangeCameraMotion({ overlay_transition: { ...overlay, ...patch } });
   const activePreset =
     CAMERA_PRESETS.find((p) => p.id === cameraMotion.preset) || CAMERA_PRESETS[0];
   const busy = Boolean(videoExport?.exporting);
@@ -208,6 +228,25 @@ export default function VideoExportPanel({
               ))}
             </div>
 
+            <label className="flex flex-col gap-1">
+              <span className="flex justify-between text-[10px] text-[var(--studio-muted)]">
+                <span>Path Smoothness</span>
+                <span className="font-mono-num">
+                  {Math.round(cameraMotion.smoothness * 100)}%
+                </span>
+              </span>
+              <Slider
+                min={0}
+                max={100}
+                step={5}
+                value={[Math.round(cameraMotion.smoothness * 100)]}
+                onValueChange={([v]) =>
+                  onChangeCameraMotion({ smoothness: v / 100 })
+                }
+                aria-label="Custom camera path smoothness"
+              />
+            </label>
+
             {keyframes.length < 2 ? (
               <p className="rounded border border-dashed border-[var(--studio-border)] bg-[var(--studio-bg)] p-2 text-[10px] leading-snug text-[var(--studio-muted)]">
                 Move the camera in 3D and click{" "}
@@ -277,6 +316,46 @@ export default function VideoExportPanel({
             )}
           </div>
         )}
+
+        {/* Start & End Hold (additive) */}
+        <div className="grid grid-cols-2 gap-2 border-t border-[var(--studio-border)] pt-2">
+          <label className="flex flex-col gap-1">
+            <span className="flex justify-between text-[10px] text-[var(--studio-muted)]">
+              <span>Start Hold</span>
+              <span className="font-mono-num">
+                {cameraMotion.start_hold_s.toFixed(1)}s
+              </span>
+            </span>
+            <Slider
+              min={0}
+              max={50}
+              step={1}
+              value={[Math.round(cameraMotion.start_hold_s * 10)]}
+              onValueChange={([v]) =>
+                onChangeCameraMotion({ start_hold_s: v / 10 })
+              }
+              aria-label="Camera start hold seconds"
+            />
+          </label>
+          <label className="flex flex-col gap-1">
+            <span className="flex justify-between text-[10px] text-[var(--studio-muted)]">
+              <span>End Hold</span>
+              <span className="font-mono-num">
+                {cameraMotion.end_hold_s.toFixed(1)}s
+              </span>
+            </span>
+            <Slider
+              min={0}
+              max={50}
+              step={1}
+              value={[Math.round(cameraMotion.end_hold_s * 10)]}
+              onValueChange={([v]) =>
+                onChangeCameraMotion({ end_hold_s: v / 10 })
+              }
+              aria-label="Camera end hold seconds"
+            />
+          </label>
+        </div>
       </div>
 
       {/* Video Export Settings */}
@@ -311,13 +390,20 @@ export default function VideoExportPanel({
         )}
 
         <div className="flex items-center justify-between gap-2">
-          <span className="text-[var(--studio-muted)]">Duration</span>
+          <span className="flex items-center gap-1.5 text-[var(--studio-muted)]">
+            <span>Motion</span>
+            {hasHolds && (
+              <span className="font-mono-num rounded bg-[var(--accent-soft)] px-1 py-0.5 text-[9.5px] font-medium text-[var(--accent)]">
+                Total {totalLabel}
+              </span>
+            )}
+          </span>
           <div className="flex gap-1">
             {DURATIONS.map((sec) => (
               <button
                 key={sec}
                 type="button"
-                data-active={Math.round(videoExport?.durationSec || 6) === sec}
+                data-active={motionDur === sec}
                 onClick={() => onSetVideoExportOption("durationSec", sec)}
                 className="seg-btn h-5 rounded border border-[var(--studio-border)] px-1.5 text-[10px]"
               >
@@ -325,6 +411,102 @@ export default function VideoExportPanel({
               </button>
             ))}
           </div>
+        </div>
+
+        {/* Photo Overlay Transition */}
+        <div className="flex flex-col gap-2 border-t border-[var(--studio-border)] pt-2">
+          <div
+            className="flex items-center justify-between gap-2"
+            title={
+              hasPhoto
+                ? "Start video on aligned source photo and fade smoothly into the 3D scene"
+                : "Requires a source photo"
+            }
+          >
+            <label
+              htmlFor="video-overlay-fade"
+              className={`text-[10.5px] ${
+                hasPhoto ? "text-[var(--studio-text)]" : "text-[var(--studio-muted)]"
+              }`}
+            >
+              Photo → Scene Fade
+            </label>
+            <Switch
+              id="video-overlay-fade"
+              disabled={!hasPhoto}
+              checked={Boolean(overlay.enabled && hasPhoto)}
+              onCheckedChange={(v) => patchOverlay({ enabled: v })}
+            />
+          </div>
+
+          {overlay.enabled && hasPhoto && (
+            <div className="flex flex-col gap-2 pl-0.5">
+              <label className="flex flex-col gap-1">
+                <span className="flex justify-between text-[10px] text-[var(--studio-muted)]">
+                  <span>Intro Fade</span>
+                  <span className="font-mono-num">
+                    {overlay.intro_s.toFixed(1)}s
+                  </span>
+                </span>
+                <Slider
+                  min={2}
+                  max={40}
+                  step={1}
+                  value={[Math.round(overlay.intro_s * 10)]}
+                  onValueChange={([v]) => patchOverlay({ intro_s: v / 10 })}
+                  aria-label="Intro photo fade duration seconds"
+                />
+              </label>
+
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="video-overlay-outro"
+                  className="text-[10px] text-[var(--studio-muted)]"
+                >
+                  Outro Fade to Photo
+                </label>
+                <Switch
+                  id="video-overlay-outro"
+                  checked={Boolean(overlay.outro_enabled)}
+                  onCheckedChange={(v) => patchOverlay({ outro_enabled: v })}
+                />
+              </div>
+
+              {overlay.outro_enabled && (
+                <label className="flex flex-col gap-1">
+                  <span className="flex justify-between text-[10px] text-[var(--studio-muted)]">
+                    <span>Outro Fade</span>
+                    <span className="font-mono-num">
+                      {overlay.outro_s.toFixed(1)}s
+                    </span>
+                  </span>
+                  <Slider
+                    min={2}
+                    max={40}
+                    step={1}
+                    value={[Math.round(overlay.outro_s * 10)]}
+                    onValueChange={([v]) => patchOverlay({ outro_s: v / 10 })}
+                    aria-label="Outro photo fade duration seconds"
+                  />
+                </label>
+              )}
+
+              {showInsertHomeHelper && onInsertHomeKeyframe && (
+                <div className="flex items-center justify-between gap-2 rounded border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2 py-1.5 text-[10px]">
+                  <span className="text-[var(--studio-muted)]">
+                    Align #1 to photo
+                  </span>
+                  <button
+                    type="button"
+                    onClick={onInsertHomeKeyframe}
+                    className="rounded bg-[var(--accent)] px-1.5 py-0.5 font-medium text-[var(--accent-fg)] hover:opacity-90"
+                  >
+                    Insert Home as #1
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="flex items-center justify-between gap-2">
