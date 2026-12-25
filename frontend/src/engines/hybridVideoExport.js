@@ -14,7 +14,7 @@ import {
   pickWebCodecsConfig,
   recommendedVideoBitrate,
 } from "../../../web/video_export.js";
-import { evaluateCameraMotion } from "./cameraPath.js";
+import { createCameraMotionSampler } from "./cameraPath.js";
 
 function throwIfAborted(signal) {
   if (signal?.aborted) {
@@ -71,21 +71,71 @@ function canvasToPngBlob(canvas) {
   });
 }
 
+function loadOverlayImage(url) {
+  if (!url || typeof Image === "undefined") return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.onload = async () => {
+      try {
+        if (typeof img.decode === "function") await img.decode();
+      } catch {
+        // Ignore decode rejection when onload already succeeded.
+      }
+      resolve(img);
+    };
+    img.onerror = () => resolve(null);
+    img.src = url;
+  });
+}
+
+function drawVerticalAlignedOverlay(ctx, img, width, height, alpha) {
+  const imgW = img.naturalWidth || img.width || width;
+  const imgH = img.naturalHeight || img.height || height;
+  const drawH = height;
+  const drawW = drawH * (imgW / Math.max(1, imgH));
+  const drawX = (width - drawW) * 0.5;
+  ctx.save();
+  ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+  ctx.drawImage(img, drawX, 0, drawW, drawH);
+  ctx.restore();
+}
+
+function prepareFrameCanvas(webglCanvas, overlayImg, alpha, compCanvas, compCtx) {
+  if (!overlayImg || !compCanvas || !compCtx || alpha <= 0) {
+    return webglCanvas;
+  }
+  const { width, height } = compCanvas;
+  compCtx.clearRect(0, 0, width, height);
+  compCtx.drawImage(webglCanvas, 0, 0, width, height);
+  drawVerticalAlignedOverlay(compCtx, overlayImg, width, height, alpha);
+  return compCanvas;
+}
+
+function frameTimeSec(index, totalFrames, totalDurationSec, isOneWay) {
+  if (isOneWay) {
+    return (index / Math.max(1, totalFrames - 1)) * totalDurationSec;
+  }
+  return (index / totalFrames) * totalDurationSec;
+}
+
 async function encodeWithServerFfmpeg({
   engine,
   width,
   height,
   fps,
   totalFrames,
-  durationSec,
-  cameraMotion,
-  homePose,
+  totalDurationSec,
+  sampler,
+  overlayImg,
+  compCanvas,
+  compCtx,
   crf,
   preset,
   onProgress,
   signal,
 }) {
-  const canvas = engine.getCanvas();
+  const webglCanvas = engine.getCanvas();
   const { session_id: sessionId } = await createVideoSession({
     width,
     height,
@@ -96,11 +146,18 @@ async function encodeWithServerFfmpeg({
   try {
     for (let i = 0; i < totalFrames; i += 1) {
       throwIfAborted(signal);
-      const u = i / totalFrames;
-      const t = u * durationSec;
-      const pose = evaluateCameraMotion(cameraMotion, homePose, u);
+      const t = frameTimeSec(i, totalFrames, totalDurationSec, sampler.isOneWay);
+      const pose = sampler.evaluateAtTime(t);
+      const overlayAlpha = overlayImg ? sampler.overlayOpacityAtTime(t) : 0;
       await engine.renderOfflineFrame(t, pose);
-      const pngBlob = await canvasToPngBlob(canvas);
+      const frameCanvas = prepareFrameCanvas(
+        webglCanvas,
+        overlayImg,
+        overlayAlpha,
+        compCanvas,
+        compCtx,
+      );
+      const pngBlob = await canvasToPngBlob(frameCanvas);
       await uploadVideoFrame(sessionId, i, pngBlob, signal);
       onProgress?.({
         frame: i + 1,
@@ -134,9 +191,11 @@ async function encodeWithWebCodecs({
   height,
   fps,
   totalFrames,
-  durationSec,
-  cameraMotion,
-  homePose,
+  totalDurationSec,
+  sampler,
+  overlayImg,
+  compCanvas,
+  compCtx,
   codecConfig,
   onProgress,
   signal,
@@ -168,18 +227,25 @@ async function encodeWithWebCodecs({
     },
   });
 
-  const canvas = engine.getCanvas();
+  const webglCanvas = engine.getCanvas();
   try {
     encoder.configure(codecConfig);
     for (let i = 0; i < totalFrames; i += 1) {
       throwIfAborted(signal);
       if (encoderError) throw encoderError;
-      const u = i / totalFrames;
-      const t = u * durationSec;
-      const pose = evaluateCameraMotion(cameraMotion, homePose, u);
+      const t = frameTimeSec(i, totalFrames, totalDurationSec, sampler.isOneWay);
+      const pose = sampler.evaluateAtTime(t);
+      const overlayAlpha = overlayImg ? sampler.overlayOpacityAtTime(t) : 0;
       await engine.renderOfflineFrame(t, pose);
+      const frameCanvas = prepareFrameCanvas(
+        webglCanvas,
+        overlayImg,
+        overlayAlpha,
+        compCanvas,
+        compCtx,
+      );
 
-      const frame = new VideoFrame(canvas, {
+      const frame = new VideoFrame(frameCanvas, {
         timestamp: i * frameDurationUs,
         duration: frameDurationUs,
       });
@@ -242,6 +308,7 @@ export async function exportHybridVideo(
     resolution = 1920,
     quality = "high",
     aspectRatio,
+    overlayImageUrl = null,
     ffmpegAvailable = false,
     onProgress,
     signal,
@@ -252,12 +319,27 @@ export async function exportHybridVideo(
   }
   const safeDuration = Math.max(1, Number(durationSec) || 6);
   const safeFps = Math.max(10, Math.min(60, Math.round(Number(fps) || 30)));
-  const totalFrames = Math.max(2, Math.round(safeDuration * safeFps));
   const aspect = resolveAspectRatio(engine, aspectRatio);
   const { width, height } = resolveExportDimensions(aspect, resolution);
   const homePose = engine.getHomeCameraPose();
+  const sampler = createCameraMotionSampler(cameraMotion, homePose, safeDuration);
+  const totalDurationSec = sampler.timeline.totalDurationSec;
+  const totalFrames = Math.max(2, Math.round(totalDurationSec * safeFps));
 
-  engine.beginOfflineExport(width, height);
+  const overlayImg =
+    sampler.motion.overlay_transition.enabled && overlayImageUrl
+      ? await loadOverlayImage(overlayImageUrl)
+      : null;
+  let compCanvas = null;
+  let compCtx = null;
+  if (overlayImg && typeof document !== "undefined") {
+    compCanvas = document.createElement("canvas");
+    compCanvas.width = width;
+    compCanvas.height = height;
+    compCtx = compCanvas.getContext("2d");
+  }
+
+  engine.beginOfflineExport(width, height, { loopDurationSec: totalDurationSec });
   try {
     if (quality === "ultra") {
       return await encodeWithServerFfmpeg({
@@ -266,9 +348,11 @@ export async function exportHybridVideo(
         height,
         fps: safeFps,
         totalFrames,
-        durationSec: safeDuration,
-        cameraMotion,
-        homePose,
+        totalDurationSec,
+        sampler,
+        overlayImg,
+        compCanvas,
+        compCtx,
         crf: 14,
         preset: "slow",
         onProgress,
@@ -297,9 +381,11 @@ export async function exportHybridVideo(
             height,
             fps: safeFps,
             totalFrames,
-            durationSec: safeDuration,
-            cameraMotion,
-            homePose,
+            totalDurationSec,
+            sampler,
+            overlayImg,
+            compCanvas,
+            compCtx,
             codecConfig,
             onProgress,
             signal,
@@ -318,9 +404,11 @@ export async function exportHybridVideo(
         height,
         fps: safeFps,
         totalFrames,
-        durationSec: safeDuration,
-        cameraMotion,
-        homePose,
+        totalDurationSec,
+        sampler,
+        overlayImg,
+        compCanvas,
+        compCtx,
         crf: 15,
         preset: "medium",
         onProgress,

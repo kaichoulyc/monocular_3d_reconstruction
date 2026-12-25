@@ -98,6 +98,16 @@ class CameraKeyframe:
 
 
 @dataclass(frozen=True)
+class OverlayTransition:
+    """Photo overlay crossfade transition settings for exported video."""
+
+    enabled: bool = False
+    intro_s: float = 1.2
+    outro_enabled: bool = False
+    outro_s: float = 1.2
+
+
+@dataclass(frozen=True)
 class CameraMotion:
     """Camera animation preset or custom keyframe spline settings."""
 
@@ -105,6 +115,12 @@ class CameraMotion:
     preset: str = "subtle_drift"
     intensity: float = 0.35
     loop_mode: str = "ping_pong"
+    smoothness: float = 0.5
+    start_hold_s: float = 0.0
+    end_hold_s: float = 0.0
+    overlay_transition: OverlayTransition = field(
+        default_factory=OverlayTransition
+    )
     keyframes: tuple[CameraKeyframe, ...] = ()
 
 
@@ -218,6 +234,28 @@ def _parse_keyframe(raw: dict[str, Any], index: int) -> CameraKeyframe:
     )
 
 
+def _clamp_float(raw: object, default: float, lo: float, hi: float) -> float:
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return max(lo, min(hi, float(raw)))
+    if isinstance(raw, str):
+        try:
+            return max(lo, min(hi, float(raw)))
+        except ValueError:
+            return default
+    return default
+
+
+def _parse_overlay_transition(raw: dict[str, Any] | None) -> OverlayTransition:
+    if not raw:
+        return OverlayTransition()
+    return OverlayTransition(
+        enabled=bool(raw.get("enabled", False)),
+        intro_s=_clamp_float(raw.get("intro_s"), 1.2, 0.2, 6.0),
+        outro_enabled=bool(raw.get("outro_enabled", False)),
+        outro_s=_clamp_float(raw.get("outro_s"), 1.2, 0.2, 6.0),
+    )
+
+
 def _parse_camera_motion(raw: dict[str, Any] | None) -> CameraMotion:
     if not raw:
         return CameraMotion()
@@ -230,7 +268,7 @@ def _parse_camera_motion(raw: dict[str, Any] | None) -> CameraMotion:
     loop_mode = str(raw.get("loop_mode", "ping_pong"))
     if loop_mode not in CAMERA_LOOP_MODES:
         loop_mode = "ping_pong"
-    intensity = max(0.0, min(1.0, float(raw.get("intensity", 0.35))))
+    ov_raw = raw.get("overlay_transition")
     raw_kfs = raw.get("keyframes")
     kfs: list[CameraKeyframe] = []
     if isinstance(raw_kfs, (list, tuple)):
@@ -240,8 +278,14 @@ def _parse_camera_motion(raw: dict[str, Any] | None) -> CameraMotion:
     return CameraMotion(
         mode=mode,
         preset=preset,
-        intensity=intensity,
+        intensity=_clamp_float(raw.get("intensity"), 0.35, 0.0, 1.0),
         loop_mode=loop_mode,
+        smoothness=_clamp_float(raw.get("smoothness"), 0.5, 0.0, 1.0),
+        start_hold_s=_clamp_float(raw.get("start_hold_s"), 0.0, 0.0, 10.0),
+        end_hold_s=_clamp_float(raw.get("end_hold_s"), 0.0, 0.0, 10.0),
+        overlay_transition=_parse_overlay_transition(
+            ov_raw if isinstance(ov_raw, dict) else None
+        ),
         keyframes=tuple(kfs),
     )
 

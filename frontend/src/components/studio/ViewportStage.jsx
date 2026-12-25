@@ -46,6 +46,7 @@ export function ViewportStage({ studio }) {
     hybridState,
     setHybridState,
     hybridActions,
+    videoExport,
     setVideoExport,
     maskUi,
     maskAction,
@@ -56,6 +57,9 @@ export function ViewportStage({ studio }) {
   const viewportRef = useRef(null);
   const hybridHostRef = useRef(null);
   const loadedHybridUrlRef = useRef(null);
+  const previewOverlayImgRef = useRef(null);
+  const compareOpacityRef = useRef(compareOpacity);
+  compareOpacityRef.current = compareOpacity;
   const [draggingFiles, setDraggingFiles] = useState(false);
   const dragDepthRef = useRef(0);
 
@@ -106,6 +110,12 @@ export function ViewportStage({ studio }) {
         onPlaceLight: (posCv) => hybridActions.placeLightAtCv(posCv),
         onCameraPreviewChange: (previewingCamera) =>
           setVideoExport((prev) => ({ ...prev, previewingCamera })),
+        onPreviewOverlayOpacity: (alpha) => {
+          const img = previewOverlayImgRef.current;
+          if (!img) return;
+          img.style.opacity =
+            alpha === null ? String(compareOpacityRef.current) : String(alpha);
+        },
       });
     }
 
@@ -149,6 +159,13 @@ export function ViewportStage({ studio }) {
   useEffect(() => {
     hybridEngineRef.current?.setBackgroundHex(dark ? 0x0b0c0f : 0xe7e9ed);
   }, [dark, hybridEngineRef]);
+
+  useEffect(() => {
+    const img = previewOverlayImgRef.current;
+    if (img && !videoExport?.previewingCamera) {
+      img.style.opacity = String(compareOpacity);
+    }
+  }, [compareOpacity, videoExport?.previewingCamera]);
 
   // Dispose HybridEngine on full unmount.
   useEffect(() => {
@@ -357,17 +374,22 @@ export function ViewportStage({ studio }) {
       />
 
       {/* Hybrid Original Photo Compare Overlay (vertical FOV aligned) */}
-      {viewTab === "hybrid" && compareOpacity > 0 && hasPhoto && (
-        <div className="pointer-events-none absolute inset-0 flex items-center justify-center overflow-hidden">
-          <img
-            src={currentSource.url}
-            alt=""
-            aria-hidden="true"
-            className="h-full w-auto max-w-none select-none"
-            style={{ opacity: compareOpacity }}
-          />
-        </div>
-      )}
+      {viewTab === "hybrid" &&
+        hasPhoto &&
+        (compareOpacity > 0 ||
+          (videoExport?.previewingCamera &&
+            hybridState.effects?.camera_motion?.overlay_transition?.enabled)) && (
+          <div className="pointer-events-none absolute inset-0 flex items-center justify-center overflow-hidden">
+            <img
+              ref={previewOverlayImgRef}
+              src={currentSource.url}
+              alt=""
+              aria-hidden="true"
+              className="h-full w-auto max-w-none select-none"
+              style={{ opacity: compareOpacity }}
+            />
+          </div>
+        )}
 
       {/* Floating 3D projected object tag in Hybrid mode */}
       {viewTab === "hybrid" && hybridState.projectedTag && (

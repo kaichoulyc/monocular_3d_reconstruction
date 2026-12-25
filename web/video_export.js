@@ -139,6 +139,88 @@ export function presetOrbitAngles(
   return [rx * Math.sin(theta), rx * 0.08 * (1 - Math.cos(theta))];
 }
 
+function splatSmootherstep(t) {
+  const u = Math.max(0, Math.min(1, t));
+  return u * u * u * (u * (u * 6 - 15) + 10);
+}
+
+export function remapSplatHoldProgress(tSec, timeline) {
+  const startHoldSec = Math.max(0, Number(timeline?.startHoldSec) || 0);
+  const endHoldSec = Math.max(0, Number(timeline?.endHoldSec) || 0);
+  const motionSec = Math.max(0.1, Number(timeline?.motionSec) || 6);
+  const t = Number(tSec) || 0;
+  let u = 0;
+  if (t >= startHoldSec + motionSec) u = 1;
+  else if (t > startHoldSec) u = (t - startHoldSec) / motionSec;
+  return startHoldSec > 0 || endHoldSec > 0 ? splatSmootherstep(u) : u;
+}
+
+export function evaluateSplatOverlayOpacity(tSec, timeline, overlayTransition) {
+  if (!overlayTransition?.enabled) return 0;
+  const t = Math.max(0, Number(tSec) || 0);
+  const startHoldSec = Math.max(0, Number(timeline?.startHoldSec) || 0);
+  const endHoldSec = Math.max(0, Number(timeline?.endHoldSec) || 0);
+  const totalSec = Math.max(
+    0.1,
+    Number(timeline?.totalDurationSec) || startHoldSec + 6 + endHoldSec,
+  );
+  const introRaw = Number(overlayTransition.intro_s);
+  const introS = Math.max(0.2, Math.min(6, Number.isFinite(introRaw) ? introRaw : 1.2));
+  const introStart = Math.max(0, startHoldSec - introS);
+  const introEnd = introStart + introS;
+  let introAlpha = 0;
+  if (t <= introStart) introAlpha = 1;
+  else if (t < introEnd) introAlpha = 1 - splatSmootherstep((t - introStart) / introS);
+
+  let outroAlpha = 0;
+  if (overlayTransition.outro_enabled) {
+    const outroRaw = Number(overlayTransition.outro_s);
+    const outroS = Math.max(0.2, Math.min(6, Number.isFinite(outroRaw) ? outroRaw : 1.2));
+    const outroStart = Math.max(0, Math.min(totalSec - outroS, totalSec - endHoldSec));
+    const outroEnd = outroStart + outroS;
+    if (t >= outroEnd) outroAlpha = 1;
+    else if (t > outroStart) outroAlpha = splatSmootherstep((t - outroStart) / outroS);
+  }
+  return Math.max(0, Math.min(1, Math.max(introAlpha, outroAlpha)));
+}
+
+function loadSplatOverlayImage(url) {
+  if (!url || typeof Image === "undefined") return Promise.resolve(null);
+  return new Promise(resolve => {
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.onload = async () => {
+      try {
+        if (typeof img.decode === "function") await img.decode();
+      } catch {
+        // Ignore decode rejection when onload already succeeded.
+      }
+      resolve(img);
+    };
+    img.onerror = () => resolve(null);
+    img.src = url;
+  });
+}
+
+function compositeSplatOverlay(webglCanvas, overlayImg, alpha, compCanvas, compCtx) {
+  if (!overlayImg || !compCanvas || !compCtx || alpha <= 0) {
+    return webglCanvas;
+  }
+  const { width, height } = compCanvas;
+  compCtx.clearRect(0, 0, width, height);
+  compCtx.drawImage(webglCanvas, 0, 0, width, height);
+  const imgW = overlayImg.naturalWidth || overlayImg.width || width;
+  const imgH = overlayImg.naturalHeight || overlayImg.height || height;
+  const drawH = height;
+  const drawW = drawH * (imgW / Math.max(1, imgH));
+  const drawX = (width - drawW) * 0.5;
+  compCtx.save();
+  compCtx.globalAlpha = Math.max(0, Math.min(1, alpha));
+  compCtx.drawImage(overlayImg, drawX, 0, drawW, drawH);
+  compCtx.restore();
+  return compCanvas;
+}
+
 function throwIfAborted(signal) {
   if (signal?.aborted) {
     const err = new Error("Video export cancelled.");
@@ -173,6 +255,10 @@ async function recordWithWebCodecs({
   height,
   maxAngle,
   angleForProgress = progress => loopOrbitAngles(progress, maxAngle),
+  overlayAlphaAtTime = () => 0,
+  overlayImg = null,
+  compCanvas = null,
+  compCtx = null,
   durationMs,
   fps,
   codecConfig,
@@ -215,8 +301,17 @@ async function recordWithWebCodecs({
     for (let frameIndex = 0; frameIndex < totalFrames; frameIndex += 1) {
       throwIfAborted(signal);
       if (encoderError) throw encoderError;
-      viewer.setExportAngles(angleForProgress(frameIndex / totalFrames));
-      const frame = new VideoFrameCtor(viewer.canvas, {
+      const progress = frameIndex / totalFrames;
+      const tSec = progress * (durationMs / 1000);
+      viewer.setExportAngles(angleForProgress(progress));
+      const frameSource = compositeSplatOverlay(
+        viewer.canvas,
+        overlayImg,
+        overlayImg ? overlayAlphaAtTime(tSec) : 0,
+        compCanvas,
+        compCtx,
+      );
+      const frame = new VideoFrameCtor(frameSource, {
         timestamp: frameIndex * frameDurationUs,
         duration: frameDurationUs,
       });
@@ -262,6 +357,10 @@ async function recordWithMediaRecorder({
   height,
   maxAngle,
   angleForProgress = progress => loopOrbitAngles(progress, maxAngle),
+  overlayAlphaAtTime = () => 0,
+  overlayImg = null,
+  compCanvas = null,
+  compCtx = null,
   durationMs,
   fps,
   bitrate,
@@ -269,9 +368,10 @@ async function recordWithMediaRecorder({
   signal,
   MediaRecorderCtor = globalThis.MediaRecorder,
 }) {
+  const captureSource = overlayImg && compCanvas && compCtx ? compCanvas : viewer.canvas;
   if (
     typeof MediaRecorderCtor === "undefined" ||
-    typeof viewer.canvas?.captureStream !== "function"
+    typeof captureSource?.captureStream !== "function"
   ) {
     throw new Error("This browser does not support video recording from WebGL.");
   }
@@ -282,10 +382,22 @@ async function recordWithMediaRecorder({
       : null;
   const { mimeType, ext } = pickVideoMimeType(supportCheck);
 
-  viewer.beginExport(width, height);
-  viewer.setExportAngles(angleForProgress(0));
+  const drawFrame = progress => {
+    viewer.setExportAngles(angleForProgress(progress));
+    if (overlayImg && compCanvas && compCtx) {
+      const alpha = overlayAlphaAtTime(progress * (durationMs / 1000));
+      compCtx.clearRect(0, 0, compCanvas.width, compCanvas.height);
+      compCtx.drawImage(viewer.canvas, 0, 0, compCanvas.width, compCanvas.height);
+      if (alpha > 0) {
+        compositeSplatOverlay(viewer.canvas, overlayImg, alpha, compCanvas, compCtx);
+      }
+    }
+  };
 
-  const stream = viewer.canvas.captureStream(fps);
+  viewer.beginExport(width, height);
+  drawFrame(0);
+
+  const stream = captureSource.captureStream(fps);
   const options = mimeType
     ? { mimeType, videoBitsPerSecond: bitrate }
     : { videoBitsPerSecond: bitrate };
@@ -319,7 +431,7 @@ async function recordWithMediaRecorder({
           throwIfAborted(signal);
           const elapsed = Math.max(0, now - startTime);
           const progress = Math.min(1, elapsed / durationMs);
-          viewer.setExportAngles(angleForProgress(progress));
+          drawFrame(progress);
           onProgress?.(progress);
           if (elapsed >= durationMs) {
             resolve();
@@ -360,6 +472,10 @@ export async function recordLoopVideo(
     bitrate,
     preset = "subtle_drift",
     intensity = 0.35,
+    startHoldSec = 0,
+    endHoldSec = 0,
+    overlayImageUrl = null,
+    overlayTransition = null,
     signal,
     onProgress,
     loadMuxer,
@@ -378,11 +494,38 @@ export async function recordLoopVideo(
     viewer.scene.height,
     maxEdge,
   );
-  const effectiveDurationMs = durationMs ?? 6000;
+  const motionSec = Math.max(0.1, (durationMs ?? 6000) / 1000);
+  const safeStartHold = Math.max(0, Number(startHoldSec) || 0);
+  const safeEndHold = Math.max(0, Number(endHoldSec) || 0);
+  const timeline = {
+    motionSec,
+    startHoldSec: safeStartHold,
+    endHoldSec: safeEndHold,
+    totalDurationSec: safeStartHold + motionSec + safeEndHold,
+  };
+  const effectiveDurationMs = timeline.totalDurationSec * 1000;
   const effectiveBitrate = bitrate ?? recommendedVideoBitrate(width, height, fps);
   const maxAngle = viewer.maxTiltForSize(width, height);
-  const angleForProgress = progress =>
-    presetOrbitAngles(progress, maxAngle, { preset, intensity });
+  const angleForProgress = progress => {
+    const tSec = progress * timeline.totalDurationSec;
+    const camU = remapSplatHoldProgress(tSec, timeline);
+    return presetOrbitAngles(camU, maxAngle, { preset, intensity });
+  };
+  const overlayAlphaAtTime = tSec =>
+    evaluateSplatOverlayOpacity(tSec, timeline, overlayTransition);
+
+  const overlayImg =
+    overlayTransition?.enabled && overlayImageUrl && typeof document !== "undefined"
+      ? await loadSplatOverlayImage(overlayImageUrl)
+      : null;
+  let compCanvas = null;
+  let compCtx = null;
+  if (overlayImg && typeof document !== "undefined") {
+    compCanvas = document.createElement("canvas");
+    compCanvas.width = width;
+    compCanvas.height = height;
+    compCtx = compCanvas.getContext("2d");
+  }
 
   if (
     VideoEncoderCtor &&
@@ -404,6 +547,10 @@ export async function recordLoopVideo(
           height,
           maxAngle,
           angleForProgress,
+          overlayAlphaAtTime,
+          overlayImg,
+          compCanvas,
+          compCtx,
           durationMs: effectiveDurationMs,
           fps,
           codecConfig,
@@ -426,6 +573,10 @@ export async function recordLoopVideo(
     height,
     maxAngle,
     angleForProgress,
+    overlayAlphaAtTime,
+    overlayImg,
+    compCanvas,
+    compCtx,
     durationMs: effectiveDurationMs,
     fps,
     bitrate: effectiveBitrate,
