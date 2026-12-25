@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `e4caeb7` (+ merge `enhance_light_beam_animations` `459bd35`)
+Verified against: `bef5b08` (+ C2 custom path smoothing, additive holds & photo overlay transition)
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -622,3 +622,15 @@ Verified against: `e4caeb7` (+ merge `enhance_light_beam_animations` `459bd35`)
 ## 2026-12-25 — Fix Empty Scene Outliner After Merging Light Glow + Unified Instances
 - **Root cause**: `_loadInstances` in `frontend/src/engines/hybridEngine.js` called `_prepareMeshMaterials(gltf.scene)` on cached `heroRoot` *before* `heroRoot.clone(true)`. Because Three.js `Object3D.copy()` JSON-serializes `userData`, `node.userData.unlitMat.clone()` threw `TypeError` on the first instanced lantern, aborting `loadScene` after `manifest.objects` were added to the scene and before `_emitObjects()` ran — leaving 3D objects visible while `Scene Outliner (0)` stayed empty.
 - **Fix**: Prepare materials *after* `clone(true)`, clone `MeshBasicMaterial` inside `_prepareMeshMaterials` for per-instance color isolation, wrap per-instance setup in `try/catch`, deduplicate texture disposal via `seenTextures`, and emit `_emitObjects()` after `manifest.objects` load as well. Added regression test in `tests/hybrid_engine.test.mjs`.
+
+## 2026-12-25 — Smooth C2 Custom Camera Paths, Additive Start/End Holds & Photo Overlay Transitions
+- **Implementation**:
+  - Upgraded `frontend/src/engines/cameraPath.js` from C1 Catmull-Rom to a globally **C2-continuous uniform cubic B-spline** with Thomas (natural open, reflected phantom endpoints) and Sherman-Morrison (periodic closed loop) control-point solvers, a **Path Smoothness (`0..1`)** blending slider with strictly pinned start/end poses, **rotation- and FOV-aware arc-length parameterization**, **additive Start/End Hold timeline** (`resolveMotionTimeline`, `remapHoldTimeToCameraU`, `smootherstep` hold boundary easing across presets and loops), **`evaluateOverlayOpacity`** (Intro + optional Outro crossfade curves), and prebuilt **`createCameraMotionSampler`**.
+  - Extended `splat_studio/scene_effects/schema.py` with frozen `OverlayTransition` and `CameraMotion.{smoothness, start_hold_s, end_hold_s, overlay_transition}` (backward-compatible parsing and clamping).
+  - Updated `frontend/src/engines/hybridEngine.js` (cached `cameraPreviewSampler`, `exportLoopDurationOverride`, and live `onPreviewOverlayOpacity` callback), `frontend/src/engines/hybridVideoExport.js` (vertical-FOV-aligned 2D canvas photo compositing in both WebCodecs High and Server FFmpeg Ultra CRF 14), and `web/video_export.js` (matching additive holds and photo crossfade compositing in WebCodecs and MediaRecorder).
+  - Wired `useStudioStore.js` (including one-click `insertHomeCameraKeyframe`), `ViewportStage.jsx` (60fps direct `img.style.opacity` preview without React re-renders), `RightInspector.jsx`, `EffectsPanel.jsx`, and `VideoExportPanel.jsx` (`Path Smoothness`, `Start Hold`/`End Hold`, `Total Xs` badge, `Photo → Scene Fade` with Intro/Outro toggles & sliders, and `Insert Home as #1` helper).
+- **Quality gates**:
+  - `node --test` (all 8 suites): **`66 passed, 0 failed`**.
+  - `npm --prefix frontend run build`: succeeded (`6.11s`, `1774` modules).
+  - `ruff format --check` (`70 files already formatted`), `ruff check` (`All checks passed!`), strict `mypy` (`Success: no issues found in 70 source files`).
+  - `pytest -v tests/test_scene_effects.py tests/test_video_mp4.py tests/test_docs_sync_hook.py`: **`15 passed in 9.13s`**.

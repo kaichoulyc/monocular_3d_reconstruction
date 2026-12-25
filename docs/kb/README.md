@@ -1,6 +1,6 @@
 # System Knowledge Base
 
-Verified against: `e4caeb7` (+ merge `enhance_light_beam_animations` `459bd35`)
+Verified against: `bef5b08` (+ C2 custom path smoothing, additive holds & photo overlay transition)
 
 This knowledge base documents the architecture, tooling, standing decisions, and verified run history for **Splat Studio**, tracked in [`kaichoulyc/monocular_gausian_splatting`](https://github.com/kaichoulyc/monocular_gausian_splatting).
 
