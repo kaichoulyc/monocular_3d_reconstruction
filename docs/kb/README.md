@@ -1,6 +1,6 @@
 # System Knowledge Base
 
-Verified against: `562a502` (+ Phases 1–5 Scene Effects & Animations)
+Verified against: `3e4a1e4` (+ Multi-Item 3D Transformation & Cutout/Inpainting)
 
 This knowledge base documents the architecture, tooling, standing decisions, and verified run history for **Splat Studio**, tracked in [`kaichoulyc/monocular_gausian_splatting`](https://github.com/kaichoulyc/monocular_gausian_splatting).
 

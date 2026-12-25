@@ -1,6 +1,6 @@
 # Multi-Object Extraction, UV-Mapped FlexiCubes Meshes & Hybrid 3D Viewer
 
-Verified against: `ed12eee` (reworked Optical Darkroom UI & native Hybrid 3D Review)
+Verified against: `3e4a1e4` (+ Multi-Item 3D Transformation & Cutout/Inpainting)
 
 ## Purpose
 
@@ -34,8 +34,8 @@ This subsystem detects individual foreground objects (vehicles, street props, or
    - Exchanged across the root Python `3.12` / `tools/gs_refine` Python `3.10` boundary so neither environment pollutes the other.
 6. **Hybrid Export & Native Viewer (`tools/gs_refine/`, `serve.py`, `frontend/src/engines/hybridEngine.js`, `frontend/src/components/studio/`):**
    - `gs-refine --hybrid-dir <dir>` tracks `obj_owner` per splat across optimization and exports `street_3dgs.ply`, lossless-scaled `objects/*.glb`, per-object fallback `objects/*_splat.ply`, `fused_3dgs.ply`, and `scene.json`.
-   - `HybridEngine` (`frontend/src/engines/hybridEngine.js`) renders **Spark (`@sparkjsdev/spark`) + Three.js** natively inside the main Splat Studio **Optical Darkroom** SPA (zero `<iframe>`, zero separate viewer HTML). Switching tabs pauses/resumes the `rAF` loop without tearing down the WebGL context.
-   - Supports `Hybrid | Meshes Only | Street Splats | Fused Splats`, `Unlit Photo | Lit PBR` shading, `Wireframe` (`W`), `Brightness`, **3D raycast click-to-select & hover bounding-box highlight** (synced live to the Studio accent color), floating projected 3D object tag, smooth **fly-to-object** (`F` / double-click / Focus button), interactive **Axis Gizmo** (`Front/Top/Side`), **Original Photo Compare Overlay** (`0–100%`, `C` toggles `50%`, vertically FOV-aligned), **Scene Outliner** with search, dynamic class filter chips, batch buttons (`All Mesh`, `All Splat`, `All Off`, `Reset len`), per-object **`Mesh | Splat | Off`** lazy fallback toggles (`M`/`S`/`H`), and a live front-anchored **`Length`** slider (`0.5×–2.5×`).
+   - `HybridEngine` (`frontend/src/engines/hybridEngine.js`) renders **Spark (`@sparkjsdev/spark`) + Three.js** natively inside the main Splat Studio **Optical Darkroom** SPA (zero `<iframe>`, zero separate viewer HTML), unifying `manifest.objects` (cars + unique prompt-extracted items) and `manifest.instances` (hero-instanced prompt items) in one **Scene Outliner**. Switching tabs pauses/resumes the `rAF` loop without tearing down the WebGL context.
+   - Supports `Hybrid | Meshes Only | Street Splats | Fused Splats`, `Unlit Photo | Lit PBR` shading, `Wireframe` (`W`), `Brightness`, **3D raycast click-to-select & hover bounding-box highlight** (synced live to the Studio accent color), floating projected 3D object tag, smooth **fly-to-object** (`F` / double-click / Focus button), interactive **Axis Gizmo** (`Front/Top/Side`), **Original Photo Compare Overlay** (`0–100%`, `C` toggles `50%`, vertically FOV-aligned), **Scene Outliner** with search, dynamic class filter chips, batch buttons (`All Mesh`, `All Splat`, `All Off`, `Reset len`), per-object **`Mesh | Splat | Off`** lazy fallback toggles (`M`/`S`/`H`, persisted to `scene.json` via `PATCH /api/scenes/{ref}/props/visibility`), `Inst`/`Cut` micro-badges, a live front-anchored **`Length`** slider (`0.5×–2.5×` for non-instanced objects), and quick **`Cut out & Inpaint Active`** / **`Restore Street`** actions for prompt-extracted items.
    - Served standalone via `python -m splat_studio.scene_objects.serve <hybrid_dir> --port 8769` (`/?hybrid=/scene/scene.json`); legacy `/hybrid.html?scene=<url>` redirects cleanly to `/?hybrid=<url>`.
 
 ## Key Invariants & Edge Cases

@@ -10,6 +10,7 @@ import {
   Layers3,
   Loader2,
   RotateCcw,
+  Scissors,
   Search,
   Sparkles,
   Undo2,
@@ -40,6 +41,11 @@ function HybridInspector({ studio }) {
   );
 
   const hasFused = Boolean(hybridState.cameraMeta?.hasFused);
+  const streetHasBackup = Boolean(hybridState.cameraMeta?.streetHasBackup);
+  const hasPromptItems = hybridState.objects.some(
+    (o) => o.source === "prompt" || o.isInstance,
+  );
+  const effectsBusy = Boolean(hybridState.effectsBusyTask);
 
   return (
     <div className="flex flex-1 flex-col gap-2 overflow-hidden">
@@ -95,6 +101,16 @@ function HybridInspector({ studio }) {
           onAiWaterFlow={hybridActions.runAiWaterFlow}
           onOpenFlowBrush={() => hybridActions.setFlowBrushOpen(true)}
           onExportLoopMp4={hybridActions.exportHybridLoopMp4}
+          objects={hybridState.objects}
+          streetHasBackup={streetHasBackup}
+          onTogglePromptGroup={hybridActions.setPromptGroupDisplay}
+          onInspectCategory={(label) => {
+            setClassFilter(label);
+            setSubTab("objects");
+          }}
+          onRemovePromptGroup={hybridActions.removePromptGroup}
+          onCutoutInpaintProps={hybridActions.runCutoutInpaintProps}
+          onRestoreStreet={hybridActions.runRestoreStreet}
         />
       ) : (
         <div className="flex flex-1 flex-col gap-4 overflow-hidden">
@@ -294,6 +310,16 @@ function HybridInspector({ studio }) {
                       <span className="rounded bg-[var(--studio-bg)] px-1.5 py-px text-[9.5px] capitalize text-[var(--studio-muted)]">
                         {item.label}
                       </span>
+                      {item.isInstance && (
+                        <span className="shrink-0 rounded bg-[var(--studio-bg)] px-1 py-px text-[8.5px] uppercase text-[var(--studio-muted)]">
+                          Inst
+                        </span>
+                      )}
+                      {item.cutoutApplied && (
+                        <span className="shrink-0 rounded bg-[var(--accent-soft)] px-1 py-px text-[8.5px] font-semibold uppercase text-[var(--accent)]">
+                          Cut
+                        </span>
+                      )}
                     </div>
                     <div className="flex shrink-0 items-center gap-1">
                       <span className="font-mono-num text-[10.5px] text-[var(--studio-muted)]">
@@ -345,8 +371,8 @@ function HybridInspector({ studio }) {
                     })}
                   </div>
 
-                  {/* Inline Length slider for selected object */}
-                  {selected && (
+                  {/* Inline Length slider for selected non-instanced object */}
+                  {selected && !item.isInstance && (
                     <div
                       className="flex flex-col gap-1 border-t border-[var(--studio-border)] pt-1.5"
                       onClick={(e) => e.stopPropagation()}
@@ -389,6 +415,41 @@ function HybridInspector({ studio }) {
             })
           )}
         </div>
+
+        {(hasPromptItems || streetHasBackup) && (
+          <div className="flex flex-col gap-1 border-t border-[var(--studio-border)] pt-2">
+            {hasPromptItems && (
+              <button
+                type="button"
+                disabled={effectsBusy}
+                onClick={() => hybridActions.runCutoutInpaintProps()}
+                className="flex h-7 w-full items-center justify-center gap-1.5 rounded border border-[var(--accent-border)] bg-[var(--accent-soft)] text-[11px] font-medium text-[var(--accent)] disabled:opacity-45"
+              >
+                {hybridState.effectsBusyTask === "cutout" ? (
+                  <Loader2 className="size-3 animate-spin" />
+                ) : (
+                  <Scissors className="size-3" />
+                )}
+                Cut out &amp; Inpaint Active
+              </button>
+            )}
+            {streetHasBackup && (
+              <button
+                type="button"
+                disabled={effectsBusy}
+                onClick={() => hybridActions.runRestoreStreet()}
+                className="flex h-6 w-full items-center justify-center gap-1.5 rounded border border-[var(--studio-border)] bg-[var(--studio-elevated)] text-[10.5px] font-medium text-[var(--studio-muted)] hover:text-[var(--studio-text)] disabled:opacity-45"
+              >
+                {hybridState.effectsBusyTask === "restore" ? (
+                  <Loader2 className="size-3 animate-spin" />
+                ) : (
+                  <RotateCcw className="size-3" />
+                )}
+                Restore Street
+              </button>
+            )}
+          </div>
+        )}
       </div>
         </div>
       )}
