@@ -2,6 +2,7 @@
 
 pub mod effects_panel;
 pub mod left_dock;
+pub mod point_cloud_panel;
 pub mod right_inspector;
 pub mod shortcuts;
 pub mod telemetry_bar;
@@ -20,15 +21,20 @@ use crate::flow_brush::{show_flow_brush_modal, FlowBrushState};
 use crate::mask_canvas::MAX_PREVIEW_EDGE;
 use crate::pipeline_types::BackendDevice;
 use crate::state::{
-    apply_hybrid_display_shortcut, is_autosave_or_hybrid_dir, ActiveTask, AppState, ViewTab,
-    WorkerCommand, WorkerEvent, EXAMPLE_DISPLAY_NAME, EXAMPLE_WEBP_BYTES,
+    apply_hybrid_display_shortcut, is_autosave_or_hybrid_dir, is_supported_image_path, ActiveTask,
+    AppState, ViewTab, WorkerCommand, WorkerEvent, EXAMPLE_DISPLAY_NAME, EXAMPLE_WEBP_BYTES,
 };
 use crate::theme::{apply_optical_darkroom_theme, StudioPalette};
 use crate::worker::{ensure_sample_photo_path, validate_image_header, WorkerHandle};
 
 use self::left_dock::render_left_dock;
+use self::point_cloud_panel::{
+    assign_point_cloud_slot, choose_point_cloud_drop_slot, reset_point_cloud_camera_to_home,
+};
 use self::right_inspector::render_right_inspector;
-use self::shortcuts::show_shortcuts_dialog;
+use self::shortcuts::{
+    is_point_cloud_space_playback_input, is_point_cloud_tab_shortcut, show_shortcuts_dialog,
+};
 use self::telemetry_bar::render_telemetry_bar;
 use self::top_bar::render_top_bar;
 use self::viewport_stage::{render_viewport_stage, SplatGpuResource, ViewportResources};
@@ -88,6 +94,7 @@ impl SplatStudioApp {
             state.apply_user_config(&cfg);
             apply_optical_darkroom_theme(&cc.egui_ctx, state.theme, state.accent);
         }
+        worker.send(WorkerCommand::LoadPointCloudPresets);
         worker.send(WorkerCommand::StartupBridgeAndAutosaves);
 
         Self {
@@ -236,6 +243,14 @@ impl SplatStudioApp {
                 self.state.busy_task = Some(ActiveTask::ImportingScene);
                 self.worker.send(WorkerCommand::ImportSceneFile(path));
                 break;
+            } else if self.state.view_tab == ViewTab::PointCloud {
+                if is_supported_image_path(&path) {
+                    let slot_idx = choose_point_cloud_drop_slot(&self.state.point_cloud_ui);
+                    assign_point_cloud_slot(&mut self.state, &mut self.worker, slot_idx, path);
+                } else {
+                    self.state.error_banner =
+                        Some("Drop a supported image file for Photo A or Photo B.".to_string());
+                }
             } else {
                 self.open_photo(path);
             }
@@ -243,7 +258,8 @@ impl SplatStudioApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if ctx.egui_wants_keyboard_input() {
+        let wants_kb = ctx.egui_wants_keyboard_input();
+        if wants_kb {
             return;
         }
         ctx.input(|i| {
@@ -259,6 +275,22 @@ impl SplatStudioApp {
             }
             if no_mod && i.key_pressed(Key::Num4) {
                 self.state.switch_view_tab(ViewTab::Hybrid);
+            }
+            if is_point_cloud_tab_shortcut(wants_kb, i.modifiers, i.key_pressed(Key::Num5)) {
+                self.state.switch_view_tab(ViewTab::PointCloud);
+            }
+            if is_point_cloud_space_playback_input(
+                self.state.view_tab,
+                wants_kb,
+                i.modifiers,
+                i.key_pressed(Key::Space),
+            ) {
+                let pc = &mut self.state.point_cloud_ui;
+                if !pc.playing && pc.progress >= 1.0 - 1e-4 {
+                    pc.time_s = 0.0;
+                    pc.progress = 0.0;
+                }
+                pc.playing = !pc.playing;
             }
             if no_mod && i.key_pressed(Key::Z) {
                 self.state.zen_mode = !self.state.zen_mode;
@@ -302,10 +334,15 @@ impl SplatStudioApp {
                 self.state.undo_mask_edit();
             }
             if no_mod && i.key_pressed(Key::R) {
-                self.state.stop_camera_preview(false);
-                self.state.camera = CameraState::default();
-                self.state.free_camera = self.state.home_free_camera();
-                self.viewport_res.fly_anim = None;
+                if self.state.view_tab == ViewTab::PointCloud {
+                    reset_point_cloud_camera_to_home(&mut self.state.point_cloud_ui);
+                    self.viewport_res.drag = None;
+                } else {
+                    self.state.stop_camera_preview(false);
+                    self.state.camera = CameraState::default();
+                    self.state.free_camera = self.state.home_free_camera();
+                    self.viewport_res.fly_anim = None;
+                }
             }
             if no_mod && i.key_pressed(Key::C) {
                 self.state.compare_opacity = if self.state.compare_opacity > 0.1 {
@@ -427,6 +464,16 @@ impl eframe::App for SplatStudioApp {
         if stage_actions.open_photo_req {
             if let Some(p) = open_image_dialog() {
                 self.open_photo(p);
+            }
+        }
+        if stage_actions.open_pc_photo_a_req {
+            if let Some(p) = open_image_dialog() {
+                assign_point_cloud_slot(
+                    &mut self.state,
+                    &mut self.worker,
+                    crate::state::POINT_CLOUD_SLOT_A,
+                    p,
+                );
             }
         }
         if stage_actions.load_sample_req {

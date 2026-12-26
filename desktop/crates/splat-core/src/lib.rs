@@ -9,6 +9,7 @@ mod macos_image;
 pub mod mask;
 pub mod math;
 pub mod ply_import;
+pub mod point_cloud;
 pub mod spv1;
 
 pub use autosave::{
@@ -29,6 +30,13 @@ pub use mask::{
     MaskSettings, MAX_EDGE_FEATHER,
 };
 pub use ply_import::{import_ply_bytes_to_spv1, import_scene_file};
+pub use point_cloud::{
+    compute_edge_weight_from_depth_rgb, lookup_cached_mgp1, normalize_point_cloud,
+    pair_point_clouds, parse_mgp1_bytes, point_cloud_cache_hash, serialize_mgp1_bytes,
+    write_mgp1_atomic, GpuPointVertex, MorphTarget, PairedPointClouds, PairingStrategy,
+    PointCloudData, PointCloudPoint, CANONICAL_STAGE_DEPTH_M, MGP1_HEADER_BYTES, MGP1_MAGIC,
+    MGP1_POINT_STRIDE, MGP1_VERSION,
+};
 pub use spv1::{
     center_depth_metric, convert_splat_bytes_to_spv1, decode_smallest_three_quat,
     encode_smallest_three_quat, import_splat_bytes_to_spv1, merge_spv1_layers, parse_spv1_bytes,

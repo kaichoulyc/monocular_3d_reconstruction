@@ -4,6 +4,8 @@
 pub mod camera;
 pub mod hybrid;
 pub mod hybrid_types;
+pub mod point_cloud;
+pub mod point_cloud_types;
 pub mod renderer;
 pub mod sort;
 
@@ -24,8 +26,17 @@ pub use hybrid::{
 pub use hybrid_types::{
     cv_to_gltf_pos, gltf_to_cv_pos, resolve_initial_display, CameraKeyframeData, CameraMotionData,
     HybridInstanceMeta, HybridObjectMeta, HybridSceneManifest, HybridShading, HybridViewMode,
-    LightEmitter, MistEffect, ObjectDisplayMode, OverlayTransitionData, SceneEffects, WaterEffect,
-    DEFAULT_LOOP_DURATION_S, EFFECTS_SCHEMA_VERSION,
+    IntroTransitionMode, LightEmitter, MistEffect, ObjectDisplayMode, OutroTransitionMode,
+    OverlayTransitionData, SceneEffects, WaterEffect, DEFAULT_LOOP_DURATION_S,
+    EFFECTS_SCHEMA_VERSION,
+};
+pub use point_cloud::{PointCloudFrameParams, PointCloudRenderer};
+pub use point_cloud_types::{
+    builtin_point_cloud_presets, DecimateParams, LeakParams, ModifierSlot, MorphParams,
+    MotionEnvelope, NoiseParams, PointCloudBlendMode, PointCloudModifierKind, PointCloudPreset,
+    PointCloudPresetStore, PointStyleConfig, PresetStoreError, StaggerMode, WindParams,
+    DEFAULT_POINT_BUDGET, DEFAULT_POINT_CLOUD_PRESET_NAME, MAX_MODIFIER_SLOTS, MAX_POINT_BUDGET,
+    MIN_POINT_BUDGET,
 };
 pub use renderer::{
     create_headless_device, opencv_look_at_rot, RenderError, SplatFxLight, SplatRenderer,

@@ -1,6 +1,6 @@
 # Tools & Architecture
 
-Verified against: `247d8d4`
+Verified against: `main` merge (`a1086db`) + `point_cloud_globe_animation` (`8ecdd22`)
 
 ## Headless Backend Server (`splat_studio/server.py`)
 
@@ -26,6 +26,7 @@ Verified against: `247d8d4`
   - `POST /api/scenes/import`: Streams an already exported `.ply`, `.splat`, or `.spv1` file (`<= 1.5 GB`, `?filename=...`), converts `.ply` to `SPV1` via `import_ply_to_spv1` or validates `.splat`/`.spv1`, and registers a ready job.
   - `POST /api/jobs/{identifier}/scene.ply` & `GET /api/jobs/{identifier}/scene.ply`: Generates (from retained `.pt` Gaussians) and downloads the metric `.ply` scene.
   - `GET /api/autosaves`, `POST /api/autosaves/import`, `GET /api/autosaves/{folder}` and `/source`, `/mask`, `/viewer`, `/scene`, `/scene.ply`, `/hybrid/{rel_path:path}`: Zero-copy autosave listing, upload import, and asset streaming under `SPLAT_AUTOSAVE_DIR` (default `<repo>/autosave`).
+  - `POST /api/pointcloud/moge3`: Extracts a single-pass MoGe-3 (default) or MoGe-2 `MGP1` binary point cloud (`?max_edge=256..1536&moge_version=3|2&filename=<optional>`, raw body or multipart `file` `<= MAX_UPLOAD`) via warm-cached `PointCloudExtractor` (`splat_studio/point_cloud.py`, 60 s idle TTL polled every 15 s, unloaded before heavy jobs), returning `application/octet-stream` with `Cache-Control: private, no-store`.
 - **Limits**: `MAX_UPLOAD = 20 * 1024 * 1024`, `MAX_ACTIVE = 3`, `MAX_PAUSED = 8`, `MAX_FINISHED = 8`, `TTL = 86400` seconds (`SPLAT_JOB_TTL`), `PAUSED_TTL = 1800` seconds.
 - **Environment variables**: `SPLAT_TORCH_DEVICE` (`auto` | `cuda` | `cpu` | `mps`), `SPLAT_MOGE_VERSION` (`3` default | `2`), `SPLAT_MOGE_REFINE_STEPS` (`0`–`3`, default `3`), `SPLAT_SAM3_MODEL`, `SPLAT_SAM3_DIR`, `SPLAT_SAM3D_DIR`, `HF_TOKEN` / `HUGGING_FACE_HUB_TOKEN`, `SPLAT_BLENDER_BIN` / `BLENDER_PATH`, `SPLAT_FULL_BACKEND` (`auto` | `legacy`), `SPLAT_VIEW_SPLATS` (default `2500000`), `SPLAT_JOB_TTL` (default `86400`), `SPLAT_AUTOSAVE`, `SPLAT_AUTOSAVE_DIR`, `SPLAT_CPU_THREADS`, `SPLAT_HOST`, `SPLAT_PORT`, `SPLAT_STUDIO_ROOT` (desktop launcher override).
 - **Autosave (`splat_studio/autosave.py`)**: Persists `source.<ext>` (mapping `"MPO": ".jpg"` for camera MPF JPEGs), `mask.png` (when layered), `scene.splat`, `scene.spv1`, `scene.ply`, `hybrid/`, and atomic `metadata.json` into `<autosave_root>/<sanitized_stem>-<8-hex-uuid>/`.

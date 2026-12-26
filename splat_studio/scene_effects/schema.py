@@ -31,6 +31,14 @@ CAMERA_MOTION_PRESETS: tuple[str, ...] = (
     "ken_burns",
 )
 CAMERA_LOOP_MODES: tuple[str, ...] = ("ping_pong", "closed", "one_way")
+INTRO_MODES: tuple[str, ...] = (
+    "none",
+    "photo",
+    "point_cloud",
+    "photo_to_point_cloud",
+)
+OUTRO_MODES: tuple[str, ...] = ("none", "photo", "point_cloud")
+DEFAULT_POINT_CLOUD_PRESET: str = "Depth Desat Morph"
 
 
 @dataclass(frozen=True)
@@ -100,12 +108,34 @@ class CameraKeyframe:
 
 @dataclass(frozen=True)
 class OverlayTransition:
-    """Photo overlay crossfade transition settings for exported video."""
+    """Photo and point-cloud overlay transition settings for exported video."""
 
     enabled: bool = False
     intro_s: float = 1.2
     outro_enabled: bool = False
     outro_s: float = 1.2
+    intro_mode: str = ""
+    outro_mode: str = ""
+    photo_to_cloud_s: float = 1.0
+    point_cloud_preset: str = DEFAULT_POINT_CLOUD_PRESET
+    point_cloud_continuous_leak: bool = False
+
+    def __post_init__(self) -> None:
+        """Normalize unset or invalid intro/outro modes from legacy flags."""
+        object.__setattr__(
+            self,
+            "intro_mode",
+            _resolve_transition_mode(
+                self.intro_mode, INTRO_MODES, self.enabled
+            ),
+        )
+        object.__setattr__(
+            self,
+            "outro_mode",
+            _resolve_transition_mode(
+                self.outro_mode, OUTRO_MODES, self.outro_enabled
+            ),
+        )
 
 
 @dataclass(frozen=True)
@@ -255,14 +285,47 @@ def _clamp_float(raw: object, default: float, lo: float, hi: float) -> float:
     return default
 
 
+def _resolve_transition_mode(
+    raw_mode: object,
+    allowed: tuple[str, ...],
+    legacy_enabled: bool,
+) -> str:
+    if isinstance(raw_mode, str) and raw_mode in allowed:
+        return raw_mode
+    return "photo" if legacy_enabled else "none"
+
+
+def _parse_point_cloud_preset(raw_preset: object) -> str:
+    if isinstance(raw_preset, str) and raw_preset.strip():
+        return raw_preset
+    return DEFAULT_POINT_CLOUD_PRESET
+
+
 def _parse_overlay_transition(raw: dict[str, Any] | None) -> OverlayTransition:
-    if not raw:
+    if raw is None:
         return OverlayTransition()
+    enabled = bool(raw.get("enabled", False))
+    outro_enabled = bool(raw.get("outro_enabled", False))
     return OverlayTransition(
-        enabled=bool(raw.get("enabled", False)),
+        enabled=enabled,
         intro_s=_clamp_float(raw.get("intro_s"), 1.2, 0.2, 6.0),
-        outro_enabled=bool(raw.get("outro_enabled", False)),
+        outro_enabled=outro_enabled,
         outro_s=_clamp_float(raw.get("outro_s"), 1.2, 0.2, 6.0),
+        intro_mode=_resolve_transition_mode(
+            raw.get("intro_mode"), INTRO_MODES, enabled
+        ),
+        outro_mode=_resolve_transition_mode(
+            raw.get("outro_mode"), OUTRO_MODES, outro_enabled
+        ),
+        photo_to_cloud_s=_clamp_float(
+            raw.get("photo_to_cloud_s"), 1.0, 0.2, 6.0
+        ),
+        point_cloud_preset=_parse_point_cloud_preset(
+            raw.get("point_cloud_preset")
+        ),
+        point_cloud_continuous_leak=bool(
+            raw.get("point_cloud_continuous_leak", False)
+        ),
     )
 
 

@@ -3,27 +3,43 @@
 //! viewfinder corner ticks, optical telemetry pill, Axis Gizmo, bottom glass HUD, and drag-and-drop overlay.
 
 use std::f32::consts::PI;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use egui::{
     Align, Color32, ColorImage, CursorIcon, Frame as EguiFrame, Layout, PointerButton, Pos2, Rect,
     RichText, Sense, Stroke, TextureHandle, TextureOptions, Vec2,
 };
-use splat_core::Spv1Scene;
+use splat_core::{
+    lookup_cached_mgp1, pair_point_clouds, point_cloud_cache_hash, MorphTarget, PairedPointClouds,
+    PairingStrategy, PointCloudData, Spv1Scene, CANONICAL_STAGE_DEPTH_M,
+};
 use splat_render::{
     apply_axis_preset, clamp_dpr, clamp_pan, clamp_scene_tilt, clamp_zoom, compute_fly_to_pose,
     fit_scale, framed_to_free, free_orbit_camera_pose, free_to_framed, pan_free_camera,
     world_to_camera_matrix, wrap_angle_delta, zoom_around_point, AxisPreset, CameraMode,
-    CameraPose, CameraState, FreeCameraState, HybridRenderer, SplatRenderer, MAX_FREE_PITCH,
-    MAX_ZOOM, MIN_ZOOM,
+    CameraPose, CameraState, FreeCameraState, HybridRenderer, IntroTransitionMode,
+    OutroTransitionMode, PointCloudFrameParams, PointCloudPreset, PointCloudRenderer,
+    SplatRenderer, MAX_FREE_PITCH, MAX_ZOOM, MIN_ZOOM,
+};
+use splat_video::{
+    evaluate_bookend_weights, evaluate_transition_camera_pose, CameraMotionSampler,
+    PointCloudAspectMode, PointCloudExportOptions,
 };
 
 use crate::mask_canvas::{MaskInteractionMode, MaskTool, MaskView};
-use crate::state::{AppState, ViewTab, WorkerCommand};
-use crate::theme::{glass_pill_frame, paint_viewfinder_ticks, stroke_inside, StudioPalette};
+use crate::state::{
+    is_supported_image_path, ActiveTask, AppState, ViewTab, WorkerCommand,
+    DEFAULT_POINT_CLOUD_EXTRACT_EDGE,
+};
+use crate::theme::{
+    accent_button, glass_pill_frame, paint_viewfinder_ticks, stroke_inside, StudioPalette,
+};
+use crate::ui::point_cloud_panel::{
+    paired_fovs, point_cloud_model_badge, reset_point_cloud_camera_to_home,
+};
 use crate::ui::telemetry_bar::{format_splat_count, hybrid_telemetry_parts};
-use crate::worker::WorkerHandle;
+use crate::worker::{point_cloud_cache_dir, resolve_autosave_source_from_scene_json, WorkerHandle};
 
 /// Project the 6 OpenCV cardinal axis directions into camera space, sorted by ascending `z`
 /// (`-Z` faces the viewer in OpenCV, so draw in reverse for painter's order).
@@ -355,6 +371,97 @@ pub enum ViewportDrag {
     },
 }
 
+/// Zero-readback `egui-wgpu` wrapper hosting a [`PointCloudRenderer`] and native texture.
+pub struct PointCloudGpuResource {
+    pub renderer: PointCloudRenderer,
+    pub uploaded_pair_revision: u64,
+    pub tex_id: Option<egui::TextureId>,
+    pub tex_size: (u32, u32),
+    pub color_tex: Option<wgpu::Texture>,
+    pub color_view: Option<wgpu::TextureView>,
+}
+
+impl PointCloudGpuResource {
+    /// Construct a new resource targeting `target_format`.
+    pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
+        Self {
+            renderer: PointCloudRenderer::new(device, target_format),
+            uploaded_pair_revision: u64::MAX,
+            tex_id: None,
+            tex_size: (0, 0),
+            color_tex: None,
+            color_view: None,
+        }
+    }
+
+    fn ensure_color_target(
+        &mut self,
+        rs: &egui_wgpu::RenderState,
+        size: (u32, u32),
+    ) -> egui::TextureId {
+        let needs_recreate =
+            self.tex_size != size || self.color_view.is_none() || self.tex_id.is_none();
+        if needs_recreate {
+            let tex = rs.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("point-cloud-ui-color"),
+                size: wgpu::Extent3d {
+                    width: size.0,
+                    height: size.1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: rs.target_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let id = match self.tex_id {
+                Some(existing) => {
+                    rs.renderer.write().update_egui_texture_from_wgpu_texture(
+                        &rs.device,
+                        &view,
+                        wgpu::FilterMode::Linear,
+                        existing,
+                    );
+                    existing
+                }
+                None => rs.renderer.write().register_native_texture(
+                    &rs.device,
+                    &view,
+                    wgpu::FilterMode::Linear,
+                ),
+            };
+            self.color_tex = Some(tex);
+            self.color_view = Some(view);
+            self.tex_id = Some(id);
+            self.tex_size = size;
+        }
+        self.tex_id.expect("point-cloud egui texture registered")
+    }
+
+    /// Render the currently uploaded point cloud into the native texture and return its `TextureId`.
+    pub fn render_to_texture_id(
+        &mut self,
+        rs: &egui_wgpu::RenderState,
+        size: (u32, u32),
+        pose: &CameraPose,
+        preset: &PointCloudPreset,
+        frame: &PointCloudFrameParams,
+    ) -> Result<egui::TextureId, splat_render::RenderError> {
+        let tex_id = self.ensure_color_target(rs, size);
+        let view = self
+            .color_view
+            .as_ref()
+            .expect("point-cloud color view initialized");
+        self.renderer
+            .render_to_color_view(&rs.device, &rs.queue, view, size, pose, preset, frame)?;
+        Ok(tex_id)
+    }
+}
+
 /// Persistent GPU + texture state owned by `SplatStudioApp` for the viewport stage.
 pub struct ViewportResources {
     pub target_format: wgpu::TextureFormat,
@@ -366,6 +473,14 @@ pub struct ViewportResources {
     pub hybrid: Option<HybridRenderer>,
     pub hybrid_tex_id: Option<egui::TextureId>,
     pub hybrid_tex_size: (u32, u32),
+    pub point_cloud_gpu: Option<PointCloudGpuResource>,
+    pub hybrid_bookend_gpu: Option<PointCloudGpuResource>,
+    hybrid_bookend_probe_path: Option<PathBuf>,
+    hybrid_bookend_disk_cloud: Option<Arc<PointCloudData>>,
+    hybrid_bookend_pair_key: Option<(PathBuf, PairingStrategy, usize, Option<u32>)>,
+    hybrid_bookend_pair: Option<Arc<PairedPointClouds>>,
+    hybrid_bookend_was_exporting: bool,
+    hybrid_bookend_was_previewing: bool,
     pub fly_anim: Option<(FreeCameraState, f64)>,
     pub egui_ctx: Option<egui::Context>,
     pub sort_wake_cb: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -383,10 +498,92 @@ impl ViewportResources {
             hybrid: None,
             hybrid_tex_id: None,
             hybrid_tex_size: (0, 0),
+            point_cloud_gpu: None,
+            hybrid_bookend_gpu: None,
+            hybrid_bookend_probe_path: None,
+            hybrid_bookend_disk_cloud: None,
+            hybrid_bookend_pair_key: None,
+            hybrid_bookend_pair: None,
+            hybrid_bookend_was_exporting: false,
+            hybrid_bookend_was_previewing: false,
             fly_anim: None,
             egui_ctx: None,
             sort_wake_cb: None,
         }
+    }
+
+    pub(crate) fn refresh_hybrid_bookend_probe(&mut self, is_exporting: bool, is_previewing: bool) {
+        let export_just_finished = self.hybrid_bookend_was_exporting && !is_exporting;
+        self.hybrid_bookend_was_exporting = is_exporting;
+        let preview_just_started = is_previewing && !self.hybrid_bookend_was_previewing;
+        self.hybrid_bookend_was_previewing = is_previewing;
+        if (export_just_finished || preview_just_started)
+            && self
+                .hybrid_bookend_disk_cloud
+                .as_ref()
+                .is_none_or(|c| c.model_tag != 3)
+        {
+            self.hybrid_bookend_probe_path = None;
+        }
+    }
+
+    fn resolve_hybrid_bookend_pair(
+        &mut self,
+        data_dir: &Path,
+        state: &AppState,
+        preset: &PointCloudPreset,
+    ) -> Option<Arc<PairedPointClouds>> {
+        let photo_path = resolve_hybrid_bookend_source_path(state)?;
+        let slot_a_match = state.point_cloud_ui.slot_a.source_path.as_deref()
+            == Some(photo_path.as_path())
+            && state.point_cloud_ui.slot_a.cloud.is_some();
+        let (cloud, model_tag) = if slot_a_match {
+            let c = state.point_cloud_ui.slot_a.cloud.as_ref()?;
+            (Arc::clone(c), state.point_cloud_ui.slot_a.model_tag)
+        } else {
+            if self.hybrid_bookend_probe_path.as_deref() != Some(photo_path.as_path()) {
+                self.hybrid_bookend_probe_path = Some(photo_path.clone());
+                self.hybrid_bookend_disk_cloud = std::fs::read(&photo_path)
+                    .ok()
+                    .and_then(|bytes| {
+                        let hash16 = point_cloud_cache_hash(&bytes);
+                        let cache_dir = point_cloud_cache_dir(data_dir);
+                        lookup_cached_mgp1(&cache_dir, &hash16, DEFAULT_POINT_CLOUD_EXTRACT_EDGE)
+                    })
+                    .map(Arc::new);
+                self.hybrid_bookend_pair_key = None;
+                self.hybrid_bookend_pair = None;
+            }
+            let c = self.hybrid_bookend_disk_cloud.as_ref()?;
+            (Arc::clone(c), Some(c.model_tag))
+        };
+
+        let key = (
+            photo_path.clone(),
+            preset.pairing,
+            preset.point_budget,
+            model_tag,
+        );
+        if self.hybrid_bookend_pair_key.as_ref() != Some(&key) {
+            let norm = if (cloud.center_depth_m - CANONICAL_STAGE_DEPTH_M).abs() <= 1e-4 {
+                (*cloud).clone()
+            } else {
+                splat_core::normalize_point_cloud(&cloud).ok()?
+            };
+            let paired = pair_point_clouds(
+                &norm,
+                &MorphTarget::Cloud(norm.clone()),
+                preset.pairing,
+                preset.point_budget,
+            )
+            .ok()?;
+            self.hybrid_bookend_pair = Some(Arc::new(paired));
+            self.hybrid_bookend_pair_key = Some(key);
+            if let Some(gpu) = &mut self.hybrid_bookend_gpu {
+                gpu.uploaded_pair_revision = u64::MAX;
+            }
+        }
+        self.hybrid_bookend_pair.as_ref().map(Arc::clone)
     }
 
     pub fn set_egui_ctx(&mut self, ctx: &egui::Context) {
@@ -550,6 +747,7 @@ impl ViewportResources {
 #[derive(Debug, Default)]
 pub struct ViewportStageActions {
     pub open_photo_req: bool,
+    pub open_pc_photo_a_req: bool,
     pub load_sample_req: bool,
 }
 
@@ -600,7 +798,17 @@ pub fn render_viewport_stage(
                     render_splat_stage(ui, pal, state, res);
                 }
                 ViewTab::Hybrid => {
-                    render_hybrid_stage(ui, pal, state, res, wgpu_rs);
+                    render_hybrid_stage(ui, pal, state, worker, res, wgpu_rs);
+                }
+                ViewTab::PointCloud => {
+                    render_point_cloud_stage(
+                        ui,
+                        pal,
+                        state,
+                        res,
+                        wgpu_rs,
+                        &mut actions.open_pc_photo_a_req,
+                    );
                 }
             }
 
@@ -615,8 +823,12 @@ pub fn render_viewport_stage(
             }
 
             // Bottom floating glass HUD pill
-            if state.has_photo() || state.has_scene() || state.has_hybrid() {
-                render_bottom_hud(ui, pal, stage_rect, state, res);
+            if state.has_photo()
+                || state.has_scene()
+                || state.has_hybrid()
+                || state.view_tab == ViewTab::PointCloud
+            {
+                render_bottom_hud(ui, pal, stage_rect, state, worker, res);
             }
 
             // Accented drag-and-drop overlay
@@ -625,10 +837,15 @@ pub fn render_viewport_stage(
                 let inner = stage_rect.shrink(16.0);
                 ui.painter().rect_filled(inner, 10.0, pal.accent_soft);
                 stroke_inside(ui.painter(), inner, 10.0, Stroke::new(2.0, pal.accent));
+                let drop_hint = if state.view_tab == ViewTab::PointCloud {
+                    "Drop Photo for Slot A (or Slot B if A is filled)"
+                } else {
+                    "Drop Photo or .ply / .splat / .spv1 to Open"
+                };
                 ui.painter().text(
                     inner.center(),
                     egui::Align2::CENTER_CENTER,
-                    "Drop Photo or .ply / .splat / .spv1 to Open",
+                    drop_hint,
                     egui::FontId::proportional(18.0),
                     pal.text,
                 );
@@ -1324,6 +1541,7 @@ fn render_hybrid_stage(
     ui: &mut egui::Ui,
     pal: &StudioPalette,
     state: &mut AppState,
+    worker: &WorkerHandle,
     res: &mut ViewportResources,
     wgpu_rs: Option<&egui_wgpu::RenderState>,
 ) {
@@ -1570,6 +1788,24 @@ fn render_hybrid_stage(
         }
     }
 
+    // Live Hybrid Point Cloud bookend overlay preview during Preview Motion.
+    let hyb_fov_deg = res
+        .hybrid
+        .as_ref()
+        .map(|h| h.default_fov_deg)
+        .unwrap_or(state.hybrid_ui.home_fov_deg);
+    render_hybrid_bookend_overlay(
+        ui,
+        pal,
+        state,
+        worker,
+        res,
+        rs,
+        rect,
+        (px_w, px_h),
+        hyb_fov_deg,
+    );
+
     // Photo compare / transition fade overlay over Hybrid 3D.
     if state.compare_opacity > 0.01 {
         res.sync_preview_texture(ui.ctx(), state);
@@ -1599,6 +1835,370 @@ fn render_hybrid_stage(
     }
 }
 
+fn resolve_hybrid_bookend_source_path(state: &AppState) -> Option<PathBuf> {
+    if let Some(path) = state
+        .active_photo_path
+        .as_deref()
+        .filter(|p| p.is_file() && is_supported_image_path(p))
+    {
+        return Some(path.to_path_buf());
+    }
+    let scene_json = state.hybrid_ui.scene_json_path.as_deref()?;
+    resolve_autosave_source_from_scene_json(scene_json)
+}
+
+fn should_skip_hybrid_bookend_pc(has_photo: bool, photo_alpha: f32, pc_alpha: f32) -> bool {
+    pc_alpha <= 1e-4 || (has_photo && photo_alpha >= 1.0 - 1e-4)
+}
+
+fn hybrid_bookend_pc_overlay_alpha(has_photo: bool, photo_alpha: f32, pc_alpha: f32) -> f32 {
+    if has_photo {
+        let denom = (1.0 - photo_alpha).max(1e-4);
+        (pc_alpha / denom).clamp(0.0, 1.0)
+    } else {
+        pc_alpha.clamp(0.0, 1.0)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_hybrid_bookend_overlay(
+    ui: &mut egui::Ui,
+    pal: &StudioPalette,
+    state: &AppState,
+    worker: &WorkerHandle,
+    res: &mut ViewportResources,
+    rs: &egui_wgpu::RenderState,
+    rect: Rect,
+    px_size: (u32, u32),
+    hyb_fov_deg: f32,
+) {
+    res.refresh_hybrid_bookend_probe(
+        state.busy_task == Some(ActiveTask::ExportingMp4),
+        state.camera_preview_active,
+    );
+    let Some(t) = state
+        .camera_preview_active
+        .then_some(state.camera_preview_time_s)
+        .flatten()
+    else {
+        return;
+    };
+    let ov = &state.hybrid_ui.effects.camera_motion.overlay_transition;
+    let uses_pc = matches!(
+        ov.effective_intro_mode(),
+        IntroTransitionMode::PointCloud | IntroTransitionMode::PhotoToPointCloud
+    ) || ov.effective_outro_mode() == OutroTransitionMode::PointCloud;
+    if !uses_pc {
+        return;
+    }
+    let home_cv = crate::ui::video_panel::home_camera_pose_cv(state, true);
+    let home_gltf = CameraPose {
+        position: splat_render::cv_to_gltf_pos(home_cv.position),
+        target: splat_render::cv_to_gltf_pos(home_cv.target),
+        fov_deg: home_cv.fov_deg,
+    };
+    let sampler = CameraMotionSampler::new(
+        state.hybrid_ui.effects.camera_motion.clone(),
+        home_gltf,
+        state.video_options.duration_sec.max(1) as f32,
+    );
+    let weights =
+        evaluate_bookend_weights(t, &sampler.timeline, &state.hybrid_ui.effects.camera_motion);
+    let has_photo = state.preview_photo.is_some();
+    if should_skip_hybrid_bookend_pc(has_photo, weights.photo_alpha, weights.point_cloud_alpha) {
+        return;
+    }
+    let preset = state
+        .point_cloud_ui
+        .resolve_preset_by_name(&ov.point_cloud_preset);
+    let Some(pair) = res.resolve_hybrid_bookend_pair(worker.data_dir(), state, &preset) else {
+        egui::Area::new(egui::Id::unique("hybrid_bookend_cache_notice"))
+            .constrain_to(rect)
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -56.0))
+            .show(ui.ctx(), |ui| {
+                glass_pill_frame(pal, 10, 10, 4).show(ui, |ui| {
+                    ui.label(
+                        RichText::new(
+                            "Point cloud not cached yet — assign this photo in Slot A or export MP4 once for live preview.",
+                        )
+                        .size(10.0)
+                        .color(pal.signal_warn),
+                    );
+                });
+            });
+        return;
+    };
+    let gpu = res
+        .hybrid_bookend_gpu
+        .get_or_insert_with(|| PointCloudGpuResource::new(&rs.device, rs.target_format));
+    if gpu.uploaded_pair_revision != 0 {
+        gpu.renderer.upload_pair(&rs.device, &rs.queue, &pair);
+        gpu.uploaded_pair_revision = 0;
+    }
+    let pc_pose = CameraPose {
+        position: [0.0, 0.0, 0.0],
+        target: [0.0, 0.0, CANONICAL_STAGE_DEPTH_M],
+        fov_deg: hyb_fov_deg.clamp(5.0, 140.0),
+    };
+    let frame = PointCloudFrameParams {
+        progress: 0.0,
+        time_s: t,
+        loop_duration_s: sampler.timeline.total_duration_s.max(0.5),
+        endpoint_lock_override: Some(!ov.point_cloud_continuous_leak),
+    };
+    if let Ok(tex_id) = gpu.render_to_texture_id(rs, px_size, &pc_pose, &preset, &frame) {
+        let alpha_pc = hybrid_bookend_pc_overlay_alpha(
+            has_photo,
+            weights.photo_alpha,
+            weights.point_cloud_alpha,
+        );
+        let tint = Color32::from_rgba_unmultiplied(255, 255, 255, (alpha_pc * 255.0) as u8);
+        ui.painter().with_clip_rect(rect).image(
+            tex_id,
+            rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            tint,
+        );
+    }
+}
+
+fn remap_pc_hold_progress(time_s: f32, start_hold_s: f32, duration_s: f32) -> f32 {
+    if time_s <= start_hold_s {
+        0.0
+    } else if time_s >= start_hold_s + duration_s {
+        1.0
+    } else {
+        (time_s - start_hold_s) / duration_s.max(0.1)
+    }
+}
+
+fn pose_to_free_camera(pose: CameraPose) -> FreeCameraState {
+    let dx = pose.target[0] - pose.position[0];
+    let dy = pose.target[1] - pose.position[1];
+    let dz = pose.target[2] - pose.position[2];
+    let dist = (dx * dx + dy * dy + dz * dz).sqrt().max(0.05);
+    FreeCameraState {
+        target: pose.target,
+        distance: dist,
+        yaw: dx.atan2(dz),
+        pitch: (dy / dist).clamp(-0.99, 0.99).asin(),
+        fov_deg: pose.fov_deg.clamp(5.0, 140.0),
+    }
+}
+
+fn seed_pc_camera_override_from_pose(pc: &mut crate::state::PointCloudUiState, pose: CameraPose) {
+    pc.camera = pose_to_free_camera(pose);
+    pc.camera_override = true;
+}
+
+fn render_point_cloud_stage(
+    ui: &mut egui::Ui,
+    pal: &StudioPalette,
+    state: &mut AppState,
+    res: &mut ViewportResources,
+    wgpu_rs: Option<&egui_wgpu::RenderState>,
+    open_pc_photo_a_req: &mut bool,
+) {
+    let rect = ui.available_rect_before_wrap();
+    let Some(rs) = wgpu_rs else {
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "wgpu backend required for Point Cloud Studio",
+            egui::FontId::proportional(14.0),
+            pal.muted,
+        );
+        return;
+    };
+
+    // Advance 60 FPS live playback timer when playing.
+    let pc = &mut state.point_cloud_ui;
+    let total_s = (pc.start_hold_s + pc.duration_s.max(0.5) + pc.end_hold_s).max(0.5);
+    if pc.playing {
+        let dt = ui.input(|i| i.stable_dt).clamp(0.0, 0.1);
+        pc.time_s = (pc.time_s + dt).rem_euclid(total_s);
+        pc.progress = remap_pc_hold_progress(pc.time_s, pc.start_hold_s, pc.duration_s.max(0.5));
+        ui.ctx().request_repaint();
+    }
+
+    {
+        let gpu = res
+            .point_cloud_gpu
+            .get_or_insert_with(|| PointCloudGpuResource::new(&rs.device, rs.target_format));
+        if gpu.uploaded_pair_revision != pc.pair_revision {
+            if let Some(pair) = pc.paired.as_deref() {
+                gpu.renderer.upload_pair(&rs.device, &rs.queue, pair);
+            } else {
+                gpu.renderer.clear();
+            }
+            gpu.uploaded_pair_revision = pc.pair_revision;
+        }
+    }
+
+    if pc.paired.is_none() {
+        let card_size = Vec2::new(420.0, 196.0);
+        let card_rect = Rect::from_center_size(rect.center(), card_size);
+        ui.painter().rect_filled(card_rect, 12.0, pal.panel);
+        stroke_inside(
+            ui.painter(),
+            card_rect,
+            12.0,
+            Stroke::new(1.0, pal.border_strong),
+        );
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(card_rect.shrink(24.0)));
+        child.vertical_centered(|ui| {
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new("Point Cloud Studio")
+                    .size(20.0)
+                    .strong()
+                    .color(pal.text),
+            );
+            ui.add_space(6.0);
+            let msg = if pc.slot_a.loading {
+                "Extracting MoGe point cloud for Photo A…"
+            } else {
+                "Drop Photo A (and optional Photo B), or click A / B in Sources."
+            };
+            ui.label(RichText::new(msg).size(12.0).color(pal.muted));
+            ui.add_space(16.0);
+            if accent_button(ui, pal, "Open Photo A", !pc.slot_a.loading, false).clicked() {
+                *open_pc_photo_a_req = true;
+            }
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new("Space: Play / Pause · Drag: Free 3D Orbit · R: Reset to Home")
+                    .size(10.0)
+                    .color(pal.muted),
+            );
+        });
+        return;
+    }
+
+    let resp = ui.allocate_rect(rect, Sense::click_and_drag());
+    let (fov_a, fov_b) = paired_fovs(pc);
+    let anim_pose =
+        evaluate_transition_camera_pose(pc.progress, fov_a, fov_b, pc.preset.camera_arc_deg);
+
+    if resp.double_clicked_by(PointerButton::Primary) {
+        reset_point_cloud_camera_to_home(pc);
+        res.drag = None;
+    }
+    if resp.drag_started_by(PointerButton::Primary) {
+        if let Some(origin) = resp.interact_pointer_pos() {
+            if !pc.camera_override {
+                seed_pc_camera_override_from_pose(pc, anim_pose);
+            }
+            res.drag = Some(if ui.input(|i| i.modifiers.shift) {
+                ViewportDrag::PanFree {
+                    origin_pos: origin,
+                    start_target: pc.camera.target,
+                }
+            } else {
+                ViewportDrag::OrbitFree {
+                    origin_pos: origin,
+                    start_yaw: pc.camera.yaw,
+                    start_pitch: pc.camera.pitch,
+                }
+            });
+        }
+    } else if resp.drag_started_by(PointerButton::Secondary)
+        || resp.drag_started_by(PointerButton::Middle)
+    {
+        if let Some(origin) = resp.interact_pointer_pos() {
+            if !pc.camera_override {
+                seed_pc_camera_override_from_pose(pc, anim_pose);
+            }
+            res.drag = Some(ViewportDrag::PanFree {
+                origin_pos: origin,
+                start_target: pc.camera.target,
+            });
+        }
+    }
+    if let (Some(drag), Some(pos)) = (res.drag, resp.interact_pointer_pos()) {
+        if resp.dragged() {
+            match drag {
+                ViewportDrag::OrbitFree {
+                    origin_pos,
+                    start_yaw,
+                    start_pitch,
+                } => {
+                    pc.camera.yaw = start_yaw - (pos.x - origin_pos.x) * 0.0055;
+                    pc.camera.pitch = (start_pitch - (pos.y - origin_pos.y) * 0.0055)
+                        .clamp(-MAX_FREE_PITCH, MAX_FREE_PITCH);
+                }
+                ViewportDrag::PanFree {
+                    origin_pos,
+                    start_target,
+                } => {
+                    let half_fov = (0.5 * pc.camera.fov_deg.clamp(5.0, 140.0)).to_radians();
+                    let focal_px = (0.5 * rect.height().max(1.0)) / half_fov.tan().max(1e-4);
+                    pc.camera.target = start_target;
+                    pan_free_camera(
+                        &mut pc.camera,
+                        pos.x - origin_pos.x,
+                        pos.y - origin_pos.y,
+                        focal_px,
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    if resp.drag_stopped() {
+        res.drag = None;
+    }
+    if resp.hovered() {
+        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+        if scroll.abs() > 0.1 {
+            if !pc.camera_override {
+                seed_pc_camera_override_from_pose(pc, anim_pose);
+            }
+            let factor = (scroll * 0.002).exp();
+            pc.camera.distance = (pc.camera.distance / factor).clamp(0.05, 2000.0);
+        }
+    }
+    let mut fly_cam = if pc.camera_override {
+        pc.camera
+    } else {
+        pose_to_free_camera(anim_pose)
+    };
+    if handle_free_fly_keys(ui, &mut fly_cam, res, false) {
+        pc.camera = fly_cam;
+        pc.camera_override = true;
+    }
+
+    let pose = if pc.camera_override {
+        let (_, pos, _) = free_orbit_camera_pose(&pc.camera);
+        CameraPose {
+            position: pos,
+            target: pc.camera.target,
+            fov_deg: pc.camera.fov_deg,
+        }
+    } else {
+        anim_pose
+    };
+    let dpr = clamp_dpr(ui.ctx().pixels_per_point());
+    let px_w = ((rect.width() * dpr).round() as u32).max(16);
+    let px_h = ((rect.height() * dpr).round() as u32).max(16);
+    let frame = PointCloudFrameParams {
+        progress: pc.progress,
+        time_s: pc.time_s,
+        loop_duration_s: total_s,
+        endpoint_lock_override: None,
+    };
+    if let Some(gpu) = res.point_cloud_gpu.as_mut() {
+        if let Ok(tex_id) = gpu.render_to_texture_id(rs, (px_w, px_h), &pose, &pc.preset, &frame) {
+            ui.painter().image(
+                tex_id,
+                rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+    }
+}
+
 fn render_telemetry_pill(
     ui: &mut egui::Ui,
     pal: &StudioPalette,
@@ -1618,6 +2218,7 @@ fn render_telemetry_pill(
             CameraMode::Free3D => "3D SPLAT · FREE 3D",
         },
         ViewTab::Hybrid => "HYBRID 3D",
+        ViewTab::PointCloud => "POINT CLOUD",
     };
     egui::Area::new(egui::Id::unique("stage_telemetry_pill"))
         .constrain_to(stage_rect)
@@ -1647,6 +2248,33 @@ fn render_telemetry_pill(
                             ui.label(RichText::new("·").size(10.0).color(pal.border_strong));
                             ui.label(RichText::new(seg).monospace().size(10.0).color(pal.muted));
                         }
+                    } else if state.view_tab == ViewTab::PointCloud {
+                        let pc = &state.point_cloud_ui;
+                        if let Some(pair) = pc.paired.as_deref() {
+                            ui.label(RichText::new("·").size(10.0).color(pal.border_strong));
+                            ui.label(
+                                RichText::new(format_splat_count(pair.count as u32))
+                                    .monospace()
+                                    .size(10.0)
+                                    .color(pal.muted),
+                            );
+                        }
+                        let (dot, badge_lbl, _) =
+                            point_cloud_model_badge(pal, pc.slot_a.model_tag, pc.slot_a.loading);
+                        ui.label(RichText::new("·").size(10.0).color(pal.border_strong));
+                        ui.label(RichText::new(badge_lbl).monospace().size(10.0).color(dot));
+                        let cam_lbl = if pc.camera_override {
+                            "FREE 3D"
+                        } else {
+                            "HOME"
+                        };
+                        ui.label(RichText::new("·").size(10.0).color(pal.border_strong));
+                        ui.label(
+                            RichText::new(cam_lbl)
+                                .monospace()
+                                .size(10.0)
+                                .color(pal.muted),
+                        );
                     } else {
                         if let Some((w, h)) = state.active_photo_dims {
                             ui.label(
@@ -1921,19 +2549,220 @@ fn render_fullscreen_button(ui: &mut egui::Ui, pal: &StudioPalette) {
     }
 }
 
+fn aspect_mode_label(mode: PointCloudAspectMode) -> &'static str {
+    match mode {
+        PointCloudAspectMode::MatchA => "Match A",
+        PointCloudAspectMode::MatchB => "Match B",
+        PointCloudAspectMode::Ratio16x9 => "16:9",
+        PointCloudAspectMode::Ratio9x16 => "9:16",
+        PointCloudAspectMode::Ratio4x3 => "4:3",
+        PointCloudAspectMode::Ratio1x1 => "1:1",
+    }
+}
+
+fn dispatch_point_cloud_mp4_export(state: &mut AppState, worker: &mut WorkerHandle) {
+    if state.busy_task.is_some() {
+        return;
+    }
+    let Some(paired) = state.point_cloud_ui.paired.clone() else {
+        return;
+    };
+    let stem = state
+        .point_cloud_ui
+        .slot_a
+        .source_path
+        .as_ref()
+        .and_then(|p| p.file_stem())
+        .and_then(|s| s.to_str())
+        .unwrap_or("point-cloud");
+    let Some(out_path) = rfd::FileDialog::new()
+        .set_file_name(format!("{stem}-transition.mp4"))
+        .add_filter("MP4 Video", &["mp4"])
+        .save_file()
+    else {
+        return;
+    };
+    let pc = &state.point_cloud_ui;
+    let opts = PointCloudExportOptions {
+        duration_s: pc.duration_s,
+        start_hold_s: pc.start_hold_s,
+        end_hold_s: pc.end_hold_s,
+        fps: pc.fps,
+        max_edge: pc.max_edge,
+        aspect_mode: pc.aspect_mode,
+        preset: pc.preset.clone(),
+    };
+    state.busy_task = Some(ActiveTask::ExportingMp4);
+    state.progress_pct = Some(0);
+    worker.send(WorkerCommand::ExportPointCloudMp4 {
+        paired,
+        has_slot_b: pc.slot_b.cloud.is_some(),
+        out_path,
+        opts,
+    });
+}
+
+fn render_point_cloud_timeline_hud_contents(
+    ui: &mut egui::Ui,
+    pal: &StudioPalette,
+    state: &mut AppState,
+    max_width: f32,
+) -> bool {
+    let mut export_req = false;
+    let pc = &mut state.point_cloud_ui;
+    let total_s = (pc.start_hold_s + pc.duration_s.max(0.5) + pc.end_hold_s).max(0.5);
+    let can_export = pc.paired.is_some() && state.busy_task.is_none();
+
+    ui.set_max_width(max_width);
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.horizontal_wrapped(|ui| {
+            let play_lbl = if pc.playing { "❚❚" } else { "▶" };
+            if ui
+                .small_button(play_lbl)
+                .on_hover_text("Play / Pause (Space)")
+                .clicked()
+            {
+                if !pc.playing && pc.progress >= 1.0 - 1e-4 {
+                    pc.time_s = 0.0;
+                    pc.progress = 0.0;
+                }
+                pc.playing = !pc.playing;
+            }
+            ui.spacing_mut().slider_width = (max_width - 250.0).clamp(90.0, 220.0);
+            if ui
+                .add(egui::Slider::new(&mut pc.progress, 0.0..=1.0).show_value(false))
+                .changed()
+            {
+                pc.playing = false;
+                pc.time_s = pc.start_hold_s + pc.progress * pc.duration_s.max(0.5);
+            }
+            ui.label(
+                RichText::new(format!("{:.1}s / {total_s:.1}s", pc.time_s))
+                    .monospace()
+                    .size(10.0)
+                    .color(pal.muted),
+            );
+            if ui
+                .small_button("Reset to Home")
+                .on_hover_text("Reset camera to Home (R)")
+                .clicked()
+            {
+                reset_point_cloud_camera_to_home(pc);
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().slider_width = 48.0;
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(RichText::new("Dur").size(10.0).color(pal.muted));
+            ui.add(
+                egui::Slider::new(&mut pc.duration_s, 0.5..=20.0)
+                    .suffix("s")
+                    .max_decimals(1),
+            );
+            ui.label(RichText::new("Hold A").size(10.0).color(pal.muted));
+            ui.add(
+                egui::Slider::new(&mut pc.start_hold_s, 0.0..=5.0)
+                    .suffix("s")
+                    .max_decimals(1),
+            );
+            ui.label(RichText::new("Hold B").size(10.0).color(pal.muted));
+            ui.add(
+                egui::Slider::new(&mut pc.end_hold_s, 0.0..=5.0)
+                    .suffix("s")
+                    .max_decimals(1),
+            );
+            egui::ComboBox::from_id_salt("pc_hud_fps_cb")
+                .selected_text(format!("{} fps", pc.fps))
+                .width(58.0)
+                .show_ui(ui, |ui| {
+                    for &fps in &[24u32, 30, 60] {
+                        if ui
+                            .selectable_label(pc.fps == fps, format!("{fps} fps"))
+                            .clicked()
+                        {
+                            pc.fps = fps;
+                        }
+                    }
+                });
+            let res_lbl = match pc.max_edge {
+                2560 => "1440p",
+                3840 => "4K",
+                _ => "1080p",
+            };
+            egui::ComboBox::from_id_salt("pc_hud_res_cb")
+                .selected_text(res_lbl)
+                .width(58.0)
+                .show_ui(ui, |ui| {
+                    for &(edge, lbl) in &[(1920u32, "1080p"), (2560, "1440p"), (3840, "4K")] {
+                        if ui.selectable_label(pc.max_edge == edge, lbl).clicked() {
+                            pc.max_edge = edge;
+                        }
+                    }
+                });
+            egui::ComboBox::from_id_salt("pc_hud_aspect_cb")
+                .selected_text(aspect_mode_label(pc.aspect_mode))
+                .width(70.0)
+                .show_ui(ui, |ui| {
+                    for &mode in &[
+                        PointCloudAspectMode::MatchA,
+                        PointCloudAspectMode::MatchB,
+                        PointCloudAspectMode::Ratio16x9,
+                        PointCloudAspectMode::Ratio9x16,
+                        PointCloudAspectMode::Ratio4x3,
+                        PointCloudAspectMode::Ratio1x1,
+                    ] {
+                        if ui
+                            .selectable_label(pc.aspect_mode == mode, aspect_mode_label(mode))
+                            .clicked()
+                        {
+                            pc.aspect_mode = mode;
+                        }
+                    }
+                });
+            if accent_button(ui, pal, "Export Transition MP4", can_export, false).clicked() {
+                export_req = true;
+            }
+        });
+    });
+
+    export_req
+}
+
+fn render_point_cloud_timeline_hud(
+    ui: &mut egui::Ui,
+    pal: &StudioPalette,
+    state: &mut AppState,
+    worker: &mut WorkerHandle,
+    max_width: f32,
+) {
+    if render_point_cloud_timeline_hud_contents(ui, pal, state, max_width) {
+        dispatch_point_cloud_mp4_export(state, worker);
+    }
+}
+
 fn render_bottom_hud(
     ui: &mut egui::Ui,
     pal: &StudioPalette,
     stage_rect: Rect,
     state: &mut AppState,
+    worker: &mut WorkerHandle,
     res: &mut ViewportResources,
 ) {
+    let hud_max_w = (stage_rect.width() - 24.0).max(160.0);
+    // Reserve glass_pill_frame horizontal padding (12 * 2) + stroke (1 * 2) so the pill stays within hud_max_w.
+    let content_max_w = (hud_max_w - 26.0).max(134.0);
     egui::Area::new(egui::Id::unique("stage_bottom_hud"))
         .constrain_to(stage_rect)
         .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -14.0))
         .show(ui.ctx(), |ui| {
+            ui.set_max_width(hud_max_w);
             glass_pill_frame(pal, 16, 12, 5).show(ui, |ui| {
                 ui.spacing_mut().slider_width = 68.0;
+                if state.view_tab == ViewTab::PointCloud {
+                    render_point_cloud_timeline_hud(ui, pal, state, worker, content_max_w);
+                    return;
+                }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     match state.view_tab {
                         ViewTab::Scene => {
@@ -2047,7 +2876,7 @@ fn render_bottom_hud(
                             }
                             render_fullscreen_button(ui, pal);
                         }
-                        ViewTab::Photo | ViewTab::Mask => {
+                        ViewTab::Photo | ViewTab::Mask | ViewTab::PointCloud => {
                             if ui.small_button("Reset View (R)").clicked() {
                                 state.stop_camera_preview(false);
                                 state.camera = CameraState::default();
@@ -2255,5 +3084,202 @@ mod tests {
         assert_eq!(ui.selected_id, None);
         assert_eq!(ui.hovered_id, None);
         assert!(!ui.effects_dirty);
+    }
+
+    fn collect_text_rects(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+        match shape {
+            egui::Shape::Text(ts) => {
+                out.push((ts.galley.text().to_string(), ts.visual_bounding_rect()));
+            }
+            egui::Shape::Vec(shapes) => {
+                for inner in shapes {
+                    collect_text_rects(inner, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn test_point_cloud_timeline_hud_stays_within_narrow_stage() {
+        let pal = StudioPalette::from_config(
+            splat_core::ThemeMode::Dark,
+            splat_core::AccentPreset::Amber,
+        );
+        let mut state = AppState::new();
+        state.view_tab = ViewTab::PointCloud;
+
+        for stage_w in [700.0_f32, 760.0, 1280.0] {
+            let ctx = egui::Context::default();
+            let stage_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(stage_w, 640.0));
+            let hud_max_w = (stage_rect.width() - 24.0).max(160.0);
+            let content_max_w = (hud_max_w - 26.0).max(134.0);
+            let mut texts = Vec::new();
+            for _ in 0..2 {
+                let raw_input = egui::RawInput {
+                    screen_rect: Some(stage_rect),
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(raw_input, |ui| {
+                    egui::Area::new(egui::Id::unique("test_pc_hud"))
+                        .constrain_to(stage_rect)
+                        .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -14.0))
+                        .show(ui.ctx(), |ui| {
+                            ui.set_max_width(hud_max_w);
+                            glass_pill_frame(&pal, 16, 12, 5).show(ui, |ui| {
+                                render_point_cloud_timeline_hud_contents(
+                                    ui,
+                                    &pal,
+                                    &mut state,
+                                    content_max_w,
+                                );
+                            });
+                        });
+                });
+                output.textures_delta.clear();
+                texts.clear();
+                for cs in &output.shapes {
+                    collect_text_rects(&cs.shape, &mut texts);
+                }
+            }
+
+            let expected = [
+                "Reset to Home",
+                "Dur",
+                "Hold A",
+                "Hold B",
+                "30 fps",
+                "1080p",
+                "Match A",
+                "Export Transition MP4",
+            ];
+            for label in expected {
+                let rect = texts
+                    .iter()
+                    .find(|(text, _)| text == label)
+                    .map(|(_, r)| *r)
+                    .unwrap_or_else(|| {
+                        let seen: Vec<&str> = texts.iter().map(|(t, _)| t.as_str()).collect();
+                        panic!("stage_w={stage_w}: missing label '{label}'; seen={seen:?}");
+                    });
+                assert!(
+                    rect.left() >= stage_rect.left() + 12.0
+                        && rect.right() <= stage_rect.right() - 12.0,
+                    "stage_w={stage_w}: label '{label}' overflowed HUD bounds: {rect:?}"
+                );
+            }
+        }
+    }
+
+    fn make_stage_test_cloud(model_tag: u32) -> PointCloudData {
+        PointCloudData {
+            width: 2,
+            height: 2,
+            focal_px: 500.0,
+            center_depth_m: CANONICAL_STAGE_DEPTH_M,
+            model_tag,
+            flags: 0,
+            points: vec![splat_core::PointCloudPoint {
+                pos: [0.0, 0.0, CANONICAL_STAGE_DEPTH_M],
+                rgb: [120, 160, 200],
+                edge_weight: 64,
+                normal: [0, 0, -127],
+            }],
+        }
+    }
+
+    #[test]
+    fn test_point_cloud_cache_dir_matches_worker_and_upgrades_m2_to_m3() {
+        let root = std::env::temp_dir().join(format!(
+            "splat_stage_pc_cache_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let data_dir = root.join("data");
+        let autosave_dir = root.join("autosave");
+        let hybrid_dir = autosave_dir.join("hybrid");
+        std::fs::create_dir_all(&hybrid_dir).unwrap();
+        let cache_dir = point_cloud_cache_dir(&data_dir);
+        assert_eq!(cache_dir, data_dir.join("point_clouds"));
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let source_bytes = b"fake-jpeg-bytes-for-cache-test";
+        let source_path = autosave_dir.join("source.jpg");
+        std::fs::write(&source_path, source_bytes).unwrap();
+        let scene_json = hybrid_dir.join("scene.json");
+        std::fs::write(&scene_json, b"{}").unwrap();
+        let ply_path = root.join("imported.ply");
+        std::fs::write(&ply_path, b"ply\n").unwrap();
+
+        let hash16 = point_cloud_cache_hash(source_bytes);
+        splat_core::write_mgp1_atomic(
+            &cache_dir,
+            &hash16,
+            DEFAULT_POINT_CLOUD_EXTRACT_EDGE,
+            &make_stage_test_cloud(2),
+        )
+        .unwrap();
+
+        let mut state = AppState::new();
+        state.hybrid_ui.scene_json_path = Some(scene_json);
+        // Non-image active_photo_path falls back to autosave source.jpg.
+        state.active_photo_path = Some(ply_path);
+        assert_eq!(
+            resolve_hybrid_bookend_source_path(&state),
+            Some(source_path)
+        );
+
+        let preset = PointCloudPreset::default();
+        let mut res = ViewportResources::new(wgpu::TextureFormat::Bgra8Unorm);
+        assert!(res
+            .resolve_hybrid_bookend_pair(&data_dir, &state, &preset)
+            .is_some());
+        assert_eq!(
+            res.hybrid_bookend_disk_cloud.as_ref().map(|c| c.model_tag),
+            Some(2)
+        );
+
+        // Write m3 and verify steady-state frames do not re-probe, while export finish upgrades.
+        splat_core::write_mgp1_atomic(
+            &cache_dir,
+            &hash16,
+            DEFAULT_POINT_CLOUD_EXTRACT_EDGE,
+            &make_stage_test_cloud(3),
+        )
+        .unwrap();
+        res.refresh_hybrid_bookend_probe(true, false);
+        assert!(res.hybrid_bookend_probe_path.is_some());
+        res.refresh_hybrid_bookend_probe(false, false);
+        assert!(res.hybrid_bookend_probe_path.is_none());
+        assert!(res
+            .resolve_hybrid_bookend_pair(&data_dir, &state, &preset)
+            .is_some());
+        assert_eq!(
+            res.hybrid_bookend_disk_cloud.as_ref().map(|c| c.model_tag),
+            Some(3)
+        );
+
+        // Once m3 is loaded, export finish keeps the probe pinned.
+        res.refresh_hybrid_bookend_probe(true, false);
+        res.refresh_hybrid_bookend_probe(false, false);
+        assert!(res.hybrid_bookend_probe_path.is_some());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_hybrid_bookend_overlay_skip_and_alpha_guards() {
+        assert!(should_skip_hybrid_bookend_pc(true, 0.0, 0.0));
+        assert!(should_skip_hybrid_bookend_pc(true, 1.0, 0.5));
+        assert!(should_skip_hybrid_bookend_pc(true, 1.0 - 5e-5, 0.25));
+        assert!(!should_skip_hybrid_bookend_pc(false, 1.0, 0.6));
+        assert!(!should_skip_hybrid_bookend_pc(true, 0.5, 0.5));
+
+        assert!((hybrid_bookend_pc_overlay_alpha(false, 1.0, 0.6) - 0.6).abs() < 1e-6);
+        assert!((hybrid_bookend_pc_overlay_alpha(false, 0.8, 0.35) - 0.35).abs() < 1e-6);
+        assert!((hybrid_bookend_pc_overlay_alpha(true, 0.5, 0.25) - 0.5).abs() < 1e-6);
+        assert!((hybrid_bookend_pc_overlay_alpha(true, 0.0, 0.7) - 0.7).abs() < 1e-6);
     }
 }

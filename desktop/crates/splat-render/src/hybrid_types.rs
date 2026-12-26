@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::point_cloud_types::DEFAULT_POINT_CLOUD_PRESET_NAME;
+
 pub const EFFECTS_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_LOOP_DURATION_S: f32 = 4.0;
 
@@ -411,6 +413,71 @@ fn default_target() -> [f32; 3] {
     [0.0, 0.0, -20.0]
 }
 
+/// Intro transition mode matching Python `splat_studio/scene_effects/schema.py`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntroTransitionMode {
+    #[default]
+    None,
+    Photo,
+    PointCloud,
+    PhotoToPointCloud,
+}
+
+/// Outro transition mode matching Python `splat_studio/scene_effects/schema.py`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutroTransitionMode {
+    #[default]
+    None,
+    Photo,
+    PointCloud,
+}
+
+fn default_point_cloud_preset() -> String {
+    DEFAULT_POINT_CLOUD_PRESET_NAME.to_string()
+}
+
+fn deserialize_intro_mode<'de, D>(deserializer: D) -> Result<Option<IntroTransitionMode>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: Option<String> = Option::deserialize(deserializer)?;
+    let parsed = match raw.as_deref() {
+        Some("none") => Some(IntroTransitionMode::None),
+        Some("photo") => Some(IntroTransitionMode::Photo),
+        Some("point_cloud") => Some(IntroTransitionMode::PointCloud),
+        Some("photo_to_point_cloud") => Some(IntroTransitionMode::PhotoToPointCloud),
+        _ => None,
+    };
+    Ok(parsed)
+}
+
+fn deserialize_outro_mode<'de, D>(deserializer: D) -> Result<Option<OutroTransitionMode>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: Option<String> = Option::deserialize(deserializer)?;
+    let parsed = match raw.as_deref() {
+        Some("none") => Some(OutroTransitionMode::None),
+        Some("photo") => Some(OutroTransitionMode::Photo),
+        Some("point_cloud") => Some(OutroTransitionMode::PointCloud),
+        _ => None,
+    };
+    Ok(parsed)
+}
+
+fn deserialize_point_cloud_preset<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: Option<String> = Option::deserialize(deserializer)?;
+    match raw {
+        Some(name) if !name.trim().is_empty() => Ok(name),
+        _ => Ok(default_point_cloud_preset()),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OverlayTransitionData {
     #[serde(default)]
@@ -421,6 +488,47 @@ pub struct OverlayTransitionData {
     pub outro_enabled: bool,
     #[serde(default = "default_1_2")]
     pub outro_s: f32,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_intro_mode",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub intro_mode: Option<IntroTransitionMode>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_outro_mode",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub outro_mode: Option<OutroTransitionMode>,
+    #[serde(default = "default_one")]
+    pub photo_to_cloud_s: f32,
+    #[serde(
+        default = "default_point_cloud_preset",
+        deserialize_with = "deserialize_point_cloud_preset"
+    )]
+    pub point_cloud_preset: String,
+    #[serde(default)]
+    pub point_cloud_continuous_leak: bool,
+}
+
+impl OverlayTransitionData {
+    /// Resolve the effective intro mode, falling back to the legacy `enabled` flag when unset.
+    pub fn effective_intro_mode(&self) -> IntroTransitionMode {
+        self.intro_mode.unwrap_or(if self.enabled {
+            IntroTransitionMode::Photo
+        } else {
+            IntroTransitionMode::None
+        })
+    }
+
+    /// Resolve the effective outro mode, falling back to the legacy `outro_enabled` flag when unset.
+    pub fn effective_outro_mode(&self) -> OutroTransitionMode {
+        self.outro_mode.unwrap_or(if self.outro_enabled {
+            OutroTransitionMode::Photo
+        } else {
+            OutroTransitionMode::None
+        })
+    }
 }
 
 impl Default for OverlayTransitionData {
@@ -430,6 +538,11 @@ impl Default for OverlayTransitionData {
             intro_s: 1.2,
             outro_enabled: false,
             outro_s: 1.2,
+            intro_mode: None,
+            outro_mode: None,
+            photo_to_cloud_s: 1.0,
+            point_cloud_preset: default_point_cloud_preset(),
+            point_cloud_continuous_leak: false,
         }
     }
 }
@@ -531,4 +644,104 @@ pub fn cv_to_gltf_pos(p: [f32; 3]) -> [f32; 3] {
 /// Convert glTF Y-up coordinates back to OpenCV camera coordinates.
 pub fn gltf_to_cv_pos(p: [f32; 3]) -> [f32; 3] {
     [p[0], -p[1], -p[2]]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_overlay_transition_data_legacy_json_compatibility_and_new_fields() {
+        let legacy: OverlayTransitionData = serde_json::from_str(
+            r#"{"enabled": true, "intro_s": 1.5, "outro_enabled": false, "outro_s": 0.9}"#,
+        )
+        .expect("parse legacy overlay json");
+        assert!(legacy.enabled);
+        assert!(!legacy.outro_enabled);
+        assert!((legacy.photo_to_cloud_s - 1.0).abs() < 1e-6);
+        assert_eq!(legacy.point_cloud_preset, "Depth Desat Morph");
+        assert!(!legacy.point_cloud_continuous_leak);
+        assert_eq!(legacy.effective_intro_mode(), IntroTransitionMode::Photo);
+        assert_eq!(legacy.effective_outro_mode(), OutroTransitionMode::None);
+
+        let legacy_outro: OverlayTransitionData =
+            serde_json::from_str(r#"{"enabled": false, "outro_enabled": true}"#)
+                .expect("parse legacy outro json");
+        assert_eq!(
+            legacy_outro.effective_intro_mode(),
+            IntroTransitionMode::None
+        );
+        assert_eq!(
+            legacy_outro.effective_outro_mode(),
+            OutroTransitionMode::Photo
+        );
+
+        let py_default: OverlayTransitionData = serde_json::from_str(
+            r#"{
+                "enabled": true,
+                "outro_enabled": true,
+                "intro_mode": "",
+                "outro_mode": "",
+                "point_cloud_preset": "   "
+            }"#,
+        )
+        .expect("parse python blank defaults");
+        assert_eq!(
+            py_default.effective_intro_mode(),
+            IntroTransitionMode::Photo
+        );
+        assert_eq!(
+            py_default.effective_outro_mode(),
+            OutroTransitionMode::Photo
+        );
+        assert_eq!(py_default.point_cloud_preset, "Depth Desat Morph");
+
+        let explicit_none: OverlayTransitionData =
+            serde_json::from_str(r#"{"enabled": true, "intro_mode": "none"}"#)
+                .expect("parse explicit none");
+        assert_eq!(
+            explicit_none.effective_intro_mode(),
+            IntroTransitionMode::None
+        );
+
+        let full_raw = r#"{
+            "enabled": false,
+            "intro_s": 1.4,
+            "outro_enabled": false,
+            "outro_s": 1.6,
+            "intro_mode": "photo_to_point_cloud",
+            "outro_mode": "point_cloud",
+            "photo_to_cloud_s": 0.8,
+            "point_cloud_preset": "Heritage Leak",
+            "point_cloud_continuous_leak": true
+        }"#;
+        let full: OverlayTransitionData =
+            serde_json::from_str(full_raw).expect("parse full new overlay json");
+        assert_eq!(
+            full.effective_intro_mode(),
+            IntroTransitionMode::PhotoToPointCloud
+        );
+        assert_eq!(full.effective_outro_mode(), OutroTransitionMode::PointCloud);
+        assert!((full.photo_to_cloud_s - 0.8).abs() < 1e-6);
+        assert_eq!(full.point_cloud_preset, "Heritage Leak");
+        assert!(full.point_cloud_continuous_leak);
+
+        let value = serde_json::to_value(&full).expect("serialize full overlay");
+        assert_eq!(value["intro_mode"], "photo_to_point_cloud");
+        assert_eq!(value["outro_mode"], "point_cloud");
+        assert_eq!(value["point_cloud_preset"], "Heritage Leak");
+        assert_eq!(value["point_cloud_continuous_leak"], true);
+
+        let round_tripped: OverlayTransitionData =
+            serde_json::from_value(value).expect("round-trip overlay json");
+        assert_eq!(round_tripped, full);
+
+        let unknown_mode: OverlayTransitionData =
+            serde_json::from_str(r#"{"enabled": true, "intro_mode": "future_warp"}"#)
+                .expect("parse unknown mode");
+        assert_eq!(
+            unknown_mode.effective_intro_mode(),
+            IntroTransitionMode::Photo
+        );
+    }
 }

@@ -9,13 +9,14 @@ use egui::{
 use splat_bridge::BridgeJobOptions;
 
 use crate::state::{
-    resolve_export_uses_hybrid, ActiveTask, AppMode, AppState, SavedSceneOrigin, StageView,
-    WorkerCommand,
+    is_supported_image_path, resolve_export_uses_hybrid, ActiveTask, AppMode, AppState,
+    SavedSceneOrigin, StageView, WorkerCommand, POINT_CLOUD_SLOT_A, POINT_CLOUD_SLOT_B,
 };
 use crate::theme::{
     accent_button, dock_label, paint_active_source_bar, seg_track_frame, segmented_option,
     StudioPalette,
 };
+use crate::ui::point_cloud_panel::{assign_point_cloud_slot, find_autosave_source_image};
 use crate::ui::video_panel::{dispatch_mp4_export, render_export_source_toggle};
 use crate::worker::WorkerHandle;
 
@@ -127,8 +128,16 @@ pub fn render_left_dock(
                         ui.add_space(6.0);
                         let mut select_id = None;
                         let mut remove_id = None;
+                        let mut assign_pc_slot: Option<(u8, PathBuf)> = None;
+                        let slot_a_busy = state.point_cloud_ui.slot_a.loading;
+                        let slot_b_busy = state.point_cloud_ui.slot_b.loading;
                         for src in &state.sources {
                             let active = state.selected_source_id == Some(src.id);
+                            let src_img_path = src
+                                .path
+                                .as_deref()
+                                .filter(|p| is_supported_image_path(p))
+                                .map(PathBuf::from);
                             let resp = EguiFrame::new()
                                 .fill(if active {
                                     pal.accent_soft
@@ -160,29 +169,55 @@ pub fn render_left_dock(
                                                     .color(pal.muted),
                                             );
                                         });
-                                        if src.removable {
-                                            ui.with_layout(
-                                                Layout::right_to_left(Align::Center),
-                                                |ui| {
-                                                    if ui.small_button("×").clicked() {
-                                                        remove_id = Some(src.id);
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if src.removable && ui.small_button("×").clicked() {
+                                                    remove_id = Some(src.id);
+                                                }
+                                                let can_assign_b =
+                                                    src_img_path.is_some() && !slot_b_busy;
+                                                let can_assign_a =
+                                                    src_img_path.is_some() && !slot_a_busy;
+                                                if ui
+                                                    .add_enabled(can_assign_b, Button::new("B").small())
+                                                    .on_hover_text("Assign to Point Cloud Slot B")
+                                                    .clicked()
+                                                {
+                                                    if let Some(p) = &src_img_path {
+                                                        assign_pc_slot =
+                                                            Some((POINT_CLOUD_SLOT_B, p.clone()));
                                                     }
-                                                },
-                                            );
-                                        }
+                                                }
+                                                if ui
+                                                    .add_enabled(can_assign_a, Button::new("A").small())
+                                                    .on_hover_text("Assign to Point Cloud Slot A")
+                                                    .clicked()
+                                                {
+                                                    if let Some(p) = &src_img_path {
+                                                        assign_pc_slot =
+                                                            Some((POINT_CLOUD_SLOT_A, p.clone()));
+                                                    }
+                                                }
+                                            },
+                                        );
                                     });
                                 })
                                 .response;
                             if active {
                                 paint_active_source_bar(ui.painter(), resp.rect, pal.accent);
                             }
-                            if resp.interact(egui::Sense::click()).clicked() && remove_id.is_none()
+                            if resp.interact(egui::Sense::click()).clicked()
+                                && remove_id.is_none()
+                                && assign_pc_slot.is_none()
                             {
                                 select_id = Some(src.id);
                             }
                             ui.add_space(3.0);
                         }
-                        if let Some(id) = remove_id {
+                        if let Some((slot_idx, path)) = assign_pc_slot {
+                            assign_point_cloud_slot(state, worker, slot_idx, path);
+                        } else if let Some(id) = remove_id {
                             state.remove_source(id);
                         } else if let Some(id) = select_id {
                             state.select_source_by_id(id);
@@ -218,6 +253,9 @@ pub fn render_left_dock(
                         );
                     } else {
                         let mut load_origin: Option<SavedSceneOrigin> = None;
+                        let mut assign_pc_slot: Option<(u8, PathBuf)> = None;
+                        let slot_a_busy = state.point_cloud_ui.slot_a.loading;
+                        let slot_b_busy = state.point_cloud_ui.slot_b.loading;
                         egui::ScrollArea::vertical()
                             .id_salt("autosaves_scroll")
                             .max_height(150.0)
@@ -225,6 +263,12 @@ pub fn render_left_dock(
                                 for item in &state.autosaves {
                                     let is_server =
                                         matches!(item.origin, SavedSceneOrigin::Server { .. });
+                                    let saved_img_path = match &item.origin {
+                                        SavedSceneOrigin::Local(dir) => {
+                                            find_autosave_source_image(dir)
+                                        }
+                                        SavedSceneOrigin::Server { .. } => None,
+                                    };
                                     let resp = EguiFrame::new()
                                         .fill(pal.elevated)
                                         .stroke(Stroke::new(1.0, pal.border))
@@ -280,29 +324,80 @@ pub fn render_left_dock(
                                                             .color(pal.muted),
                                                     );
                                                 });
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        let tip_b = if is_server {
+                                                            "Open server scene locally first to assign"
+                                                        } else {
+                                                            "Assign source photo to Point Cloud Slot B"
+                                                        };
+                                                        let tip_a = if is_server {
+                                                            "Open server scene locally first to assign"
+                                                        } else {
+                                                            "Assign source photo to Point Cloud Slot A"
+                                                        };
+                                                        if ui
+                                                            .add_enabled(
+                                                                saved_img_path.is_some()
+                                                                    && !slot_b_busy,
+                                                                Button::new("B").small(),
+                                                            )
+                                                            .on_hover_text(tip_b)
+                                                            .clicked()
+                                                        {
+                                                            if let Some(p) = &saved_img_path {
+                                                                assign_pc_slot = Some((
+                                                                    POINT_CLOUD_SLOT_B,
+                                                                    p.clone(),
+                                                                ));
+                                                            }
+                                                        }
+                                                        if ui
+                                                            .add_enabled(
+                                                                saved_img_path.is_some()
+                                                                    && !slot_a_busy,
+                                                                Button::new("A").small(),
+                                                            )
+                                                            .on_hover_text(tip_a)
+                                                            .clicked()
+                                                        {
+                                                            if let Some(p) = &saved_img_path {
+                                                                assign_pc_slot = Some((
+                                                                    POINT_CLOUD_SLOT_A,
+                                                                    p.clone(),
+                                                                ));
+                                                            }
+                                                        }
+                                                    },
+                                                );
                                             });
                                         })
                                         .response
                                         .interact(egui::Sense::click());
-                                    if resp.clicked() && idle {
+                                    if resp.clicked() && idle && assign_pc_slot.is_none() {
                                         load_origin = Some(item.origin.clone());
                                     }
                                     ui.add_space(2.0);
                                 }
                             });
-                        match load_origin {
-                            Some(SavedSceneOrigin::Local(dir)) => {
-                                actions.open_autosave_dir = Some(dir);
+                        if let Some((slot_idx, path)) = assign_pc_slot {
+                            assign_point_cloud_slot(state, worker, slot_idx, path);
+                        } else {
+                            match load_origin {
+                                Some(SavedSceneOrigin::Local(dir)) => {
+                                    actions.open_autosave_dir = Some(dir);
+                                }
+                                Some(SavedSceneOrigin::Server { folder }) => {
+                                    state.busy_task = Some(ActiveTask::LoadingAutosave);
+                                    worker.send(WorkerCommand::LoadServerAutosave {
+                                        url: state.bridge_url.clone(),
+                                        folder,
+                                        cache_dir: worker.data_dir().join("bridge_cache"),
+                                    });
+                                }
+                                None => {}
                             }
-                            Some(SavedSceneOrigin::Server { folder }) => {
-                                state.busy_task = Some(ActiveTask::LoadingAutosave);
-                                worker.send(WorkerCommand::LoadServerAutosave {
-                                    url: state.bridge_url.clone(),
-                                    folder,
-                                    cache_dir: worker.data_dir().join("bridge_cache"),
-                                });
-                            }
-                            None => {}
                         }
                     }
 

@@ -1,6 +1,10 @@
 # Run History
 
+<<<<<<< HEAD
 Verified against: `a0bbfd3`
+=======
+Verified against: `ebc9bcd (+ moge3_photo_point_cloud merge)`
+>>>>>>> main
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -861,13 +865,21 @@ Verified against: `a0bbfd3`
 - **Quality gates (Windows x64, main repo venvs with `PYTHONPATH=.`)**:
   - **Root Python (`splat_studio`, `tests`):** `ruff format --check` **passed** (`67` files), `ruff check` **passed**, `mypy` **passed** (`67` source files), `pytest -v` **`185 passed, 1 skipped`** (`13.55s`).
   - **`tools/gs_refine` (Python `3.10.21`):** `ruff check` **passed**, `mypy` **passed** (`29` source files), `pytest -v` **`123 passed, 2 skipped, 2 warnings`** (`9.90s`). `ruff format --check` flagged 1 preexisting line (`tools/gs_refine/gs_refine/objects.py:529`, from `3e4a1e4`, under `ruff 0.17.7`); left untouched in this docs commit.
-  - **Rust workspace (5 crates: `splat-app`, `splat-bridge`, `splat-core`, `splat-render`, `splat-video`):** `cargo fmt --all --check` **passed**, `cargo clippy --workspace --all-targets -- -D warnings` **passed** (`0` warnings), `cargo test --workspace` **`204 passed, 0 failed, 0 ignored`** (`splat-app`: `31` unit + `52` `mask_canvas`, `splat-bridge`: `11`, `splat-core`: `45`, `splat-render`: `7` unit + `45` `camera_and_offscreen`, `splat-video`: `2` unit + `11` `orbit_and_encode`). (Note: on Windows, parallel `wgpu`/DX12 tests in `splat-render` can occasionally hit a transient `0xc0000005` access violation; re-run with `-- --test-threads=1` if encountered.)
+  - **Rust workspace (5 crates: `splat-app`, `splat-bridge`, `splat-core`, `splat-render`, `splat-video`):** `cargo fmt --all --check` **passed**, `cargo clippy --workspace --all-targets -- -D warnings` **passed** (`0` warnings), `cargo test --workspace` **`204 passed, 0 failed, 0 ignored`**.
 - **End-to-end smoke check (`desktop/target/release/splat-studio.exe`, `26,469,376` bytes)**:
   - **Auto-start & clean shutdown (`SPLAT_STUDIO_ROOT=C:\Users\Ruste\projects\gausian_splatting`):** Port `8765` free before launch; app launched (`PID 21844`, `MainWindowTitle: 'Splat Studio'`, no `ModelSetup` screen), auto-started the Python backend in `2s` (`PID 25736` listening on `127.0.0.1:8765`). `CloseMainWindow()` returned `True`, `WaitForExit(5000)` returned `True`, port `8765` listeners after: `0`, uvicorn processes after: `0`. (Note: that run pointed at the main repo checkout on `f47d2eb`, so its `GET /` returned legacy HTML and `/api/status` included `ffmpeg_available`/`example`.)
   - **Worktree headless backend check (`splat_studio.server:app` from worktree via main venv Python, `PYTHONPATH=<worktree>`):** Ready after `1s`; `GET /` returned `{"service":"splat-studio","status":"ok"}`; `GET /api/status` returned `ready: true`, `device: "cuda"`, `sam3d_available: true`, `sam3_available: true`, `ffmpeg_available` absent (`False`), `example` absent (`False`). Launched `splat-studio.exe` against the live worktree backend (`Title='Splat Studio'`, alive after `3s`), closed cleanly via `CloseMainWindow()` (`WaitForExit(5000): True`), stopped test server, port `8765` listeners after: `0`, uvicorn processes after: `0`.
   - **Manual GUI click-checks left for user:** Interactive photo upload → Focus/Mask Editor/SAM 3/Defocus → Reconstruct 3D → Hybrid 3D object picking/Flow Brush/MP4 export inside the desktop window.
 
-## 2026-12-26 (`32d9337`..`247d8d4`) — Interactive 3D Point-Cloud Globe Web App & Packer CLI
+## 2026-12-26 — MoGe-3 Point-Cloud Presentation & Transitions (`desktop/`, `splat_studio/`)
+- **Commits**: `dbbb6e1`..`580d7bb` (merged with `main` `ebc9bcd`).
+- **Summary**:
+  - **Bridge & Schema (`dbbb6e1`, `2da648a`, `a641d2e`, `27eb9ff`)**: Added Path 1 point-cloud bookend fields to `OverlayTransition` (`intro_mode`, `outro_mode`, `photo_to_cloud_s`, `point_cloud_preset`, `point_cloud_continuous_leak`, `__post_init__` normalization), `splat_studio/point_cloud.py` (`MGP1` codec + warm `PointCloudExtractor` with 60s idle TTL and heavy-job unload), and `POST /api/pointcloud/moge3`.
+  - **Core & Bridge Client (`0806c66`, `3416029`)**: Added `splat-core/src/point_cloud.rs` (`MGP1` codec, SHA-256 `m3`-first disk cache, `k = 3.0m / center_depth_m` normalization, 5 pairing strategies, `MorphTarget::{Cloud, SinglePoint}` hook) and `BridgeClient::extract_moge3_point_cloud`. (Retired ONNX MoGe-2 fallback removed when merging `main`'s 5-crate architecture; cached `.mgp1` clouds remain playable offline.)
+  - **Renderer & Modifier Stack (`c7909bb`, `1c432e5`, `e0be7e0`, `ecf31b2`)**: Added `PointCloudRenderer`, `point_cloud.wgsl`, and `point_cloud_types.rs` (split `<= 16 MB` storage buffers at `1M` points, WBOIT `SoftSolid` with `Rgba16Float`-safe weights, linear HDR `AdditiveGlow` resolve matching sRGB preview and `Rgba8Unorm` export, `1080px`-normalized radius, 8-slot modifier stack, 4 built-in presets, `PointCloudPresetStore`).
+  - **Video, App Worker & UI (`c3ade4e`, `31b4de8`, `1218e3b`, `1794cdc`, `5e02e51`, `580d7bb`)**: Added `splat-video/src/point_cloud_video.rs` (`export_point_cloud_mp4`, exact Home endpoints + bell arc), Path 1 Hybrid 3D bookends (`evaluate_bookend_weights`, Home return legs, `composite_bookend_layers_rgba`, shared `point_cloud_cache_dir` helper, autosave `source.*` → `preview_photo` fallback, `m3` re-probe, opaque/no-photo overlay guards), `PointCloudUiState`, `Point Cloud` tab (`5`, Single Cloud Mode, wrapping timeline HUD), and Hybrid bookend controls in `video_panel.rs`.
+
+## 2026-12-26 (`32d9337`..`8ecdd22`) — Interactive 3D Point-Cloud Globe Web App & Packer CLI
 - **Commits**: `32d9337` (`globe/` Vite Three.js scaffold, `GLP1`/`EDOT` loaders, LRU cache, Natural Earth dots), `4f2ec01` (`MGP1`/`GLP1` codecs, normalization, disk cache), `649112c` (geo math, screen-space clustering, `CameraRig`, `EarthLayer`), `5d2d601` (merged `ContainerLayer` orbital-merge shader + `FullCloudLayer`), `0d68dcf` (GLSL-ES-safe `smoothstep`/`pow` fixes), `8735e21` (`EarthLayer` tests), `b653b57` (`places.yaml`, EXIF GPS, direct `MoGe3Model.infer`, `--demo` CLI), `2252614` (`.pack_state.json` LOD/`max_edge` invalidation), `7932b5b` (3-level `GlobeApp` state machine + overlays), `c9aab2c` (stale-async guards, pill clamping), `98592e0` (hidden `?director=1` Director mode + WebCodecs MP4 export), `247d8d4` (preview retry loop fix, frame-0 Earth brightness pop fix, canvas-only pill toggle note).
 - **Docs sync**: Created `docs/kb/features/point-cloud-globe.md` and updated `docs/kb/{README,tools,decisions,run-history}.md` (`Verified against: 247d8d4`), `README.md`, and `THIRD_PARTY_NOTICES.md` (Natural Earth 110m Public Domain, `three` 0.172.0 MIT, `mp4-muxer` 5.2.2 MIT with upstream deprecation advisory, `world-atlas` 2.0.2 & `topojson-client` 3.1.0 ISC build-time only).
 - **Full Verification Gates (Windows x64)**:

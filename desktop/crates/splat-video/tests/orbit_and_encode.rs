@@ -381,6 +381,7 @@ fn test_c2_bspline_holds_and_photo_overlay_crossfade() {
             intro_s: 1.0,
             outro_enabled: true,
             outro_s: 1.0,
+            ..Default::default()
         },
         keyframes: kfs,
         ..Default::default()
@@ -485,6 +486,7 @@ fn test_one_way_sampler_reaches_exact_end_and_outro_opacity() {
             intro_s: 1.0,
             outro_enabled: true,
             outro_s: 1.0,
+            ..Default::default()
         },
         ..Default::default()
     };

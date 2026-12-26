@@ -83,7 +83,7 @@ pub fn render_top_bar(
                 }
 
                 ui.add_space(16.0);
-                // Center: Unified 1–4 View Mode Switcher
+                // Center: Unified 1–5 View Mode Switcher
                 let mut cur_tab = state.view_tab;
                 let has_photo = state.has_photo();
                 let has_mask = state.has_mask();
@@ -114,6 +114,15 @@ pub fn render_top_bar(
                             has_hybrid,
                         )
                         .on_hover_text("Hybrid 3D Review (4)");
+                        segmented_option(
+                            ui,
+                            pal,
+                            &mut cur_tab,
+                            ViewTab::PointCloud,
+                            "Point Cloud",
+                            true,
+                        )
+                        .on_hover_text("Point Cloud Transitions (5)");
                     });
                 });
                 if cur_tab != state.view_tab {

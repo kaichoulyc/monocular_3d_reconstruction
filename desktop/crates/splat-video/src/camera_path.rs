@@ -5,7 +5,9 @@
 
 use std::f32::consts::PI;
 
-use splat_render::{CameraKeyframeData, CameraMotionData, CameraPose};
+use splat_render::{
+    CameraKeyframeData, CameraMotionData, CameraPose, IntroTransitionMode, OutroTransitionMode,
+};
 
 const ARC_SAMPLES_PER_SEG: usize = 48;
 const EPS: f32 = 1e-6;
@@ -90,9 +92,85 @@ pub fn remap_hold_time_to_camera_u(t_sec: f32, timeline: &MotionTimeline) -> f32
     (t_sec - timeline.start_hold_s) / timeline.motion_s
 }
 
-fn smootherstep(t: f32) -> f32 {
+pub(crate) fn smootherstep(t: f32) -> f32 {
     let u = t.clamp(0.0, 1.0);
     u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
+}
+
+fn clamp_fade_duration(val: f32, fallback: f32) -> f32 {
+    let safe = if val.is_finite() { val } else { fallback };
+    safe.clamp(0.2, 6.0)
+}
+
+fn fade_in_alpha(t: f32, start_hold_s: f32, intro_s: f32) -> f32 {
+    let intro_start = (start_hold_s - intro_s).max(0.0);
+    let intro_end = intro_start + intro_s;
+    if t <= intro_start {
+        1.0
+    } else if t < intro_end {
+        1.0 - smootherstep((t - intro_start) / intro_s)
+    } else {
+        0.0
+    }
+}
+
+fn fade_out_alpha(t: f32, total_duration_s: f32, end_hold_s: f32, outro_s: f32) -> f32 {
+    let outro_start = (total_duration_s - outro_s)
+        .min(total_duration_s - end_hold_s)
+        .max(0.0);
+    let outro_end = outro_start + outro_s;
+    if t >= outro_end {
+        1.0
+    } else if t > outro_start {
+        smootherstep((t - outro_start) / outro_s)
+    } else {
+        0.0
+    }
+}
+
+fn lerp_pose(a: CameraPose, b: CameraPose, t: f32) -> CameraPose {
+    CameraPose {
+        position: lerp3(a.position, b.position, t),
+        target: lerp3(a.target, b.target, t),
+        fov_deg: (a.fov_deg + (b.fov_deg - a.fov_deg) * t).clamp(5.0, 140.0),
+    }
+}
+
+fn home_return_weight(t_sec: f32, timeline: &MotionTimeline, motion: &CameraMotionData) -> f32 {
+    let t = if t_sec.is_finite() {
+        t_sec.max(0.0)
+    } else {
+        0.0
+    };
+    let ov = &motion.overlay_transition;
+    let intro_s = clamp_fade_duration(ov.intro_s, 1.2);
+    let intro_w = match ov.effective_intro_mode() {
+        IntroTransitionMode::None | IntroTransitionMode::Photo => 0.0,
+        IntroTransitionMode::PointCloud => fade_in_alpha(t, timeline.start_hold_s, intro_s),
+        IntroTransitionMode::PhotoToPointCloud => {
+            let p2c_s = clamp_fade_duration(ov.photo_to_cloud_s, 1.0);
+            let p2c_start = (timeline.start_hold_s - (p2c_s + intro_s)).max(0.0);
+            let p2c_end = p2c_start + p2c_s;
+            let pc_end = p2c_end + intro_s;
+            if t <= p2c_end {
+                1.0
+            } else if t < pc_end {
+                1.0 - smootherstep((t - p2c_end) / intro_s)
+            } else {
+                0.0
+            }
+        }
+    };
+    let outro_w = match ov.effective_outro_mode() {
+        OutroTransitionMode::None | OutroTransitionMode::Photo => 0.0,
+        OutroTransitionMode::PointCloud => fade_out_alpha(
+            t,
+            timeline.total_duration_s,
+            timeline.end_hold_s,
+            clamp_fade_duration(ov.outro_s, 1.2),
+        ),
+    };
+    intro_w.max(outro_w).clamp(0.0, 1.0)
 }
 
 /// Compute photo overlay crossfade alpha in `[0, 1]` at elapsed time `t_sec`.
@@ -729,6 +807,20 @@ impl CameraMotionSampler {
         self.evaluate_at_u(remap_hold_time_to_camera_u(t_sec, &self.timeline))
     }
 
+    /// Evaluate the camera pose at `t_sec`, easing smoothly from/to `self.home` across
+    /// intro/outro fade windows when `PointCloud` bookends are active.
+    pub fn evaluate_at_time_with_home_return(&self, t_sec: f32) -> CameraPose {
+        let base = self.evaluate_at_time(t_sec);
+        let w = home_return_weight(t_sec, &self.timeline, &self.motion);
+        if w <= 0.0 {
+            base
+        } else if w >= 1.0 {
+            self.home
+        } else {
+            lerp_pose(base, self.home, w)
+        }
+    }
+
     pub fn overlay_opacity_at_time(&self, t_sec: f32) -> f32 {
         evaluate_overlay_opacity(t_sec, &self.timeline, &self.motion)
     }
@@ -757,4 +849,301 @@ pub fn sample_camera_path_positions(
     (0..=count)
         .map(|i| sampler.evaluate_at_u(i as f32 / count as f32).position)
         .collect()
+}
+
+/// Overlay blend weights for Hybrid 3D photo and point-cloud bookends.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct BookendWeights {
+    pub photo_alpha: f32,
+    pub point_cloud_alpha: f32,
+}
+
+/// Compute photo and point-cloud bookend weights in `[0, 1]` at elapsed time `t_sec`.
+pub fn evaluate_bookend_weights(
+    t_sec: f32,
+    timeline: &MotionTimeline,
+    motion: &CameraMotionData,
+) -> BookendWeights {
+    let t = if t_sec.is_finite() {
+        t_sec.max(0.0)
+    } else {
+        0.0
+    };
+    let ov = &motion.overlay_transition;
+    let intro_s = clamp_fade_duration(ov.intro_s, 1.2);
+    let intro = match ov.effective_intro_mode() {
+        IntroTransitionMode::None => BookendWeights::default(),
+        IntroTransitionMode::Photo => BookendWeights {
+            photo_alpha: fade_in_alpha(t, timeline.start_hold_s, intro_s),
+            point_cloud_alpha: 0.0,
+        },
+        IntroTransitionMode::PointCloud => BookendWeights {
+            photo_alpha: 0.0,
+            point_cloud_alpha: fade_in_alpha(t, timeline.start_hold_s, intro_s),
+        },
+        IntroTransitionMode::PhotoToPointCloud => {
+            let p2c_s = clamp_fade_duration(ov.photo_to_cloud_s, 1.0);
+            let p2c_start = (timeline.start_hold_s - (p2c_s + intro_s)).max(0.0);
+            let p2c_end = p2c_start + p2c_s;
+            let pc_end = p2c_end + intro_s;
+            if t <= p2c_start {
+                BookendWeights {
+                    photo_alpha: 1.0,
+                    point_cloud_alpha: 0.0,
+                }
+            } else if t < p2c_end {
+                let u = smootherstep((t - p2c_start) / p2c_s);
+                BookendWeights {
+                    photo_alpha: 1.0 - u,
+                    point_cloud_alpha: u,
+                }
+            } else if t < pc_end {
+                let v = smootherstep((t - p2c_end) / intro_s);
+                BookendWeights {
+                    photo_alpha: 0.0,
+                    point_cloud_alpha: 1.0 - v,
+                }
+            } else {
+                BookendWeights::default()
+            }
+        }
+    };
+
+    let outro_s = clamp_fade_duration(ov.outro_s, 1.2);
+    let outro = match ov.effective_outro_mode() {
+        OutroTransitionMode::None => BookendWeights::default(),
+        OutroTransitionMode::Photo => BookendWeights {
+            photo_alpha: fade_out_alpha(t, timeline.total_duration_s, timeline.end_hold_s, outro_s),
+            point_cloud_alpha: 0.0,
+        },
+        OutroTransitionMode::PointCloud => BookendWeights {
+            photo_alpha: 0.0,
+            point_cloud_alpha: fade_out_alpha(
+                t,
+                timeline.total_duration_s,
+                timeline.end_hold_s,
+                outro_s,
+            ),
+        },
+    };
+
+    let photo_alpha = intro.photo_alpha.max(outro.photo_alpha).clamp(0.0, 1.0);
+    let point_cloud_alpha = intro
+        .point_cloud_alpha
+        .max(outro.point_cloud_alpha)
+        .clamp(0.0, (1.0 - photo_alpha).max(0.0));
+    BookendWeights {
+        photo_alpha,
+        point_cloud_alpha,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use splat_render::{IntroTransitionMode, OutroTransitionMode, OverlayTransitionData};
+
+    #[test]
+    fn test_bookend_weights_photo_to_point_cloud_intro_and_point_cloud_outro() {
+        let motion = CameraMotionData {
+            start_hold_s: 0.0,
+            end_hold_s: 0.0,
+            overlay_transition: OverlayTransitionData {
+                enabled: false,
+                intro_s: 1.0,
+                outro_enabled: false,
+                outro_s: 1.0,
+                intro_mode: Some(IntroTransitionMode::PhotoToPointCloud),
+                outro_mode: Some(OutroTransitionMode::PointCloud),
+                photo_to_cloud_s: 1.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let tl = resolve_motion_timeline(6.0, &motion);
+
+        // t=0 is 100% Photo.
+        let w0 = evaluate_bookend_weights(0.0, &tl, &motion);
+        assert!((w0.photo_alpha - 1.0).abs() < 1e-5, "w0={w0:?}");
+        assert!(w0.point_cloud_alpha.abs() < 1e-5, "w0={w0:?}");
+
+        // Mid photo-to-cloud dissolve blends Photo and PointCloud with sum 1.
+        let w_p2c_mid = evaluate_bookend_weights(0.5, &tl, &motion);
+        assert!(
+            (w_p2c_mid.photo_alpha - 0.5).abs() < 1e-4
+                && (w_p2c_mid.point_cloud_alpha - 0.5).abs() < 1e-4,
+            "w_p2c_mid={w_p2c_mid:?}"
+        );
+
+        // Peak of intro sequence (after photo_to_cloud_s) is 100% PointCloud.
+        let w_peak = evaluate_bookend_weights(1.0, &tl, &motion);
+        assert!(w_peak.photo_alpha.abs() < 1e-5, "w_peak={w_peak:?}");
+        assert!(
+            (w_peak.point_cloud_alpha - 1.0).abs() < 1e-5,
+            "w_peak={w_peak:?}"
+        );
+
+        // Motion body is 100% Hybrid.
+        let w_body = evaluate_bookend_weights(3.0, &tl, &motion);
+        assert!(w_body.photo_alpha.abs() < 1e-5, "w_body={w_body:?}");
+        assert!(w_body.point_cloud_alpha.abs() < 1e-5, "w_body={w_body:?}");
+
+        // End of clip is 100% PointCloud.
+        let w_end = evaluate_bookend_weights(tl.total_duration_s, &tl, &motion);
+        assert!(w_end.photo_alpha.abs() < 1e-5, "w_end={w_end:?}");
+        assert!(
+            (w_end.point_cloud_alpha - 1.0).abs() < 1e-5,
+            "w_end={w_end:?}"
+        );
+
+        // Holding Photo first when start_hold_s > photo_to_cloud_s + intro_s.
+        let hold_motion = CameraMotionData {
+            start_hold_s: 3.0,
+            end_hold_s: 2.0,
+            ..motion
+        };
+        let hold_tl = resolve_motion_timeline(6.0, &hold_motion);
+        let w_hold_start = evaluate_bookend_weights(0.5, &hold_tl, &hold_motion);
+        assert!((w_hold_start.photo_alpha - 1.0).abs() < 1e-5);
+        assert!(w_hold_start.point_cloud_alpha.abs() < 1e-5);
+        let w_hold_peak = evaluate_bookend_weights(2.0, &hold_tl, &hold_motion);
+        assert!(w_hold_peak.photo_alpha.abs() < 1e-5);
+        assert!((w_hold_peak.point_cloud_alpha - 1.0).abs() < 1e-5);
+        // End hold holds 100% PointCloud from (total - end_hold_s + outro_s) to total.
+        let w_hold_end =
+            evaluate_bookend_weights(hold_tl.total_duration_s - 0.5, &hold_tl, &hold_motion);
+        assert!((w_hold_end.point_cloud_alpha - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_bookend_weights_photo_mode_matches_overlay_opacity_and_none_is_zero() {
+        let legacy_photo = CameraMotionData {
+            start_hold_s: 1.5,
+            end_hold_s: 2.0,
+            overlay_transition: OverlayTransitionData {
+                enabled: true,
+                intro_s: 1.0,
+                outro_enabled: true,
+                outro_s: 1.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let tl = resolve_motion_timeline(6.0, &legacy_photo);
+        for step in 0..=40 {
+            let t = tl.total_duration_s * (step as f32 / 40.0);
+            let w = evaluate_bookend_weights(t, &tl, &legacy_photo);
+            let expected = evaluate_overlay_opacity(t, &tl, &legacy_photo);
+            assert!(
+                (w.photo_alpha - expected).abs() < 1e-6,
+                "mismatch at t={t}: {} vs {expected}",
+                w.photo_alpha
+            );
+            assert_eq!(w.point_cloud_alpha, 0.0);
+        }
+
+        let none_motion = CameraMotionData {
+            overlay_transition: OverlayTransitionData {
+                enabled: true,
+                outro_enabled: true,
+                intro_mode: Some(IntroTransitionMode::None),
+                outro_mode: Some(OutroTransitionMode::None),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let none_tl = resolve_motion_timeline(6.0, &none_motion);
+        assert_eq!(
+            evaluate_bookend_weights(0.0, &none_tl, &none_motion),
+            BookendWeights::default()
+        );
+        assert_eq!(
+            evaluate_bookend_weights(none_tl.total_duration_s, &none_tl, &none_motion),
+            BookendWeights::default()
+        );
+    }
+
+    #[test]
+    fn test_non_returning_one_way_and_ken_burns_ease_to_home_for_point_cloud_outro() {
+        let home = CameraPose {
+            position: [0.0, 0.0, 0.0],
+            target: [0.0, 0.0, -20.0],
+            fov_deg: 40.0,
+        };
+        let ken_burns_motion = CameraMotionData {
+            mode: "preset".into(),
+            preset: "ken_burns".into(),
+            intensity: 0.7,
+            loop_mode: "one_way".into(),
+            start_hold_s: 0.0,
+            end_hold_s: 0.0,
+            overlay_transition: OverlayTransitionData {
+                intro_mode: Some(IntroTransitionMode::PointCloud),
+                outro_mode: Some(OutroTransitionMode::PointCloud),
+                intro_s: 1.0,
+                outro_s: 1.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let kb = CameraMotionSampler::new(ken_burns_motion, home, 6.0);
+        let kb_end_raw = kb.evaluate_at_time(kb.timeline.total_duration_s);
+        let kb_raw_err = len3(sub3(kb_end_raw.position, home.position));
+        assert!(
+            kb_raw_err > 0.1,
+            "sanity: raw one_way ken_burns should diverge from home, got {kb_raw_err}"
+        );
+        let kb_start = kb.evaluate_at_time_with_home_return(0.0);
+        let kb_end = kb.evaluate_at_time_with_home_return(kb.timeline.total_duration_s);
+        assert!(len3(sub3(kb_start.position, home.position)) < 1e-5);
+        assert!(len3(sub3(kb_end.position, home.position)) < 1e-5);
+        assert!((kb_end.fov_deg - home.fov_deg).abs() < 1e-5);
+
+        // Mid-outro smoothly eases toward Home instead of jumping.
+        let kb_mid_outro = kb.evaluate_at_time_with_home_return(5.5);
+        let kb_mid_raw = kb.evaluate_at_time(5.5);
+        assert!(
+            len3(sub3(kb_mid_outro.position, home.position))
+                < len3(sub3(kb_mid_raw.position, home.position))
+        );
+
+        // Custom OneWay keyframes far from Home also ease cleanly from/to exact Home.
+        let custom_motion = CameraMotionData {
+            mode: "custom_path".into(),
+            loop_mode: "one_way".into(),
+            start_hold_s: 0.0,
+            end_hold_s: 0.0,
+            overlay_transition: OverlayTransitionData {
+                intro_mode: Some(IntroTransitionMode::PointCloud),
+                outro_mode: Some(OutroTransitionMode::PointCloud),
+                intro_s: 1.0,
+                outro_s: 1.0,
+                ..Default::default()
+            },
+            keyframes: vec![
+                CameraKeyframeData {
+                    id: "k0".into(),
+                    position: [2.0, 0.5, -1.0],
+                    target: [0.0, 0.0, -20.0],
+                    fov: 55.0,
+                },
+                CameraKeyframeData {
+                    id: "k1".into(),
+                    position: [-3.0, 1.0, -4.0],
+                    target: [1.0, 0.0, -22.0],
+                    fov: 32.0,
+                },
+            ],
+            ..Default::default()
+        };
+        let custom = CameraMotionSampler::new(custom_motion, home, 6.0);
+        let c_start = custom.evaluate_at_time_with_home_return(0.0);
+        let c_mid = custom.evaluate_at_time_with_home_return(3.0);
+        let c_end = custom.evaluate_at_time_with_home_return(custom.timeline.total_duration_s);
+        assert!(len3(sub3(c_start.position, home.position)) < 1e-5);
+        assert!((c_start.fov_deg - home.fov_deg).abs() < 1e-5);
+        assert!(len3(sub3(c_mid.position, custom.evaluate_at_time(3.0).position)) < 1e-5);
+        assert!(len3(sub3(c_end.position, home.position)) < 1e-5);
+        assert!((c_end.fov_deg - home.fov_deg).abs() < 1e-5);
+    }
 }
