@@ -6,10 +6,12 @@ license.workspace = true
 
 [dependencies]
 half = "2"
+hex = "0.4"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "bmp", "gif", "tiff", "ico", "tga", "qoi", "pnm"] }
 kamadak-exif = "0.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 thiserror = "2"
 uuid = { version = "1", features = ["v4"] }
 
