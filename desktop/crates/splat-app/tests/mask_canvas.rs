@@ -3165,3 +3165,45 @@ fn test_offline_autosave_and_spv1_import_with_bridge_disabled() {
 
     let _ = std::fs::remove_dir_all(&data_dir);
 }
+
+#[test]
+fn test_disabling_bridge_resets_device_to_offline() {
+    use splat_app::ui::top_bar::effective_badge_device;
+
+    for (raw_dev, expected) in [("cuda", BackendDevice::Cuda), ("cpu", BackendDevice::Cpu)] {
+        let mut state = AppState::new();
+        let url = state.bridge_url.clone();
+        state.handle_worker_event(WorkerEvent::BridgeStatusChecked {
+            url,
+            status: Some(splat_bridge::BridgeStatus {
+                ready: true,
+                device: Some(raw_dev.to_string()),
+                gs_refine_available: true,
+                sam3d_available: true,
+                sam3_available: true,
+                sam3_detail: None,
+                ai_water_flow_available: false,
+            }),
+        });
+        assert!(state.bridge_ready());
+        assert_eq!(state.device, expected);
+        assert_eq!(effective_badge_device(&state), &expected);
+
+        // Even before state.device is updated, top_bar gate must report Offline.
+        state.bridge_enabled = false;
+        assert!(!state.bridge_ready());
+        assert_eq!(effective_badge_device(&state), &BackendDevice::Offline);
+
+        // apply_user_config with python_bridge_enabled: false resets cached state.device.
+        state.bridge_enabled = true;
+        state.device = expected;
+        let disabled_cfg = UserConfig {
+            python_bridge_enabled: false,
+            ..state.to_user_config()
+        };
+        state.apply_user_config(&disabled_cfg);
+        assert!(!state.bridge_ready());
+        assert_eq!(state.device, BackendDevice::Offline);
+        assert_eq!(effective_badge_device(&state), &BackendDevice::Offline);
+    }
+}

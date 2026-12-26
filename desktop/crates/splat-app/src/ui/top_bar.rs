@@ -6,6 +6,7 @@ use egui::{
 };
 use splat_core::{AccentPreset, ThemeMode};
 
+use crate::pipeline_types::BackendDevice;
 use crate::state::{AppState, ViewTab, WorkerCommand};
 use crate::theme::{
     accent_colors, accent_label, dock_label, seg_track_frame, segmented_option, status_pill,
@@ -259,12 +260,22 @@ pub fn render_top_bar(
                             "Starting local Python/CUDA backend (cold PyTorch/CUDA startup takes ~15–25s)…",
                         );
                     } else {
-                        let (dot, lbl, tip) = device_badge_copy(&state.device);
+                        let (dot, lbl, tip) = device_badge_copy(effective_badge_device(state));
                         status_pill(ui, pal, dot, &lbl, &tip);
                     }
                 });
             });
         });
+}
+
+/// Return the device badge to render, falling back to [`BackendDevice::Offline`]
+/// whenever the bridge is disabled or not ready.
+pub fn effective_badge_device(state: &AppState) -> &BackendDevice {
+    if state.bridge_ready() {
+        &state.device
+    } else {
+        &BackendDevice::Offline
+    }
 }
 
 fn icon_toggle(

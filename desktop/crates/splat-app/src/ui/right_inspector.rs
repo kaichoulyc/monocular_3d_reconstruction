@@ -273,6 +273,9 @@ fn render_photo_inspector(
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         if ui.checkbox(&mut state.bridge_enabled, "Enabled").changed() {
+            if !state.bridge_enabled {
+                state.device = crate::pipeline_types::BackendDevice::Offline;
+            }
             worker.send(WorkerCommand::SaveUserConfig(state.to_user_config()));
         }
         if ui

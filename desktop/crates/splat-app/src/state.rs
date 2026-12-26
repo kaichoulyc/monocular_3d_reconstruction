@@ -668,6 +668,9 @@ impl AppState {
         if !cfg.python_bridge_url.trim().is_empty() {
             self.bridge_url = cfg.python_bridge_url.clone();
         }
+        if !self.bridge_enabled {
+            self.device = BackendDevice::Offline;
+        }
     }
 
     /// Snapshot live Hybrid 3D viewer settings and item overrides for offline MP4 export.
