@@ -1,16 +1,16 @@
 @import url("https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600&display=swap");
 
 :root {
-  --bg-globe: #04110e;
-  --bg-glass: rgba(11, 31, 26, 0.72);
-  --bg-pill: rgba(11, 31, 26, 0.86);
-  --bg-pill-hover: rgba(16, 46, 39, 0.94);
-  --ink: #e6fff6;
-  --ink-muted: rgba(230, 255, 246, 0.64);
-  --accent: #35d6a0;
-  --accent-soft: rgba(53, 214, 160, 0.22);
-  --border-subtle: rgba(53, 214, 160, 0.24);
-  --border-strong: rgba(53, 214, 160, 0.56);
+  --bg-globe: #08080a;
+  --bg-glass: transparent;
+  --bg-pill: rgba(16, 14, 12, 0.9);
+  --bg-pill-hover: rgba(28, 24, 19, 0.96);
+  --ink: #f5efe6;
+  --ink-muted: rgba(245, 239, 230, 0.64);
+  --accent: #e0a458;
+  --accent-soft: rgba(224, 164, 88, 0.2);
+  --border-subtle: rgba(224, 164, 88, 0.28);
+  --border-strong: rgba(224, 164, 88, 0.6);
   --font-sans: "DM Sans", ui-sans-serif, system-ui, -apple-system,
     BlinkMacSystemFont, "Segoe UI", sans-serif;
 }
@@ -70,9 +70,8 @@ body {
   gap: 8px;
   padding: 7px 13px;
   border-radius: 999px;
-  background: rgba(11, 31, 26, 0.52);
-  border: 1px solid rgba(53, 214, 160, 0.16);
-  backdrop-filter: blur(12px);
+  background: rgba(16, 14, 12, 0.86);
+  border: 1px solid rgba(224, 164, 88, 0.2);
   color: var(--ink);
   font-size: 11px;
   font-weight: 600;
@@ -97,9 +96,8 @@ body {
   z-index: 15;
   padding: 6px 14px;
   border-radius: 999px;
-  background: rgba(11, 31, 26, 0.54);
-  border: 1px solid rgba(230, 255, 246, 0.08);
-  backdrop-filter: blur(10px);
+  background: rgba(16, 14, 12, 0.84);
+  border: 1px solid rgba(245, 239, 230, 0.1);
   color: var(--ink-muted);
   font-size: 12px;
   letter-spacing: 0.01em;
@@ -161,8 +159,7 @@ body {
   text-transform: uppercase;
   white-space: nowrap;
   cursor: pointer;
-  backdrop-filter: blur(12px);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.36);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.42);
   transition: background-color 160ms ease, border-color 160ms ease,
     box-shadow 160ms ease;
   will-change: transform, opacity;
@@ -171,7 +168,7 @@ body {
 .beacon-pill:hover {
   background: var(--bg-pill-hover);
   border-color: var(--border-strong);
-  box-shadow: 0 0 18px rgba(53, 214, 160, 0.24), 0 10px 26px rgba(0, 0, 0, 0.44);
+  box-shadow: 0 0 18px rgba(224, 164, 88, 0.24), 0 10px 26px rgba(0, 0, 0, 0.5);
 }
 
 .beacon-pill:focus-visible {
@@ -180,8 +177,8 @@ body {
 }
 
 .beacon-pill.is-cluster {
-  border-color: rgba(53, 214, 160, 0.42);
-  background: rgba(11, 36, 30, 0.9);
+  border-color: rgba(224, 164, 88, 0.46);
+  background: rgba(24, 20, 15, 0.94);
 }
 
 .beacon-dot {
@@ -190,7 +187,7 @@ body {
   flex-shrink: 0;
   border-radius: 999px;
   background: var(--accent);
-  box-shadow: 0 0 8px rgba(53, 214, 160, 0.85);
+  box-shadow: 0 0 8px rgba(224, 164, 88, 0.85);
 }
 
 .beacon-plus {
@@ -200,7 +197,7 @@ body {
   line-height: 1;
 }
 
-/* Level 2 Hybrid Glass Location Container */
+/* Level 2 Hybrid Location Container (backdrop rendered in WebGL behind mini clouds) */
 .container-overlay {
   position: absolute;
   inset: 0;
@@ -212,12 +209,12 @@ body {
 .container-glass {
   position: absolute;
   border-radius: 18px;
-  background: var(--bg-glass);
+  background: transparent;
+  backdrop-filter: none;
   border: 1px solid var(--border-subtle);
-  backdrop-filter: blur(18px);
   box-shadow:
-    inset 0 1px 0 rgba(230, 255, 246, 0.08),
-    0 24px 64px rgba(0, 0, 0, 0.56);
+    inset 0 1px 0 rgba(245, 239, 230, 0.08),
+    0 24px 64px rgba(0, 0, 0, 0.52);
   pointer-events: none;
   display: flex;
   flex-direction: column;
@@ -259,7 +256,7 @@ body {
   height: 34px;
   border-radius: 999px;
   border: 1px solid var(--border-subtle);
-  background: rgba(4, 17, 14, 0.6);
+  background: rgba(14, 12, 10, 0.82);
   color: var(--ink);
   font-size: 20px;
   line-height: 1;
@@ -276,7 +273,7 @@ body {
 }
 
 .container-close:hover {
-  background: rgba(53, 214, 160, 0.16);
+  background: rgba(224, 164, 88, 0.18);
   border-color: var(--border-strong);
 }
 
@@ -303,9 +300,9 @@ body {
 }
 
 .container-cell:hover {
-  border-color: rgba(53, 214, 160, 0.42);
-  background: rgba(53, 214, 160, 0.04);
-  box-shadow: inset 0 0 24px rgba(53, 214, 160, 0.06);
+  border-color: rgba(224, 164, 88, 0.48);
+  background: rgba(224, 164, 88, 0.04);
+  box-shadow: inset 0 0 24px rgba(224, 164, 88, 0.06);
 }
 
 .container-cell:focus-visible {
@@ -317,8 +314,8 @@ body {
   align-self: center;
   padding: 5px 12px;
   border-radius: 999px;
-  background: rgba(4, 17, 14, 0.72);
-  border: 1px solid rgba(53, 214, 160, 0.25);
+  background: rgba(14, 12, 10, 0.86);
+  border: 1px solid rgba(224, 164, 88, 0.3);
   color: var(--ink);
   font-size: 12px;
   font-weight: 500;
@@ -330,7 +327,7 @@ body {
   align-self: center;
   padding: 8px 16px;
   border-radius: 999px;
-  background: rgba(4, 17, 14, 0.8);
+  background: rgba(14, 12, 10, 0.88);
   border: 1px solid var(--border-subtle);
   color: var(--ink-muted);
   font-size: 12px;
@@ -340,9 +337,9 @@ body {
 .full-hud-status.is-loading {
   background: linear-gradient(
     90deg,
-    rgba(11, 31, 26, 0.8) 0%,
-    rgba(53, 214, 160, 0.14) 50%,
-    rgba(11, 31, 26, 0.8) 100%
+    rgba(16, 14, 12, 0.88) 0%,
+    rgba(224, 164, 88, 0.16) 50%,
+    rgba(16, 14, 12, 0.88) 100%
   );
   background-size: 200% 100%;
   animation: shimmer 1.6s linear infinite;
@@ -422,7 +419,6 @@ body {
   font-weight: 500;
   cursor: pointer;
   pointer-events: auto;
-  backdrop-filter: blur(12px);
   transition: background-color 140ms ease, border-color 140ms ease;
 }
 
@@ -433,7 +429,7 @@ body {
 
 .hud-btn.is-active {
   border-color: var(--accent);
-  background: rgba(53, 214, 160, 0.16);
+  background: rgba(224, 164, 88, 0.18);
 }
 
 .hud-btn.is-disabled-slot {
@@ -466,7 +462,7 @@ body {
   width: 26px;
   height: 26px;
   border-radius: 999px;
-  border: 2px solid rgba(53, 214, 160, 0.2);
+  border: 2px solid rgba(224, 164, 88, 0.22);
   border-top-color: var(--accent);
   animation: spin 0.9s linear infinite;
 }
@@ -522,10 +518,9 @@ body {
   display: flex;
   flex-direction: column;
   border-radius: 14px;
-  background: rgba(11, 31, 26, 0.92);
+  background: rgba(15, 13, 11, 0.94);
   border: 1px solid var(--border-subtle);
-  backdrop-filter: blur(16px);
-  box-shadow: 0 20px 48px rgba(0, 0, 0, 0.56);
+  box-shadow: 0 20px 48px rgba(0, 0, 0, 0.6);
   color: var(--ink);
   font-family: var(--font-sans);
   font-size: 12px;
@@ -545,7 +540,7 @@ body {
   align-items: center;
   justify-content: space-between;
   padding: 10px 12px;
-  border-bottom: 1px solid rgba(53, 214, 160, 0.16);
+  border-bottom: 1px solid rgba(224, 164, 88, 0.18);
 }
 
 .director-panel.is-collapsed .director-header {
@@ -580,7 +575,7 @@ body {
   height: 24px;
   border-radius: 999px;
   border: 1px solid var(--border-subtle);
-  background: rgba(4, 17, 14, 0.65);
+  background: rgba(10, 9, 8, 0.8);
   color: var(--ink);
   font-size: 14px;
   line-height: 1;
@@ -630,7 +625,7 @@ body {
   padding: 0 8px;
   border-radius: 8px;
   border: 1px solid var(--border-subtle);
-  background: rgba(4, 17, 14, 0.72);
+  background: rgba(10, 9, 8, 0.82);
   color: var(--ink);
   font-family: var(--font-sans);
   font-size: 12px;
@@ -686,7 +681,7 @@ body {
   flex-direction: column;
   gap: 6px;
   padding-top: 6px;
-  border-top: 1px solid rgba(53, 214, 160, 0.14);
+  border-top: 1px solid rgba(224, 164, 88, 0.16);
 }
 
 .director-scrub-meta {
@@ -741,12 +736,12 @@ body {
 
 .director-btn.is-primary {
   border-color: var(--accent);
-  background: rgba(53, 214, 160, 0.22);
-  color: #e6fff6;
+  background: rgba(224, 164, 88, 0.22);
+  color: #f5efe6;
 }
 
 .director-btn.is-ghost {
-  background: rgba(4, 17, 14, 0.55);
+  background: rgba(10, 9, 8, 0.72);
 }
 
 .director-btn.is-danger {
@@ -759,7 +754,7 @@ body {
   width: 100%;
   height: 6px;
   border-radius: 999px;
-  background: rgba(4, 17, 14, 0.8);
+  background: rgba(10, 9, 8, 0.85);
   overflow: hidden;
 }
 

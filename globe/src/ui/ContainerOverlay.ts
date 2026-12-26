@@ -1,4 +1,7 @@
-import type { GridSlot } from "../scene/ContainerLayer";
+import {
+  computeContainerFrameRect,
+  type GridSlot,
+} from "../scene/ContainerLayer";
 import type { PhotoEntry, PlaceEntry } from "../types/manifest";
 
 export interface ContainerOverlayCallbacks {
@@ -40,6 +43,8 @@ export class ContainerOverlay {
   private readonly callbacks: ContainerOverlayCallbacks;
 
   private lastSlotsSignature = "";
+  private lastFrameSignature = "";
+  private lastOpacityStr = "";
   private activePlace: PlaceEntry | null = null;
   private hoveredIndex = -1;
 
@@ -111,7 +116,11 @@ export class ContainerOverlay {
     }
 
     this.activePlace = state.place;
-    this.root.style.opacity = state.opacity.toFixed(3);
+    const nextOpacityStr = state.opacity.toFixed(3);
+    if (this.lastOpacityStr !== nextOpacityStr) {
+      this.lastOpacityStr = nextOpacityStr;
+      this.root.style.opacity = nextOpacityStr;
+    }
     this.root.classList.toggle("is-noninteractive", !state.interactive);
     this.root.classList.toggle("is-title-only", state.showTitleOnly);
 
@@ -154,43 +163,16 @@ export class ContainerOverlay {
   }
 
   private updateFrameBounds(slots: readonly GridSlot[]): void {
-    if (slots.length === 0) {
-      this.glassFrame.style.left = "8%";
-      this.glassFrame.style.top = "9%";
-      this.glassFrame.style.width = "84%";
-      this.glassFrame.style.height = "82%";
+    const rect = computeContainerFrameRect(slots);
+    const sig = `${rect.leftPct.toFixed(2)},${rect.topPct.toFixed(2)},${rect.widthPct.toFixed(2)},${rect.heightPct.toFixed(2)}`;
+    if (sig === this.lastFrameSignature) {
       return;
     }
-
-    let minLeft = 100;
-    let maxRight = 0;
-    let minTop = 100;
-    let maxBottom = 0;
-
-    for (const slot of slots) {
-      const leftPct = (slot.ndcX - slot.widthNdc * 0.5) * 50 + 50;
-      const rightPct = (slot.ndcX + slot.widthNdc * 0.5) * 50 + 50;
-      const topPct = 50 - (slot.ndcY + slot.heightNdc * 0.5) * 50;
-      const bottomPct = 50 - (slot.ndcY - slot.heightNdc * 0.5) * 50;
-      minLeft = Math.min(minLeft, leftPct);
-      maxRight = Math.max(maxRight, rightPct);
-      minTop = Math.min(minTop, topPct);
-      maxBottom = Math.max(maxBottom, bottomPct);
-    }
-
-    const padX = 2.6;
-    const padTop = 7.5;
-    const padBottom = 4.2;
-
-    const left = Math.max(2, minLeft - padX);
-    const right = Math.min(98, maxRight + padX);
-    const top = Math.max(2.5, minTop - padTop);
-    const bottom = Math.min(97.5, maxBottom + padBottom);
-
-    this.glassFrame.style.left = `${left.toFixed(2)}%`;
-    this.glassFrame.style.top = `${top.toFixed(2)}%`;
-    this.glassFrame.style.width = `${Math.max(20, right - left).toFixed(2)}%`;
-    this.glassFrame.style.height = `${Math.max(20, bottom - top).toFixed(2)}%`;
+    this.lastFrameSignature = sig;
+    this.glassFrame.style.left = `${rect.leftPct.toFixed(2)}%`;
+    this.glassFrame.style.top = `${rect.topPct.toFixed(2)}%`;
+    this.glassFrame.style.width = `${rect.widthPct.toFixed(2)}%`;
+    this.glassFrame.style.height = `${rect.heightPct.toFixed(2)}%`;
   }
 
   private updateStatus(

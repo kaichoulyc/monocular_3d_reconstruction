@@ -1,6 +1,6 @@
 # System Knowledge Base
 
-Verified against: `main` merge (`a1086db`) + `point_cloud_globe_animation` (`8ecdd22`)
+Verified against: `b61f9e2` + UX/visual/perf polish (`point_cloud_globe_animation`)
 
 This knowledge base documents the architecture, tooling, standing decisions, and verified run history for **Splat Studio**, tracked in [`kaichoulyc/monocular_gausian_splatting`](https://github.com/kaichoulyc/monocular_gausian_splatting).
 

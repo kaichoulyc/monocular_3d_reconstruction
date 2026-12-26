@@ -3,6 +3,7 @@ import type { EarthDotsData } from "../data/earthDots";
 import type { ArcEntry, PlaceEntry } from "../types/manifest";
 import type { SceneEvalState } from "../types/state";
 import { GLOBE_RADIUS, globeEulerForLatLon, latLonToVec3 } from "./geo";
+import { GLOBE_THEME } from "./theme";
 
 const MAX_RIPPLES = 4;
 const ARC_SEGMENTS = 48;
@@ -51,7 +52,7 @@ const DOT_VERTEX_SHADER = /* glsl */ `
     float rippleBoost = 1.0 + 1.1 * min(vRipple, 1.0);
     float baseSize = 3.8 * jitter * frontScale * rippleBoost;
     gl_PointSize = min(
-      baseSize * (2.6 / max(0.6, -mvPosition.z)) * uPixelRatio,
+      baseSize * (3.15 / max(0.6, -mvPosition.z)) * uPixelRatio,
       24.0 * uPixelRatio
     );
     gl_Position = projectionMatrix * mvPosition;
@@ -147,7 +148,7 @@ function buildDotGeometry(dots: EarthDotsData): THREE.BufferGeometry {
 
 /**
  * Renders the translucent dot-matrix Earth, subtle Fresnel ocean shell,
- * 4-slot mint-emerald radial pulse ripples, and elevated dashed 3D Bezier arcs.
+ * 4-slot warm-amber radial pulse ripples, and elevated dashed 3D Bezier arcs.
  */
 export class EarthLayer {
   readonly group = new THREE.Group();
@@ -189,9 +190,9 @@ export class EarthLayer {
         uRippleOrigin: { value: this.rippleOrigins },
         uRippleStart: { value: this.rippleStarts },
         uRippleStrength: { value: this.rippleStrengths },
-        uFrontColor: { value: new THREE.Color("#e6fff6") },
-        uBackColor: { value: new THREE.Color("#1e5b4c") },
-        uAccentColor: { value: new THREE.Color("#35d6a0") },
+        uFrontColor: { value: new THREE.Color(GLOBE_THEME.earthFrontHex) },
+        uBackColor: { value: new THREE.Color(GLOBE_THEME.earthBackHex) },
+        uAccentColor: { value: new THREE.Color(GLOBE_THEME.earthAccentHex) },
       },
       vertexShader: DOT_VERTEX_SHADER,
       fragmentShader: DOT_FRAGMENT_SHADER,
@@ -205,8 +206,8 @@ export class EarthLayer {
     this.shellMaterial = new THREE.ShaderMaterial({
       uniforms: {
         uDimFactor: { value: 0 },
-        uRimColor: { value: new THREE.Color("#35d6a0") },
-        uBodyColor: { value: new THREE.Color("#061a15") },
+        uRimColor: { value: new THREE.Color(GLOBE_THEME.shellRimHex) },
+        uBodyColor: { value: new THREE.Color(GLOBE_THEME.shellBodyHex) },
       },
       vertexShader: SHELL_VERTEX_SHADER,
       fragmentShader: SHELL_FRAGMENT_SHADER,
@@ -216,7 +217,7 @@ export class EarthLayer {
     this.shellMesh = new THREE.Mesh(this.shellGeometry, this.shellMaterial);
 
     this.arcMaterial = new THREE.LineDashedMaterial({
-      color: new THREE.Color("#35d6a0"),
+      color: new THREE.Color(GLOBE_THEME.arcHex),
       transparent: true,
       opacity: 0.42,
       dashSize: 0.032,

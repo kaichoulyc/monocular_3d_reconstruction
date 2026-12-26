@@ -28,7 +28,7 @@ describe("FinaleTimeline", () => {
     expect(state.impactRippleActive).toBe(false);
   });
 
-  it("bridges backdrop smoothly from #000000 to #04110e during collapse_to_container", () => {
+  it("bridges backdrop smoothly from #000000 to #08080a during collapse_to_container", () => {
     const midCollapseTime =
       DEFAULT_FINALE_DURATIONS.holdFullSec +
       DEFAULT_FINALE_DURATIONS.collapseToContainerSec * 0.5;
@@ -38,7 +38,7 @@ describe("FinaleTimeline", () => {
     expect(state.backdropBlend).toBeGreaterThan(0);
     expect(state.backdropBlend).toBeLessThan(1);
     expect(state.bgHex.toLowerCase()).not.toBe("#000000");
-    expect(state.bgHex.toLowerCase()).not.toBe("#04110e");
+    expect(state.bgHex.toLowerCase()).not.toBe("#08080a");
     expect(state.collapseProgress).toBeGreaterThan(0);
     expect(state.collapseProgress).toBeLessThan(1);
     expect(state.hideChrome).toBe(true);
@@ -79,7 +79,7 @@ describe("FinaleTimeline", () => {
     expect(state.earthVisible).toBe(true);
     expect(state.earthFrozen).toBe(true);
     expect(state.backdropBlend).toBe(1);
-    expect(state.bgHex.toLowerCase()).toBe("#04110e");
+    expect(state.bgHex.toLowerCase()).toBe("#08080a");
   });
 
   it("ramps mergeProgress monotonically 0 -> 1 and triggers impact ripple at convergence", () => {
@@ -109,7 +109,7 @@ describe("FinaleTimeline", () => {
     expect(samples[6].impactRippleActive).toBe(true);
   });
 
-  it("evaluates t = totalDuration as rotating outro_spin globe with #04110e backdrop", () => {
+  it("evaluates t = totalDuration as rotating outro_spin globe with #08080a backdrop", () => {
     const total = getTotalFinaleDuration(DEFAULT_FINALE_DURATIONS);
     expect(total).toBeCloseTo(10.0, 6);
 
@@ -126,7 +126,7 @@ describe("FinaleTimeline", () => {
     expect(endState.containerVisible).toBe(false);
     expect(endState.fullVisible).toBe(false);
     expect(endState.backdropBlend).toBe(1);
-    expect(endState.bgHex.toLowerCase()).toBe("#04110e");
+    expect(endState.bgHex.toLowerCase()).toBe("#08080a");
     expect(endState.showBeacons).toBe(true);
 
     const earlyOutro = evaluateFinaleState(

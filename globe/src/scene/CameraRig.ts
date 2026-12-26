@@ -14,8 +14,8 @@ import {
 export { computePhotoFovYDeg } from "../data/glp1";
 
 export const MIN_GLOBE_DISTANCE = 1.35;
-export const MAX_GLOBE_DISTANCE = 2.85;
-export const DEFAULT_GLOBE_DISTANCE = 2.75;
+export const MAX_GLOBE_DISTANCE = 4.6;
+export const DEFAULT_GLOBE_DISTANCE = 3.7;
 export const GLOBE_FOV_Y_DEG = 42;
 export const HOME_DEPTH_M = 3.0;
 

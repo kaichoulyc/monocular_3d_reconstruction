@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import { computePhotoFovYDeg, type Glp1Data } from "../data/glp1";
+import { GLOBE_THEME } from "./theme";
 
 export const MAX_CONTAINER_PHOTOS = 12;
 
@@ -13,6 +14,17 @@ export interface GridSlot {
   heightNdc: number;
 }
 
+export interface ContainerFrameRect {
+  leftPct: number;
+  topPct: number;
+  widthPct: number;
+  heightPct: number;
+  ndcCenterX: number;
+  ndcCenterY: number;
+  widthNdc: number;
+  heightNdc: number;
+}
+
 export interface ContainerUniformParams {
   timeSec: number;
   openProgress: number;
@@ -21,7 +33,51 @@ export interface ContainerUniformParams {
   dimOthersAmount: number;
   targetPinWorld: THREE.Vector3;
   viewportHeight: number;
+  backdropOpacity?: number;
 }
+
+const BACKDROP_VERTEX_SHADER = /* glsl */ `
+  precision highp float;
+
+  varying vec2 vUv;
+
+  void main() {
+    vUv = uv;
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  }
+`;
+
+const BACKDROP_FRAGMENT_SHADER = /* glsl */ `
+  precision highp float;
+
+  uniform vec3 uColor;
+  uniform float uOpacity;
+  uniform vec2 uPlaneSize;
+  uniform float uCornerRadius;
+
+  varying vec2 vUv;
+
+  void main() {
+    vec2 halfSize = max(uPlaneSize * 0.5, vec2(0.001));
+    float r = clamp(uCornerRadius, 0.0, min(halfSize.x, halfSize.y) * 0.45);
+    vec2 p = (vUv - vec2(0.5)) * uPlaneSize;
+    vec2 q = abs(p) - halfSize + vec2(r);
+    float dist = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;
+
+    float aa = max(min(halfSize.x, halfSize.y) * 0.006, 0.002);
+    float mask = 1.0 - smoothstep(-aa, aa, dist);
+    float sheen = 0.045 * smoothstep(0.35, 1.0, vUv.y);
+    float alpha = mask * clamp(uOpacity, 0.0, 1.0);
+    if (alpha <= 0.004) {
+      discard;
+    }
+
+    gl_FragColor = vec4(
+      uColor + vec3(sheen * 0.9, sheen * 0.72, sheen * 0.45),
+      alpha
+    );
+  }
+`;
 
 const CONTAINER_VERTEX_SHADER = /* glsl */ `
   precision highp float;
@@ -134,7 +190,7 @@ const CONTAINER_VERTEX_SHADER = /* glsl */ `
     float glow = aEdge * 0.28 + isHovered * 0.25;
 
     // Gently boost hovered cloud readability.
-    color = mix(color, min(color * 1.14 + vec3(0.03, 0.06, 0.05), vec3(1.0)), isHovered * 0.65);
+    color = mix(color, min(color * 1.14 + vec3(0.05, 0.04, 0.02), vec3(1.0)), isHovered * 0.65);
 
     // Optional dimming of sibling mini clouds during Level 3 transition.
     if (uDimOthersIndex >= -0.5) {
@@ -142,7 +198,7 @@ const CONTAINER_VERTEX_SHADER = /* glsl */ `
       alpha *= mix(1.0, 1.0 - clamp(uDimOthersAmount, 0.0, 1.0), isOther);
     }
 
-    // 3-phase orbital swirl -> luminous ice-mint -> spiral funnel onto pin.
+    // 3-phase compact orbital swirl -> warm champagne -> amber funnel onto pin.
     float mergeP = clamp(uMergeProgress, 0.0, 1.0);
     if (mergeP > 0.0001) {
       // Phase 1: staggered wave release driven by photo index, radius, and seed.
@@ -179,14 +235,14 @@ const CONTAINER_VERTEX_SHADER = /* glsl */ `
       float rV = dot(rel, tangentV);
       float rN = dot(rel, pinAxis);
 
-      // Phase 2: curved orbital vortex rotation around pin axis.
-      float swirlTurns = mix(1.35, 2.35, aSeed) * TWO_PI * 0.65;
+      // Phase 2: compact orbital vortex rotation around pin axis.
+      float swirlTurns = mix(0.65, 1.15, aSeed) * TWO_PI * 0.65;
       float swirlEase = localT > 0.0 ? pow(safeT, 0.88) : 0.0;
       float swirlAngle = swirlTurns * swirlEase + photoFrac * 0.85 * swirlBell;
       vec2 spun = rot2(swirlAngle) * vec2(rU, rV);
 
-      // Expand into a graceful orbital ribbon mid-flight, then funnel in.
-      float ringRadius = mix(0.24, 0.68, aSeed) * swirlBell * (0.45 + 0.55 * (1.0 - localT));
+      // Expand into a tight graceful ribbon mid-flight, then funnel in.
+      float ringRadius = mix(0.06, 0.17, aSeed) * swirlBell * (0.45 + 0.55 * (1.0 - localT));
       float ringPhase = aSeed * TWO_PI + aPhotoIndex * 0.52 + localT * 3.8;
       vec2 ringOffset = vec2(cos(ringPhase), sin(ringPhase)) * ringRadius;
 
@@ -194,10 +250,10 @@ const CONTAINER_VERTEX_SHADER = /* glsl */ `
       float turbFreq = 3.2 + aSeed * 2.4;
       float turbX = sin(localT * turbFreq * PI + aLocalPos.y * 5.0 + aSeed * 11.0);
       float turbY = cos(localT * (turbFreq + 0.7) * PI + aLocalPos.x * 5.0 + aPhotoIndex * 1.7);
-      vec2 turb = vec2(turbX, turbY) * 0.08 * swirlBell * (1.0 - localT);
+      vec2 turb = vec2(turbX, turbY) * 0.025 * swirlBell * (1.0 - localT);
 
-      // Lift cleanly above the globe surface before funneling onto the pin.
-      float liftHeight = mix(0.32, 0.88, aSeed) * swirlBell;
+      // Gentle lift just above the globe surface before funneling onto the pin.
+      float liftHeight = mix(0.06, 0.19, aSeed) * swirlBell;
       vec2 funnelPlane = spun * (1.0 - pullT) + ringOffset + turb;
       float normalHeight = rN * (1.0 - pullT) + liftHeight;
 
@@ -206,12 +262,12 @@ const CONTAINER_VERTEX_SHADER = /* glsl */ `
         + tangentV * funnelPlane.y
         + pinAxis * normalHeight;
 
-      // Mid-flight desaturation: photo color -> luminous ice-mint (#e6fff6) -> mint-emerald (#35d6a0).
-      vec3 iceMint = vec3(0.902, 1.0, 0.965);
-      vec3 emerald = vec3(0.208, 0.839, 0.627);
-      vec3 flightMint = mix(iceMint, emerald, clamp(localT * 1.15 - 0.15, 0.0, 1.0));
+      // Mid-flight desaturation: photo color -> warm champagne (#f7d399) -> amber-gold (#e0a458).
+      vec3 flightHighlight = vec3(0.969, 0.827, 0.600);
+      vec3 flightAmber = vec3(0.878, 0.643, 0.345);
+      vec3 flightTint = mix(flightHighlight, flightAmber, clamp(localT * 1.15 - 0.15, 0.0, 1.0));
       float tintMix = clamp(swirlBell * 0.92 + smoothstep(0.55, 0.95, localT) * 0.85, 0.0, 1.0);
-      color = mix(color, flightMint, tintMix);
+      color = mix(color, flightTint, tintMix);
 
       // Enhance luminous trail energy, then avoid harsh blowout at the exact pin point.
       glow = mix(glow, 1.0, swirlBell * 0.75 + localT * 0.45);
@@ -231,7 +287,7 @@ const CONTAINER_VERTEX_SHADER = /* glsl */ `
     float vpScale = max(uViewportHeight / 1080.0, 0.35);
     float dist = max(-mvPos.z, 0.25);
     float baseSize = mix(2.8, 4.1, aEdge) + isHovered * 0.55;
-    float flightBoost = mergeP > 0.0001 ? sin(mergeP * PI) * 1.4 : 0.0;
+    float flightBoost = mergeP > 0.0001 ? sin(mergeP * PI) * 0.45 : 0.0;
     float pointPx = (baseSize + flightBoost) * vpScale * (1.8 / dist);
     gl_PointSize = clamp(pointPx, 1.4 * vpScale, 12.0 * vpScale);
 
@@ -257,7 +313,7 @@ const CONTAINER_FRAGMENT_SHADER = /* glsl */ `
 
     float disc = 1.0 - smoothstep(0.14, 0.5, dist);
     float core = 1.0 - smoothstep(0.0, 0.28, dist);
-    vec3 color = vColor + vec3(0.08, 0.14, 0.11) * core * vGlow;
+    vec3 color = vColor + vec3(0.14, 0.10, 0.05) * core * vGlow;
     float alpha = disc * vAlpha;
     if (alpha <= 0.004) {
       discard;
@@ -389,9 +445,65 @@ function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
 }
 
+/**
+ * Computes the shared screen-percentage and NDC frame rectangle enclosing the
+ * active mini-cloud grid slots so the DOM border and WebGL backdrop align.
+ */
+export function computeContainerFrameRect(
+  slots: readonly GridSlot[],
+): ContainerFrameRect {
+  let leftPct = 8;
+  let topPct = 9;
+  let widthPct = 84;
+  let heightPct = 82;
+
+  if (slots.length > 0) {
+    let minLeft = 100;
+    let maxRight = 0;
+    let minTop = 100;
+    let maxBottom = 0;
+
+    for (const slot of slots) {
+      const slotLeft = (slot.ndcX - slot.widthNdc * 0.5) * 50 + 50;
+      const slotRight = (slot.ndcX + slot.widthNdc * 0.5) * 50 + 50;
+      const slotTop = 50 - (slot.ndcY + slot.heightNdc * 0.5) * 50;
+      const slotBottom = 50 - (slot.ndcY - slot.heightNdc * 0.5) * 50;
+      minLeft = Math.min(minLeft, slotLeft);
+      maxRight = Math.max(maxRight, slotRight);
+      minTop = Math.min(minTop, slotTop);
+      maxBottom = Math.max(maxBottom, slotBottom);
+    }
+
+    const left = Math.max(2, minLeft - 2.6);
+    const right = Math.min(98, maxRight + 2.6);
+    const top = Math.max(2.5, minTop - 7.5);
+    const bottom = Math.min(97.5, maxBottom + 4.2);
+
+    leftPct = left;
+    topPct = top;
+    widthPct = Math.max(20, right - left);
+    heightPct = Math.max(20, bottom - top);
+  }
+
+  return {
+    leftPct,
+    topPct,
+    widthPct,
+    heightPct,
+    ndcCenterX: (leftPct + widthPct * 0.5 - 50) / 50,
+    ndcCenterY: (50 - (topPct + heightPct * 0.5)) / 50,
+    widthNdc: widthPct / 50,
+    heightNdc: heightPct / 50,
+  };
+}
+
 export class ContainerLayer {
   private readonly points: THREE.Points<
     THREE.BufferGeometry,
+    THREE.ShaderMaterial
+  >;
+  private readonly backdropMesh: THREE.Mesh<
+    THREE.PlaneGeometry,
     THREE.ShaderMaterial
   >;
   private readonly cellCenters: THREE.Vector3[];
@@ -399,6 +511,8 @@ export class ContainerLayer {
   private readonly photoMeta: NormalizedCloudMeta[] = [];
   private slots: GridSlot[] = [];
   private photoCount = 0;
+  private isLayerVisible = false;
+  private backdropOpacity = 0;
 
   private readonly tmpCamPos = new THREE.Vector3();
   private readonly tmpCamRight = new THREE.Vector3(1, 0, 0);
@@ -444,10 +558,37 @@ export class ContainerLayer {
     this.points.frustumCulled = false;
     this.points.renderOrder = 20;
     this.points.visible = false;
+
+    const backdropMat = new THREE.ShaderMaterial({
+      vertexShader: BACKDROP_VERTEX_SHADER,
+      fragmentShader: BACKDROP_FRAGMENT_SHADER,
+      transparent: true,
+      depthTest: false,
+      depthWrite: false,
+      blending: THREE.NormalBlending,
+      uniforms: {
+        uColor: { value: new THREE.Color(GLOBE_THEME.containerBackdropHex) },
+        uOpacity: { value: 0 },
+        uPlaneSize: { value: new THREE.Vector2(1, 1) },
+        uCornerRadius: { value: 0.032 },
+      },
+    });
+    this.backdropMesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(1, 1),
+      backdropMat,
+    );
+    this.backdropMesh.name = "ContainerLayerBackdrop";
+    this.backdropMesh.frustumCulled = false;
+    this.backdropMesh.renderOrder = 15;
+    this.backdropMesh.visible = false;
   }
 
   getObject(): THREE.Points<THREE.BufferGeometry, THREE.ShaderMaterial> {
     return this.points;
+  }
+
+  getBackdropObject(): THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial> {
+    return this.backdropMesh;
   }
 
   getPhotoCount(): number {
@@ -459,7 +600,9 @@ export class ContainerLayer {
   }
 
   setVisible(visible: boolean): void {
+    this.isLayerVisible = visible;
     this.points.visible = visible;
+    this.backdropMesh.visible = visible && this.backdropOpacity > 0.004;
   }
 
   getSlotWorldCenter(
@@ -574,10 +717,29 @@ export class ContainerLayer {
     (uniforms.uCamForward.value as THREE.Vector3).copy(this.tmpCamForward);
 
     const camDist = this.tmpCamPos.length();
-    const cellDepth = clamp(camDist * 0.62, 0.75, 1.85);
+    const cellDepth = clamp(camDist * 0.62, 0.75, 2.2);
     const halfFrustumH =
       Math.tan(THREE.MathUtils.degToRad(camera.fov) * 0.5) * cellDepth;
     const halfFrustumW = halfFrustumH * camera.aspect;
+
+    const frameRect = computeContainerFrameRect(this.slots);
+    const backdropDepth = cellDepth + 0.12;
+    const bgHalfH =
+      Math.tan(THREE.MathUtils.degToRad(camera.fov) * 0.5) * backdropDepth;
+    const bgHalfW = bgHalfH * camera.aspect;
+    const bgWidth = frameRect.widthNdc * bgHalfW;
+    const bgHeight = frameRect.heightNdc * bgHalfH;
+
+    this.backdropMesh.position
+      .copy(this.tmpCamPos)
+      .addScaledVector(this.tmpCamForward, backdropDepth)
+      .addScaledVector(this.tmpCamRight, frameRect.ndcCenterX * bgHalfW)
+      .addScaledVector(this.tmpCamUp, frameRect.ndcCenterY * bgHalfH);
+    this.backdropMesh.quaternion.copy(camera.quaternion);
+    this.backdropMesh.scale.set(bgWidth, bgHeight, 1);
+    const bgUniforms = this.backdropMesh.material.uniforms;
+    (bgUniforms.uPlaneSize.value as THREE.Vector2).set(bgWidth, bgHeight);
+    bgUniforms.uCornerRadius.value = Math.min(bgWidth, bgHeight) * 0.032;
 
     for (let i = 0; i < this.slots.length; i++) {
       const slot = this.slots[i];
@@ -625,10 +787,23 @@ export class ContainerLayer {
       params.targetPinWorld,
     );
     uniforms.uViewportHeight.value = Math.max(params.viewportHeight, 1);
+
+    const openP = clamp(params.openProgress, 0, 1);
+    const mergeP = clamp(params.mergeProgress, 0, 1);
+    const rawBgOpacity =
+      params.backdropOpacity !== undefined
+        ? clamp(params.backdropOpacity, 0, 1)
+        : openP * (1 - clamp(mergeP * 5.5, 0, 1));
+    this.backdropOpacity = rawBgOpacity * GLOBE_THEME.containerBackdropAlpha;
+    this.backdropMesh.material.uniforms.uOpacity.value = this.backdropOpacity;
+    this.backdropMesh.visible =
+      this.isLayerVisible && this.backdropOpacity > 0.004;
   }
 
   dispose(): void {
     this.points.geometry.dispose();
     this.points.material.dispose();
+    this.backdropMesh.geometry.dispose();
+    this.backdropMesh.material.dispose();
   }
 }

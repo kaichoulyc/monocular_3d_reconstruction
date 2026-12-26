@@ -94,7 +94,7 @@ const FULL_CLOUD_FRAGMENT_SHADER = /* glsl */ `
 
     float disc = 1.0 - smoothstep(0.14, 0.5, dist);
     float core = 1.0 - smoothstep(0.0, 0.3, dist);
-    vec3 color = vColor + vec3(0.03, 0.05, 0.04) * core * vEdge;
+    vec3 color = vColor + vec3(0.05, 0.04, 0.025) * core * vEdge;
     float alpha = disc * vAlpha;
     if (alpha <= 0.004) {
       discard;

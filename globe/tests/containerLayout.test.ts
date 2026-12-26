@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { computePhotoFovYDeg, type Glp1Data } from "../src/data/glp1";
 import {
   computeAdaptiveGrid,
+  computeContainerFrameRect,
   ContainerLayer,
   type GridSlot,
 } from "../src/scene/ContainerLayer";
@@ -264,6 +265,64 @@ describe("ContainerLayer", () => {
 
     layer.dispose();
   });
+
+  it("computes aligned container frame rects and orders WebGL backdrop behind mini clouds", () => {
+    const fallback = computeContainerFrameRect([]);
+    expect(fallback.leftPct).toBe(8);
+    expect(fallback.topPct).toBe(9);
+    expect(fallback.widthPct).toBe(84);
+    expect(fallback.heightPct).toBe(82);
+
+    const slots = computeAdaptiveGrid(6, 16 / 9);
+    const rect = computeContainerFrameRect(slots);
+    expect(rect.leftPct).toBeGreaterThanOrEqual(2);
+    expect(rect.topPct).toBeGreaterThanOrEqual(2.5);
+    expect(rect.leftPct + rect.widthPct).toBeLessThanOrEqual(98.001);
+    expect(rect.topPct + rect.heightPct).toBeLessThanOrEqual(97.501);
+    expect(rect.ndcCenterX).toBeCloseTo(
+      (rect.leftPct + rect.widthPct * 0.5 - 50) / 50,
+      6,
+    );
+    expect(rect.ndcCenterY).toBeCloseTo(
+      (50 - (rect.topPct + rect.heightPct * 0.5)) / 50,
+      6,
+    );
+
+    const layer = new ContainerLayer();
+    const backdrop = layer.getBackdropObject();
+    const points = layer.getObject();
+    expect(backdrop.renderOrder).toBeLessThan(points.renderOrder);
+    expect(backdrop.visible).toBe(false);
+
+    layer.setVisible(true);
+    layer.updateUniforms({
+      timeSec: 0,
+      openProgress: 1,
+      mergeProgress: 0,
+      dimOthersIndex: -1,
+      dimOthersAmount: 0,
+      targetPinWorld: new THREE.Vector3(0, 0, 1),
+      viewportHeight: 1080,
+      backdropOpacity: 0.9,
+    });
+    expect(backdrop.visible).toBe(true);
+    expect(points.visible).toBe(true);
+
+    layer.updateUniforms({
+      timeSec: 0,
+      openProgress: 1,
+      mergeProgress: 0,
+      dimOthersIndex: -1,
+      dimOthersAmount: 0,
+      targetPinWorld: new THREE.Vector3(0, 0, 1),
+      viewportHeight: 1080,
+      backdropOpacity: 0,
+    });
+    expect(backdrop.visible).toBe(false);
+    expect(points.visible).toBe(true);
+
+    layer.dispose();
+  });
 });
 
 describe("FullCloudLayer", () => {
@@ -307,6 +366,15 @@ describe("GLSL ES portability safety", () => {
     assertValidGlslSafety(
       "ContainerLayer fragment",
       containerMat.fragmentShader,
+    );
+    const backdropMat = container.getBackdropObject().material;
+    assertValidGlslSafety(
+      "ContainerLayer backdrop vertex",
+      backdropMat.vertexShader,
+    );
+    assertValidGlslSafety(
+      "ContainerLayer backdrop fragment",
+      backdropMat.fragmentShader,
     );
     container.dispose();
 

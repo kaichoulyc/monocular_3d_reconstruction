@@ -26,9 +26,10 @@ import {
 import { EarthLayer } from "./EarthLayer";
 import { FullCloudLayer } from "./FullCloudLayer";
 import { GLOBE_RADIUS, latLonToVec3, normalizeLonDeg } from "./geo";
+import { GLOBE_THEME } from "./theme";
 
 export const CONTAINER_OPEN_DURATION_SEC = 0.9;
-export const CONTAINER_CLOSE_DURATION_SEC = 2.8;
+export const CONTAINER_CLOSE_DURATION_SEC = 2.1;
 export const FULL_OPEN_DURATION_SEC = 1.0;
 export const FULL_CLOSE_DURATION_SEC = 0.9;
 export const CONTAINER_EARTH_DIM = 0.35;
@@ -38,7 +39,7 @@ const FULL_CLOUD_CACHE_LIMIT = 3;
 const CLUSTER_RADIUS_PX = 56;
 const AUTO_SPIN_DEG_PER_SEC = 4.2;
 const BLACK_COLOR = new THREE.Color("#000000");
-const GLOBE_BG_COLOR = new THREE.Color("#04110e");
+const GLOBE_BG_COLOR = new THREE.Color(GLOBE_THEME.bgGlobeHex);
 
 export interface TransitionSnapshot {
   level: AppLevel;
@@ -384,6 +385,7 @@ export class GlobeApp implements DirectorHost {
   private rafId: number | null = null;
   private lastFrameMs = 0;
   private simTimeSec = 0;
+  private earthTimeSec = 0;
   private nextAmbientRippleSec = 2.6;
   private viewportWidth = 1280;
   private viewportHeight = 720;
@@ -393,6 +395,7 @@ export class GlobeApp implements DirectorHost {
   private globeTween: GlobeTween | null = null;
 
   private loadedContainerPlaceId: string | null = null;
+  private lastGridLayoutSignature = "";
   private containerLoading = false;
   private containerError: string | null = null;
   private activeSlots: GridSlot[] = [];
@@ -468,6 +471,7 @@ export class GlobeApp implements DirectorHost {
     );
 
     this.scene.add(this.earthLayer.group);
+    this.scene.add(this.containerLayer.getBackdropObject());
     this.scene.add(this.containerLayer.getObject());
     this.scene.add(this.fullCloudLayer.getObject());
 
@@ -605,6 +609,7 @@ export class GlobeApp implements DirectorHost {
     this.directorMutatedScene = true;
     this.containerLayer.loadPlaceClouds(miniClouds, pinWorld);
     this.loadedContainerPlaceId = place.id;
+    this.lastGridLayoutSignature = "";
 
     this.fullCloudLayer.setCloud(fullCloud);
     this.loadedFullCloudKey = getFullCloudKey(photo);
@@ -641,7 +646,7 @@ export class GlobeApp implements DirectorHost {
 
     this.cameraRig.setViewport(renderW, renderH);
 
-    // Bridge smoothly from #000000 (0) to #04110e (1) via backdropBlend.
+    // Bridge smoothly from #000000 (0) to #08080a (1) via backdropBlend.
     this.tmpBgColor
       .copy(BLACK_COLOR)
       .lerp(GLOBE_BG_COLOR, clamp01(state.backdropBlend));
@@ -697,6 +702,7 @@ export class GlobeApp implements DirectorHost {
 
     if (place && showContainerLayer) {
       this.containerLayer.setGridLayout(slots, this.cameraRig.camera);
+      this.lastGridLayoutSignature = "";
       this.containerLayer.setHoverIndex(-1, 0, 0);
       this.containerLayer.updateUniforms({
         timeSec: state.timeSec,
@@ -706,6 +712,7 @@ export class GlobeApp implements DirectorHost {
         dimOthersAmount: 0,
         targetPinWorld: pinWorld,
         viewportHeight: renderH,
+        backdropOpacity: state.containerOpacity,
       });
     }
 
@@ -842,7 +849,7 @@ export class GlobeApp implements DirectorHost {
         this.tmpPinLocal.copy(
           latLonToVec3(ripplePlace.lat, ripplePlace.lon, 1.0),
         );
-        this.earthLayer.triggerRipple(this.tmpPinLocal, this.simTimeSec, 1.35);
+        this.earthLayer.triggerRipple(this.tmpPinLocal, this.earthTimeSec, 1.35);
       }
     }
 
@@ -901,8 +908,9 @@ export class GlobeApp implements DirectorHost {
     this.earthLayer.setRotation(globePose.lat, globePose.lon);
 
     if (!snapshot.earthFrozen && snapshot.earthVisible) {
+      this.earthTimeSec += dtSec;
       this.maybeTriggerAmbientRipple();
-      this.earthLayer.update(this.simTimeSec);
+      this.earthLayer.update(this.earthTimeSec);
     }
 
     if (snapshot.phase === "opening_full" || snapshot.phase === "closing_full") {
@@ -928,8 +936,13 @@ export class GlobeApp implements DirectorHost {
           activePlace.photos.length,
           this.cameraRig.viewportAspect,
         );
+        this.lastGridLayoutSignature = "";
       }
-      this.containerLayer.setGridLayout(this.activeSlots, this.cameraRig.camera);
+      const gridSig = this.computeGridLayoutSignature(activePlace.id);
+      if (gridSig !== this.lastGridLayoutSignature) {
+        this.lastGridLayoutSignature = gridSig;
+        this.containerLayer.setGridLayout(this.activeSlots, this.cameraRig.camera);
+      }
       this.containerLayer.updateUniforms({
         timeSec: this.simTimeSec,
         openProgress:
@@ -939,6 +952,7 @@ export class GlobeApp implements DirectorHost {
         dimOthersAmount: snapshot.dimOthersAmount,
         targetPinWorld: pinWorld,
         viewportHeight: this.viewportHeight,
+        backdropOpacity: snapshot.containerOpacity,
       });
     }
 
@@ -1071,20 +1085,30 @@ export class GlobeApp implements DirectorHost {
   }
 
   private maybeTriggerAmbientRipple(): void {
-    if (this.simTimeSec < this.nextAmbientRippleSec) {
+    if (this.earthTimeSec < this.nextAmbientRippleSec) {
       return;
     }
-    this.nextAmbientRippleSec = this.simTimeSec + 4.4;
+    this.nextAmbientRippleSec = this.earthTimeSec + 4.4;
     const places = this.manifest.places;
     if (places.length === 0) {
       return;
     }
-    const idx = Math.floor(this.simTimeSec * 0.37) % places.length;
+    const idx = Math.floor(this.earthTimeSec * 0.37) % places.length;
     const place = places[idx];
     this.earthLayer.triggerRipple(
       latLonToVec3(place.lat, place.lon, 1.0),
-      this.simTimeSec,
+      this.earthTimeSec,
       0.7,
+    );
+  }
+
+  private computeGridLayoutSignature(placeId: string): string {
+    const cam = this.cameraRig.camera;
+    const e = cam.matrixWorld.elements;
+    return (
+      `${placeId}:${this.activeSlots.length}:${this.viewportWidth}x${this.viewportHeight}:` +
+      `${cam.fov.toFixed(3)}:${e[0].toFixed(4)},${e[4].toFixed(4)},${e[8].toFixed(4)},` +
+      `${e[12].toFixed(4)},${e[13].toFixed(4)},${e[14].toFixed(4)}`
     );
   }
 
@@ -1107,6 +1131,7 @@ export class GlobeApp implements DirectorHost {
       activePlace.photos.length,
       this.cameraRig.viewportAspect,
     );
+    this.lastGridLayoutSignature = "";
     this.containerLayer.setGridLayout(this.activeSlots, this.cameraRig.camera);
   }
 
@@ -1137,15 +1162,15 @@ export class GlobeApp implements DirectorHost {
       lat: place.lat,
       lon: place.lon,
       distance: THREE.MathUtils.clamp(
-        Math.min(currentDist, 1.95),
+        Math.min(currentDist, 2.65),
         MIN_GLOBE_DISTANCE,
-        2.15,
+        2.85,
       ),
     };
 
     this.earthLayer.triggerRipple(
       latLonToVec3(place.lat, place.lon, 1.0),
-      this.simTimeSec,
+      this.earthTimeSec,
       0.85,
     );
 
@@ -1167,6 +1192,7 @@ export class GlobeApp implements DirectorHost {
         this.computePinWorldPosition(place),
       );
       this.loadedContainerPlaceId = place.id;
+      this.lastGridLayoutSignature = "";
       this.containerLayer.setGridLayout(this.activeSlots, this.cameraRig.camera);
     } catch (error) {
       if (!isStillActive()) {
@@ -1202,7 +1228,7 @@ export class GlobeApp implements DirectorHost {
       this.globeTween = {
         lat: activePlace.lat,
         lon: activePlace.lon,
-        distance: Math.max(this.cameraRig.getGlobeState().distance, 2.35),
+        distance: Math.max(this.cameraRig.getGlobeState().distance, 3.35),
       };
     } else if (!hasLoadedClouds) {
       this.globeTween = null;

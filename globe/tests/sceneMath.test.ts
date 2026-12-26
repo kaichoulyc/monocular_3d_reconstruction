@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   CameraRig,
   computePhotoFovYDeg,
+  DEFAULT_GLOBE_DISTANCE,
   MAX_GLOBE_DISTANCE,
   MIN_GLOBE_DISTANCE,
 } from "../src/scene/CameraRig";
@@ -53,14 +54,14 @@ function makeEvalState(overrides: Partial<SceneEvalState> = {}): SceneEvalState 
     phase: "globe",
     timeSec: 0,
     backdropBlend: 1,
-    bgHex: "#04110e",
+    bgHex: "#08080a",
     hideChrome: false,
     earthVisible: true,
     earthFrozen: false,
     earthDimFactor: 0,
     globeRotLatDeg: 35,
     globeRotLonDeg: 135.7,
-    globeDistance: 2.75,
+    globeDistance: DEFAULT_GLOBE_DISTANCE,
     showArcs: true,
     showBeacons: true,
     containerVisible: false,
@@ -183,10 +184,10 @@ describe("computeScreenClusters", () => {
     return obj.matrixWorld.clone();
   }
 
-  it("groups 3 nearby Japan spots into JAPAN · 3 at distance 2.75", () => {
+  it("groups 3 nearby Japan spots into JAPAN · 3 at DEFAULT_GLOBE_DISTANCE (3.7)", () => {
     const globeMatrix = makeGlobeMatrixCenteredAt(34.9, 135.65);
     const camera = new THREE.PerspectiveCamera(42, 1280 / 720, 0.05, 50);
-    camera.position.set(0, 0, 2.75);
+    camera.position.set(0, 0, DEFAULT_GLOBE_DISTANCE);
     camera.lookAt(0, 0, 0);
     camera.updateMatrixWorld(true);
 
@@ -285,7 +286,10 @@ describe("CameraRig", () => {
     expect(rig.camera.position.length()).toBeCloseTo(0, 5);
   });
 
-  it("clamps globe zoom distance to [1.35, 2.85]", () => {
+  it("clamps globe zoom distance to [1.35, 4.6]", () => {
+    expect(MIN_GLOBE_DISTANCE).toBe(1.35);
+    expect(MAX_GLOBE_DISTANCE).toBe(4.6);
+    expect(DEFAULT_GLOBE_DISTANCE).toBe(3.7);
     const rig = new CameraRig();
     rig.setGlobeTarget(35, 135, 0.5);
     expect(rig.getGlobeState().distance).toBe(MIN_GLOBE_DISTANCE);
@@ -322,7 +326,7 @@ describe("CameraRig", () => {
     const globeObj = new THREE.Object3D();
     globeObj.rotation.copy(globeEulerForLatLon(34.9, 135.65));
     globeObj.updateMatrixWorld(true);
-    rig.setGlobeTarget(34.9, 135.65, 2.75);
+    rig.setGlobeTarget(34.9, 135.65, DEFAULT_GLOBE_DISTANCE);
     rig.applyGlobeInteractivePose();
     const [cluster] = computeScreenClusters(
       places,

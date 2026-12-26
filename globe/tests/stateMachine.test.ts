@@ -1,6 +1,10 @@
 import * as THREE from "three";
 import { describe, expect, it } from "vitest";
-import { getFullCloudKey, TransitionController } from "../src/scene/GlobeApp";
+import {
+  CONTAINER_CLOSE_DURATION_SEC,
+  getFullCloudKey,
+  TransitionController,
+} from "../src/scene/GlobeApp";
 import type { ClusterMarker } from "../src/scene/Clustering";
 import { deoverlapMarkers } from "../src/ui/BeaconOverlay";
 
@@ -128,18 +132,19 @@ describe("TransitionController", () => {
     expect(early.snapshot.mergeProgress).toBeLessThan(0.92);
     expect(early.impactRipplePlaceId).toBeNull();
 
-    // Advance just before impact threshold (2.8s * 0.90 = 2.52s total).
-    const preImpact = controller.step(2.0);
+    // Advance just before impact threshold (CONTAINER_CLOSE_DURATION_SEC * 0.92).
+    const preTarget = CONTAINER_CLOSE_DURATION_SEC * 0.9;
+    const preImpact = controller.step(preTarget - 0.5);
     expect(preImpact.snapshot.mergeProgress).toBeLessThan(0.92);
     expect(preImpact.impactRipplePlaceId).toBeNull();
 
     // Cross >= 0.92 threshold: ripple fires once with active place id.
-    const impact = controller.step(0.15);
+    const impact = controller.step(CONTAINER_CLOSE_DURATION_SEC * 0.05);
     expect(impact.snapshot.mergeProgress).toBeGreaterThanOrEqual(0.92);
     expect(impact.impactRipplePlaceId).toBe("kyoto-gion");
 
     // Subsequent step still in closing_container must not double-fire.
-    const postImpact = controller.step(0.05);
+    const postImpact = controller.step(0.02);
     expect(postImpact.impactRipplePlaceId).toBeNull();
 
     // Finish closing back to globe.

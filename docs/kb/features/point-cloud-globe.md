@@ -1,6 +1,6 @@
 # Interactive 3D Point-Cloud Globe Web App & Packer CLI
 
-Verified against: `main` merge (`a1086db`) + unified `PointCloudExtractor` (`apply_mask=True`, EXIF auto-FOV)
+Verified against: `b61f9e2` + UX/visual/perf polish (Obsidian & Warm Amber theme, distance `3.7`/`4.6`, WebGL container backdrop, compact merge swirl, DOM/SVG pooling)
 
 ## Purpose
 
@@ -11,11 +11,12 @@ The **Interactive 3D Point-Cloud Globe** is a standalone static **Three.js + Typ
 The app implements a deterministic 3-level state machine (`TransitionController` in `globe/src/scene/GlobeApp.ts`):
 
 1. **Level 1 — Globe (`globe`):**
-   - Renders the committed Natural Earth 110m dot-matrix sphere (`earth_dots.bin`, `EDOT` v1, 35,000 dots, `420,016` bytes) at radius `R = 1.0`, plus connecting great-circle arcs and pulsing mint-emerald ripples (`#35d6a0`).
-   - Uses screen-space regional clustering (`globe/src/scene/Clustering.ts`, base radius `56px`, smoothly relaxing to `0px` between camera distances `1.85` and `1.42`) and deterministic screen-space pill de-overlap with viewport clamping (`BeaconOverlay.ts`).
-2. **Level 2 — Hybrid Glass Location Container (`container`):**
-   - Clicking a place pauses/dims the Earth background (`earthFrozen = true`, `earthDimFactor = 0.35`, hiding globe beacons) and opens a translucent dark-glass container (`#0b1f1a`) holding **1–12** photo mini point clouds (`8,000` pts default real, `2,000` `--demo`) arranged in an adaptive grid inside a single merged `BufferGeometry` (`ContainerLayer.ts`).
-   - Closing triggers the **orbital swirl → pin collapse shader** (`CONTAINER_CLOSE_DURATION_SEC = 2.8s`): particles peel outward into a swirling vortex funnel, converge onto the exact world-space location pin, and fire a mint-emerald impact ripple on the globe once `mergeProgress >= 0.92`.
+   - Renders the committed Natural Earth 110m dot-matrix sphere (`earth_dots.bin`, `EDOT` v1, 35,000 dots, `420,016` bytes) at radius `R = 1.0`, framed at `DEFAULT_GLOBE_DISTANCE = 3.7` (`MAX_GLOBE_DISTANCE = 4.6`, `MIN_GLOBE_DISTANCE = 1.35`, ~68% viewport height with breathing room), plus connecting great-circle arcs and pulsing warm-amber ripples (`#e0a458`).
+   - Uses screen-space regional clustering (`globe/src/scene/Clustering.ts`, base radius `56px`, smoothly relaxing to `0px` between camera distances `1.85` and `1.42`) and deterministic screen-space pill de-overlap with viewport clamping, cached label elements, and pooled SVG leader-line nodes (`BeaconOverlay.ts`).
+2. **Level 2 — Hybrid Location Container (`container`):**
+   - Clicking a place pauses/dims the Earth background (`earthFrozen = true`, `earthDimFactor = 0.35`, hiding globe beacons, freezing the dedicated `earthTimeSec` clock so ripples/shimmer resume seamlessly without jumping forward) and opens a location container holding **1–12** photo mini point clouds (`8,000` pts default real, `2,000` `--demo`) arranged in an adaptive grid inside a single merged `BufferGeometry` (`ContainerLayer.ts`).
+   - The dark rounded obsidian backdrop plane (`#0e0c0a`, `renderOrder = 15`) is rendered in **WebGL behind the mini clouds** (`renderOrder = 20`) using shared `computeContainerFrameRect` bounds, while the HTML overlay frame stays interior-transparent (`background: transparent; backdrop-filter: none;`) with only the amber hairline border, title/close button, and invisible cell hover targets so the 3D mini clouds render crisply in front with zero compositor blur stalls.
+   - Closing triggers a compact **orbital swirl → pin collapse shader** (`CONTAINER_CLOSE_DURATION_SEC = 2.1s`): particles peel outward into a tight swirling funnel (`ringRadius 0.06..0.17`, `liftHeight 0.06..0.19`) just above the globe surface, converge onto the exact world-space location pin as the camera smoothly pulls back (`>= 3.35`), and fire a warm-amber impact ripple once `mergeProgress >= 0.92`.
 3. **Level 3 — Full 3D Point Cloud (`full`):**
    - Selecting a tile fades/pauses the container and opens the high-detail full cloud (`FullCloudLayer.ts`, `250,000` pts default real, `12,000` `--demo`) with Home camera at `(0, 0, 0)` looking down `-Z` and vertical FOV `fov_y = 2 * atan((height / 2) / focal_px)`.
    - Keeps at most **3** parsed full clouds resident in CPU memory via `FullCloudLruCache` (`FULL_CLOUD_CACHE_LIMIT = 3`), keyed by `photo.full_cloud` (unique per place, avoiding `photo.id` collisions across places) alongside `fullCloudInflight` and `loadedFullCloudKey`. GPU `BufferGeometry` disposal happens when `FullCloudLayer.setCloud` replaces the active cloud.
@@ -27,7 +28,7 @@ The app implements a deterministic 3-level state machine (`TransitionController`
 - GLSL ES vertex/fragment shaders (`EarthLayer.ts`, `ContainerLayer.ts`, `FullCloudLayer.ts`) avoid undefined behavior: inverted `smoothstep(hi, lo, x)` calls are expressed as `1.0 - smoothstep(lo, hi, x)`, fractional `pow(...)` bases are guarded (`max(1.0 - ndotv, 1e-4)` in `EarthLayer.ts` and `localT > 0.0` / `max(localT, 1e-6)` in `ContainerLayer.ts`), and `EarthLayer.ts` caps `gl_PointSize` at `24.0 * uPixelRatio` (`<= 48.0px` at DPR 2) (`0d68dcf`, `a0bbfd3`).
 - `earthDimFactor` direction: `0.0` = full brightness, `1.0` = maximum dim (level-2 container settles at `CONTAINER_EARTH_DIM = 0.35`).
 - Camera transition continuity: `CameraRig.applyDeterministicPose` blends smoothly from Home `(0, 0, 0), photoFovY` to the container globe pose `(0, 0, globeDistance), 42°` across `collapse_to_container` via `smoothstep(0.0, 0.85, collapseProgress)`, and interactive `opening_full`/`closing_full` use `applyBlendedInteractivePose` (`a0bbfd3`).
-- Visual palette: `#04110e` globe background (`#000000` at Director frame 0 blending smoothly to `#04110e`), `#0b1f1a` glass/pills, `#e6fff6` front dots/ink, `#35d6a0` mint-emerald accent & pulse ripples.
+- Visual palette (`globe/src/scene/theme.ts` `GLOBE_THEME` + `globe/src/styles.css`): **Obsidian & Warm Amber** — `#08080a` globe background (`#000000` at Director frame 0 blending smoothly to `#08080a`), `#0e0c0a` in-scene WebGL container backdrop, `#d6d2c8` front dots, `#35322d` back dots, `#0f0e0d` globe shell, `#f5efe6` ink, `#e0a458` / `#f7d399` warm amber accents, rims, arcs, ripples, and merge trail. CSS omits live `backdrop-filter: blur()` over the WebGL canvas to eliminate GPU compositor frame hitches.
 
 ## Coordinate Spaces
 

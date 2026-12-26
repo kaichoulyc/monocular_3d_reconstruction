@@ -1,3 +1,4 @@
+import { GLOBE_THEME } from "../scene/theme";
 import type { FinaleDurations, SceneEvalState } from "../types/state";
 
 export type ExportPreset = "1080p" | "vertical" | "1440p" | "4k" | "match";
@@ -26,18 +27,18 @@ export const DEFAULT_FINALE_DURATIONS: FinaleDurations = {
   holdFullSec: 0.5,
   collapseToContainerSec: 1.8,
   containerHoldSec: 2.0,
-  mergeToPinSec: 3.2,
-  outroSpinSec: 2.5,
+  mergeToPinSec: 2.6,
+  outroSpinSec: 3.1,
 };
 
 export const FINALE_IMPACT_RIPPLE_THRESHOLD = 0.92;
 
 const BLACK_RGB: readonly [number, number, number] = [0x00, 0x00, 0x00];
-const GLOBE_BG_RGB: readonly [number, number, number] = [0x04, 0x11, 0x0e];
+const GLOBE_BG_RGB: readonly [number, number, number] = GLOBE_THEME.bgGlobeRgb;
 const CONTAINER_EARTH_DIM = 0.35;
-const DEFAULT_START_GLOBE_DIST = 1.95;
-const DEFAULT_END_GLOBE_DIST = 2.55;
-const MAX_GLOBE_DIST = 2.85;
+const DEFAULT_START_GLOBE_DIST = 2.65;
+const DEFAULT_END_GLOBE_DIST = 3.55;
+const MAX_GLOBE_DIST = 4.6;
 const DEFAULT_OUTRO_SPIN_DEG = 26;
 
 function clamp(value: number, min: number, max: number): number {
@@ -75,7 +76,7 @@ function toHexByte(value: number): string {
 
 /**
  * Linearly interpolates the backdrop hex color from #000000 (blend = 0)
- * to #04110e (blend = 1).
+ * to #08080a (blend = 1).
  */
 export function interpolateFinaleBgHex(blend: number): string {
   const t = clamp01(blend);

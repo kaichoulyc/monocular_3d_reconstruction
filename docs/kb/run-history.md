@@ -1,10 +1,6 @@
 # Run History
 
-<<<<<<< HEAD
-Verified against: `a0bbfd3`
-=======
-Verified against: `ebc9bcd (+ moge3_photo_point_cloud merge)`
->>>>>>> main
+Verified against: `b61f9e2` + UX/visual/perf polish (`point_cloud_globe_animation`)
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -889,3 +885,15 @@ Verified against: `ebc9bcd (+ moge3_photo_point_cloud merge)`
   - **Isolation check (`git diff --name-only ebc9bcd..HEAD`):** `172` changed files (corrected from `165` after docs and final fix wave), **`0` changes inside `desktop/`, `frontend/`, or `web/`**.
   - **Final-review fix wave (`a0bbfd3`):** Hardened `EarthLayer.ts` GLSL ES (`1.0 - smoothstep`, guarded `pow(max(...))`, `gl_PointSize <= 24.0 * uPixelRatio`), added positive-domain guards in `glp1.ts` (`readHeader` + `computePhotoFovYDeg`), keyed full-cloud LRU/inflight/loaded state by `photo.full_cloud` (`getFullCloudKey`), locked Director frame 0 (`livingShiftEnabled: false`, `cameraArcDeg: 0`, smooth shift ramp during `collapse_to_container`), added smooth camera position/FOV bridging across `collapse_to_container` and interactive `opening_full`/`closing_full`, added dynamic H.264 codec level probing (`avc1.640028..avc1.640034`) + post-flush `encoderError` check + `try`/`finally` `MediaStream` cleanup in `VideoExporter.ts`, fast-canceled unloaded `opening_container` without swirl/ripple, kept `containerOverlay` non-interactive on `containerError`, and reset interactive state cleanly when exiting Director preview/export.
   - **Post-fix Web gates (`globe/`, Windows x64):** `npm --prefix globe run typecheck` **passed**, `npm --prefix globe run test` **passed** (`5` test files, **`64 passed`**, `658ms`), `npm --prefix globe run build` **passed** (`25` modules, `1.14s`, `DirectorPanel-BBPvG7mg.js` `48.25 kB`, `index-DP65NIs8.js` `552.18 kB`), `VITE_ENABLE_DIRECTOR=false npm --prefix globe run build` **passed** (`20` modules, `1.03s`, `DirectorPanel` chunk omitted, `index-BzpOoDs2.js` `550.72 kB`). Python files were untouched since the `198 passed, 1 skipped` verification run.
+
+## 2026-12-27 (`b61f9e2`..HEAD) — Point-Cloud Globe UX, Visual & Performance Polish
+- **Changes (5 user-reported UX fixes):**
+  - **Comfortable Earth framing:** Raised `DEFAULT_GLOBE_DISTANCE` `2.75 → 3.7` and `MAX_GLOBE_DISTANCE` `2.85 → 4.6` across `CameraRig.ts`, `globe/public/data/manifest.json`, `splat_studio/globe_export/{demo,packer}.py`, `FinaleTimeline.ts`, and `GlobeApp.ts` open/close tweens (`2.65` open, `3.35` close); tuned `EarthLayer` `gl_PointSize` numerator `2.6 → 3.15` (keeping `24.0 * uPixelRatio` cap).
+  - **Obsidian & Warm Amber theme:** Centralized palette in `globe/src/scene/theme.ts` (`#08080a` bg, `#0e0c0a` WebGL backdrop, `#d6d2c8` front / `#35322d` back dots, `#0f0e0d` shell, `#f5efe6` ink, `#e0a458` / `#f7d399` amber accents) and replaced all green CSS/GLSL tokens across `EarthLayer.ts`, `ContainerLayer.ts`, `FullCloudLayer.ts`, `FinaleTimeline.ts`, `index.html`, and `styles.css`.
+  - **Mini clouds in front of container:** Added an in-scene rounded-rect WebGL backdrop mesh (`ContainerLayer.getBackdropObject()`, `renderOrder = 15`) aligned via shared `computeContainerFrameRect` behind `ContainerLayerPoints` (`renderOrder = 20`); made DOM `.container-glass` interior transparent (`background: transparent; backdrop-filter: none;`).
+  - **Compact merge-to-pin animation:** Reduced orbital swirl `ringRadius` (`0.24..0.68 → 0.06..0.17`), `liftHeight` (`0.32..0.88 → 0.06..0.19`), `swirlTurns` (`1.35..2.35 → 0.65..1.15`), turbulence (`0.08 → 0.025`), `flightBoost` (`1.4 → 0.45`), and `CONTAINER_CLOSE_DURATION_SEC` (`2.8s → 2.1s`).
+  - **Eliminated transition/resume hitches:** Removed live CSS `backdrop-filter: blur()` over WebGL across `.container-glass`, `.beacon-pill`, `.globe-brand`, `.interaction-hint`, `.hud-btn`, and `.director-panel`; pooled SVG leader-line nodes and cached button/label/style state in `BeaconOverlay.ts`; cached frame bounds/opacity in `ContainerOverlay.ts`; cached `setGridLayout` camera/viewport signature in `GlobeApp.ts`; paused a dedicated `earthTimeSec` clock while `earthFrozen` so Earth ripples/motion resume without jumping forward.
+- **Verification Gates (Windows x64):**
+  - **Web (`globe/`):** `typecheck` **passed**, `vitest run` **`5` files / `66 passed`** (`707ms`), default `vite build` **passed** (`26` modules, `1.14s`), `VITE_ENABLE_DIRECTOR=false vite build` **passed** (`21` modules, `990ms`, `DirectorPanel` omitted). Stray green-color scan in `globe/src` and `globe/index.html` returned `0` hits.
+  - **Root Python (`UV_PROJECT_ENVIRONMENT` = main repo `.venv`):** `ruff format --check` **passed** (`79` files), `ruff check` **passed**, strict `mypy` **passed** (`48` source files), `pytest -q` **`218 passed, 1 skipped`** (`22.25s`).
+  - Also resolved a preexisting git conflict marker in `docs/kb/run-history.md` header lines `3–7`.

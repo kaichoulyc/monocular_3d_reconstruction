@@ -276,7 +276,7 @@ def _default_view_dict(
     return {
         "lat": float(first["lat"]),
         "lon": float(first["lon"]),
-        "distance": 2.75,
+        "distance": 3.7,
     }
 
 

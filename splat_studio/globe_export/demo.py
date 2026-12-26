@@ -499,7 +499,7 @@ def generate_demo_bundle(
     manifest = {
         "version": 1,
         "generated_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "default_view": {"lat": 35.0, "lon": 135.7, "distance": 2.75},
+        "default_view": {"lat": 35.0, "lon": 135.7, "distance": 3.7},
         "arcs": [{"from": a, "to": b} for a, b in _DEMO_ARCS],
         "places": places,
     }

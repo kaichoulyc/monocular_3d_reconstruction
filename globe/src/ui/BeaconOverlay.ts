@@ -119,13 +119,31 @@ export function deoverlapMarkers(
   return placed;
 }
 
+interface ButtonEntry {
+  button: HTMLButtonElement;
+  labelEl: HTMLSpanElement;
+  isCluster: boolean;
+  lastLabel: string;
+  lastTransform: string;
+  lastOpacity: string;
+  lastPointerEvents: string;
+}
+
+interface LeaderNode {
+  line: SVGLineElement;
+  dot: SVGCircleElement;
+}
+
 export class BeaconOverlay {
   private readonly root: HTMLDivElement;
   private readonly leadersSvg: SVGSVGElement;
   private readonly pillsLayer: HTMLDivElement;
-  private readonly buttons = new Map<string, HTMLButtonElement>();
+  private readonly buttons = new Map<string, ButtonEntry>();
+  private readonly leaderPool: LeaderNode[] = [];
   private readonly markerData = new Map<string, ClusterMarker>();
   private readonly callbacks: BeaconOverlayCallbacks;
+  private lastSvgWidth = 0;
+  private lastSvgHeight = 0;
   private visible = true;
 
   constructor(parent: HTMLElement, callbacks: BeaconOverlayCallbacks) {
@@ -154,7 +172,10 @@ export class BeaconOverlay {
     this.visible = visible;
     this.root.classList.toggle("is-hidden", !visible);
     if (!visible) {
-      this.leadersSvg.replaceChildren();
+      for (const node of this.leaderPool) {
+        node.line.style.display = "none";
+        node.dot.style.display = "none";
+      }
     }
   }
 
@@ -165,58 +186,92 @@ export class BeaconOverlay {
 
     const placed = deoverlapMarkers(markers, viewport);
     const activeIds = new Set<string>();
-    const leaderFragment = document.createDocumentFragment();
+    let leaderCount = 0;
 
-    this.leadersSvg.setAttribute("viewBox", `0 0 ${viewport.width} ${viewport.height}`);
-    this.leadersSvg.setAttribute("width", String(viewport.width));
-    this.leadersSvg.setAttribute("height", String(viewport.height));
+    if (
+      viewport.width !== this.lastSvgWidth ||
+      viewport.height !== this.lastSvgHeight
+    ) {
+      this.lastSvgWidth = viewport.width;
+      this.lastSvgHeight = viewport.height;
+      this.leadersSvg.setAttribute(
+        "viewBox",
+        `0 0 ${viewport.width} ${viewport.height}`,
+      );
+      this.leadersSvg.setAttribute("width", String(viewport.width));
+      this.leadersSvg.setAttribute("height", String(viewport.height));
+    }
 
     for (const item of placed) {
       const { marker, x, y, anchorX, anchorY } = item;
       activeIds.add(marker.id);
       this.markerData.set(marker.id, marker);
 
-      let btn = this.buttons.get(marker.id);
-      if (!btn) {
-        btn = this.createButton(marker);
-        this.buttons.set(marker.id, btn);
-        this.pillsLayer.appendChild(btn);
+      let entry = this.buttons.get(marker.id);
+      if (!entry) {
+        entry = this.createButtonEntry(marker);
+        this.buttons.set(marker.id, entry);
+        this.pillsLayer.appendChild(entry.button);
       }
 
-      btn.classList.toggle("is-cluster", marker.kind === "cluster");
-      btn.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0) translate(-50%, -50%)`;
-      btn.style.opacity = marker.opacity.toFixed(3);
-      btn.style.pointerEvents = marker.opacity > 0.12 ? "auto" : "none";
+      const nextIsCluster = marker.kind === "cluster";
+      if (entry.isCluster !== nextIsCluster) {
+        entry.isCluster = nextIsCluster;
+        entry.button.classList.toggle("is-cluster", nextIsCluster);
+      }
 
-      const labelEl = btn.querySelector(".beacon-label");
-      if (labelEl && labelEl.textContent !== marker.label) {
-        labelEl.textContent = marker.label;
+      const nextTransform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0) translate(-50%, -50%)`;
+      if (entry.lastTransform !== nextTransform) {
+        entry.lastTransform = nextTransform;
+        entry.button.style.transform = nextTransform;
+      }
+
+      const nextOpacity = marker.opacity.toFixed(3);
+      if (entry.lastOpacity !== nextOpacity) {
+        entry.lastOpacity = nextOpacity;
+        entry.button.style.opacity = nextOpacity;
+      }
+
+      const nextPointerEvents = marker.opacity > 0.12 ? "auto" : "none";
+      if (entry.lastPointerEvents !== nextPointerEvents) {
+        entry.lastPointerEvents = nextPointerEvents;
+        entry.button.style.pointerEvents = nextPointerEvents;
+      }
+
+      if (entry.lastLabel !== marker.label) {
+        entry.lastLabel = marker.label;
+        entry.labelEl.textContent = marker.label;
       }
 
       const offsetDist = Math.hypot(x - anchorX, y - anchorY);
       if (offsetDist > 6 && marker.opacity > 0.12) {
-        const line = document.createElementNS(SVG_NS, "line");
-        line.setAttribute("x1", anchorX.toFixed(1));
-        line.setAttribute("y1", anchorY.toFixed(1));
-        line.setAttribute("x2", x.toFixed(1));
-        line.setAttribute("y2", y.toFixed(1));
-        line.setAttribute("stroke-opacity", (marker.opacity * 0.55).toFixed(3));
-        leaderFragment.appendChild(line);
+        const node = this.acquireLeaderNode(leaderCount);
+        leaderCount += 1;
+        node.line.setAttribute("x1", anchorX.toFixed(1));
+        node.line.setAttribute("y1", anchorY.toFixed(1));
+        node.line.setAttribute("x2", x.toFixed(1));
+        node.line.setAttribute("y2", y.toFixed(1));
+        node.line.setAttribute(
+          "stroke-opacity",
+          (marker.opacity * 0.55).toFixed(3),
+        );
+        node.line.style.display = "";
 
-        const dot = document.createElementNS(SVG_NS, "circle");
-        dot.setAttribute("cx", anchorX.toFixed(1));
-        dot.setAttribute("cy", anchorY.toFixed(1));
-        dot.setAttribute("r", "2.5");
-        dot.setAttribute("fill-opacity", (marker.opacity * 0.9).toFixed(3));
-        leaderFragment.appendChild(dot);
+        node.dot.setAttribute("cx", anchorX.toFixed(1));
+        node.dot.setAttribute("cy", anchorY.toFixed(1));
+        node.dot.setAttribute("fill-opacity", (marker.opacity * 0.9).toFixed(3));
+        node.dot.style.display = "";
       }
     }
 
-    this.leadersSvg.replaceChildren(leaderFragment);
+    for (let i = leaderCount; i < this.leaderPool.length; i++) {
+      this.leaderPool[i].line.style.display = "none";
+      this.leaderPool[i].dot.style.display = "none";
+    }
 
-    for (const [id, btn] of this.buttons.entries()) {
+    for (const [id, entry] of this.buttons.entries()) {
       if (!activeIds.has(id)) {
-        btn.remove();
+        entry.button.remove();
         this.buttons.delete(id);
         this.markerData.delete(id);
       }
@@ -225,18 +280,35 @@ export class BeaconOverlay {
 
   dispose(): void {
     this.buttons.clear();
+    this.leaderPool.length = 0;
     this.markerData.clear();
     this.root.remove();
   }
 
-  private createButton(marker: ClusterMarker): HTMLButtonElement {
+  private acquireLeaderNode(index: number): LeaderNode {
+    const existing = this.leaderPool[index];
+    if (existing) {
+      return existing;
+    }
+    const line = document.createElementNS(SVG_NS, "line");
+    const dot = document.createElementNS(SVG_NS, "circle");
+    dot.setAttribute("r", "2.5");
+    this.leadersSvg.appendChild(line);
+    this.leadersSvg.appendChild(dot);
+    const node: LeaderNode = { line, dot };
+    this.leaderPool.push(node);
+    return node;
+  }
+
+  private createButtonEntry(marker: ClusterMarker): ButtonEntry {
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = "beacon-pill";
+    const isCluster = marker.kind === "cluster";
+    btn.className = isCluster ? "beacon-pill is-cluster" : "beacon-pill";
     btn.dataset.markerId = marker.id;
     btn.setAttribute(
       "aria-label",
-      marker.kind === "cluster"
+      isCluster
         ? `Zoom into ${marker.region} (${marker.count} places)`
         : `Open ${marker.label}`,
     );
@@ -271,6 +343,14 @@ export class BeaconOverlay {
       }
     });
 
-    return btn;
+    return {
+      button: btn,
+      labelEl: label,
+      isCluster,
+      lastLabel: marker.label,
+      lastTransform: "",
+      lastOpacity: "",
+      lastPointerEvents: "",
+    };
   }
 }
