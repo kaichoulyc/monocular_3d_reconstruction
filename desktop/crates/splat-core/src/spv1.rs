@@ -21,6 +21,7 @@ pub const SPV1_TEX_WIDTH: u32 = 2048;
 pub const SPV1_FLAG_ANTIALIASED: u32 = 1;
 pub const SPV1_FLAG_METRIC: u32 = 2;
 pub const DEFAULT_SPV1_LIMIT: usize = 2_500_000;
+pub const MAX_COMPOSED_SPLATS: usize = 4_000_000;
 
 const SQRT2: f32 = std::f32::consts::SQRT_2;
 const INV_SQRT2: f32 = std::f32::consts::FRAC_1_SQRT_2;
@@ -57,6 +58,9 @@ pub struct Spv1Scene {
     pub geom: Vec<[u32; 4]>,
     /// Optional 0..3 quantized SH1–SH3 band buffers (`RGBA32UI` per splat, signed-norm bytes + 128).
     pub sh_bands: Vec<Vec<[u32; 4]>>,
+    /// Optional per-splat compositor layer flags (`0` = street/phase-A, `1` = object, `2` = phase-B water).
+    /// Empty by default (treated as `0` for all splats); not serialized into `SPV1` binary files.
+    pub layer_flags: Vec<u32>,
 }
 
 impl Spv1Scene {
@@ -436,10 +440,248 @@ pub(crate) fn pack_raw_to_spv1(raw: RawSpv1Input) -> Result<Spv1Scene, CoreError
         pos_alpha,
         geom,
         sh_bands,
+        layer_flags: Vec::new(),
     };
     let med = scene.median_depth();
     scene.center_depth = center_depth_metric(&scene.pos_alpha, scene.count, med);
     Ok(scene)
+}
+
+const SH_BYTE_RANGES: [(usize, std::ops::Range<usize>); 3] = [(0, 0..9), (1, 9..24), (2, 24..45)];
+
+fn allocate_layer_counts(counts: &[usize], budget: usize) -> Vec<usize> {
+    let total: usize = counts.iter().sum();
+    if budget == 0 || counts.is_empty() {
+        return vec![0; counts.len()];
+    }
+    if total <= budget {
+        return counts.to_vec();
+    }
+    let mut alloc: Vec<usize> = counts
+        .iter()
+        .map(|&n| ((n as u128 * budget as u128) / total as u128) as usize)
+        .collect();
+    let mut used: usize = alloc.iter().sum();
+    for (a, &n) in alloc.iter_mut().zip(counts) {
+        if used >= budget {
+            break;
+        }
+        if *a < n {
+            *a += 1;
+            used += 1;
+        }
+    }
+    alloc
+}
+
+fn copy_rescaled_sh_splat(
+    layer: &Spv1Scene,
+    src_idx: usize,
+    dst_scales: [f32; 3],
+    max_deg: usize,
+    sh_bands: &mut [Vec<[u32; 4]>],
+    dst_idx: usize,
+) {
+    let layer_deg = (layer.sh_degree as usize).min(layer.sh_bands.len()).min(3);
+    let mut flat = [128u8; 48];
+    for (tex_idx, band) in layer.sh_bands.iter().take(layer_deg).enumerate() {
+        if let Some(words) = band.get(src_idx) {
+            for (w_idx, &word) in words.iter().enumerate() {
+                let off = tex_idx * 16 + w_idx * 4;
+                flat[off..off + 4].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+    }
+    for (band_idx, range) in SH_BYTE_RANGES {
+        if band_idx >= max_deg {
+            break;
+        }
+        let old_scale = layer.sh_scales[band_idx];
+        let new_scale = dst_scales[band_idx];
+        let valid = band_idx < layer_deg
+            && old_scale.is_finite()
+            && old_scale > 0.0
+            && new_scale.is_finite()
+            && new_scale > 0.0;
+        if !valid {
+            for b in &mut flat[range] {
+                *b = 128;
+            }
+        } else if (old_scale - new_scale).abs() > 1e-12 {
+            let ratio = old_scale / new_scale;
+            for b in &mut flat[range] {
+                let scaled = (f32::from(*b) - 128.0) * ratio + 128.0;
+                *b = scaled.round_ties_even().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    for (tex_idx, band) in sh_bands.iter_mut().enumerate().take(max_deg) {
+        let off = tex_idx * 16;
+        let mut words = [0x8080_8080_u32; 4];
+        for (w_idx, word) in words.iter_mut().enumerate() {
+            let bo = off + w_idx * 4;
+            *word = u32::from_le_bytes([flat[bo], flat[bo + 1], flat[bo + 2], flat[bo + 3]]);
+        }
+        band[dst_idx] = words;
+    }
+}
+
+/// Merge multiple [`Spv1Scene`] layers tagged with `layer_flags` into a single GPU-ready scene.
+///
+/// When total active splats exceed `max_splats` (`0` means unlimited), non-street layers
+/// (`flag != 0`) are preserved intact up to `max_splats` and street layers (`flag == 0`) are
+/// uniformly stride-subsampled to fit the remaining budget. SH degrees and scales are harmonized
+/// across all contributing layers; SH0 layers are padded with neutral `0x8080_8080` words.
+pub fn merge_spv1_layers(layers: &[(&Spv1Scene, u32)], max_splats: usize) -> Spv1Scene {
+    let active: Vec<(&Spv1Scene, u32, usize)> = layers
+        .iter()
+        .filter_map(|&(scene, flag)| {
+            let n = scene.count.min(scene.pos_alpha.len()).min(scene.geom.len());
+            (n > 0).then_some((scene, flag, n))
+        })
+        .collect();
+
+    if active.is_empty() {
+        return Spv1Scene {
+            count: 0,
+            predicted: 0,
+            sh_degree: 0,
+            antialiased: false,
+            metric: true,
+            ewa_filter: 0.15,
+            sh_scales: [0.0; 3],
+            tex_width: SPV1_TEX_WIDTH,
+            tex_height: 1,
+            width: 1,
+            height: 1,
+            focal: 1.0,
+            center_depth: 1.0,
+            default_free_camera: false,
+            is_lifted: false,
+            focus_center: None,
+            orbit_distance: None,
+            max_tilt_deg: None,
+            pos_alpha: Vec::new(),
+            geom: Vec::new(),
+            sh_bands: Vec::new(),
+            layer_flags: Vec::new(),
+        };
+    }
+
+    let cap = if max_splats == 0 {
+        usize::MAX
+    } else {
+        max_splats
+    };
+    let non_street_counts: Vec<usize> = active
+        .iter()
+        .filter_map(|&(_, flag, n)| (flag != 0).then_some(n))
+        .collect();
+    let street_counts: Vec<usize> = active
+        .iter()
+        .filter_map(|&(_, flag, n)| (flag == 0).then_some(n))
+        .collect();
+    let non_street_total: usize = non_street_counts.iter().sum();
+    let non_street_alloc = allocate_layer_counts(&non_street_counts, cap);
+    let street_budget = cap.saturating_sub(non_street_total);
+    let street_alloc = allocate_layer_counts(&street_counts, street_budget);
+
+    let mut ns_cursor = 0usize;
+    let mut st_cursor = 0usize;
+    let mut plan: Vec<(&Spv1Scene, u32, usize, usize)> = Vec::with_capacity(active.len());
+    let mut total_out = 0usize;
+    let mut predicted = 0usize;
+    for &(scene, flag, n) in &active {
+        predicted = predicted.saturating_add(scene.predicted.max(n));
+        let keep = if flag == 0 {
+            let k = street_alloc[st_cursor];
+            st_cursor += 1;
+            k
+        } else {
+            let k = non_street_alloc[ns_cursor];
+            ns_cursor += 1;
+            k
+        };
+        if keep > 0 {
+            plan.push((scene, flag, n, keep));
+            total_out += keep;
+        }
+    }
+
+    let primary = active
+        .iter()
+        .find(|&&(_, flag, _)| flag == 0)
+        .unwrap_or(&active[0])
+        .0;
+
+    let max_deg = plan
+        .iter()
+        .map(|&(s, _, _, _)| (s.sh_degree as usize).min(s.sh_bands.len()).min(3))
+        .max()
+        .unwrap_or(0);
+    let mut sh_scales = [0.0_f32; 3];
+    for &(scene, _, _, _) in &plan {
+        let deg = (scene.sh_degree as usize).min(scene.sh_bands.len()).min(3);
+        for (b, scale) in sh_scales.iter_mut().enumerate().take(deg) {
+            let s = scene.sh_scales[b];
+            if s.is_finite() && s > 0.0 {
+                *scale = scale.max(s);
+            }
+        }
+    }
+
+    let tex_height = total_out.div_ceil(SPV1_TEX_WIDTH as usize).max(1) as u32;
+    let texels = (SPV1_TEX_WIDTH as usize) * (tex_height as usize);
+    let mut pos_alpha = vec![[0.0_f32; 4]; texels];
+    let mut geom = vec![[0_u32; 4]; texels];
+    let mut sh_bands = vec![vec![[0x8080_8080_u32; 4]; texels]; max_deg];
+    let mut layer_flags = Vec::with_capacity(total_out);
+
+    let mut out_i = 0usize;
+    for (scene, flag, src_len, keep) in plan {
+        for k in 0..keep {
+            let src_i = if keep == src_len {
+                k
+            } else {
+                ((k as u128 * src_len as u128) / keep as u128) as usize
+            };
+            pos_alpha[out_i] = scene.pos_alpha[src_i];
+            geom[out_i] = scene.geom[src_i];
+            if max_deg > 0 {
+                copy_rescaled_sh_splat(scene, src_i, sh_scales, max_deg, &mut sh_bands, out_i);
+            }
+            layer_flags.push(flag);
+            out_i += 1;
+        }
+    }
+
+    let mut merged = Spv1Scene {
+        count: total_out,
+        predicted: predicted.max(total_out),
+        sh_degree: max_deg as u8,
+        antialiased: primary.antialiased,
+        metric: primary.metric,
+        ewa_filter: primary.ewa_filter,
+        sh_scales,
+        tex_width: SPV1_TEX_WIDTH,
+        tex_height,
+        width: primary.width,
+        height: primary.height,
+        focal: primary.focal,
+        center_depth: primary.center_depth,
+        default_free_camera: primary.default_free_camera,
+        is_lifted: primary.is_lifted,
+        focus_center: primary.focus_center,
+        orbit_distance: primary.orbit_distance,
+        max_tilt_deg: primary.max_tilt_deg,
+        pos_alpha,
+        geom,
+        sh_bands,
+        layer_flags,
+    };
+    let med = merged.median_depth();
+    merged.center_depth = center_depth_metric(&merged.pos_alpha, merged.count, med);
+    merged
 }
 
 fn quantize_sh_bands(
@@ -928,6 +1170,7 @@ pub fn parse_spv1_bytes(bytes: &[u8]) -> Result<Spv1Scene, CoreError> {
         pos_alpha,
         geom,
         sh_bands,
+        layer_flags: Vec::new(),
     };
     let med = scene.median_depth();
     scene.center_depth = center_depth_metric(&scene.pos_alpha, scene.count, med);
@@ -1067,6 +1310,7 @@ mod tests {
             pos_alpha,
             geom: vec![[0; 4]; texels],
             sh_bands: Vec::new(),
+            layer_flags: Vec::new(),
         }
     }
 
@@ -1228,5 +1472,114 @@ mod tests {
             orbit_dist.is_finite() && (orbit_dist - 1.0).abs() < 1e-6,
             "expected finite fallback orbit_dist=1.0, got {orbit_dist}"
         );
+    }
+
+    #[test]
+    fn test_merge_spv1_layers_harmonizes_sh_sets_flags_and_subsamples_street() {
+        let street_pos: Vec<[f32; 3]> = (0..10).map(|i| [i as f32, 0.0, 2.0]).collect();
+        let street = make_spv1_from_positions(&street_pos);
+
+        let obj_pos: Vec<[f32; 3]> = (0..4).map(|i| [100.0 + i as f32, 1.0, 5.0]).collect();
+        let mut obj = make_spv1_from_positions(&obj_pos);
+        let obj_texels = (SPV1_TEX_WIDTH as usize) * (obj.tex_height as usize);
+        obj.sh_degree = 3;
+        obj.sh_scales = [2.0, 1.0, 0.5];
+        let mut band0 = vec![[0x8080_8080_u32; 4]; obj_texels];
+        let mut band1 = vec![[0x8080_8080_u32; 4]; obj_texels];
+        let mut band2 = vec![[0x8080_8080_u32; 4]; obj_texels];
+        for i in 0..4 {
+            band0[i] = [0x9090_9090, 0xA0A0_A0A0, 0x8080_8080, 0x7070_7070];
+            band1[i] = [0x8888_8888, 0x8080_8080, 0x7878_7878, 0x8080_8080];
+            band2[i] = [0x8484_8484, 0x8080_8080, 0x7C7C_7C7C, 0x8080_8080];
+        }
+        obj.sh_bands = vec![band0.clone(), band1.clone(), band2.clone()];
+
+        let pb_pos: Vec<[f32; 3]> = (0..3).map(|i| [200.0 + i as f32, 2.0, 8.0]).collect();
+        let phase_b = make_spv1_from_positions(&pb_pos);
+
+        let merged = merge_spv1_layers(&[(&street, 0), (&obj, 1), (&phase_b, 2)], 12);
+        const { assert!(MAX_COMPOSED_SPLATS == 4_000_000) };
+        assert_eq!(merged.count, 12);
+        assert_eq!(merged.layer_flags.len(), 12);
+        assert_eq!(merged.sh_degree, 3);
+        assert_eq!(merged.sh_bands.len(), 3);
+        assert_eq!(merged.sh_scales, [2.0, 1.0, 0.5]);
+
+        let street_indices: Vec<usize> = merged
+            .layer_flags
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &f)| (f == 0).then_some(i))
+            .collect();
+        let obj_indices: Vec<usize> = merged
+            .layer_flags
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &f)| (f == 1).then_some(i))
+            .collect();
+        let pb_indices: Vec<usize> = merged
+            .layer_flags
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &f)| (f == 2).then_some(i))
+            .collect();
+
+        assert_eq!(street_indices.len(), 5);
+        assert_eq!(obj_indices.len(), 4);
+        assert_eq!(pb_indices.len(), 3);
+
+        // Street uniformly stride-subsampled: 0, 2, 4, 6, 8.
+        for (k, &idx) in street_indices.iter().enumerate() {
+            assert_eq!(merged.pos_alpha[idx][0], (k * 2) as f32);
+            for band in &merged.sh_bands {
+                assert_eq!(band[idx], [0x8080_8080_u32; 4]);
+            }
+        }
+        // Object splats preserved intact including SH bands.
+        for (k, &idx) in obj_indices.iter().enumerate() {
+            assert_eq!(merged.pos_alpha[idx][0], 100.0 + k as f32);
+            assert_eq!(merged.sh_bands[0][idx], band0[k]);
+            assert_eq!(merged.sh_bands[1][idx], band1[k]);
+            assert_eq!(merged.sh_bands[2][idx], band2[k]);
+        }
+        // Phase-B splats preserved intact with neutral SH bytes.
+        for (k, &idx) in pb_indices.iter().enumerate() {
+            assert_eq!(merged.pos_alpha[idx][0], 200.0 + k as f32);
+            for band in &merged.sh_bands {
+                assert_eq!(band[idx], [0x8080_8080_u32; 4]);
+            }
+        }
+    }
+
+    #[test]
+    fn test_merge_spv1_layers_rescales_sh_and_handles_empty() {
+        let empty = merge_spv1_layers(&[], 100);
+        assert_eq!(empty.count, 0);
+        assert!(empty.layer_flags.is_empty());
+
+        let mut a = make_spv1_from_positions(&[[0.0, 0.0, 2.0]]);
+        let texels = (SPV1_TEX_WIDTH as usize) * (a.tex_height as usize);
+        a.sh_degree = 1;
+        a.sh_scales = [1.0, 0.0, 0.0];
+        let mut a_b0 = vec![[0x8080_8080_u32; 4]; texels];
+        // First byte of band 0 (SH1): +127 -> value +1.0 at scale 1.0 -> +64 offset (+128 = 192 = 0xC0) at scale 2.0.
+        a_b0[0][0] = u32::from_le_bytes([255, 1, 128, 128]);
+        a.sh_bands = vec![a_b0];
+
+        let mut b = make_spv1_from_positions(&[[1.0, 0.0, 2.0]]);
+        b.sh_degree = 1;
+        b.sh_scales = [2.0, 0.0, 0.0];
+        let mut b_b0 = vec![[0x8080_8080_u32; 4]; texels];
+        b_b0[0][0] = u32::from_le_bytes([200, 56, 128, 128]);
+        b.sh_bands = vec![b_b0];
+
+        let merged = merge_spv1_layers(&[(&a, 0), (&b, 1)], 10);
+        assert_eq!(merged.sh_scales[0], 2.0);
+        let rescaled = merged.sh_bands[0][0][0].to_le_bytes();
+        // (255 - 128) * 0.5 + 128 = 191.5 -> round_ties_even -> 192
+        // (1 - 128) * 0.5 + 128 = 64.5 -> round_ties_even -> 64
+        assert_eq!(rescaled, [192, 64, 128, 128]);
+        // Layer B keeps exact bytes because old_scale == new_scale.
+        assert_eq!(merged.sh_bands[0][1][0].to_le_bytes(), [200, 56, 128, 128]);
     }
 }

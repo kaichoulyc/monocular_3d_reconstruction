@@ -1148,3 +1148,152 @@ fn test_hybrid_load_scene_json_propagates_anisotropic_bounds_and_metadata() {
     assert_eq!(inst.bounds_min, [1.0 - 1.5, 2.0 - 2.0, 10.0]);
     assert_eq!(inst.bounds_max, [1.0 + 1.5, 2.0 + 2.0, 10.0 + 6.0]);
 }
+
+#[test]
+fn test_hybrid_negative_cache_skips_missing_splat_retries_until_reload() {
+    use splat_core::{export_metric_ply, Gaussians3D};
+    use splat_render::HybridRenderer;
+
+    let tmp_dir = std::env::temp_dir().join("splat_render_negative_cache_test");
+    let obj_dir = tmp_dir.join("objects");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&obj_dir).unwrap();
+
+    let manifest_path = tmp_dir.join("scene.json");
+    std::fs::write(
+        &manifest_path,
+        r#"{
+            "schema_version": 1,
+            "street_rev": 1,
+            "fused_ply": "fused_missing.ply",
+            "objects": [{
+                "id": "obj_missing",
+                "label": "car",
+                "splat_file": "objects/obj_missing_splat.ply",
+                "depth_m": 5.0,
+                "display": "mesh"
+            }]
+        }"#,
+    )
+    .unwrap();
+
+    let (device, queue) = headless_device_queue();
+    let mut hybrid = HybridRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    hybrid
+        .load_scene_json(&device, &queue, &manifest_path)
+        .expect("load scene with missing splat paths");
+
+    hybrid.ensure_object_splat_loaded(&device, &queue, "obj_missing");
+    hybrid.ensure_fused_loaded(&device, &queue);
+    assert!(hybrid.is_splat_path_failed("objects/obj_missing_splat.ply"));
+    assert!(hybrid.is_splat_path_failed("fused_missing.ply"));
+    assert_eq!(hybrid.failed_splat_load_count(), 2);
+    assert_eq!(hybrid.loaded_object_splat_count(), 0);
+
+    // Materialize the object splat on disk AFTER failure: cached entry must skip disk retry.
+    let g = Gaussians3D {
+        means: vec![[0.0, 0.0, 5.0]],
+        scales: vec![[1.0, 1.0, 0.2]],
+        quats: vec![[1.0, 0.0, 0.0, 0.0]],
+        colors_lin: vec![[0.2, 0.9, 0.2]],
+        opacities: vec![0.99],
+    };
+    export_metric_ply(&g, 128.0, 128, 128, &obj_dir.join("obj_missing_splat.ply")).unwrap();
+    hybrid.ensure_object_splat_loaded(&device, &queue, "obj_missing");
+    hybrid.ensure_fused_loaded(&device, &queue);
+    assert_eq!(
+        hybrid.loaded_object_splat_count(),
+        0,
+        "negative load cache must prevent retry before load_scene_json reload"
+    );
+    assert_eq!(hybrid.failed_splat_load_count(), 2);
+
+    // Reloading scene.json clears failed_splat_paths so newly available files load.
+    hybrid
+        .load_scene_json(&device, &queue, &manifest_path)
+        .expect("reload scene.json");
+    assert!(!hybrid.is_splat_path_failed("objects/obj_missing_splat.ply"));
+    assert!(!hybrid.is_splat_path_failed("fused_missing.ply"));
+    hybrid.ensure_object_splat_loaded(&device, &queue, "obj_missing");
+    assert_eq!(hybrid.loaded_object_splat_count(), 1);
+    assert_eq!(hybrid.failed_splat_load_count(), 0);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_hybrid_unified_compositor_closer_street_occludes_farther_object() {
+    use splat_core::{export_metric_ply, Gaussians3D};
+    use splat_render::{CameraPose, HybridRenderer, HybridViewMode};
+
+    let tmp_dir = std::env::temp_dir().join("splat_render_unified_occlusion_test");
+    let obj_dir = tmp_dir.join("objects");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&obj_dir).unwrap();
+
+    // Closer opaque red street splat at z = 2.0.
+    let street = Gaussians3D {
+        means: vec![[0.0, 0.0, 2.0]],
+        scales: vec![[1.2, 1.2, 0.1]],
+        quats: vec![[1.0, 0.0, 0.0, 0.0]],
+        colors_lin: vec![[1.0, 0.0, 0.0]],
+        opacities: vec![0.99],
+    };
+    export_metric_ply(&street, 128.0, 128, 128, &tmp_dir.join("street.ply")).unwrap();
+
+    // Farther opaque green object splat at z = 5.0 aligned on center pixel.
+    let obj = Gaussians3D {
+        means: vec![[0.0, 0.0, 5.0]],
+        scales: vec![[3.0, 3.0, 0.1]],
+        quats: vec![[1.0, 0.0, 0.0, 0.0]],
+        colors_lin: vec![[0.0, 1.0, 0.0]],
+        opacities: vec![0.99],
+    };
+    export_metric_ply(&obj, 128.0, 128, 128, &obj_dir.join("obj_0_splat.ply")).unwrap();
+
+    let manifest_path = tmp_dir.join("scene.json");
+    std::fs::write(
+        &manifest_path,
+        r#"{
+            "schema_version": 1,
+            "street_rev": 1,
+            "street_ply": "street.ply",
+            "camera": { "fov_y_deg": 45.0, "focal_px": 128.0, "image_hw": [128, 128], "pivot_depth_m": 4.0 },
+            "objects": [{
+                "id": "obj_0",
+                "label": "car",
+                "splat_file": "objects/obj_0_splat.ply",
+                "depth_m": 5.0,
+                "display": "splat"
+            }]
+        }"#,
+    )
+    .unwrap();
+
+    let (device, queue) = headless_device_queue();
+    let mut hybrid = HybridRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    hybrid.clear_color = wgpu::Color::BLACK;
+    hybrid.view_mode = HybridViewMode::Hybrid;
+    hybrid
+        .load_scene_json(&device, &queue, &manifest_path)
+        .expect("load unified occlusion scene");
+    assert_eq!(hybrid.street_splat_count(), 1);
+    assert_eq!(hybrid.loaded_object_splat_count(), 1);
+
+    let pose = CameraPose {
+        position: [0.0, 0.0, 0.0],
+        target: [0.0, 0.0, 5.0],
+        fov_deg: 45.0,
+    };
+    let rgba = hybrid
+        .render_offscreen_rgba(&device, &queue, &pose, (128, 128))
+        .expect("render hybrid unified splats");
+    let center_idx = (64 * 128 + 64) * 4;
+    let center = &rgba[center_idx..center_idx + 4];
+    assert!(
+        center[0] > 180 && center[1] < 60 && center[2] < 60,
+        "closer red street splat should occlude farther green object splat, got {center:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

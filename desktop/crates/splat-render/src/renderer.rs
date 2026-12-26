@@ -129,6 +129,7 @@ fn create_bind_group(
     sh1_buf: &wgpu::Buffer,
     sh2_buf: &wgpu::Buffer,
     lights_buf: &wgpu::Buffer,
+    layer_flags_buf: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("splat-bind-group"),
@@ -161,6 +162,10 @@ fn create_bind_group(
             wgpu::BindGroupEntry {
                 binding: 6,
                 resource: lights_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: layer_flags_buf.as_entire_binding(),
             },
         ],
     })
@@ -256,6 +261,7 @@ pub struct SplatRenderer {
     sh0_buffer: wgpu::Buffer,
     sh1_buffer: wgpu::Buffer,
     sh2_buffer: wgpu::Buffer,
+    layer_flags_buffer: wgpu::Buffer,
     sort_index_buffer: Option<wgpu::Buffer>,
     sort_index_capacity: u64,
     positions_cpu: Arc<Vec<[f32; 3]>>,
@@ -301,6 +307,7 @@ impl SplatRenderer {
                 storage_entry(4),
                 storage_entry(5),
                 storage_entry(6),
+                storage_entry(7),
             ],
         });
 
@@ -313,11 +320,13 @@ impl SplatRenderer {
 
         let dummy_u32: &[[u32; 4]] = &[[0x8080_8080; 4]];
         let dummy_f32: &[[f32; 4]] = &[[0.0; 4]];
+        let dummy_flag: &[u32] = &[0u32];
         let pos_buffer = storage_buf(device, "splat-pos-dummy", dummy_f32);
         let geom_buffer = storage_buf(device, "splat-geom-dummy", dummy_u32);
         let sh0_buffer = storage_buf(device, "splat-sh0-dummy", dummy_u32);
         let sh1_buffer = storage_buf(device, "splat-sh1-dummy", dummy_u32);
         let sh2_buffer = storage_buf(device, "splat-sh2-dummy", dummy_u32);
+        let layer_flags_buffer = storage_buf(device, "splat-layer-flags-dummy", dummy_flag);
         let lights_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("splat-lights-buffer"),
             size: (MAX_DYN_LIGHTS * std::mem::size_of::<SplatFxLight>()) as u64,
@@ -335,6 +344,7 @@ impl SplatRenderer {
             &sh1_buffer,
             &sh2_buffer,
             &lights_buffer,
+            &layer_flags_buffer,
         );
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -361,6 +371,7 @@ impl SplatRenderer {
             sh0_buffer,
             sh1_buffer,
             sh2_buffer,
+            layer_flags_buffer,
             sort_index_buffer: None,
             sort_index_capacity: 0,
             positions_cpu: Arc::new(Vec::new()),
@@ -470,6 +481,13 @@ impl SplatRenderer {
                 .map(|b| &b[..count.min(b.len())])
                 .unwrap_or(dummy_u32),
         );
+        let dummy_flag: &[u32] = &[0u32];
+        let layer_flags_slice = if scene.layer_flags.len() >= count {
+            &scene.layer_flags[..count]
+        } else {
+            dummy_flag
+        };
+        self.layer_flags_buffer = storage_buf(device, "splat-layer-flags-buf", layer_flags_slice);
         self.bind_group = create_bind_group(
             device,
             &self.bind_group_layout,
@@ -480,6 +498,7 @@ impl SplatRenderer {
             &self.sh1_buffer,
             &self.sh2_buffer,
             &self.lights_buffer,
+            &self.layer_flags_buffer,
         );
 
         let positions: Vec<[f32; 3]> = scene.pos_alpha[..count]
@@ -531,7 +550,7 @@ impl SplatRenderer {
         });
     }
 
-    fn clear_scene(&mut self) {
+    pub(crate) fn clear_scene(&mut self) {
         self.splat_count = 0;
         self.visible_count = 0;
         self.scene_meta = None;

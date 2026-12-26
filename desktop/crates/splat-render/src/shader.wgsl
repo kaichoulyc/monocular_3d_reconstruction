@@ -22,6 +22,7 @@ struct DynLight {
 @group(0) @binding(4) var<storage, read> sh1_buf: array<vec4<u32>>;
 @group(0) @binding(5) var<storage, read> sh2_buf: array<vec4<u32>>;
 @group(0) @binding(6) var<storage, read> lights_buf: array<DynLight>;
+@group(0) @binding(7) var<storage, read> layer_flags_buf: array<u32>;
 
 struct SplatInstance {
     @builtin(vertex_index) vertex_index: u32,
@@ -144,6 +145,8 @@ fn eval_sh_rest(idx: u32, sh_deg: u32, dir: vec3<f32>) -> vec3<f32> {
 @vertex
 fn vs_main(in: SplatInstance) -> VertexOutput {
     let idx = in.sort_index;
+    let layer_flag = layer_flags_buf[min(idx, arrayLength(&layer_flags_buf) - 1u)];
+    _ = layer_flag;
     let pos_alpha = pos_alpha_buf[idx];
     var world_pos = pos_alpha.xyz;
 

@@ -2,7 +2,7 @@
 //! depth-tested Gaussian splats, line wireframes, selection highlights, camera paths,
 //! and real-time light/ray/mist/wind effects from `hybrid/scene.json` + `effects.json`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::f32::consts::TAU;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,7 +11,8 @@ use std::sync::{mpsc, Arc};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Mat4, Vec3, Vec4};
 use splat_core::import_scene_file;
-use splat_core::DEFAULT_SPV1_LIMIT;
+use splat_core::spv1::{merge_spv1_layers, MAX_COMPOSED_SPLATS};
+use splat_core::{Spv1Scene, DEFAULT_SPV1_LIMIT};
 use wgpu::util::DeviceExt;
 
 use crate::camera::{CameraPose, FreeCameraState, BG_CLEAR_COLOR};
@@ -149,8 +150,15 @@ pub struct HybridRenderer {
     color_view: Option<wgpu::TextureView>,
     color_size: (u32, u32),
     street_splats: SplatRenderer,
+    composed_splats: SplatRenderer,
+    composed_signature: Vec<String>,
     fused_splats: Option<SplatRenderer>,
-    object_splats: HashMap<String, SplatRenderer>,
+    street_spv1: Option<Arc<Spv1Scene>>,
+    object_spv1_cache: HashMap<String, Arc<Spv1Scene>>,
+    phase_b_spv1: Option<Arc<Spv1Scene>>,
+    failed_splat_paths: HashSet<String>,
+    street_splat_count_cached: u32,
+    street_rev: Option<u64>,
     sort_wake_cb: Option<Arc<dyn Fn() + Send + Sync>>,
     mesh_cache: HashMap<String, GpuMesh>,
     item_uniforms: HashMap<String, ItemUniformSlot>,
@@ -464,8 +472,15 @@ impl HybridRenderer {
             color_view: None,
             color_size: (0, 0),
             street_splats: SplatRenderer::new(device, target_format),
+            composed_splats: SplatRenderer::new(device, target_format),
+            composed_signature: Vec::new(),
             fused_splats: None,
-            object_splats: HashMap::new(),
+            street_spv1: None,
+            object_spv1_cache: HashMap::new(),
+            phase_b_spv1: None,
+            failed_splat_paths: HashSet::new(),
+            street_splat_count_cached: 0,
+            street_rev: None,
             sort_wake_cb: None,
             mesh_cache: HashMap::new(),
             item_uniforms: HashMap::new(),
@@ -496,11 +511,10 @@ impl HybridRenderer {
         self.sort_wake_cb = cb;
         self.street_splats
             .set_sort_wake_callback(self.sort_wake_cb.clone());
+        self.composed_splats
+            .set_sort_wake_callback(self.sort_wake_cb.clone());
         if let Some(fused) = &mut self.fused_splats {
             fused.set_sort_wake_callback(self.sort_wake_cb.clone());
-        }
-        for splat in self.object_splats.values_mut() {
-            splat.set_sort_wake_callback(self.sort_wake_cb.clone());
         }
     }
 
@@ -561,20 +575,37 @@ impl HybridRenderer {
                     .clamp(5.0, 140.0)
             });
         self.street_has_backup = manifest.street_has_backup;
+        self.street_rev = manifest.street_rev;
         self.fused_ply_rel = manifest.fused_ply.clone();
         self.fused_splats = None;
-        self.object_splats.clear();
+        self.street_spv1 = None;
+        self.phase_b_spv1 = None;
+        self.object_spv1_cache.clear();
+        self.failed_splat_paths.clear();
+        self.composed_signature.clear();
+        self.street_splat_count_cached = 0;
+        self.street_splats.clear_scene();
+        self.composed_splats.clear_scene();
         self.mesh_cache.clear();
         self.item_uniforms.clear();
         self.items.clear();
         self.selected_id = None;
         self.hovered_id = None;
 
-        // Load optional effects.json.
+        // Load optional effects.json (and waterfall phase-B splats when referenced).
         let fx_path = base_dir.join("effects.json");
         if fx_path.is_file() {
             if let Ok(fx_text) = fs::read_to_string(&fx_path) {
                 if let Ok(fx) = serde_json::from_str::<SceneEffects>(&fx_text) {
+                    if let Some(pb_rel) = fx.water.phase_b_ply.as_deref() {
+                        if let Some(spv) = load_splat_with_neg_cache(
+                            &mut self.failed_splat_paths,
+                            &base_dir,
+                            pb_rel,
+                        ) {
+                            self.phase_b_spv1 = Some(Arc::new(spv));
+                        }
+                    }
                     self.effects = fx;
                 }
             }
@@ -583,13 +614,13 @@ impl HybridRenderer {
         // Load street 3DGS splats if present.
         let mut street_median_depth = None;
         if let Some(street_rel) = &manifest.street_ply {
-            if let Some(p) = resolve_safe_rel(&base_dir, street_rel) {
-                if p.is_file() {
-                    if let Ok(spv) = import_scene_file(&p, DEFAULT_SPV1_LIMIT) {
-                        street_median_depth = Some(spv.median_depth());
-                        self.street_splats.upload_spv1(device, queue, &spv);
-                    }
-                }
+            if let Some(spv) =
+                load_splat_with_neg_cache(&mut self.failed_splat_paths, &base_dir, street_rel)
+            {
+                street_median_depth = Some(spv.median_depth());
+                self.street_splat_count_cached = spv.count as u32;
+                self.street_splats.upload_spv1(device, queue, &spv);
+                self.street_spv1 = Some(Arc::new(spv));
             }
         }
 
@@ -639,6 +670,7 @@ impl HybridRenderer {
         for id in splat_ids {
             self.ensure_object_splat_loaded(device, queue, &id);
         }
+        self.rebuild_composed_splats(device, queue);
 
         // Resolve pivot depth from manifest camera, else median/first item depth, else street median depth.
         self.pivot_depth_m = cam
@@ -670,9 +702,73 @@ impl HybridRenderer {
         self.mesh_cache.len()
     }
 
-    /// Return the number of per-object fallback splat layers currently uploaded to the GPU.
+    /// Return the number of per-object fallback splat layers currently cached on CPU/GPU.
     pub fn loaded_object_splat_count(&self) -> usize {
-        self.object_splats.len()
+        self.object_spv1_cache.len()
+    }
+
+    /// Return the number of unique splat paths currently cached as failed.
+    pub fn failed_splat_load_count(&self) -> usize {
+        self.failed_splat_paths.len()
+    }
+
+    /// Return `true` if `rel` is currently recorded in the negative splat load cache.
+    pub fn is_splat_path_failed(&self, rel: &str) -> bool {
+        self.failed_splat_paths.contains(rel)
+    }
+
+    /// Rebuild the unified depth-sorted `composed_splats` buffer when the active layer set changes.
+    pub fn rebuild_composed_splats(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let mut splat_ids: Vec<&str> = self
+            .items
+            .iter()
+            .filter(|it| {
+                it.display == ObjectDisplayMode::Splat
+                    && self.object_spv1_cache.contains_key(&it.id)
+            })
+            .map(|it| it.id.as_str())
+            .collect();
+        splat_ids.sort_unstable();
+
+        let include_phase_b = self.effects.water.enabled && self.phase_b_spv1.is_some();
+        let mut sig = Vec::with_capacity(splat_ids.len() + 2);
+        sig.push(format!(
+            "street_rev:{}:present:{}",
+            self.street_rev
+                .map_or_else(|| "none".to_string(), |r| r.to_string()),
+            u8::from(self.street_spv1.is_some())
+        ));
+        for &id in &splat_ids {
+            sig.push(format!("obj:{id}"));
+        }
+        sig.push(format!("phase_b:{}", u8::from(include_phase_b)));
+
+        if sig == self.composed_signature {
+            return;
+        }
+
+        let mut layers: Vec<(&Spv1Scene, u32)> = Vec::new();
+        if let Some(street) = &self.street_spv1 {
+            layers.push((street.as_ref(), 0));
+        }
+        for &id in &splat_ids {
+            if let Some(obj) = self.object_spv1_cache.get(id) {
+                layers.push((obj.as_ref(), 1));
+            }
+        }
+        if include_phase_b {
+            if let Some(pb) = &self.phase_b_spv1 {
+                layers.push((pb.as_ref(), 2));
+            }
+        }
+
+        if layers.is_empty() {
+            self.composed_splats.clear_scene();
+        } else {
+            let merged = merge_spv1_layers(&layers, MAX_COMPOSED_SPLATS);
+            self.composed_splats.upload_spv1(device, queue, &merged);
+        }
+        self.composed_signature = sig;
     }
 
     fn ensure_glb_loaded(
@@ -691,35 +787,29 @@ impl HybridRenderer {
         self.mesh_cache.get(rel)
     }
 
-    /// Ensure per-object splat `.ply` is uploaded when switching an item to `Splat` display mode.
+    /// Ensure per-object splat `.ply` is cached when switching an item to `Splat` display mode.
     pub fn ensure_object_splat_loaded(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        _device: &wgpu::Device,
+        _queue: &wgpu::Queue,
         id: &str,
     ) {
-        if self.object_splats.contains_key(id) {
+        if self.object_spv1_cache.contains_key(id) {
             return;
         }
-        let Some(base_dir) = &self.scene_dir else {
+        let Some(base_dir) = self.scene_dir.as_deref() else {
             return;
         };
         let Some(rel) = self
             .items
             .iter()
             .find(|it| it.id == id)
-            .and_then(|it| it.splat_rel.clone())
+            .and_then(|it| it.splat_rel.as_deref())
         else {
             return;
         };
-        let Some(path) = resolve_safe_rel(base_dir, &rel) else {
-            return;
-        };
-        if let Ok(spv) = import_scene_file(&path, DEFAULT_SPV1_LIMIT) {
-            let mut r = SplatRenderer::new(device, self.target_format);
-            r.set_sort_wake_callback(self.sort_wake_cb.clone());
-            r.upload_spv1(device, queue, &spv);
-            self.object_splats.insert(id.to_string(), r);
+        if let Some(spv) = load_splat_with_neg_cache(&mut self.failed_splat_paths, base_dir, rel) {
+            self.object_spv1_cache.insert(id.to_string(), Arc::new(spv));
         }
     }
 
@@ -728,13 +818,12 @@ impl HybridRenderer {
         if self.fused_splats.is_some() {
             return;
         }
-        let (Some(base_dir), Some(rel)) = (&self.scene_dir, &self.fused_ply_rel) else {
+        let (Some(base_dir), Some(rel)) =
+            (self.scene_dir.as_deref(), self.fused_ply_rel.as_deref())
+        else {
             return;
         };
-        let Some(path) = resolve_safe_rel(base_dir, rel) else {
-            return;
-        };
-        if let Ok(spv) = import_scene_file(&path, DEFAULT_SPV1_LIMIT) {
+        if let Some(spv) = load_splat_with_neg_cache(&mut self.failed_splat_paths, base_dir, rel) {
             let mut r = SplatRenderer::new(device, self.target_format);
             r.set_sort_wake_callback(self.sort_wake_cb.clone());
             r.upload_spv1(device, queue, &spv);
@@ -744,7 +833,7 @@ impl HybridRenderer {
 
     /// Return the number of street splats loaded in this Hybrid scene.
     pub fn street_splat_count(&self) -> u32 {
-        self.street_splats.splat_count()
+        self.street_splat_count_cached
     }
 
     /// Ensure the internal `Depth32Float` and color target textures match `(width, height)`.
@@ -852,29 +941,8 @@ impl HybridRenderer {
         let orbit_dist = (Vec3::from_array(pose.target) - Vec3::from_array(pose.position))
             .length()
             .max(1.0);
-        if sync_sort {
-            self.street_splats
-                .sort_sync(device, queue, view_dir, pose.position);
-            if let Some(fused) = &mut self.fused_splats {
-                fused.sort_sync(device, queue, view_dir, pose.position);
-            }
-            for splat in self.object_splats.values_mut() {
-                splat.sort_sync(device, queue, view_dir, pose.position);
-            }
-        } else {
-            self.street_splats.update_sort_async(
-                device,
-                queue,
-                view_dir,
-                pose.position,
-                orbit_dist,
-            );
-            if let Some(fused) = &mut self.fused_splats {
-                fused.update_sort_async(device, queue, view_dir, pose.position, orbit_dist);
-            }
-            for splat in self.object_splats.values_mut() {
-                splat.update_sort_async(device, queue, view_dir, pose.position, orbit_dist);
-            }
+        if self.view_mode == HybridViewMode::Hybrid {
+            self.rebuild_composed_splats(device, queue);
         }
 
         let vp = Self::view_proj_matrix(pose, width, height);
@@ -893,16 +961,24 @@ impl HybridRenderer {
             self.effects.light_boost,
             fx_lights.len() as f32,
         ];
-        self.street_splats.upload_fx_lights(queue, &fx_lights);
-        self.street_splats
-            .prepare_pose_uniforms(queue, pose, size, true, phase_rad, fx_params);
-        if let Some(fused) = &self.fused_splats {
-            fused.upload_fx_lights(queue, &fx_lights);
-            fused.prepare_pose_uniforms(queue, pose, size, true, phase_rad, fx_params);
-        }
-        for splat in self.object_splats.values() {
-            splat.upload_fx_lights(queue, &fx_lights);
-            splat.prepare_pose_uniforms(queue, pose, size, true, phase_rad, fx_params);
+        let active_splats = match self.view_mode {
+            HybridViewMode::Hybrid => Some(&mut self.composed_splats),
+            HybridViewMode::Street => Some(&mut self.street_splats),
+            HybridViewMode::Fused => Some(
+                self.fused_splats
+                    .as_mut()
+                    .unwrap_or(&mut self.street_splats),
+            ),
+            HybridViewMode::Meshes => None,
+        };
+        if let Some(splats) = active_splats {
+            if sync_sort {
+                splats.sort_sync(device, queue, view_dir, pose.position);
+            } else {
+                splats.update_sort_async(device, queue, view_dir, pose.position, orbit_dist);
+            }
+            splats.upload_fx_lights(queue, &fx_lights);
+            splats.prepare_pose_uniforms(queue, pose, size, true, phase_rad, fx_params);
         }
 
         // Prepare line overlays (selection/hover boxes, camera path) and additive FX geometry.
@@ -1070,17 +1146,11 @@ impl HybridRenderer {
                         self.street_splats.draw_depth_tested(&mut pass);
                     }
                 }
-                HybridViewMode::Street | HybridViewMode::Hybrid => {
+                HybridViewMode::Street => {
                     self.street_splats.draw_depth_tested(&mut pass);
-                    if self.view_mode == HybridViewMode::Hybrid {
-                        for item in &self.items {
-                            if item.display == ObjectDisplayMode::Splat {
-                                if let Some(splat) = self.object_splats.get(&item.id) {
-                                    splat.draw_depth_tested(&mut pass);
-                                }
-                            }
-                        }
-                    }
+                }
+                HybridViewMode::Hybrid => {
+                    self.composed_splats.draw_depth_tested(&mut pass);
                 }
                 HybridViewMode::Meshes => {}
             }
@@ -1795,6 +1865,31 @@ fn resolve_safe_rel(base_dir: &Path, rel: &str) -> Option<PathBuf> {
     }
     let clean = rel.replace('\\', "/");
     Some(base_dir.join(clean))
+}
+
+fn load_splat_with_neg_cache(
+    failed: &mut HashSet<String>,
+    base_dir: &Path,
+    rel: &str,
+) -> Option<Spv1Scene> {
+    if failed.contains(rel) {
+        return None;
+    }
+    let Some(path) = resolve_safe_rel(base_dir, rel) else {
+        failed.insert(rel.to_string());
+        return None;
+    };
+    if !path.is_file() {
+        failed.insert(rel.to_string());
+        return None;
+    }
+    match import_scene_file(&path, DEFAULT_SPV1_LIMIT) {
+        Ok(spv) => Some(spv),
+        Err(_) => {
+            failed.insert(rel.to_string());
+            None
+        }
+    }
 }
 
 fn item_from_object(o: &HybridObjectMeta) -> HybridItemState {
