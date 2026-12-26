@@ -12,13 +12,11 @@ from pathlib import Path
 
 CODE_PREFIXES = (
     "splat_studio/",
-    "web/",
-    "frontend/",
     "tests/",
     "desktop/",
     "tools/",
 )
-CODE_FILES = frozenset({"run.ps1", "run.bat", "pyproject.toml", "Makefile"})
+CODE_FILES = frozenset({"pyproject.toml", "Makefile"})
 DOC_PREFIXES = ("docs/kb/",)
 DOC_FILES = frozenset({"README.md", "THIRD_PARTY_NOTICES.md"})
 COMMIT_RE = re.compile(r"\bgit(?:\s+[^\n;|&]+)?\s+commit\b")

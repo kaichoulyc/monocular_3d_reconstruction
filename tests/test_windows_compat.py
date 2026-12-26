@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import mimetypes
 from pathlib import Path
 
 import numpy as np
@@ -14,12 +13,6 @@ from plyfile import PlyData
 
 from splat_studio import autosave, model, server
 from splat_studio.gaussians import Gaussians3D, save_ply, unproject_gaussians
-
-
-def test_js_mimetype_registered() -> None:
-    """Verify .js files resolve to application/javascript on Windows."""
-    mime_type, _ = mimetypes.guess_type("app.js")
-    assert mime_type == "application/javascript"
 
 
 def test_device_for_respects_cpu_override(

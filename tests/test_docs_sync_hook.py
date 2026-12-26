@@ -26,19 +26,23 @@ def _load_hook() -> ModuleType:
 def test_path_classification() -> None:
     """Verify code/doc path and git commit command matchers."""
     hook = _load_hook()
-    assert hook.is_code_path("web/viewer.js")
     assert hook.is_code_path("splat_studio/server.py")
     assert hook.is_code_path("tests/test_windows_compat.py")
     assert hook.is_code_path("desktop/crates/splat-app/src/ui.rs")
-    assert hook.is_code_path("tools/export_desktop_onnx.py")
-    assert hook.is_code_path("run.ps1")
+    assert hook.is_code_path("tools/gs_refine/train.py")
+    assert hook.is_code_path("Makefile")
+    assert hook.is_code_path("pyproject.toml")
+    assert not hook.is_code_path("web/viewer.js")
+    assert not hook.is_code_path("frontend/src/App.tsx")
+    assert not hook.is_code_path("run.ps1")
+    assert not hook.is_code_path("run.bat")
     assert not hook.is_code_path("docs/kb/tools.md")
 
     assert hook.is_doc_path("docs/kb/tools.md")
     assert hook.is_doc_path("docs/kb/features/subject-focus.md")
     assert hook.is_doc_path("README.md")
     assert hook.is_doc_path("THIRD_PARTY_NOTICES.md")
-    assert not hook.is_doc_path("web/viewer.js")
+    assert not hook.is_doc_path("splat_studio/server.py")
 
     assert hook.is_git_commit_command("git commit -m 'feat: x'")
     assert not hook.is_git_commit_command("git status")
@@ -54,21 +58,21 @@ def test_pre_tool_use_denies_unsynced_commit() -> None:
             "args": {"CommandLine": "git commit -m 'feat: zoom'"},
         }
     }
-    denied = hook.evaluate_pre_tool_use(payload, ["web/viewer.js"])
+    denied = hook.evaluate_pre_tool_use(payload, ["splat_studio/server.py"])
     assert denied.get("decision") == "deny"
 
     allowed = hook.evaluate_pre_tool_use(
-        payload, ["web/viewer.js", "docs/kb/tools.md"]
+        payload, ["splat_studio/server.py", "docs/kb/tools.md"]
     )
     assert allowed == {}
 
     allowed_feature = hook.evaluate_pre_tool_use(
-        payload, ["web/viewer.js", "docs/kb/features/subject-focus.md"]
+        payload, ["splat_studio/server.py", "docs/kb/features/subject-focus.md"]
     )
     assert allowed_feature == {}
 
     allowed_notices = hook.evaluate_pre_tool_use(
-        payload, ["web/viewer.js", "THIRD_PARTY_NOTICES.md"]
+        payload, ["splat_studio/server.py", "THIRD_PARTY_NOTICES.md"]
     )
     assert allowed_notices == {}
 
@@ -82,7 +86,10 @@ def test_pre_tool_use_allows_non_commit_and_skip() -> None:
             "args": {"CommandLine": "git status"},
         }
     }
-    assert hook.evaluate_pre_tool_use(status_payload, ["web/viewer.js"]) == {}
+    assert (
+        hook.evaluate_pre_tool_use(status_payload, ["splat_studio/server.py"])
+        == {}
+    )
 
     skip_payload: dict[str, object] = {
         "toolCall": {
@@ -92,7 +99,10 @@ def test_pre_tool_use_allows_non_commit_and_skip() -> None:
             },
         }
     }
-    assert hook.evaluate_pre_tool_use(skip_payload, ["web/viewer.js"]) == {}
+    assert (
+        hook.evaluate_pre_tool_use(skip_payload, ["splat_studio/server.py"])
+        == {}
+    )
 
 
 def test_stop_hook_guards_uncommitted_code_only() -> None:
@@ -102,23 +112,25 @@ def test_stop_hook_guards_uncommitted_code_only() -> None:
         "continuationActive": False,
         "terminationReason": "NO_TOOL_CALL",
     }
-    res = hook.evaluate_stop(dirty_payload, ["web/viewer.js"])
+    res = hook.evaluate_stop(dirty_payload, ["splat_studio/server.py"])
     assert res.get("decision") == "continue"
 
     assert (
-        hook.evaluate_stop(dirty_payload, ["web/viewer.js", "docs/kb/tools.md"])
-        == {}
-    )
-    assert (
         hook.evaluate_stop(
-            dirty_payload,
-            ["web/viewer.js", "docs/kb/features/subject-focus.md"],
+            dirty_payload, ["splat_studio/server.py", "docs/kb/tools.md"]
         )
         == {}
     )
     assert (
         hook.evaluate_stop(
-            dirty_payload, ["web/viewer.js", "THIRD_PARTY_NOTICES.md"]
+            dirty_payload,
+            ["splat_studio/server.py", "docs/kb/features/subject-focus.md"],
+        )
+        == {}
+    )
+    assert (
+        hook.evaluate_stop(
+            dirty_payload, ["splat_studio/server.py", "THIRD_PARTY_NOTICES.md"]
         )
         == {}
     )
@@ -128,4 +140,6 @@ def test_stop_hook_guards_uncommitted_code_only() -> None:
         "continuationActive": True,
         "terminationReason": "NO_TOOL_CALL",
     }
-    assert hook.evaluate_stop(continued_payload, ["web/viewer.js"]) == {}
+    assert (
+        hook.evaluate_stop(continued_payload, ["splat_studio/server.py"]) == {}
+    )

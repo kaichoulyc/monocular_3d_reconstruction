@@ -816,3 +816,16 @@ def test_refine_birefnet_endpoint_returns_png_and_unloads_sam3(
             client.post(f"/api/jobs/{job_id}/refine-birefnet").status_code
             == 409
         )
+
+
+def test_headless_root_and_removed_video_routes() -> None:
+    """Verify headless root JSON, status fields, and removed video routes."""
+    client = TestClient(server.app)
+    root = client.get("/")
+    assert root.status_code == 200
+    assert root.json() == {"service": "splat-studio", "status": "ok"}
+    st = client.get("/api/status").json()
+    assert "ffmpeg_available" not in st
+    assert "example" not in st
+    assert client.post("/api/video/mp4", content=b"webm").status_code == 404
+    assert client.post("/api/video/sessions", json={}).status_code == 404
