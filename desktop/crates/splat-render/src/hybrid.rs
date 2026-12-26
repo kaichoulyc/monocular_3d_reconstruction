@@ -404,6 +404,19 @@ struct LoadedGlbAsset {
     bounds_max: [f32; 3],
 }
 
+/// Snapshot of live viewer render settings transferred into offline Hybrid MP4 export.
+#[derive(Debug, Clone)]
+pub struct HybridRenderSnapshot {
+    pub view_mode: HybridViewMode,
+    pub shading: HybridShading,
+    pub wireframe: bool,
+    pub brightness: f32,
+    pub accent_rgb: [f32; 3],
+    pub clear_color: wgpu::Color,
+    pub effects: SceneEffects,
+    pub item_overrides: HashMap<String, (ObjectDisplayMode, f32)>,
+}
+
 /// Multi-pass native `wgpu` Hybrid 3D renderer.
 pub struct HybridRenderer {
     target_format: wgpu::TextureFormat,
@@ -1185,6 +1198,41 @@ impl HybridRenderer {
             .unwrap_or(20.0);
 
         Ok(())
+    }
+
+    /// Apply a live viewer [`HybridRenderSnapshot`] so offline renders match the viewport.
+    pub fn apply_render_snapshot(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        snapshot: &HybridRenderSnapshot,
+    ) {
+        self.view_mode = snapshot.view_mode;
+        self.shading = snapshot.shading;
+        self.wireframe = snapshot.wireframe;
+        self.brightness = snapshot.brightness;
+        self.accent_rgb = snapshot.accent_rgb;
+        self.clear_color = snapshot.clear_color;
+        self.effects = snapshot.effects.clone();
+
+        let mut need_splat_load = Vec::new();
+        for item in &mut self.items {
+            if let Some(&(display, length_factor)) = snapshot.item_overrides.get(&item.id) {
+                item.display = display;
+                item.length_factor = length_factor;
+            }
+            if item.display == ObjectDisplayMode::Splat && item.has_splat {
+                need_splat_load.push(item.id.clone());
+            }
+        }
+        for id in need_splat_load {
+            self.ensure_object_splat_loaded(device, queue, &id);
+        }
+        if self.view_mode == HybridViewMode::Fused {
+            self.ensure_fused_loaded(device, queue);
+        }
+        self.loaded_flow_key = None;
+        self.failed_flow_key = None;
     }
 
     /// Return the number of unique `.glb` meshes currently uploaded to the GPU.

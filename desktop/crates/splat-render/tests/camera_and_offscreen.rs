@@ -3410,3 +3410,113 @@ fn test_hybrid_line_and_fx_srgb_unorm_targets_match_brightness() {
         "fs_fx channel hue shifted across sRGB/Unorm targets: unorm={fu:?} srgb={fs_px:?} ratios=({ratio_r:.3}, {ratio_b:.3})"
     );
 }
+
+#[test]
+fn test_hybrid_apply_render_snapshot_preserves_display_mode_shading_wireframe_and_length() {
+    use std::collections::HashMap;
+
+    use splat_render::{
+        HybridRenderSnapshot, HybridRenderer, HybridShading, HybridViewMode, ObjectDisplayMode,
+        SceneEffects,
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "splat_render_snapshot_parity_test_{}",
+        std::process::id()
+    ));
+    let obj_dir = tmp_dir.join("objects");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&obj_dir).unwrap();
+
+    let glb_a =
+        build_minimal_glb_bytes(&[[-1.5, -1.5, -10.0], [1.5, -1.5, -10.0], [0.0, 1.5, -10.0]]);
+    let glb_b =
+        build_minimal_glb_bytes(&[[2.0, -2.0, -10.0], [4.5, -2.0, -10.0], [3.2, 2.0, -10.0]]);
+    std::fs::write(obj_dir.join("obj_0.glb"), glb_a).unwrap();
+    std::fs::write(obj_dir.join("obj_1.glb"), glb_b).unwrap();
+
+    let manifest_path = tmp_dir.join("scene.json");
+    std::fs::write(
+        &manifest_path,
+        r#"{
+            "schema_version": 1,
+            "camera": { "fov_y_deg": 45.0, "focal_px": 800.0, "image_hw": [128, 128], "pivot_depth_m": 10.0 },
+            "objects": [
+                { "id": "obj_0", "label": "car", "glb_file": "objects/obj_0.glb", "depth_m": 10.0, "display": "mesh" },
+                { "id": "obj_1", "label": "sign", "glb_file": "objects/obj_1.glb", "depth_m": 10.0, "display": "mesh" }
+            ]
+        }"#,
+    )
+    .unwrap();
+
+    let (device, queue) = headless_device_queue();
+    let mut from_snap = HybridRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    from_snap
+        .load_scene_json(&device, &queue, &manifest_path)
+        .expect("load scene for snapshot renderer");
+
+    let mut direct = HybridRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    direct
+        .load_scene_json(&device, &queue, &manifest_path)
+        .expect("load scene for direct renderer");
+
+    let effects = SceneEffects {
+        light_boost: 1.5,
+        wind_sway: 0.4,
+        ..SceneEffects::default()
+    };
+    let clear_color = wgpu::Color {
+        r: 0.05,
+        g: 0.07,
+        b: 0.1,
+        a: 1.0,
+    };
+    let mut item_overrides = HashMap::new();
+    item_overrides.insert("obj_0".to_string(), (ObjectDisplayMode::Off, 1.8));
+    let snapshot = HybridRenderSnapshot {
+        view_mode: HybridViewMode::Meshes,
+        shading: HybridShading::Lit,
+        wireframe: true,
+        brightness: 1.6,
+        accent_rgb: [0.2, 0.8, 0.9],
+        clear_color,
+        effects: effects.clone(),
+        item_overrides,
+    };
+
+    from_snap.apply_render_snapshot(&device, &queue, &snapshot);
+
+    assert_eq!(from_snap.view_mode, HybridViewMode::Meshes);
+    assert_eq!(from_snap.shading, HybridShading::Lit);
+    assert!(from_snap.wireframe);
+    assert!((from_snap.brightness - 1.6).abs() < 1e-6);
+    assert_eq!(from_snap.accent_rgb, [0.2, 0.8, 0.9]);
+    assert_eq!(from_snap.clear_color, clear_color);
+    assert!((from_snap.effects.light_boost - 1.5).abs() < 1e-6);
+    assert!((from_snap.effects.wind_sway - 0.4).abs() < 1e-6);
+    assert_eq!(from_snap.items[0].display, ObjectDisplayMode::Off);
+    assert!((from_snap.items[0].length_factor - 1.8).abs() < 1e-6);
+    assert_eq!(from_snap.items[1].display, ObjectDisplayMode::Mesh);
+    assert!((from_snap.items[1].length_factor - 1.0).abs() < 1e-6);
+
+    direct.view_mode = HybridViewMode::Meshes;
+    direct.shading = HybridShading::Lit;
+    direct.wireframe = true;
+    direct.brightness = 1.6;
+    direct.accent_rgb = [0.2, 0.8, 0.9];
+    direct.clear_color = clear_color;
+    direct.effects = effects;
+    direct.items[0].display = ObjectDisplayMode::Off;
+    direct.items[0].length_factor = 1.8;
+
+    let pose = from_snap.home_camera_pose();
+    let snap_rgba = from_snap
+        .render_offscreen_rgba(&device, &queue, &pose, (128, 128))
+        .expect("snapshot offscreen render");
+    let direct_rgba = direct
+        .render_offscreen_rgba(&device, &queue, &pose, (128, 128))
+        .expect("direct offscreen render");
+    assert_eq!(snap_rgba, direct_rgba);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

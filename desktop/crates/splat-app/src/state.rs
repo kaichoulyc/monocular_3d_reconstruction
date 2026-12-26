@@ -19,8 +19,8 @@ use splat_models::{
     UserConfig, DEFAULT_PYTHON_BRIDGE_URL,
 };
 use splat_render::{
-    CameraMode, CameraState, FreeCameraState, HybridItemState, HybridShading, HybridViewMode,
-    ObjectDisplayMode, SceneEffects,
+    CameraMode, CameraPose, CameraState, FreeCameraState, HybridItemState, HybridRenderSnapshot,
+    HybridShading, HybridViewMode, ObjectDisplayMode, SceneEffects,
 };
 use splat_video::{ExportVideoOptions, VideoConfig};
 
@@ -244,12 +244,16 @@ pub enum WorkerCommand {
     },
     ExportCameraPathMp4 {
         spv1: Arc<Spv1Scene>,
+        home_pose: CameraPose,
+        photo_path: Option<PathBuf>,
         out_path: PathBuf,
         opts: ExportVideoOptions,
     },
     ExportHybridMp4 {
         scene_json_path: PathBuf,
-        effects: SceneEffects,
+        snapshot: Box<HybridRenderSnapshot>,
+        home_pose: CameraPose,
+        photo_path: Option<PathBuf>,
         out_path: PathBuf,
         opts: ExportVideoOptions,
     },
@@ -624,6 +628,27 @@ impl AppState {
         self.bridge_enabled = cfg.python_bridge_enabled;
         if !cfg.python_bridge_url.trim().is_empty() {
             self.bridge_url = cfg.python_bridge_url.clone();
+        }
+    }
+
+    /// Snapshot live Hybrid 3D viewer settings and item overrides for offline MP4 export.
+    pub fn hybrid_render_snapshot(&self) -> HybridRenderSnapshot {
+        let pal = crate::theme::StudioPalette::from_config(self.theme, self.accent);
+        let item_overrides = self
+            .hybrid_ui
+            .items
+            .iter()
+            .map(|it| (it.id.clone(), (it.display, it.length_factor)))
+            .collect();
+        HybridRenderSnapshot {
+            view_mode: self.hybrid_ui.view_mode,
+            shading: self.hybrid_ui.shading,
+            wireframe: self.hybrid_ui.wireframe,
+            brightness: self.hybrid_ui.brightness,
+            accent_rgb: pal.accent_rgb_f32(),
+            clear_color: pal.wgpu_clear_color(false),
+            effects: self.hybrid_ui.effects.clone(),
+            item_overrides,
         }
     }
 

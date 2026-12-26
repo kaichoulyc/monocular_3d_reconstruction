@@ -16,13 +16,15 @@ use splat_core::{
     autosave_scene, convert_splat_bytes_to_spv1, export_metric_ply, import_scene_file,
     list_autosaves, load_autosave_folder, read_image, read_image_bytes, render_focus_png_bytes,
     validate_image_header as core_validate_image_header, AutosaveWriteRequest, GrayImage,
-    LoadedAutosave, Spv1Scene, DEFAULT_SPV1_LIMIT,
+    LoadedAutosave, RgbImage, Spv1Scene, DEFAULT_SPV1_LIMIT,
 };
 use splat_infer::{InferError, InferenceEngine};
 use splat_models::{
     ComputeDevice, DownloadProgress, ModelError, ModelId, ModelState, ModelStore, UserConfig,
 };
-use splat_render::{create_headless_device, CameraPose, HybridRenderer, SplatRenderer};
+use splat_render::{
+    create_headless_device, CameraPose, HybridRenderSnapshot, HybridRenderer, SplatRenderer,
+};
 use splat_video::{export_camera_path_mp4, export_hybrid_mp4, export_loop_mp4, VideoError};
 
 use crate::mask_canvas::downscale_rgb_preview;
@@ -388,22 +390,35 @@ fn worker_loop(
             } => handle_export_mp4(gpu.as_ref(), &scene, &out_path, &config, &emit, &cancel),
             WorkerCommand::ExportCameraPathMp4 {
                 spv1,
+                home_pose,
+                photo_path,
                 out_path,
                 opts,
-            } => {
-                handle_export_camera_path_mp4(gpu.as_ref(), &spv1, &out_path, &opts, &emit, &cancel)
-            }
+            } => handle_export_camera_path_mp4(
+                gpu.as_ref(),
+                &spv1,
+                home_pose,
+                photo_path.as_deref(),
+                &out_path,
+                opts,
+                &emit,
+                &cancel,
+            ),
             WorkerCommand::ExportHybridMp4 {
                 scene_json_path,
-                effects,
+                snapshot,
+                home_pose,
+                photo_path,
                 out_path,
                 opts,
             } => handle_export_hybrid_mp4(
                 gpu.as_ref(),
                 &scene_json_path,
-                &effects,
+                &snapshot,
+                home_pose,
+                photo_path.as_deref(),
                 &out_path,
-                &opts,
+                opts,
                 &emit,
                 &cancel,
             ),
@@ -1161,11 +1176,36 @@ fn handle_export_mp4(
     );
 }
 
+fn load_full_res_overlay_photo(
+    photo_path: Option<&Path>,
+    fallback: Option<RgbImage>,
+    enabled: bool,
+) -> Option<RgbImage> {
+    if !enabled {
+        return None;
+    }
+    if let Some(path) = photo_path {
+        match read_image(path) {
+            Ok((rgb, _)) => return Some(rgb),
+            Err(err) => {
+                eprintln!(
+                    "[video] failed to load full-res overlay photo {}: {err}",
+                    path.display()
+                );
+            }
+        }
+    }
+    fallback
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_export_camera_path_mp4(
     gpu: Option<&(wgpu::Device, wgpu::Queue)>,
     spv1: &splat_core::Spv1Scene,
+    home_pose: CameraPose,
+    photo_path: Option<&Path>,
     out_path: &Path,
-    opts: &splat_video::ExportVideoOptions,
+    mut opts: splat_video::ExportVideoOptions,
     emit: &(dyn Fn(WorkerEvent) + Sync),
     cancel: &AtomicBool,
 ) {
@@ -1189,21 +1229,21 @@ fn handle_export_camera_path_mp4(
     };
     let mut renderer = SplatRenderer::new(device, wgpu::TextureFormat::Rgba8Unorm);
     renderer.upload_spv1(device, queue, spv1);
-    let med = spv1.center_depth.max(0.5);
-    let home = CameraPose {
-        position: [0.0, 0.0, 0.0],
-        target: [0.0, 0.0, med],
-        fov_deg: spv1.vertical_fov_deg(),
-    };
+    let fallback = opts.overlay_photo.take();
+    opts.overlay_photo = load_full_res_overlay_photo(
+        photo_path,
+        fallback,
+        opts.camera_motion.overlay_transition.enabled,
+    );
     emit_video_result(
         export_camera_path_mp4(
             device,
             queue,
             &mut renderer,
             (spv1.width, spv1.height),
-            home,
+            home_pose,
             out_path,
-            opts,
+            &opts,
             &|done, total| {
                 emit(WorkerEvent::VideoProgress {
                     done_frames: done,
@@ -1217,12 +1257,15 @@ fn handle_export_camera_path_mp4(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_export_hybrid_mp4(
     gpu: Option<&(wgpu::Device, wgpu::Queue)>,
     scene_json_path: &Path,
-    effects: &splat_render::SceneEffects,
+    snapshot: &HybridRenderSnapshot,
+    home_pose: CameraPose,
+    photo_path: Option<&Path>,
     out_path: &Path,
-    opts: &splat_video::ExportVideoOptions,
+    mut opts: splat_video::ExportVideoOptions,
     emit: &(dyn Fn(WorkerEvent) + Sync),
     cancel: &AtomicBool,
 ) {
@@ -1253,16 +1296,21 @@ fn handle_export_hybrid_mp4(
         });
         return;
     }
-    hybrid.effects = effects.clone();
-    let home = hybrid.home_camera_pose();
+    hybrid.apply_render_snapshot(device, queue, snapshot);
+    let fallback = opts.overlay_photo.take();
+    opts.overlay_photo = load_full_res_overlay_photo(
+        photo_path,
+        fallback,
+        opts.camera_motion.overlay_transition.enabled,
+    );
     emit_video_result(
         export_hybrid_mp4(
             device,
             queue,
             &mut hybrid,
-            home,
+            home_pose,
             out_path,
-            opts,
+            &opts,
             &|done, total| {
                 emit(WorkerEvent::VideoProgress {
                     done_frames: done,
@@ -1641,5 +1689,44 @@ mod tests {
         assert_eq!(spv.orbit_distance, Some(5.0));
         assert_eq!(spv.max_tilt_deg, Some(15.0));
         assert!((spv.ewa_filter - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn load_full_res_overlay_photo_respects_enabled_full_res_and_fallback() {
+        let dir = std::env::temp_dir().join(format!(
+            "splat_app_overlay_photo_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let photo_path = dir.join("full.png");
+        let full_img = image::RgbImage::from_pixel(16, 12, image::Rgb([200, 100, 50]));
+        full_img.save(&photo_path).unwrap();
+
+        let fallback = RgbImage {
+            width: 4,
+            height: 3,
+            data: vec![10u8; 4 * 3 * 3],
+        };
+
+        assert!(
+            load_full_res_overlay_photo(Some(&photo_path), Some(fallback.clone()), false).is_none()
+        );
+
+        let loaded = load_full_res_overlay_photo(Some(&photo_path), Some(fallback.clone()), true)
+            .expect("should decode full-res photo");
+        assert_eq!((loaded.width, loaded.height), (16, 12));
+        assert_eq!(&loaded.data[0..3], &[200, 100, 50]);
+
+        let fb = load_full_res_overlay_photo(None, Some(fallback.clone()), true)
+            .expect("should use fallback when path is None");
+        assert_eq!(fb, fallback);
+
+        let missing = dir.join("missing.png");
+        let fb_missing = load_full_res_overlay_photo(Some(&missing), Some(fallback.clone()), true)
+            .expect("should use fallback when file cannot be read");
+        assert_eq!(fb_missing, fallback);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -18,8 +18,8 @@ pub use camera::{
 pub use hybrid::{
     beam_direction_cv, build_fx_geometry_for_test, default_sway_params, is_default_wind_type,
     is_hanging_sway_type, is_light_prop_type, is_object_wind_enabled, normalize_object_type_key,
-    HybridItemState, HybridRenderer, ProjectedTag, GROUND_SWAY_KEYWORDS, HANGING_SWAY_KEYWORDS,
-    LIGHT_PROP_KEYWORDS,
+    HybridItemState, HybridRenderSnapshot, HybridRenderer, ProjectedTag, GROUND_SWAY_KEYWORDS,
+    HANGING_SWAY_KEYWORDS, LIGHT_PROP_KEYWORDS,
 };
 pub use hybrid_types::{
     cv_to_gltf_pos, gltf_to_cv_pos, resolve_initial_display, CameraKeyframeData, CameraMotionData,

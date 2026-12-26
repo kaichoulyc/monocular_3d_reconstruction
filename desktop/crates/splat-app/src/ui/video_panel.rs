@@ -542,19 +542,42 @@ pub fn render_video_panel(
             state.progress_pct = Some(0);
             let mut opts = state.video_options.clone();
             opts.camera_motion = state.hybrid_ui.effects.camera_motion.clone();
-            opts.overlay_photo = state.preview_photo.clone();
+            let photo_path = state.active_photo_path.clone();
+            opts.overlay_photo =
+                if opts.camera_motion.overlay_transition.enabled && photo_path.is_none() {
+                    state.preview_photo.clone()
+                } else {
+                    None
+                };
             if is_hybrid {
                 if let Some(hyb_path) = state.hybrid_ui.scene_json_path.clone() {
+                    let z = state.hybrid_ui.home_pivot_depth_m.max(0.5);
+                    let home_pose = CameraPose {
+                        position: [0.0, 0.0, 0.0],
+                        target: [0.0, 0.0, z],
+                        fov_deg: state.hybrid_ui.home_fov_deg.clamp(5.0, 140.0),
+                    };
                     worker.send(WorkerCommand::ExportHybridMp4 {
                         scene_json_path: hyb_path,
-                        effects: state.hybrid_ui.effects.clone(),
+                        snapshot: Box::new(state.hybrid_render_snapshot()),
+                        home_pose,
+                        photo_path,
                         out_path: out,
                         opts,
                     });
                 }
             } else if let Some(spv1) = state.active_spv1() {
+                let home_free = state.home_free_camera();
+                let (_, pos, _) = free_orbit_camera_pose(&home_free);
+                let home_pose = CameraPose {
+                    position: pos,
+                    target: home_free.target,
+                    fov_deg: home_free.fov_deg,
+                };
                 worker.send(WorkerCommand::ExportCameraPathMp4 {
                     spv1,
+                    home_pose,
+                    photo_path,
                     out_path: out,
                     opts,
                 });
