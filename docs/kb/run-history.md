@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `6d2e4d3 (+ bridge auto-start)`
+Verified against: `b094fe4 (+ bridge process-tree shutdown)`
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -821,3 +821,15 @@ Verified against: `6d2e4d3 (+ bridge auto-start)`
   - `cargo fmt --manifest-path desktop/Cargo.toml --all --check`: **passed**.
   - `cargo clippy --workspace --all-targets --manifest-path desktop/Cargo.toml -- -D warnings`: **passed (0 warnings)**.
   - `cargo test --workspace --manifest-path desktop/Cargo.toml`: **`250 passed, 0 failed, 1 ignored`**.
+
+## 2026-12-26 — Kill Full Python Backend Process Tree on App Shutdown (`desktop/`)
+- **Root cause**: `uv`-created `.venv\Scripts\python.exe` is a 45 KB trampoline launcher stub spawning the real CPython process as a child; `Child::kill()` only killed the stub, leaving `uvicorn`/CUDA orphaned on port `8765`. `ManagedBridgeProcess` also lacked a `closed` latch preventing late spawns racing `request_shutdown()`.
+- **Changes**:
+  - Added Windows-only `windows = "0.62"` features (`Win32_Foundation`, `Win32_System_JobObjects`, `Win32_System_Threading`) in `desktop/crates/splat-app/Cargo.toml`.
+  - Upgraded `ManagedBridgeProcess` (`bridge_launcher.rs`) with `WindowsProcessJob` (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + hidden `taskkill /PID /T /F` fallback), Unix `process_group(0)` + `-pgid` `TERM`/`KILL` termination, mutex-released termination, and `shutdown()` `closed` latch (used by `WorkerHandle::request_shutdown` and `Drop`).
+  - Kept `stop()` non-latching for mid-session retry/cancel flows inside `try_start_and_wait_for_bridge`.
+  - Added `managed_bridge_shutdown_kills_entire_process_tree_and_blocks_respawn` Windows unit test verifying grandchild termination and post-shutdown respawn rejection.
+- **Verification (Windows x64)**:
+  - `cargo fmt --manifest-path desktop/Cargo.toml --all --check`: **passed**.
+  - `cargo clippy --workspace --all-targets --manifest-path desktop/Cargo.toml -- -D warnings`: **passed (0 warnings)**.
+  - `cargo test --workspace --manifest-path desktop/Cargo.toml`: **`251 passed, 0 failed, 1 ignored`** (including `managed_bridge_shutdown_kills_entire_process_tree_and_blocks_respawn`).

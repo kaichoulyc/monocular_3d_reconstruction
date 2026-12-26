@@ -32,17 +32,170 @@ pub struct BackendLaunchSpec {
 
 /// Manages a single Python/CUDA bridge child process owned by this app instance.
 #[derive(Debug, Default)]
-pub struct ManagedBridgeProcess(Mutex<Option<Child>>);
+struct ManagedBridgeInner {
+    child: Option<ManagedChild>,
+    closed: bool,
+}
+
+#[derive(Debug)]
+struct ManagedChild {
+    child: Child,
+    #[cfg(target_os = "windows")]
+    job: Option<WindowsProcessJob>,
+}
+
+#[cfg(target_os = "windows")]
+struct WindowsProcessJob(windows::Win32::Foundation::HANDLE);
+
+#[cfg(target_os = "windows")]
+// SAFETY: A Win32 Job Object HANDLE can safely be sent and synchronized across threads.
+unsafe impl Send for WindowsProcessJob {}
+#[cfg(target_os = "windows")]
+// SAFETY: Access is serialized through ManagedBridgeProcess's Mutex and exclusive Drop.
+unsafe impl Sync for WindowsProcessJob {}
+
+#[cfg(target_os = "windows")]
+impl std::fmt::Debug for WindowsProcessJob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("WindowsProcessJob").field(&self.0).finish()
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl WindowsProcessJob {
+    fn create_kill_on_close() -> Option<Self> {
+        use std::ffi::c_void;
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::JobObjects::{
+            CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+
+        // SAFETY: Passing None creates an anonymous job object with default security attributes.
+        let handle = unsafe { CreateJobObjectW(None, None) }.ok()?;
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: `info` is valid for the size passed to SetInformationJobObject.
+        let ok = unsafe {
+            SetInformationJobObject(
+                handle,
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast::<c_void>(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        }
+        .is_ok();
+        if !ok {
+            // SAFETY: CloseHandle releases the newly created valid job handle on failure.
+            let _ = unsafe { CloseHandle(handle) };
+            return None;
+        }
+        Some(Self(handle))
+    }
+
+    fn assign_process(&self, child: &Child) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::JobObjects::AssignProcessToJobObject;
+
+        let proc_handle = HANDLE(child.as_raw_handle());
+        // SAFETY: Both `self.0` and `proc_handle` are valid open handles for the duration of the call.
+        unsafe { AssignProcessToJobObject(self.0, proc_handle) }.is_ok()
+    }
+
+    fn terminate_and_close(&mut self) -> bool {
+        use windows::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows::Win32::System::JobObjects::TerminateJobObject;
+
+        if self.0.is_invalid() {
+            return false;
+        }
+        // SAFETY: `self.0` is a valid job object handle owned exclusively by `self`.
+        let terminated = unsafe { TerminateJobObject(self.0, 1) }.is_ok();
+        // SAFETY: Release handle once and clear it so Drop never double-closes.
+        let _ = unsafe { CloseHandle(self.0) };
+        self.0 = HANDLE::default();
+        terminated
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for WindowsProcessJob {
+    fn drop(&mut self) {
+        let _ = self.terminate_and_close();
+    }
+}
+
+fn terminate_managed_child(mut managed: ManagedChild) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+
+        let pid = managed.child.id();
+        let killed_via_job = managed
+            .job
+            .as_mut()
+            .is_some_and(WindowsProcessJob::terminate_and_close);
+        if !killed_via_job {
+            let _ = Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+        }
+        let _ = managed.child.kill();
+        let _ = managed.child.wait();
+    }
+    #[cfg(unix)]
+    {
+        let pgid = format!("-{}", managed.child.id());
+        let _ = Command::new("kill")
+            .args(["-TERM", &pgid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        for _ in 0..6 {
+            match managed.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+                Err(_) => break,
+            }
+        }
+        let _ = Command::new("kill")
+            .args(["-KILL", &pgid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = managed.child.kill();
+        let _ = managed.child.wait();
+    }
+    #[cfg(not(any(target_os = "windows", unix)))]
+    {
+        let _ = managed.child.kill();
+        let _ = managed.child.wait();
+    }
+}
+
+/// Manages a single Python/CUDA bridge child process owned by this app instance.
+#[derive(Debug, Default)]
+pub struct ManagedBridgeProcess(Mutex<ManagedBridgeInner>);
 
 impl ManagedBridgeProcess {
-    /// Spawn `spec` if no managed child process is already running.
+    /// Spawn `spec` if no managed child process is already running and shutdown has not started.
     pub fn spawn(&self, spec: &BackendLaunchSpec, log_path: &Path) -> Result<(), String> {
-        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(child) = guard.as_mut() {
-            match child.try_wait() {
+        let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.closed {
+            return Err("App is shutting down.".to_string());
+        }
+        if let Some(managed) = inner.child.as_mut() {
+            match managed.child.try_wait() {
                 Ok(None) => return Ok(()),
                 Ok(Some(_)) | Err(_) => {
-                    *guard = None;
+                    inner.child = None;
                 }
             }
         }
@@ -55,9 +208,15 @@ impl ManagedBridgeProcess {
             .stdout(stdout)
             .stderr(stderr);
         #[cfg(target_os = "windows")]
-        {
+        let job = {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(CREATE_NO_WINDOW);
+            WindowsProcessJob::create_kill_on_close()
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
         }
 
         let child = cmd.spawn().map_err(|e| {
@@ -66,40 +225,60 @@ impl ManagedBridgeProcess {
                 spec.program.display()
             )
         })?;
-        *guard = Some(child);
+        #[cfg(target_os = "windows")]
+        let attached_job = job.filter(|j| j.assign_process(&child));
+        inner.child = Some(ManagedChild {
+            child,
+            #[cfg(target_os = "windows")]
+            job: attached_job,
+        });
         Ok(())
     }
 
     /// Return `Some(status)` if the managed child has exited (clearing the slot).
     pub fn try_exit_status(&self) -> Option<ExitStatus> {
-        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let child = guard.as_mut()?;
-        match child.try_wait() {
+        let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let managed = inner.child.as_mut()?;
+        match managed.child.try_wait() {
             Ok(Some(status)) => {
-                *guard = None;
+                inner.child = None;
                 Some(status)
             }
             Ok(None) => None,
             Err(_) => {
-                *guard = None;
+                inner.child = None;
                 None
             }
         }
     }
 
-    /// Terminate the managed child process if one was spawned by this app instance.
+    /// Terminate the managed child process tree while keeping future spawns allowed.
     pub fn stop(&self) {
-        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(mut child) = guard.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+        let managed = {
+            let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            inner.child.take()
+        };
+        if let Some(child) = managed {
+            terminate_managed_child(child);
+        }
+    }
+
+    /// Permanently shut down the managed backend process tree and prevent any future spawns.
+    pub fn shutdown(&self) {
+        let managed = {
+            let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            inner.closed = true;
+            inner.child.take()
+        };
+        if let Some(child) = managed {
+            terminate_managed_child(child);
         }
     }
 }
 
 impl Drop for ManagedBridgeProcess {
     fn drop(&mut self) {
-        self.stop();
+        self.shutdown();
     }
 }
 
@@ -505,5 +684,108 @@ mod tests {
         assert_eq!(read_log_tail(&path, 2).as_deref(), Some("line3\nline4"));
         assert_eq!(read_log_tail(&path, 0), None);
         let _ = fs::remove_file(path);
+    }
+
+    #[cfg(target_os = "windows")]
+    fn is_windows_pid_alive(pid: u32) -> bool {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+
+        const STILL_ACTIVE: u32 = 259;
+        // SAFETY: OpenProcess queries an arbitrary PID with limited read-only access.
+        let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+        else {
+            return false;
+        };
+        let mut exit_code = 0u32;
+        // SAFETY: `handle` is valid and `exit_code` points to writable stack memory.
+        let ok = unsafe { GetExitCodeProcess(handle, &mut exit_code) }.is_ok();
+        // SAFETY: Release the temporary process handle.
+        let _ = unsafe { CloseHandle(handle) };
+        ok && exit_code == STILL_ACTIVE
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn managed_bridge_shutdown_kills_entire_process_tree_and_blocks_respawn() {
+        use std::os::windows::process::CommandExt;
+        use std::time::{Duration, Instant};
+
+        let suffix = unique_suffix();
+        let pid_file = std::env::temp_dir().join(format!("splat_grandchild_{suffix}.pid"));
+        let log_path = std::env::temp_dir().join(format!("splat_tree_{suffix}.log"));
+        let escaped_pid = pid_file.to_string_lossy().replace('\'', "''");
+        let script = format!(
+            "$p = Start-Process powershell.exe -ArgumentList '-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 60' -PassThru -WindowStyle Hidden; Set-Content -Path '{escaped_pid}' -Value $p.Id; Start-Sleep -Seconds 60"
+        );
+        let spec = BackendLaunchSpec {
+            program: PathBuf::from("powershell.exe"),
+            args: vec![
+                "-NoProfile".to_string(),
+                "-NonInteractive".to_string(),
+                "-Command".to_string(),
+                script,
+            ],
+            working_dir: std::env::temp_dir(),
+        };
+
+        let managed = ManagedBridgeProcess::default();
+        managed.spawn(&spec, &log_path).expect("spawn parent");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let grandchild_pid = loop {
+            if let Ok(text) = fs::read_to_string(&pid_file) {
+                if let Ok(pid) = text.trim().parse::<u32>() {
+                    break Some(pid);
+                }
+            }
+            if Instant::now() >= deadline {
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+
+        let Some(grandchild_pid) = grandchild_pid else {
+            managed.shutdown();
+            let _ = fs::remove_file(&pid_file);
+            let _ = fs::remove_file(&log_path);
+            panic!("timed out waiting for grandchild pid file");
+        };
+
+        let alive_before = is_windows_pid_alive(grandchild_pid);
+        managed.shutdown();
+        let dead_deadline = Instant::now() + Duration::from_secs(3);
+        let mut alive_after = is_windows_pid_alive(grandchild_pid);
+        while alive_after && Instant::now() < dead_deadline {
+            std::thread::sleep(Duration::from_millis(100));
+            alive_after = is_windows_pid_alive(grandchild_pid);
+        }
+        if alive_after {
+            let _ = Command::new("taskkill")
+                .args(["/PID", &grandchild_pid.to_string(), "/F"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+        }
+        let _ = fs::remove_file(&pid_file);
+        let _ = fs::remove_file(&log_path);
+
+        assert!(
+            alive_before,
+            "expected grandchild PID {grandchild_pid} to be alive before shutdown"
+        );
+        assert!(
+            !alive_after,
+            "expected grandchild PID {grandchild_pid} to be terminated on shutdown"
+        );
+        assert!(managed.try_exit_status().is_none());
+        assert!(
+            managed.spawn(&spec, &log_path).is_err(),
+            "expected spawn after shutdown to fail"
+        );
     }
 }

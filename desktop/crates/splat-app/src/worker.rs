@@ -304,7 +304,7 @@ impl WorkerHandle {
     pub fn request_shutdown(&mut self) {
         self.shutdown_flag.store(true, Ordering::Relaxed);
         self.cancel_active();
-        self.managed_bridge.stop();
+        self.managed_bridge.shutdown();
         drop(self.cmd_tx.take());
     }
 

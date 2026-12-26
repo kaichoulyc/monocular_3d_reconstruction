@@ -3644,6 +3644,7 @@ dependencies = [
  "splat-render",
  "splat-video",
  "wgpu",
+ "windows",
 ]
 
 [[package]]

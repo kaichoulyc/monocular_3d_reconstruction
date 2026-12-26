@@ -28,3 +28,10 @@ splat-models = { path = "../splat-models" }
 splat-render = { path = "../splat-render" }
 splat-video = { path = "../splat-video" }
 wgpu = { workspace = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
