@@ -6,6 +6,26 @@ use splat_infer::StageTiming;
 use crate::state::{AppMode, AppState, ViewTab};
 use crate::theme::{dock_label, StudioPalette};
 
+const STAGE_CARD_MIN_WIDTH: f32 = 160.0;
+const STAGE_CARD_GAP: f32 = 8.0;
+
+/// Compute `(columns, card_width)` so stage cards evenly fill `avail_width`
+/// without overflowing outside the bottom telemetry panel.
+pub fn stage_card_grid_layout(avail_width: f32, stage_count: usize) -> (usize, f32) {
+    let count = stage_count.max(1);
+    let width = if avail_width.is_finite() {
+        avail_width.max(120.0)
+    } else {
+        STAGE_CARD_MIN_WIDTH
+    };
+    let cols = (((width + STAGE_CARD_GAP) / (STAGE_CARD_MIN_WIDTH + STAGE_CARD_GAP)).floor()
+        as usize)
+        .clamp(1, count);
+    let total_gap = STAGE_CARD_GAP * cols.saturating_sub(1) as f32;
+    let card_w = ((width - total_gap) / cols as f32).max(100.0);
+    (cols, card_w)
+}
+
 /// Compute total elapsed seconds across completed `stage_timings` plus the live running stage
 /// without double-counting any stage already present in `stage_timings`.
 pub fn compute_live_total_seconds(
@@ -84,82 +104,113 @@ pub fn render_telemetry_bar(ui: &mut egui::Ui, pal: &StudioPalette, state: &mut 
                     });
                 });
                 ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    for &(id, label) in stages {
-                        let done = state.stage_timings.iter().find(|t| t.stage == id);
-                        let is_active = state.current_stage.as_deref() == Some(id);
-                        let is_slowest = done.is_some() && slowest_stage == Some(id);
-                        let secs = done
-                            .map(|t| t.seconds)
-                            .or_else(|| {
-                                is_active
-                                    .then(|| {
-                                        state.stage_started_at.map(|t0| t0.elapsed().as_secs_f32())
-                                    })
-                                    .flatten()
-                            })
-                            .unwrap_or(0.0);
-                        let share = if total_s > 0.001 {
-                            (secs / total_s).clamp(0.0, 1.0)
-                        } else if is_active {
-                            0.4
-                        } else {
-                            0.0
-                        };
-                        EguiFrame::new()
-                            .fill(if is_active || is_slowest {
-                                pal.accent_soft
-                            } else {
-                                pal.elevated
-                            })
-                            .stroke(Stroke::new(
-                                1.0,
-                                if is_active || is_slowest {
-                                    pal.accent_border
-                                } else {
-                                    pal.border
-                                },
-                            ))
-                            .corner_radius(CornerRadius::same(5))
-                            .inner_margin(Margin::symmetric(8, 5))
-                            .show(ui, |ui| {
-                                ui.set_min_width(126.0);
-                                ui.vertical(|ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.label(RichText::new(label).size(10.5).color(pal.muted));
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                let t_str = if done.is_some() || is_active {
-                                                    fmt_duration(secs)
-                                                } else {
-                                                    "—".to_string()
-                                                };
-                                                ui.label(
-                                                    RichText::new(t_str)
-                                                        .monospace()
-                                                        .size(10.5)
-                                                        .color(pal.text),
-                                                );
-                                            },
-                                        );
-                                    });
-                                    let (bar_rect, _) = ui.allocate_exact_size(
-                                        Vec2::new(116.0, 3.0),
-                                        egui::Sense::hover(),
-                                    );
-                                    ui.painter().rect_filled(bar_rect, 2.0, pal.control);
-                                    if share > 0.0 {
-                                        let fill = egui::Rect::from_min_size(
-                                            bar_rect.min,
-                                            Vec2::new(bar_rect.width() * share, bar_rect.height()),
-                                        );
-                                        ui.painter().rect_filled(fill, 2.0, pal.accent);
-                                    }
-                                });
-                            });
+                let (cols, card_w) = stage_card_grid_layout(ui.available_width(), stages.len());
+                for (row_idx, row) in stages.chunks(cols).enumerate() {
+                    if row_idx > 0 {
+                        ui.add_space(6.0);
                     }
-                });
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = STAGE_CARD_GAP;
+                        for &(id, label) in row {
+                            let done = state.stage_timings.iter().find(|t| t.stage == id);
+                            let is_active = state.current_stage.as_deref() == Some(id);
+                            let is_slowest = done.is_some() && slowest_stage == Some(id);
+                            let secs = done
+                                .map(|t| t.seconds)
+                                .or_else(|| {
+                                    is_active
+                                        .then(|| {
+                                            state
+                                                .stage_started_at
+                                                .map(|t0| t0.elapsed().as_secs_f32())
+                                        })
+                                        .flatten()
+                                })
+                                .unwrap_or(0.0);
+                            let share = if total_s > 0.001 {
+                                (secs / total_s).clamp(0.0, 1.0)
+                            } else if is_active {
+                                0.4
+                            } else {
+                                0.0
+                            };
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(card_w, 0.0),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    ui.set_width(card_w);
+                                    ui.set_max_width(card_w);
+                                    EguiFrame::new()
+                                        .fill(if is_active || is_slowest {
+                                            pal.accent_soft
+                                        } else {
+                                            pal.elevated
+                                        })
+                                        .stroke(Stroke::new(
+                                            1.0,
+                                            if is_active || is_slowest {
+                                                pal.accent_border
+                                            } else {
+                                                pal.border
+                                            },
+                                        ))
+                                        .corner_radius(CornerRadius::same(5))
+                                        .inner_margin(Margin::symmetric(8, 5))
+                                        .show(ui, |ui| {
+                                            let inner_w = (card_w - 18.0).max(80.0);
+                                            ui.set_width(inner_w);
+                                            ui.set_max_width(inner_w);
+                                            ui.vertical(|ui| {
+                                                ui.horizontal(|ui| {
+                                                    ui.label(
+                                                        RichText::new(label)
+                                                            .size(10.5)
+                                                            .color(pal.muted),
+                                                    );
+                                                    ui.with_layout(
+                                                        Layout::right_to_left(Align::Center),
+                                                        |ui| {
+                                                            let t_str =
+                                                                if done.is_some() || is_active {
+                                                                    fmt_duration(secs)
+                                                                } else {
+                                                                    "—".to_string()
+                                                                };
+                                                            ui.label(
+                                                                RichText::new(t_str)
+                                                                    .monospace()
+                                                                    .size(10.5)
+                                                                    .color(pal.text),
+                                                            );
+                                                        },
+                                                    );
+                                                });
+                                                let (bar_rect, _) = ui.allocate_exact_size(
+                                                    Vec2::new(inner_w, 3.0),
+                                                    egui::Sense::hover(),
+                                                );
+                                                ui.painter().rect_filled(
+                                                    bar_rect,
+                                                    2.0,
+                                                    pal.control,
+                                                );
+                                                if share > 0.0 {
+                                                    let fill = egui::Rect::from_min_size(
+                                                        bar_rect.min,
+                                                        Vec2::new(
+                                                            bar_rect.width() * share,
+                                                            bar_rect.height(),
+                                                        ),
+                                                    );
+                                                    ui.painter().rect_filled(fill, 2.0, pal.accent);
+                                                }
+                                            });
+                                        });
+                                },
+                            );
+                        }
+                    });
+                }
                 ui.add_space(6.0);
                 ui.separator();
             }
@@ -337,5 +388,105 @@ mod tests {
         assert_eq!(active_hybrid_fps(&state), None);
         state.hybrid_ui.fps = 59.4;
         assert_eq!(active_hybrid_fps(&state), Some(59.4));
+    }
+
+    #[test]
+    fn stage_card_grid_layout_fits_within_available_width() {
+        for avail in [960.0, 1336.0, 500.0, 180.0] {
+            let (cols, card_w) = stage_card_grid_layout(avail, 5);
+            let total_w = cols as f32 * card_w + STAGE_CARD_GAP * cols.saturating_sub(1) as f32;
+            assert!(
+                total_w <= avail + 0.05,
+                "avail={avail} cols={cols} card_w={card_w} total_w={total_w}"
+            );
+        }
+        assert_eq!(stage_card_grid_layout(960.0, 5).0, 5);
+        assert_eq!(stage_card_grid_layout(1336.0, 5).0, 5);
+        assert!((2..=3).contains(&stage_card_grid_layout(500.0, 5).0));
+        assert_eq!(stage_card_grid_layout(f32::NAN, 0).0, 1);
+    }
+
+    fn collect_text_rects(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+        match shape {
+            egui::Shape::Text(ts) => {
+                out.push((ts.galley.text().to_string(), ts.visual_bounding_rect()));
+            }
+            egui::Shape::Vec(shapes) => {
+                for inner in shapes {
+                    collect_text_rects(inner, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn expanded_telemetry_bar_keeps_all_stage_cards_inside_viewport() {
+        let ctx = egui::Context::default();
+        let pal = StudioPalette::from_config(
+            splat_models::ThemeMode::Dark,
+            splat_models::AccentPreset::Amber,
+        );
+        let mut state = AppState::new();
+        state.telemetry_expanded = true;
+        state.mode = AppMode::FullScene;
+        state.last_pipeline_mode = Some(AppMode::FullScene);
+        state.last_pipeline_was_bridge_full = true;
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    Vec2::new(960.0, 640.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw_input, |ui| {
+                render_telemetry_bar(ui, &pal, &mut state);
+                egui::CentralPanel::default().show(ui, |_| {});
+            });
+            output.textures_delta.clear();
+            texts.clear();
+            for cs in &output.shapes {
+                collect_text_rects(&cs.shape, &mut texts);
+            }
+        }
+
+        let expected = [
+            "Detect objects",
+            "3D geometry",
+            "Warm 3DGS fit",
+            "Tiled Difix refine",
+            "Pack preview",
+        ];
+        for label in expected {
+            let found = texts
+                .iter()
+                .find(|(text, _)| text == label)
+                .map(|(_, rect)| *rect);
+            let rect = found.unwrap_or_else(|| {
+                let seen: Vec<&str> = texts.iter().map(|(t, _)| t.as_str()).collect();
+                panic!("missing painted stage label '{label}'; seen: {seen:?}");
+            });
+            assert!(
+                rect.left() >= 0.0 && rect.right() <= 960.0,
+                "stage label '{label}' rendered out of bounds: {rect:?}"
+            );
+        }
+        let rights: Vec<f32> = expected
+            .iter()
+            .filter_map(|label| {
+                texts
+                    .iter()
+                    .find(|(t, _)| t == label)
+                    .map(|(_, r)| r.left())
+            })
+            .collect();
+        for pair in rights.windows(2) {
+            assert!(
+                pair[1] > pair[0],
+                "expected stage cards arranged left-to-right on 960px wide viewport: {rights:?}"
+            );
+        }
     }
 }

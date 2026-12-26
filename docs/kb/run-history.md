@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `27dc64c (+ MPO JPEG support)`
+Verified against: `462039c (+ telemetry stage grid fix)`
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -843,3 +843,13 @@ Verified against: `27dc64c (+ MPO JPEG support)`
   - Root: `ruff format --check`, `ruff check`, `mypy` (3 files) passed; `pytest tests/test_windows_compat.py tests/test_autosave.py -v` **16 passed**.
   - `tools/gs_refine`: `ruff format --check`, `ruff check`, `mypy` (2 files) passed; `pytest tests/test_config_and_io.py -v` **11 passed**.
   - Live `DSC_2525.JPG` check: `read_image` returned `(3712, 5568, 3) uint8`, focal `18250.667`, ext `.jpg`; `load_and_prepare_image(..., max_edge=1024)` returned `(680, 1024, 3) uint8`, focal `3356.444`, `orig_hw=(3712, 5568)`.
+
+## 2026-12-26 — Fix Expanded Processing Stages Card Overflow (`desktop/`)
+- **Root cause**: `render_telemetry_bar` (`telemetry_bar.rs`) placed stage cards inside `ui.horizontal_wrapped`, and each card's inner `Layout::right_to_left` expanded to consume the entire remaining panel width (only `min_width = 126` was set, no `max_width`), pushing stages 2..N off-screen to the right.
+- **Changes**:
+  - Replaced `horizontal_wrapped` with explicit responsive rows computed by `stage_card_grid_layout(avail_width, stage_count)` using bounded `allocate_ui_with_layout` / `set_width` / `set_max_width` cards (`inner_w = card_w - 18`).
+  - Added `stage_card_grid_layout_fits_within_available_width` and headless `egui` test `expanded_telemetry_bar_keeps_all_stage_cards_inside_viewport`.
+- **Verification (Windows x64)**:
+  - `cargo fmt --manifest-path desktop/Cargo.toml --all --check`: **passed**.
+  - `cargo clippy --workspace --all-targets --manifest-path desktop/Cargo.toml -- -D warnings`: **passed (0 warnings)**.
+  - `cargo test --workspace --manifest-path desktop/Cargo.toml`: **`253 passed, 0 failed, 1 ignored`** (including `stage_card_grid_layout_fits_within_available_width` and `expanded_telemetry_bar_keeps_all_stage_cards_inside_viewport`).
