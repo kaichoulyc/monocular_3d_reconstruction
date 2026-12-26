@@ -32,8 +32,8 @@ pub const DEFAULT_SPLAT_LIMIT: usize = 1_000_000;
 /// Maximum edge length in pixels for sidebar/viewport photo preview thumbnails.
 pub const PREVIEW_MAX_EDGE: u32 = 1400;
 
-/// Built-in sample image (`web/assets/example.webp`) embedded directly into the desktop binary.
-pub const EXAMPLE_WEBP_BYTES: &[u8] = include_bytes!("../../../../web/assets/example.webp");
+/// Built-in sample image (`assets/example.webp`) embedded directly into the desktop binary.
+pub const EXAMPLE_WEBP_BYTES: &[u8] = include_bytes!("../../../../assets/example.webp");
 
 /// Display name for the embedded sample photo.
 pub const EXAMPLE_DISPLAY_NAME: &str = "Eileen Collins (Sample)";

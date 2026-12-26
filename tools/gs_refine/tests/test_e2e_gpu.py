@@ -13,9 +13,7 @@ from plyfile import PlyData
 
 from gs_refine.cli import main
 
-SAMPLE_IMAGE = (
-    Path(__file__).resolve().parents[3] / "web" / "assets" / "example.webp"
-)
+SAMPLE_IMAGE = Path(__file__).resolve().parents[3] / "assets" / "example.webp"
 _MIN_SOURCE_PSNR_DB = 28.0
 _MAX_PEAK_VRAM_MB = 15_500.0
 
@@ -56,7 +54,7 @@ def _assert_valid_ply(
 
 
 def test_e2e_no_difix_on_example_webp(tmp_path: Path) -> None:
-    """Run live GPU pipeline with --no-difix on web/assets/example.webp."""
+    """Run live GPU pipeline with --no-difix on assets/example.webp."""
     if reason := _e2e_skip_reason():
         pytest.skip(reason)
     out_ply = tmp_path / "example_no_difix.ply"
@@ -82,7 +80,7 @@ def test_e2e_no_difix_on_example_webp(tmp_path: Path) -> None:
 
 
 def test_e2e_full_difix_on_example_webp(tmp_path: Path) -> None:
-    """Run live GPU pipeline with Difix on web/assets/example.webp."""
+    """Run live GPU pipeline with Difix on assets/example.webp."""
     if reason := _e2e_skip_reason():
         pytest.skip(reason)
     out_ply = tmp_path / "example_full_sh.ply"

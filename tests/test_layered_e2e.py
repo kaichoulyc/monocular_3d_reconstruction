@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import os
 import time
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -16,7 +17,7 @@ from plyfile import PlyData
 from splat_studio import server
 from splat_studio.layered.inpaint import LAMA_CHECKPOINT
 
-SAMPLE_IMAGE = server.WEB / "assets/example.webp"
+SAMPLE_IMAGE = Path(__file__).resolve().parents[1] / "assets" / "example.webp"
 
 
 def _e2e_skip_reason() -> str | None:
