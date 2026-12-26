@@ -1,6 +1,6 @@
 # Standalone Native Rust Desktop App (`desktop/`)
 
-Verified against: `66f5b3c (+ Phase 5 final review fixes)`
+Verified against: `4a56aea (+ auto_download_skipped fix)`
 
 ## Purpose
 

@@ -648,6 +648,7 @@ fn test_download_cancel_updates_status_message_and_placeholder_allows_retry() {
         all_ready: false,
         download_urls: Vec::new(),
         has_unconfigured_urls: true,
+        auto_download_skipped: false,
         models_dir: PathBuf::from("models"),
         config_path: PathBuf::from("config.json"),
         compute_device: ComputeDevice::Auto,
@@ -708,6 +709,7 @@ fn test_download_cancel_updates_status_message_and_placeholder_allows_retry() {
         all_ready: true,
         download_urls: Vec::new(),
         has_unconfigured_urls: false,
+        auto_download_skipped: false,
         models_dir: PathBuf::from("models"),
         config_path: PathBuf::from("config.json"),
         compute_device: ComputeDevice::Auto,
@@ -766,6 +768,7 @@ fn test_manual_compute_device_selection_propagates_to_commands_and_config_events
         all_ready: true,
         download_urls: Vec::new(),
         has_unconfigured_urls: false,
+        auto_download_skipped: false,
         models_dir: PathBuf::from("models"),
         config_path: PathBuf::from("config.json"),
         compute_device: ComputeDevice::Cpu,
@@ -3253,6 +3256,7 @@ fn test_phase5_final_review_behavioral_regressions() {
         all_ready: false,
         download_urls: Vec::new(),
         has_unconfigured_urls: false,
+        auto_download_skipped: true,
         models_dir: PathBuf::from("models"),
         config_path: PathBuf::from("config.json"),
         compute_device: ComputeDevice::Auto,
@@ -3261,6 +3265,20 @@ fn test_phase5_final_review_behavioral_regressions() {
     assert_eq!(state.busy_task, None);
     assert!(state.can_toggle_model_setup());
     assert!(state.status_message.contains("local ONNX models optional"));
+
+    // Manual Check / Retry Download while bridge is connected keeps DownloadingModels active.
+    state.handle_worker_event(WorkerEvent::ModelsChecked {
+        statuses: Vec::new(),
+        all_ready: false,
+        download_urls: Vec::new(),
+        has_unconfigured_urls: false,
+        auto_download_skipped: false,
+        models_dir: PathBuf::from("models"),
+        config_path: PathBuf::from("config.json"),
+        compute_device: ComputeDevice::Auto,
+    });
+    assert_eq!(state.stage, StageView::ModelSetup);
+    assert_eq!(state.busy_task, Some(ActiveTask::DownloadingModels));
 
     // Important #4: ai_water_flow_available() is true for unimported local autosaves when bridge ready.
     state.hybrid_ui.ai_water_flow_available = None;

@@ -431,6 +431,7 @@ pub enum WorkerEvent {
         all_ready: bool,
         download_urls: Vec<(ModelId, String)>,
         has_unconfigured_urls: bool,
+        auto_download_skipped: bool,
         models_dir: PathBuf,
         config_path: PathBuf,
         compute_device: ComputeDevice,
@@ -1505,6 +1506,7 @@ impl AppState {
                 all_ready,
                 download_urls,
                 has_unconfigured_urls,
+                auto_download_skipped,
                 models_dir,
                 config_path,
                 compute_device,
@@ -1544,7 +1546,7 @@ impl AppState {
                         };
                     }
                     self.status_message = "All ONNX models verified and ready.".to_string();
-                } else if self.bridge_ready() {
+                } else if auto_download_skipped {
                     self.busy_task = None;
                     self.cancelling = false;
                     self.status_message =

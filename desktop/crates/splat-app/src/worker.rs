@@ -737,6 +737,7 @@ fn handle_check_or_download(
         all_ready,
         download_urls,
         has_unconfigured_urls,
+        auto_download_skipped: bridge_ready_url.is_some(),
         models_dir,
         config_path,
         compute_device,
