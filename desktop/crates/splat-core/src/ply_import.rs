@@ -3,8 +3,8 @@
 use std::fs;
 use std::path::Path;
 
-use crate::bg_align::percentile_f64;
 use crate::image_io::CoreError;
+use crate::math::percentile_f64;
 use crate::spv1::{
     import_splat_bytes_to_spv1, pack_raw_to_spv1, parse_spv1_bytes, sh0_to_srgb, RawSpv1Input,
     Spv1Scene, DEFAULT_SPV1_LIMIT,
@@ -621,8 +621,6 @@ pub fn import_scene_file(path: &Path, limit: usize) -> Result<Spv1Scene, CoreErr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lifting::Gaussians3D;
-    use crate::ply::export_metric_ply;
     use crate::spv1::import_splat_bytes_to_spv1;
 
     fn make_raw_splat_records(positions: &[[f32; 3]]) -> Vec<u8> {
@@ -677,16 +675,43 @@ mod tests {
     }
 
     #[test]
-    fn test_roundtrip_export_metric_ply_and_import() {
-        let g = Gaussians3D {
-            means: vec![[0.0, 0.0, 3.0], [0.4, -0.2, 5.0]],
-            scales: vec![[0.05, 0.03, 0.01], [0.08, 0.04, 0.02]],
-            quats: vec![[1.0, 0.0, 0.0, 0.0], [0.9239, 0.3827, 0.0, 0.0]],
-            colors_lin: vec![[0.6, 0.4, 0.2], [0.1, 0.8, 0.5]],
-            opacities: vec![0.9, 0.75],
-        };
+    fn test_import_metric_ply_with_camera_meta() {
+        let header = "ply\n\
+            format binary_little_endian 1.0\n\
+            element vertex 2\n\
+            property float x\nproperty float y\nproperty float z\n\
+            property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n\
+            property float opacity\n\
+            property float scale_0\nproperty float scale_1\nproperty float scale_2\n\
+            property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n\
+            element intrinsic 9\nproperty float intrinsic\n\
+            element image_size 2\nproperty uint image_size\n\
+            end_header\n";
+        let mut bytes = header.as_bytes().to_vec();
+        let rows: [[f32; 14]; 2] = [
+            [
+                0.0, 0.0, 3.0, 0.6, 0.4, 0.2, 2.1972246, -2.9957323, -3.506_558, -4.6051702, 1.0,
+                0.0, 0.0, 0.0,
+            ],
+            [
+                0.4, -0.2, 5.0, 0.1, 0.8, 0.5, 1.0986123, -2.5257286, -3.218_876, -3.912023,
+                0.9239, 0.3827, 0.0, 0.0,
+            ],
+        ];
+        for row in rows {
+            for v in row {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let intrinsic = [800.0_f32, 0.0, 320.0, 0.0, 800.0, 240.0, 0.0, 0.0, 1.0];
+        for v in intrinsic {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        bytes.extend_from_slice(&640_u32.to_le_bytes());
+        bytes.extend_from_slice(&480_u32.to_le_bytes());
+
         let path = std::env::temp_dir().join("splat_core_ply_import_rt.ply");
-        export_metric_ply(&g, 800.0, 640, 480, &path).unwrap();
+        fs::write(&path, &bytes).unwrap();
         let spv = import_scene_file(&path, DEFAULT_SPV1_LIMIT).unwrap();
         let _ = fs::remove_file(&path);
 

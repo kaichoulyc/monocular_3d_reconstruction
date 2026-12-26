@@ -1,17 +1,12 @@
 //! Disk-compatible autosave library matching `splat_studio/autosave.py`.
 
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::image_io::{CoreError, GrayImage};
-use crate::lifting::Gaussians3D;
-use crate::pack::PackedScene;
-use crate::ply::export_metric_ply;
-use crate::spv1::{write_spv1_atomic, Spv1Scene};
+use crate::image_io::CoreError;
 
 const MAX_STEM_LENGTH: usize = 64;
 const WINDOWS_RESERVED: &[&str] = &[
@@ -72,23 +67,8 @@ pub struct LoadedAutosave {
     pub default_camera_mode: Option<String>,
 }
 
-/// Inputs for persisting a completed generation to the local autosave root.
-pub struct AutosaveWriteRequest<'a> {
-    pub autosave_root: &'a Path,
-    pub mode: &'a str,
-    pub source_filename: &'a str,
-    pub source_path: Option<&'a Path>,
-    pub mask: Option<&'a GrayImage>,
-    pub packed: &'a PackedScene,
-    pub spv1: &'a Spv1Scene,
-    pub merged: &'a Gaussians3D,
-    pub stage_timings: &'a [(String, f32)],
-}
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct AutosaveMetadata {
-    #[serde(default)]
-    job_id: Option<String>,
     #[serde(default)]
     mode: Option<String>,
     #[serde(default)]
@@ -96,11 +76,7 @@ struct AutosaveMetadata {
     #[serde(default)]
     saved_at: Option<String>,
     #[serde(default)]
-    files: Vec<String>,
-    #[serde(default)]
     scene: AutosaveSceneMeta,
-    #[serde(default)]
-    workflow: Option<AutosaveWorkflowMeta>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -110,8 +86,6 @@ struct AutosaveSceneMeta {
     #[serde(default)]
     splats: Option<usize>,
     #[serde(default)]
-    predicted: Option<usize>,
-    #[serde(default)]
     width: Option<u32>,
     #[serde(default)]
     height: Option<u32>,
@@ -119,8 +93,6 @@ struct AutosaveSceneMeta {
     focal: Option<f32>,
     #[serde(default)]
     depth: Option<f32>,
-    #[serde(default)]
-    sh_degree: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     focus_center: Option<[f32; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -135,12 +107,6 @@ struct AutosaveSceneMeta {
     is_lifted: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     default_camera_mode: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct AutosaveWorkflowMeta {
-    #[serde(default)]
-    seconds: std::collections::BTreeMap<String, f32>,
 }
 
 fn basename(filename: &str) -> &str {
@@ -212,38 +178,6 @@ fn find_source_file(dir: &Path) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-fn safe_source_ext(filename: &str, src: &Path) -> String {
-    let ext = Path::new(basename(filename))
-        .extension()
-        .or_else(|| src.extension())
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    match ext.as_str() {
-        "jpg" | "jpeg" | "png" | "webp" => format!(".{ext}"),
-        _ => ".img".to_string(),
-    }
-}
-
-fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
-    let tmp = path.with_extension("tmp");
-    let res = (|| -> Result<(), std::io::Error> {
-        let mut f = File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = res {
-        let _ = fs::remove_file(&tmp);
-        return Err(CoreError::Io(e));
-    }
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(CoreError::Io(e));
-    }
-    Ok(())
-}
-
 /// Format Unix epoch seconds as UTC ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`) using
 /// Howard Hinnant's `civil_from_days` algorithm with zero external date crates.
 pub fn format_unix_iso8601_utc(unix_secs: u64) -> String {
@@ -293,14 +227,6 @@ pub fn resolve_autosave_dir(default_root: &Path) -> Option<PathBuf> {
     resolve_autosave_dir_from(default_root, val.as_deref())
 }
 
-fn now_iso8601_utc() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    format_unix_iso8601_utc(secs)
-}
-
 /// Return a sortable `(YYYY-MM-DDTHH:MM:SS, trimmed_fractional)` key for ISO-8601 UTC timestamps.
 pub fn saved_at_sort_key(s: &str) -> (&str, &str) {
     let bytes = s.as_bytes();
@@ -326,106 +252,6 @@ pub fn saved_at_sort_key(s: &str) -> (&str, &str) {
         return (date_sec, frac);
     }
     (s, "")
-}
-
-/// Persist a completed generation into `<autosave_root>/<stem>-<8hex>/`.
-pub fn autosave_scene(req: &AutosaveWriteRequest<'_>) -> Result<PathBuf, CoreError> {
-    fs::create_dir_all(req.autosave_root)?;
-    let folder = build_autosave_folder_name(req.source_filename);
-    let dest = req.autosave_root.join(&folder);
-    fs::create_dir_all(&dest)?;
-
-    let mut files = Vec::new();
-    if let Some(src) = req.source_path {
-        if src.is_file() {
-            let ext = safe_source_ext(req.source_filename, src);
-            let name = format!("source{ext}");
-            fs::copy(src, dest.join(&name))?;
-            files.push(name);
-        }
-    }
-
-    if let Some(mask) = req.mask {
-        if mask.width > 0
-            && mask.height > 0
-            && mask.data.len() == (mask.width as usize) * (mask.height as usize)
-        {
-            let mask_path = dest.join("mask.png");
-            let mut png_bytes = Vec::new();
-            let enc = image::codecs::png::PngEncoder::new(std::io::Cursor::new(&mut png_bytes));
-            use image::ImageEncoder;
-            enc.write_image(
-                &mask.data,
-                mask.width,
-                mask.height,
-                image::ExtendedColorType::L8,
-            )
-            .map_err(|e| CoreError::InvalidInput(format!("mask PNG encode failed: {e}")))?;
-            write_atomic_bytes(&mask_path, &png_bytes)?;
-            files.push("mask.png".to_string());
-        }
-    }
-
-    if !req.packed.splat_bytes.is_empty() {
-        write_atomic_bytes(&dest.join("scene.splat"), &req.packed.splat_bytes)?;
-        files.push("scene.splat".to_string());
-    }
-    if req.spv1.count > 0 {
-        write_spv1_atomic(req.spv1, &dest.join("scene.spv1"))?;
-        files.push("scene.spv1".to_string());
-    }
-    if !req.merged.is_empty() {
-        export_metric_ply(
-            req.merged,
-            req.packed.focal,
-            req.packed.width,
-            req.packed.height,
-            &dest.join("scene.ply"),
-        )?;
-        files.push("scene.ply".to_string());
-    }
-
-    files.push("metadata.json".to_string());
-    let mut seconds = std::collections::BTreeMap::new();
-    for (k, v) in req.stage_timings {
-        seconds.insert(k.clone(), *v);
-    }
-    let meta = AutosaveMetadata {
-        job_id: Some(folder.clone()),
-        mode: Some(req.mode.to_string()),
-        source_filename: Some(req.source_filename.to_string()),
-        saved_at: Some(now_iso8601_utc()),
-        files,
-        scene: AutosaveSceneMeta {
-            mode: Some(req.mode.to_string()),
-            splats: Some(req.spv1.count.max(req.packed.splat_count)),
-            predicted: Some(req.merged.len()),
-            width: Some(req.packed.width),
-            height: Some(req.packed.height),
-            focal: Some(req.packed.focal),
-            depth: Some(req.spv1.center_depth),
-            sh_degree: Some(req.spv1.sh_degree),
-            focus_center: req.spv1.focus_center,
-            orbit_distance: req.spv1.orbit_distance,
-            max_tilt_deg: req.spv1.max_tilt_deg,
-            ewa_filter: Some(req.spv1.ewa_filter),
-            antialiased: Some(req.spv1.antialiased),
-            is_lifted: Some(req.spv1.is_lifted),
-            default_camera_mode: Some(
-                if req.spv1.default_free_camera {
-                    "free"
-                } else {
-                    "framed"
-                }
-                .to_string(),
-            ),
-        },
-        workflow: Some(AutosaveWorkflowMeta { seconds }),
-    };
-    let json = serde_json::to_vec_pretty(&meta)
-        .map_err(|e| CoreError::InvalidInput(format!("autosave metadata encode failed: {e}")))?;
-    write_atomic_bytes(&dest.join("metadata.json"), &json)?;
-    Ok(dest)
 }
 
 fn summarize_dir(dir: &Path) -> Option<AutosaveSummary> {
@@ -571,9 +397,14 @@ pub fn load_autosave_folder(dir: &Path) -> Result<LoadedAutosave, CoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lifting::Gaussians3D;
-    use crate::pack::pack_scene;
-    use crate::spv1::{pack_gaussians_to_spv1, DEFAULT_SPV1_LIMIT};
+
+    fn write_fixture_scene(dir: &Path, metadata_json: &str) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("scene.spv1"), b"SPV1").unwrap();
+        fs::write(dir.join("scene.splat"), b"0").unwrap();
+        fs::write(dir.join("scene.ply"), b"ply\n").unwrap();
+        fs::write(dir.join("metadata.json"), metadata_json).unwrap();
+    }
 
     #[test]
     fn test_sanitize_and_validate_folder_name() {
@@ -587,29 +418,32 @@ mod tests {
     }
 
     #[test]
-    fn test_autosave_write_list_load_roundtrip() {
+    fn test_autosave_list_and_load_roundtrip() {
         let root = std::env::temp_dir().join(format!("splat_autosave_test_{}", Uuid::new_v4()));
-        let g = Gaussians3D {
-            means: vec![[0.0, 0.0, 2.0]],
-            scales: vec![[0.05, 0.05, 0.01]],
-            quats: vec![[1.0, 0.0, 0.0, 0.0]],
-            colors_lin: vec![[0.5, 0.5, 0.5]],
-            opacities: vec![0.9],
-        };
-        let packed = pack_scene(&g, 100, (0.5, 0.5), (64, 64, 64.0));
-        let spv1 = pack_gaussians_to_spv1(&g, 64, 64, 64.0, DEFAULT_SPV1_LIMIT).unwrap();
-        let saved_dir = autosave_scene(&AutosaveWriteRequest {
-            autosave_root: &root,
-            mode: "layered",
-            source_filename: "portrait.jpg",
-            source_path: None,
-            mask: None,
-            packed: &packed,
-            spv1: &spv1,
-            merged: &g,
-            stage_timings: &[("segment".to_string(), 1.2)],
-        })
-        .unwrap();
+        let saved_dir = root.join(build_autosave_folder_name("portrait.jpg"));
+        write_fixture_scene(
+            &saved_dir,
+            r#"{
+                "job_id": "portrait-1234",
+                "mode": "layered",
+                "source_filename": "portrait.jpg",
+                "saved_at": "2025-05-01T12:00:00Z",
+                "files": ["scene.spv1", "scene.splat", "scene.ply", "metadata.json"],
+                "scene": {
+                    "mode": "layered",
+                    "splats": 1,
+                    "predicted": 1,
+                    "width": 64,
+                    "height": 64,
+                    "focal": 64.0,
+                    "depth": 2.0,
+                    "ewa_filter": 0.1,
+                    "antialiased": false,
+                    "is_lifted": true
+                },
+                "workflow": { "seconds": { "segment": 1.2 } }
+            }"#,
+        );
 
         let listed = list_autosaves(&root);
         assert_eq!(listed.len(), 1);
@@ -630,37 +464,30 @@ mod tests {
     }
 
     #[test]
-    fn test_autosave_framing_metadata_roundtrip_and_legacy_defaults() {
+    fn test_autosave_framing_metadata_and_legacy_defaults() {
         let root =
             std::env::temp_dir().join(format!("splat_autosave_meta_test_{}", Uuid::new_v4()));
-        let g = Gaussians3D {
-            means: vec![[0.0, 0.0, 2.0]],
-            scales: vec![[0.05, 0.05, 0.01]],
-            quats: vec![[1.0, 0.0, 0.0, 0.0]],
-            colors_lin: vec![[0.5, 0.5, 0.5]],
-            opacities: vec![0.9],
-        };
-        let packed = pack_scene(&g, 100, (0.5, 0.5), (64, 64, 64.0));
-        let mut spv1 = pack_gaussians_to_spv1(&g, 64, 64, 64.0, DEFAULT_SPV1_LIMIT).unwrap();
-        spv1.focus_center = Some([0.2, -0.1, 3.5]);
-        spv1.orbit_distance = Some(5.25);
-        spv1.max_tilt_deg = Some(14.5);
-        spv1.ewa_filter = 0.2;
-        spv1.antialiased = true;
-        spv1.is_lifted = false;
-
-        let saved_dir = autosave_scene(&AutosaveWriteRequest {
-            autosave_root: &root,
-            mode: "full",
-            source_filename: "street.jpg",
-            source_path: None,
-            mask: None,
-            packed: &packed,
-            spv1: &spv1,
-            merged: &g,
-            stage_timings: &[],
-        })
-        .unwrap();
+        let saved_dir = root.join(build_autosave_folder_name("street.jpg"));
+        write_fixture_scene(
+            &saved_dir,
+            r#"{
+                "mode": "full",
+                "source_filename": "street.jpg",
+                "saved_at": "2025-05-01T12:00:00Z",
+                "scene": {
+                    "width": 64,
+                    "height": 64,
+                    "focal": 64.0,
+                    "depth": 2.0,
+                    "focus_center": [0.2, -0.1, 3.5],
+                    "orbit_distance": 5.25,
+                    "max_tilt_deg": 14.5,
+                    "ewa_filter": 0.2,
+                    "antialiased": true,
+                    "is_lifted": false
+                }
+            }"#,
+        );
 
         let loaded = load_autosave_folder(&saved_dir).unwrap();
         assert_eq!(loaded.focus_center, Some([0.2, -0.1, 3.5]));
@@ -784,55 +611,31 @@ mod tests {
     }
 
     #[test]
-    fn test_default_camera_mode_roundtrip() {
+    fn test_default_camera_mode_load() {
         let root = std::env::temp_dir().join(format!("splat_autosave_cam_mode_{}", Uuid::new_v4()));
-        let g = Gaussians3D {
-            means: vec![[0.0, 0.0, 2.0]],
-            scales: vec![[0.05, 0.05, 0.01]],
-            quats: vec![[1.0, 0.0, 0.0, 0.0]],
-            colors_lin: vec![[0.5, 0.5, 0.5]],
-            opacities: vec![0.9],
-        };
-        let packed = pack_scene(&g, 100, (0.5, 0.5), (64, 64, 64.0));
-        let mut free_spv = pack_gaussians_to_spv1(&g, 64, 64, 64.0, DEFAULT_SPV1_LIMIT).unwrap();
-        free_spv.default_free_camera = true;
-        let free_dir = autosave_scene(&AutosaveWriteRequest {
-            autosave_root: &root,
-            mode: "full",
-            source_filename: "free.jpg",
-            source_path: None,
-            mask: None,
-            packed: &packed,
-            spv1: &free_spv,
-            merged: &g,
-            stage_timings: &[],
-        })
-        .unwrap();
+        let free_dir = root.join(build_autosave_folder_name("free.jpg"));
+        write_fixture_scene(
+            &free_dir,
+            r#"{
+                "mode": "full",
+                "source_filename": "free.jpg",
+                "saved_at": "2025-05-01T12:00:00Z",
+                "scene": { "default_camera_mode": "free" }
+            }"#,
+        );
         let free_loaded = load_autosave_folder(&free_dir).unwrap();
         assert_eq!(free_loaded.default_camera_mode.as_deref(), Some("free"));
-        assert!(
-            free_loaded
-                .saved_at
-                .as_deref()
-                .is_some_and(|s| s.len() == 20 && s.ends_with('Z') && s.contains('T')),
-            "expected ISO-8601 UTC saved_at, got {:?}",
-            free_loaded.saved_at
-        );
 
-        let mut framed_spv = pack_gaussians_to_spv1(&g, 64, 64, 64.0, DEFAULT_SPV1_LIMIT).unwrap();
-        framed_spv.default_free_camera = false;
-        let framed_dir = autosave_scene(&AutosaveWriteRequest {
-            autosave_root: &root,
-            mode: "layered",
-            source_filename: "framed.jpg",
-            source_path: None,
-            mask: None,
-            packed: &packed,
-            spv1: &framed_spv,
-            merged: &g,
-            stage_timings: &[],
-        })
-        .unwrap();
+        let framed_dir = root.join(build_autosave_folder_name("framed.jpg"));
+        write_fixture_scene(
+            &framed_dir,
+            r#"{
+                "mode": "layered",
+                "source_filename": "framed.jpg",
+                "saved_at": "2025-05-01T12:00:00Z",
+                "scene": { "default_camera_mode": "framed" }
+            }"#,
+        );
         let framed_loaded = load_autosave_folder(&framed_dir).unwrap();
         assert_eq!(framed_loaded.default_camera_mode.as_deref(), Some("framed"));
 

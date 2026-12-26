@@ -9,10 +9,8 @@ use std::path::Path;
 
 use half::f16;
 
-use crate::bg_align::percentile_f64;
 use crate::image_io::CoreError;
-use crate::lifting::{quat_from_rot_f64, rot_from_quat_f64, svd_3x3, Gaussians3D};
-use crate::pack::{linear_to_srgb_f32, PackedScene};
+use crate::math::{percentile_f64, quat_from_rot_f64, rot_from_quat_f64, svd_3x3};
 
 pub const SPV1_MAGIC: [u8; 4] = *b"SPV1";
 pub const SPV1_VERSION: u32 = 1;
@@ -759,101 +757,6 @@ fn quantize_sh_bands(
     (scales, bands)
 }
 
-/// Unproject NDC `Gaussians3D` to metric space and pack into `Spv1Scene`.
-pub fn pack_gaussians_to_spv1(
-    gaussians: &Gaussians3D,
-    width: u32,
-    height: u32,
-    focal: f32,
-    limit: usize,
-) -> Result<Spv1Scene, CoreError> {
-    let n = gaussians.len();
-    let sx = f64::from(width) / (2.0 * f64::from(focal.max(1e-3)));
-    let sy = f64::from(height) / (2.0 * f64::from(focal.max(1e-3)));
-    let lin_scale = [sx, sy, 1.0_f64];
-
-    let mut xyz = Vec::with_capacity(n);
-    let mut log_scales = Vec::with_capacity(n);
-    let mut quats_wxyz = Vec::with_capacity(n);
-    let mut dc_srgb = Vec::with_capacity(n);
-    let mut opacities = Vec::with_capacity(n);
-
-    for i in 0..n {
-        let m = gaussians.means[i];
-        let s = gaussians.scales[i];
-        let q = gaussians.quats[i];
-        let c = gaussians.colors_lin[i];
-        let o = gaussians.opacities[i];
-        if !(m[0].is_finite()
-            && m[1].is_finite()
-            && m[2].is_finite()
-            && s[0].is_finite()
-            && s[1].is_finite()
-            && s[2].is_finite()
-            && q[0].is_finite()
-            && q[1].is_finite()
-            && q[2].is_finite()
-            && q[3].is_finite()
-            && c[0].is_finite()
-            && c[1].is_finite()
-            && c[2].is_finite()
-            && o.is_finite()
-            && m[2] > 0.0
-            && s[0] > 0.0
-            && s[1] > 0.0
-            && s[2] > 0.0)
-        {
-            continue;
-        }
-        let rot = rot_from_quat_f64(q);
-        let mut cov_factor = [[0.0_f64; 3]; 3];
-        for r in 0..3 {
-            for col in 0..3 {
-                cov_factor[r][col] = lin_scale[r] * rot[r][col] * f64::from(s[col]).abs();
-            }
-        }
-        let (s_metric, u_metric) = svd_3x3(cov_factor);
-        let q_metric = quat_from_rot_f64(u_metric);
-        xyz.push([
-            (f64::from(m[0]) * sx) as f32,
-            (f64::from(m[1]) * sy) as f32,
-            m[2],
-        ]);
-        log_scales.push([
-            (s_metric[0].max(1e-8).ln()) as f32,
-            (s_metric[1].max(1e-8).ln()) as f32,
-            (s_metric[2].max(1e-8).ln()) as f32,
-        ]);
-        quats_wxyz.push(q_metric);
-        dc_srgb.push([
-            linear_to_srgb_f32(c[0]),
-            linear_to_srgb_f32(c[1]),
-            linear_to_srgb_f32(c[2]),
-        ]);
-        opacities.push(o.clamp(0.0, 1.0));
-    }
-
-    let mut scene = pack_raw_to_spv1(RawSpv1Input {
-        xyz,
-        log_scales,
-        quats_wxyz,
-        dc_srgb,
-        opacities,
-        sh_rest: None,
-        sh_degree: 0,
-        ewa_filter: 0.1,
-        antialiased: false,
-        allow_negative_z: false,
-        width,
-        height,
-        focal,
-        default_free_camera: false,
-        limit,
-    })?;
-    scene.is_lifted = true;
-    Ok(scene)
-}
-
 struct ParsedSplatRecord {
     pos: [f32; 3],
     scale: [f32; 3],
@@ -899,20 +802,6 @@ fn parse_splat_record(rec: &[u8; 32]) -> Option<ParsedSplatRecord> {
         opacity: a,
         quat_wxyz: q,
     })
-}
-
-/// Convert a legacy 32-byte-per-splat [`PackedScene`] into a metric [`Spv1Scene`].
-pub fn convert_packed_splat_to_spv1(packed: &PackedScene) -> Result<Spv1Scene, CoreError> {
-    let mut scene = convert_splat_bytes_to_spv1(
-        &packed.splat_bytes,
-        packed.width,
-        packed.height,
-        packed.focal,
-    )?;
-    scene.ewa_filter = 0.1;
-    scene.antialiased = false;
-    scene.is_lifted = true;
-    Ok(scene)
 }
 
 /// Convert raw 32-byte-per-splat NDC `.splat` bytes into a metric [`Spv1Scene`].
@@ -1270,7 +1159,44 @@ pub(crate) fn sh0_to_srgb(f_dc: [f32; 3]) -> [f32; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pack::pack_scene;
+
+    fn make_raw_input(xyz: Vec<[f32; 3]>, width: u32, height: u32, focal: f32) -> RawSpv1Input {
+        let n = xyz.len();
+        RawSpv1Input {
+            xyz,
+            log_scales: vec![[0.05_f32.ln(), 0.05_f32.ln(), 0.01_f32.ln()]; n],
+            quats_wxyz: vec![[1.0, 0.0, 0.0, 0.0]; n],
+            dc_srgb: vec![[0.8, 0.2, 0.1]; n],
+            opacities: vec![0.95; n],
+            sh_rest: None,
+            sh_degree: 0,
+            ewa_filter: 0.1,
+            antialiased: false,
+            allow_negative_z: false,
+            width,
+            height,
+            focal,
+            default_free_camera: false,
+            limit: DEFAULT_SPV1_LIMIT,
+        }
+    }
+
+    type TestSplatRecord = ([f32; 3], [f32; 3], [u8; 4], [u8; 4]);
+
+    fn make_splat_bytes(records: &[TestSplatRecord]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(records.len() * 32);
+        for (pos, scale, rgba, quat) in records {
+            for v in pos {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            for s in scale {
+                out.extend_from_slice(&s.to_le_bytes());
+            }
+            out.extend_from_slice(rgba);
+            out.extend_from_slice(quat);
+        }
+        out
+    }
 
     fn make_test_spv1(
         count: usize,
@@ -1368,16 +1294,8 @@ mod tests {
     }
 
     #[test]
-    fn test_pack_gaussians_to_spv1_sets_lifted_defaults() {
-        let g = Gaussians3D {
-            means: vec![[0.0, 0.0, 2.0]],
-            scales: vec![[0.05, 0.05, 0.01]],
-            quats: vec![[1.0, 0.0, 0.0, 0.0]],
-            colors_lin: vec![[0.5, 0.5, 0.5]],
-            opacities: vec![0.9],
-        };
-        let spv = pack_gaussians_to_spv1(&g, 640, 480, 500.0, DEFAULT_SPV1_LIMIT).unwrap();
-        assert!(spv.is_lifted);
+    fn test_pack_raw_to_spv1_respects_defaults() {
+        let spv = pack_raw_to_spv1(make_raw_input(vec![[0.0, 0.0, 2.0]], 640, 480, 500.0)).unwrap();
         assert!(!spv.antialiased);
         assert!((spv.ewa_filter - 0.1).abs() < 1e-6);
     }
@@ -1405,14 +1323,13 @@ mod tests {
 
     #[test]
     fn test_spv1_serialize_parse_roundtrip_and_splat_conversion() {
-        let g = Gaussians3D {
-            means: vec![[0.0, 0.0, 2.0], [0.25, -0.1, 4.0]],
-            scales: vec![[0.05, 0.05, 0.01], [0.1, 0.08, 0.02]],
-            quats: vec![[1.0, 0.0, 0.0, 0.0], [INV_SQRT2, INV_SQRT2, 0.0, 0.0]],
-            colors_lin: vec![[0.8, 0.2, 0.1], [0.1, 0.7, 0.9]],
-            opacities: vec![0.95, 0.8],
-        };
-        let spv = pack_gaussians_to_spv1(&g, 800, 600, 700.0, DEFAULT_SPV1_LIMIT).unwrap();
+        let spv = pack_raw_to_spv1(make_raw_input(
+            vec![[0.0, 0.0, 2.0], [0.25, -0.1, 4.0]],
+            800,
+            600,
+            700.0,
+        ))
+        .unwrap();
         assert_eq!(spv.count, 2);
         assert_eq!(spv.tex_width, SPV1_TEX_WIDTH);
         assert_eq!(spv.tex_height, 1);
@@ -1429,25 +1346,36 @@ mod tests {
         assert!((parsed.ewa_filter - 0.1).abs() < 1e-6);
         assert!((parsed.pos_alpha[0][2] - 2.0).abs() < 1e-6);
 
-        let packed = pack_scene(&g, 100, (800.0 / 1400.0, 600.0 / 1400.0), (800, 600, 700.0));
-        let conv = convert_packed_splat_to_spv1(&packed).unwrap();
+        let splat_bytes = make_splat_bytes(&[
+            (
+                [0.0, 0.0, 2.0],
+                [0.05, 0.05, 0.01],
+                [200, 100, 50, 242],
+                [255, 128, 128, 128],
+            ),
+            (
+                [0.25, -0.1, 4.0],
+                [0.1, 0.08, 0.02],
+                [50, 200, 220, 204],
+                [218, 218, 128, 128],
+            ),
+        ]);
+        let conv = convert_splat_bytes_to_spv1(&splat_bytes, 800, 600, 700.0).unwrap();
         assert_eq!(conv.count, 2);
         assert!(!conv.default_free_camera);
-        assert!(conv.is_lifted);
-        assert!(!conv.antialiased);
-        assert!((conv.ewa_filter - 0.1).abs() < 1e-6);
+        assert!(conv.antialiased);
+        assert!((conv.ewa_filter - 0.15).abs() < 1e-6);
     }
 
     #[test]
     fn test_spv1_infers_telephoto_fov_and_applies_metadata_override() {
-        let g = Gaussians3D {
-            means: vec![[-0.1, -0.1, 60.0], [0.1, 0.1, 60.0]],
-            scales: vec![[0.05, 0.05, 0.05], [0.05, 0.05, 0.05]],
-            quats: vec![[1.0, 0.0, 0.0, 0.0]; 2],
-            colors_lin: vec![[0.5, 0.5, 0.5]; 2],
-            opacities: vec![0.9, 0.9],
-        };
-        let spv = pack_gaussians_to_spv1(&g, 3664, 4580, 13962.77, DEFAULT_SPV1_LIMIT).unwrap();
+        let spv = pack_raw_to_spv1(make_raw_input(
+            vec![[-0.1, -0.1, 60.0], [0.1, 0.1, 60.0]],
+            3664,
+            4580,
+            13962.77,
+        ))
+        .unwrap();
         let bytes = serialize_spv1_bytes(&spv);
         let mut parsed = parse_spv1_bytes(&bytes).unwrap();
         assert!(!parsed.default_free_camera);
@@ -1462,14 +1390,13 @@ mod tests {
 
     #[test]
     fn test_world_framing_guards_infinite_orbit_distance() {
-        let g = Gaussians3D {
-            means: vec![[0.0, 0.0, 1.0], [1.0, 0.0, 1.0]],
-            scales: vec![[0.05, 0.05, 0.05]; 2],
-            quats: vec![[1.0, 0.0, 0.0, 0.0]; 2],
-            colors_lin: vec![[0.5, 0.5, 0.5]; 2],
-            opacities: vec![0.9, 0.9],
-        };
-        let mut spv = pack_gaussians_to_spv1(&g, 64, 64, 64.0, DEFAULT_SPV1_LIMIT).unwrap();
+        let mut spv = pack_raw_to_spv1(make_raw_input(
+            vec![[0.0, 0.0, 1.0], [1.0, 0.0, 1.0]],
+            64,
+            64,
+            64.0,
+        ))
+        .unwrap();
         // Force extreme finite f32 coordinates whose spread * 2.2 overflows f32::MAX.
         spv.pos_alpha[0] = [3e38, 0.0, 1.0, 0.9];
         spv.pos_alpha[1] = [-3e38, 0.0, 1.0, 0.9];
