@@ -15,6 +15,25 @@ export function resolveAssetUrl(
   return `${normalizedBase}${cleanPath}`;
 }
 
+export function resolveManifestAssetUrl(
+  assetPath: string,
+  manifestRelativePath = "data/manifest.json",
+  baseUrl: string = import.meta.env.BASE_URL,
+): string {
+  if (/^https?:\/\//i.test(assetPath)) {
+    return assetPath;
+  }
+  const cleanAsset = assetPath.replace(/^(?:\.\/|\/)+/, "");
+  const cleanManifest = manifestRelativePath.replace(/^(?:\.\/|\/)+/, "");
+  const slashIdx = cleanManifest.lastIndexOf("/");
+  const manifestDir = slashIdx >= 0 ? cleanManifest.slice(0, slashIdx + 1) : "";
+  const resolvedPath =
+    manifestDir !== "" && !cleanAsset.startsWith(manifestDir)
+      ? `${manifestDir}${cleanAsset}`
+      : cleanAsset;
+  return resolveAssetUrl(resolvedPath, baseUrl);
+}
+
 export async function loadManifest(
   relativePath = "data/manifest.json",
 ): Promise<Manifest> {

@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import type { EarthDotsData } from "../data/earthDots";
 import { FullCloudLruCache, loadGlp1, type Glp1Data } from "../data/glp1";
-import { resolveAssetUrl } from "../data/manifestLoader";
+import { resolveManifestAssetUrl } from "../data/manifestLoader";
 import type { Manifest, PhotoEntry, PlaceEntry } from "../types/manifest";
 import type {
   AppLevel,
@@ -1273,7 +1273,9 @@ export class GlobeApp implements DirectorHost {
     }
 
     const promise = Promise.all(
-      place.photos.map((photo) => loadGlp1(resolveAssetUrl(photo.mini_cloud))),
+      place.photos.map((photo) =>
+        loadGlp1(resolveManifestAssetUrl(photo.mini_cloud)),
+      ),
     )
       .then((clouds) => {
         this.miniCloudCache.set(place.id, clouds);
@@ -1298,7 +1300,7 @@ export class GlobeApp implements DirectorHost {
       return inflight;
     }
 
-    const promise = loadGlp1(resolveAssetUrl(photo.full_cloud))
+    const promise = loadGlp1(resolveManifestAssetUrl(photo.full_cloud))
       .then((cloud) => {
         this.fullCloudCache.set(key, cloud);
         return cloud;

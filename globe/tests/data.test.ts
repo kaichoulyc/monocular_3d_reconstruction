@@ -14,7 +14,10 @@ import {
   EarthDotsParseError,
   parseEarthDots,
 } from "../src/data/earthDots";
-import { resolveAssetUrl } from "../src/data/manifestLoader";
+import {
+  resolveAssetUrl,
+  resolveManifestAssetUrl,
+} from "../src/data/manifestLoader";
 
 interface Glp1FixturePoint {
   qx: number;
@@ -329,5 +332,36 @@ describe("resolveAssetUrl", () => {
     expect(resolveAssetUrl("./data/earth_dots.bin", "/app")).toBe(
       "/app/data/earth_dots.bin",
     );
+  });
+
+  it("resolves manifest-relative GLP1 paths inside data/ without duplicating prefix", () => {
+    expect(
+      resolveManifestAssetUrl(
+        "places/kyoto-gion/a_mini.glp1",
+        "data/manifest.json",
+        "./",
+      ),
+    ).toBe("./data/places/kyoto-gion/a_mini.glp1");
+    expect(
+      resolveManifestAssetUrl(
+        "places/kyoto-gion/a_full.glp1",
+        "data/manifest.json",
+        "/globe/",
+      ),
+    ).toBe("/globe/data/places/kyoto-gion/a_full.glp1");
+    expect(
+      resolveManifestAssetUrl(
+        "data/places/kyoto-gion/a_mini.glp1",
+        "data/manifest.json",
+        "./",
+      ),
+    ).toBe("./data/places/kyoto-gion/a_mini.glp1");
+    expect(
+      resolveManifestAssetUrl(
+        "https://cdn.example.com/clouds/a_mini.glp1",
+        "data/manifest.json",
+        "./",
+      ),
+    ).toBe("https://cdn.example.com/clouds/a_mini.glp1");
   });
 });
