@@ -54,6 +54,7 @@ pub struct SplatStudioApp {
     worker: WorkerHandle,
     viewport_res: ViewportResources,
     flow_brush: FlowBrushState,
+    flow_brush_scene_dir: Option<PathBuf>,
     wgpu_rs: Option<egui_wgpu::RenderState>,
 }
 
@@ -95,7 +96,55 @@ impl SplatStudioApp {
             worker,
             viewport_res: ViewportResources::new(target_format),
             flow_brush: FlowBrushState::default(),
+            flow_brush_scene_dir: None,
             wgpu_rs,
+        }
+    }
+
+    fn open_flow_brush(&mut self) {
+        let photo_dims = self
+            .state
+            .preview_photo
+            .as_ref()
+            .map(|p| (p.width, p.height))
+            .or(self.state.active_photo_dims)
+            .or_else(|| {
+                self.viewport_res
+                    .hybrid
+                    .as_ref()
+                    .map(|hyb| (hyb.image_hw[1], hyb.image_hw[0]))
+            })
+            .filter(|&(w, h)| w > 0 && h > 0);
+        if let Some((w, h)) = photo_dims {
+            self.flow_brush.resize_for_photo(w, h);
+        }
+        let scene_dir = self
+            .state
+            .hybrid_ui
+            .scene_json_path
+            .as_ref()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+        let scene_changed = scene_dir != self.flow_brush_scene_dir;
+        self.flow_brush_scene_dir = scene_dir.clone();
+        if let Some(dir) = scene_dir {
+            let flow_path = dir.join("flow_map.png");
+            match std::fs::read(&flow_path) {
+                Ok(bytes) => {
+                    if let Err(err) = self.flow_brush.load_png(&bytes) {
+                        self.state.error_banner = Some(err);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if scene_changed {
+                        self.flow_brush.clear_for_new_scene();
+                    }
+                }
+                Err(e) => {
+                    self.state.error_banner = Some(format!("Failed to read flow_map.png: {e}"));
+                }
+            }
+        } else if scene_changed {
+            self.flow_brush.clear_for_new_scene();
         }
     }
 
@@ -293,6 +342,7 @@ impl eframe::App for SplatStudioApp {
             self.worker.send(WorkerCommand::LoadAutosaveFolder(dir));
         }
 
+        let was_flow_brush_open = self.flow_brush.open;
         let insp_actions = render_right_inspector(
             ui,
             &pal,
@@ -300,6 +350,9 @@ impl eframe::App for SplatStudioApp {
             &mut self.worker,
             &mut self.flow_brush.open,
         );
+        if !was_flow_brush_open && self.flow_brush.open {
+            self.open_flow_brush();
+        }
         if let Some(item_id) = insp_actions.load_splat_for_item {
             if let (Some(hyb), Some(rs)) = (&mut self.viewport_res.hybrid, &self.wgpu_rs) {
                 hyb.ensure_object_splat_loaded(&rs.device, &rs.queue, &item_id);
@@ -326,8 +379,13 @@ impl eframe::App for SplatStudioApp {
             self.load_sample_photo();
         }
 
-        let ai_flow_ok =
-            self.state.bridge_ready() && self.state.hybrid_ui.bridge_scene_ref.is_some();
+        let ai_flow_ok = self.state.bridge_ready()
+            && self
+                .state
+                .bridge_status
+                .as_ref()
+                .is_some_and(|s| s.ai_water_flow_available)
+            && self.state.hybrid_ui.bridge_scene_ref.is_some();
         let fb_actions = show_flow_brush_modal(
             &ctx,
             &pal,
@@ -340,6 +398,12 @@ impl eframe::App for SplatStudioApp {
         if fb_actions.save_flow_map {
             match self.flow_brush.encode_png() {
                 Ok(png_bytes) => {
+                    self.state.hybrid_ui.effects.water.flow_map_file =
+                        Some("flow_map.png".to_string());
+                    self.state.hybrid_ui.effects.water.flow_source = "manual_brush".to_string();
+                    self.state.hybrid_ui.effects.water.enabled = true;
+                    self.state.hybrid_ui.flow_map_rev =
+                        self.state.hybrid_ui.flow_map_rev.wrapping_add(1);
                     if let Some(dir) = self
                         .state
                         .hybrid_ui
@@ -348,8 +412,12 @@ impl eframe::App for SplatStudioApp {
                         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
                     {
                         self.worker.send(WorkerCommand::SaveLocalFlowMap {
-                            scene_dir: dir,
+                            scene_dir: dir.clone(),
                             png_bytes: png_bytes.clone(),
+                        });
+                        self.worker.send(WorkerCommand::SaveLocalEffects {
+                            scene_dir: dir,
+                            effects: self.state.hybrid_ui.effects.clone(),
                         });
                     }
                     if self.state.bridge_ready() {
@@ -359,9 +427,14 @@ impl eframe::App for SplatStudioApp {
                                 scene_ref: sref.clone(),
                                 png_bytes,
                             });
+                            self.worker.send(WorkerCommand::BridgeSaveEffects {
+                                url: self.state.bridge_url.clone(),
+                                scene_ref: sref.clone(),
+                                effects: self.state.hybrid_ui.effects.clone(),
+                            });
                         }
                     }
-                    self.state.hybrid_ui.effects.water.enabled = true;
+                    self.flow_brush.open = false;
                 }
                 Err(err) => {
                     self.state.error_banner = Some(err);

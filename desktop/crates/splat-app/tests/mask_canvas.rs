@@ -1392,3 +1392,89 @@ fn test_hybrid_outliner_class_filter_and_summary() {
     assert!(!matches_outliner_filter(&items[2], "car_0", "car"));
     assert!(matches_outliner_filter(&items[3], "misc", "object"));
 }
+
+#[test]
+fn test_flow_brush_rgba_roundtrip_and_stationary_drag_guard() {
+    use splat_app::flow_brush::{FlowBrushState, FlowBrushTool};
+
+    assert_eq!(splat_app::HybridUiState::default().flow_map_rev, 0);
+
+    let mut fb = FlowBrushState::default();
+    fb.resize_for_photo(1600, 800);
+    assert_eq!((fb.width, fb.height), (768, 384));
+    // Unpainted cell encodes alpha = 0 (NOT 255).
+    let empty_png = fb.encode_png().unwrap();
+    let img = image::load_from_memory(&empty_png).unwrap().to_rgba8();
+    assert_eq!(img.get_pixel(0, 0)[3], 0);
+    // Stationary click / <= 0.5px drag does not inject downward (0, 1) flow.
+    fb.tool = FlowBrushTool::Flow;
+    fb.paint_stroke_step(100.0, 100.0, None);
+    fb.paint_stroke_step(100.3, 100.0, Some((100.0, 100.0)));
+    let cell = fb.grid[100 * fb.width as usize + 100];
+    assert!(
+        cell[0].abs() < 1e-4 && cell[1].abs() < 1e-4,
+        "stationary drag injected flow: {cell:?}"
+    );
+    // Strong rightward drag encodes R > 200, G ~ 128, A > 128; load_png round-trips it.
+    fb.paint_stroke_step(110.0, 100.0, Some((100.0, 100.0)));
+    fb.tool = FlowBrushTool::Foam;
+    fb.paint_stroke_step(110.0, 100.0, None);
+    let png = fb.encode_png().unwrap();
+    let raw_px = image::load_from_memory(&png)
+        .unwrap()
+        .to_rgba8()
+        .get_pixel(110, 100)
+        .0;
+    assert!(
+        raw_px[0] > 200
+            && (i16::from(raw_px[1]) - 128).abs() <= 2
+            && raw_px[2] > 50
+            && raw_px[3] > 128,
+        "unexpected encoded RGBA pixel: {raw_px:?}"
+    );
+    let mut loaded = FlowBrushState::default();
+    loaded.load_png(&png).unwrap();
+    assert_eq!((loaded.width, loaded.height), (768, 384));
+    let c = loaded.grid[100 * loaded.width as usize + 110];
+    assert!(
+        c[0] > 0.5 && c[1].abs() < 0.15 && c[2] > 0.2 && c[3] > 0.5,
+        "bad round-trip: {c:?}"
+    );
+    assert!(!loaded.undo());
+    // AddMask raises mask without altering flow vector.
+    fb.tool = FlowBrushTool::AddMask;
+    fb.paint_stroke_step(200.0, 200.0, None);
+    let added = fb.grid[200 * fb.width as usize + 200];
+    assert!(added[0].abs() < 1e-4 && added[1].abs() < 1e-4 && added[3] > 0.5);
+    // Erase clears mask and zeroes vx/vy/turbulence below threshold.
+    fb.tool = FlowBrushTool::Erase;
+    fb.paint_stroke_step(110.0, 100.0, None);
+    fb.paint_stroke_step(110.0, 100.0, None);
+    let erased = fb.grid[100 * fb.width as usize + 110];
+    assert_eq!(erased, [0.0, 0.0, 0.0, 0.0]);
+    // Reset + Undo restores previous content.
+    fb.tool = FlowBrushTool::AddMask;
+    fb.paint_stroke_step(110.0, 100.0, None);
+    fb.reset();
+    assert_eq!(fb.grid[100 * fb.width as usize + 110][3], 0.0);
+    assert!(fb.undo());
+    assert!(fb.grid[100 * fb.width as usize + 110][3] > 0.5);
+    // Corrupt PNG bytes return Err.
+    assert!(loaded.load_png(b"not a png").is_err());
+    // Oversized PNG is clamped to MAX_FLOW_EDGE while preserving aspect ratio.
+    let mut big = image::RgbaImage::new(1024, 512);
+    big.put_pixel(512, 256, image::Rgba([255, 128, 200, 255]));
+    let mut big_bytes = Vec::new();
+    big.write_to(
+        &mut std::io::Cursor::new(&mut big_bytes),
+        image::ImageFormat::Png,
+    )
+    .unwrap();
+    loaded.load_png(&big_bytes).unwrap();
+    assert_eq!((loaded.width, loaded.height), (768, 384));
+    let mid = loaded.grid[192 * 768 + 384];
+    assert!(
+        mid[0] > 0.9 && mid[2] > 0.7 && mid[3] > 0.9,
+        "bad downscaled load: {mid:?}"
+    );
+}
