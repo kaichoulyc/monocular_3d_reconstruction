@@ -2558,20 +2558,21 @@ fn dispatch_point_cloud_mp4_export(state: &mut AppState, worker: &mut WorkerHand
     });
 }
 
-fn render_point_cloud_timeline_hud(
+fn render_point_cloud_timeline_hud_contents(
     ui: &mut egui::Ui,
     pal: &StudioPalette,
     state: &mut AppState,
-    worker: &mut WorkerHandle,
-) {
+    max_width: f32,
+) -> bool {
     let mut export_req = false;
     let pc = &mut state.point_cloud_ui;
     let total_s = (pc.start_hold_s + pc.duration_s.max(0.5) + pc.end_hold_s).max(0.5);
     let can_export = pc.paired.is_some() && state.busy_task.is_none();
 
+    ui.set_max_width(max_width);
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 4.0;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let play_lbl = if pc.playing { "❚❚" } else { "▶" };
             if ui
                 .small_button(play_lbl)
@@ -2584,7 +2585,7 @@ fn render_point_cloud_timeline_hud(
                 }
                 pc.playing = !pc.playing;
             }
-            ui.spacing_mut().slider_width = 180.0;
+            ui.spacing_mut().slider_width = (max_width - 250.0).clamp(90.0, 220.0);
             if ui
                 .add(egui::Slider::new(&mut pc.progress, 0.0..=1.0).show_value(false))
                 .changed()
@@ -2606,8 +2607,9 @@ fn render_point_cloud_timeline_hud(
                 reset_point_cloud_camera_to_home(pc);
             }
         });
-        ui.horizontal(|ui| {
-            ui.spacing_mut().slider_width = 56.0;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().slider_width = 48.0;
+            ui.spacing_mut().item_spacing.x = 6.0;
             ui.label(RichText::new("Dur").size(10.0).color(pal.muted));
             ui.add(
                 egui::Slider::new(&mut pc.duration_s, 0.5..=20.0)
@@ -2628,7 +2630,7 @@ fn render_point_cloud_timeline_hud(
             );
             egui::ComboBox::from_id_salt("pc_hud_fps_cb")
                 .selected_text(format!("{} fps", pc.fps))
-                .width(64.0)
+                .width(58.0)
                 .show_ui(ui, |ui| {
                     for &fps in &[24u32, 30, 60] {
                         if ui
@@ -2646,7 +2648,7 @@ fn render_point_cloud_timeline_hud(
             };
             egui::ComboBox::from_id_salt("pc_hud_res_cb")
                 .selected_text(res_lbl)
-                .width(62.0)
+                .width(58.0)
                 .show_ui(ui, |ui| {
                     for &(edge, lbl) in &[(1920u32, "1080p"), (2560, "1440p"), (3840, "4K")] {
                         if ui.selectable_label(pc.max_edge == edge, lbl).clicked() {
@@ -2656,7 +2658,7 @@ fn render_point_cloud_timeline_hud(
                 });
             egui::ComboBox::from_id_salt("pc_hud_aspect_cb")
                 .selected_text(aspect_mode_label(pc.aspect_mode))
-                .width(74.0)
+                .width(70.0)
                 .show_ui(ui, |ui| {
                     for &mode in &[
                         PointCloudAspectMode::MatchA,
@@ -2680,7 +2682,17 @@ fn render_point_cloud_timeline_hud(
         });
     });
 
-    if export_req {
+    export_req
+}
+
+fn render_point_cloud_timeline_hud(
+    ui: &mut egui::Ui,
+    pal: &StudioPalette,
+    state: &mut AppState,
+    worker: &mut WorkerHandle,
+    max_width: f32,
+) {
+    if render_point_cloud_timeline_hud_contents(ui, pal, state, max_width) {
         dispatch_point_cloud_mp4_export(state, worker);
     }
 }
@@ -2693,14 +2705,18 @@ fn render_bottom_hud(
     worker: &mut WorkerHandle,
     res: &mut ViewportResources,
 ) {
+    let hud_max_w = (stage_rect.width() - 24.0).max(160.0);
+    // Reserve glass_pill_frame horizontal padding (12 * 2) + stroke (1 * 2) so the pill stays within hud_max_w.
+    let content_max_w = (hud_max_w - 26.0).max(134.0);
     egui::Area::new(egui::Id::unique("stage_bottom_hud"))
         .constrain_to(stage_rect)
         .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -14.0))
         .show(ui.ctx(), |ui| {
+            ui.set_max_width(hud_max_w);
             glass_pill_frame(pal, 16, 12, 5).show(ui, |ui| {
                 ui.spacing_mut().slider_width = 68.0;
                 if state.view_tab == ViewTab::PointCloud {
-                    render_point_cloud_timeline_hud(ui, pal, state, worker);
+                    render_point_cloud_timeline_hud(ui, pal, state, worker, content_max_w);
                     return;
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -3029,5 +3045,90 @@ mod tests {
         assert_eq!(ui.selected_id, None);
         assert_eq!(ui.hovered_id, None);
         assert!(!ui.effects_dirty);
+    }
+
+    fn collect_text_rects(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+        match shape {
+            egui::Shape::Text(ts) => {
+                out.push((ts.galley.text().to_string(), ts.visual_bounding_rect()));
+            }
+            egui::Shape::Vec(shapes) => {
+                for inner in shapes {
+                    collect_text_rects(inner, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn test_point_cloud_timeline_hud_stays_within_narrow_stage() {
+        let pal = StudioPalette::from_config(
+            splat_models::ThemeMode::Dark,
+            splat_models::AccentPreset::Amber,
+        );
+        let mut state = AppState::new();
+        state.view_tab = ViewTab::PointCloud;
+
+        for stage_w in [700.0_f32, 760.0, 1280.0] {
+            let ctx = egui::Context::default();
+            let stage_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(stage_w, 640.0));
+            let hud_max_w = (stage_rect.width() - 24.0).max(160.0);
+            let content_max_w = (hud_max_w - 26.0).max(134.0);
+            let mut texts = Vec::new();
+            for _ in 0..2 {
+                let raw_input = egui::RawInput {
+                    screen_rect: Some(stage_rect),
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(raw_input, |ui| {
+                    egui::Area::new(egui::Id::unique("test_pc_hud"))
+                        .constrain_to(stage_rect)
+                        .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -14.0))
+                        .show(ui.ctx(), |ui| {
+                            ui.set_max_width(hud_max_w);
+                            glass_pill_frame(&pal, 16, 12, 5).show(ui, |ui| {
+                                render_point_cloud_timeline_hud_contents(
+                                    ui,
+                                    &pal,
+                                    &mut state,
+                                    content_max_w,
+                                );
+                            });
+                        });
+                });
+                output.textures_delta.clear();
+                texts.clear();
+                for cs in &output.shapes {
+                    collect_text_rects(&cs.shape, &mut texts);
+                }
+            }
+
+            let expected = [
+                "Reset to Home",
+                "Dur",
+                "Hold A",
+                "Hold B",
+                "30 fps",
+                "1080p",
+                "Match A",
+                "Export Transition MP4",
+            ];
+            for label in expected {
+                let rect = texts
+                    .iter()
+                    .find(|(text, _)| text == label)
+                    .map(|(_, r)| *r)
+                    .unwrap_or_else(|| {
+                        let seen: Vec<&str> = texts.iter().map(|(t, _)| t.as_str()).collect();
+                        panic!("stage_w={stage_w}: missing label '{label}'; seen={seen:?}");
+                    });
+                assert!(
+                    rect.left() >= stage_rect.left() + 12.0
+                        && rect.right() <= stage_rect.right() - 12.0,
+                    "stage_w={stage_w}: label '{label}' overflowed HUD bounds: {rect:?}"
+                );
+            }
+        }
     }
 }
