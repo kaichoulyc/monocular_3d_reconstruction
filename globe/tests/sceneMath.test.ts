@@ -363,7 +363,7 @@ describe("CameraRig", () => {
 });
 
 describe("EarthLayer", () => {
-  it("constructs points, ripples, arcs, and respects frozen/dim/visible states", () => {
+  it("constructs points, wraps 4-slot ripples, respects frozen/dim/arcs/visible states", () => {
     const layer = new EarthLayer(makeTestDots(20));
     const places = [
       makePlace("a", "Place A", "Japan", 35.0, 135.7),
@@ -372,21 +372,77 @@ describe("EarthLayer", () => {
     layer.setArcs(places, [{ from: "a", to: "b" }]);
     layer.setRotation(35.0, 135.7);
 
+    const dotsPoints = layer.group.children.find(
+      (child): child is THREE.Points => child instanceof THREE.Points,
+    );
+    const shellMesh = layer.group.children.find(
+      (child): child is THREE.Mesh => child instanceof THREE.Mesh,
+    );
+    const arcsGroup = layer.group.children.find(
+      (child): child is THREE.Group => child instanceof THREE.Group,
+    );
+    expect(dotsPoints).toBeDefined();
+    expect(shellMesh).toBeDefined();
+    expect(arcsGroup).toBeDefined();
+    expect(arcsGroup?.children).toHaveLength(1);
+    expect(arcsGroup?.visible).toBe(true);
+
+    const dotsMat = dotsPoints!.material as THREE.ShaderMaterial;
+    const shellMat = shellMesh!.material as THREE.ShaderMaterial;
+
     expect(layer.getGlobeMatrix()).toBeInstanceOf(THREE.Matrix4);
 
-    // 5 ripples should safely wrap around the 4-slot uniform buffer.
+    // 5 ripples should overwrite slot 0 (4-slot ring buffer wraparound).
     for (let i = 0; i < 5; i++) {
-      layer.triggerRipple(latLonToVec3(10 * i, 20 * i, 1), i * 0.5, 1.0);
+      layer.triggerRipple(latLonToVec3(10 * i, 20 * i, 1), i * 0.5, 1.0 + i * 0.1);
     }
+    const rippleStarts = dotsMat.uniforms.uRippleStart.value as number[];
+    const rippleStrengths = dotsMat.uniforms.uRippleStrength.value as number[];
+    const rippleOrigins = dotsMat.uniforms.uRippleOrigin
+      .value as THREE.Vector3[];
+    expect(rippleStarts).toEqual([2.0, 0.5, 1.0, 1.5]);
+    expect(rippleStrengths).toEqual([1.4, 1.1, 1.2, 1.3]);
+    const fifthOrigin = latLonToVec3(40, 80, 1);
+    expect(rippleOrigins[0]?.x).toBeCloseTo(fifthOrigin.x, 5);
+    expect(rippleOrigins[0]?.y).toBeCloseTo(fifthOrigin.y, 5);
+    expect(rippleOrigins[0]?.z).toBeCloseTo(fifthOrigin.z, 5);
+    const secondOrigin = latLonToVec3(10, 20, 1);
+    expect(rippleOrigins[1]?.x).toBeCloseTo(secondOrigin.x, 5);
+    expect(rippleOrigins[1]?.y).toBeCloseTo(secondOrigin.y, 5);
+    expect(rippleOrigins[1]?.z).toBeCloseTo(secondOrigin.z, 5);
+
+    // Advancing while unfrozen updates uTime; freezing holds uTime steady.
+    layer.update(2.5);
+    expect(dotsMat.uniforms.uTime.value).toBe(2.5);
 
     layer.setFrozen(true);
     expect(layer.isFrozen()).toBe(true);
     layer.update(10.0);
+    expect(dotsMat.uniforms.uTime.value).toBe(2.5);
 
+    layer.applyEvalState(
+      makeEvalState({
+        earthFrozen: true,
+        timeSec: 99.0,
+      }),
+    );
+    expect(dotsMat.uniforms.uTime.value).toBe(2.5);
+
+    // Dim factor propagates to getter and both dot/shell uniforms, and clamps.
     layer.setDimFactor(0.65);
+    expect(layer.getDimFactor()).toBeCloseTo(0.65, 6);
+    expect(dotsMat.uniforms.uDimFactor.value).toBeCloseTo(0.65, 6);
+    expect(shellMat.uniforms.uDimFactor.value).toBeCloseTo(0.65, 6);
+
+    layer.setDimFactor(1.5);
+    expect(layer.getDimFactor()).toBe(1);
+    layer.setDimFactor(-0.2);
+    expect(layer.getDimFactor()).toBe(0);
+
     layer.setVisible(false);
     expect(layer.group.visible).toBe(false);
 
+    // Unfreezing via applyEvalState updates time, dim factor, visibility, and arcs.
     layer.applyEvalState(
       makeEvalState({
         earthVisible: true,
@@ -398,6 +454,11 @@ describe("EarthLayer", () => {
     );
     expect(layer.group.visible).toBe(true);
     expect(layer.isFrozen()).toBe(false);
+    expect(layer.getDimFactor()).toBeCloseTo(0.2, 6);
+    expect(dotsMat.uniforms.uDimFactor.value).toBeCloseTo(0.2, 6);
+    expect(shellMat.uniforms.uDimFactor.value).toBeCloseTo(0.2, 6);
+    expect(dotsMat.uniforms.uTime.value).toBe(4.5);
+    expect(arcsGroup?.visible).toBe(false);
 
     layer.dispose();
   });
