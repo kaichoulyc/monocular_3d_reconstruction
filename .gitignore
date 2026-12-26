@@ -18,6 +18,8 @@ __pycache__/
 /.cache/splat-studio/
 /frontend/node_modules/
 /frontend/dist/
+/globe/node_modules/
+/globe/dist/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
