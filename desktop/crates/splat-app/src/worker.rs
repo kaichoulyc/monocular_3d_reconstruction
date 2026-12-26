@@ -1411,7 +1411,13 @@ fn handle_bridge_sam_text(
 ) {
     let res = BridgeClient::new(url).and_then(|c| c.predict_sam_text(job_id, prompt));
     match res {
-        Ok(data) => emit(WorkerEvent::SamTextResults(data.instances)),
+        Ok(data) => {
+            let first_idx = data.instances.first().map(|inst| inst.index);
+            emit(WorkerEvent::SamTextResults(data.instances));
+            if let Some(index) = first_idx {
+                handle_bridge_sam_instance(url, job_id, index, emit);
+            }
+        }
         Err(e) => emit(WorkerEvent::TaskFailed {
             task: ActiveTask::BridgeJob,
             error: e.to_string(),
@@ -1430,7 +1436,7 @@ fn handle_bridge_sam_instance(
         .and_then(|c| c.fetch_sam_instance_mask(job_id, index))
         .and_then(|png| decode_gray_png(&png).map_err(splat_bridge::BridgeError::InvalidResponse));
     match res {
-        Ok(mask) => emit(WorkerEvent::SamMaskReady(mask)),
+        Ok(mask) => emit(WorkerEvent::SamInstanceMaskReady { index, mask }),
         Err(e) => emit(WorkerEvent::TaskFailed {
             task: ActiveTask::BridgeJob,
             error: e.to_string(),

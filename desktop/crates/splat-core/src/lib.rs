@@ -21,7 +21,8 @@ pub use autosave::{
 };
 pub use bg_align::{align_moge_background, extrapolate_border_inv_depth};
 pub use defocus::{
-    apply_background_defocus, compute_defocus_sigma, render_focus_png_bytes, DefocusSettings,
+    apply_background_defocus, compute_defocus_sigma, compute_defocused_background,
+    render_focus_png_bytes, DefocusSettings,
 };
 pub use image_io::{
     read_image, read_image_bytes, validate_image_header, CoreError, GrayImage, RgbImage,

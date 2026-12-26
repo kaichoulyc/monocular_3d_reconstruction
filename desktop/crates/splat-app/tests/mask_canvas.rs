@@ -2089,3 +2089,407 @@ fn test_resolve_export_uses_hybrid_respects_switcher_when_both_available() {
     state.video_source_hybrid = true;
     assert!(resolve_export_uses_hybrid(&state));
 }
+
+#[test]
+fn test_defocus_preview_single_pass_and_bilinear_upsample() {
+    // 1. Single-pass composite avoids double-composite darkening at a semi-transparent boundary.
+    let w = 64u32;
+    let h = 64u32;
+    let mut rgb_data = vec![0u8; (w * h * 3) as usize];
+    let mut alpha_data = vec![0u8; (w * h) as usize];
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let idx = (y * w as usize + x) * 3;
+            if x < 31 {
+                rgb_data[idx] = 200;
+                rgb_data[idx + 1] = 200;
+                rgb_data[idx + 2] = 200;
+                alpha_data[y * w as usize + x] = 0;
+            } else if x == 31 {
+                rgb_data[idx] = 0;
+                rgb_data[idx + 1] = 0;
+                rgb_data[idx + 2] = 0;
+                // alpha = 175 -> bg_weight = (1 - 175/255 * 1.5).max(0) = 0, so pure bg is ~200.
+                alpha_data[y * w as usize + x] = 175;
+            } else {
+                rgb_data[idx] = 0;
+                rgb_data[idx + 1] = 0;
+                rgb_data[idx + 2] = 0;
+                alpha_data[y * w as usize + x] = 255;
+            }
+        }
+    }
+    let mut editor = MaskEditorState::new(
+        RgbImage {
+            width: w,
+            height: h,
+            data: rgb_data,
+        },
+        GrayImage {
+            width: w,
+            height: h,
+            data: alpha_data,
+        },
+    );
+    editor.set_edge_params(0, 0);
+    editor.set_defocus_strength(0.5);
+    editor.set_view(MaskView::Defocus);
+    let rgba = editor.render_preview_rgba();
+    let edge_px = (32 * w as usize + 31) * 4;
+    // Single-pass expected: 0 * (175/255) + 200 * (80/255) ~= 63 (double-composite gave ~20).
+    assert!(
+        (58..=68).contains(&rgba[edge_px]),
+        "expected single-pass composite near 63, got {}",
+        rgba[edge_px]
+    );
+
+    // 2. Upsampling from <= 512px uses centered bilinear interpolation (no 2px staircase pairs).
+    let uw = 1024u32;
+    let uh = 16u32;
+    let mut step_rgb = vec![0u8; (uw * uh * 3) as usize];
+    for y in 0..uh as usize {
+        for x in 0..uw as usize {
+            let v = if x < 512 { 0u8 } else { 255u8 };
+            let idx = (y * uw as usize + x) * 3;
+            step_rgb[idx] = v;
+            step_rgb[idx + 1] = v;
+            step_rgb[idx + 2] = v;
+        }
+    }
+    let mut wide_editor = MaskEditorState::new(
+        RgbImage {
+            width: uw,
+            height: uh,
+            data: step_rgb,
+        },
+        GrayImage {
+            width: uw,
+            height: uh,
+            data: vec![0u8; (uw * uh) as usize],
+        },
+    );
+    wide_editor.set_edge_params(0, 0);
+    wide_editor.set_defocus_strength(0.15);
+    wide_editor.set_view(MaskView::Defocus);
+    let wide_rgba = wide_editor.render_preview_rgba();
+    let row = 8 * uw as usize;
+    let mut diff_pairs = 0usize;
+    for pair in 252..260 {
+        let x0 = pair * 2;
+        let x1 = x0 + 1;
+        if wide_rgba[(row + x0) * 4] != wide_rgba[(row + x1) * 4] {
+            diff_pairs += 1;
+        }
+    }
+    assert!(
+        diff_pairs >= 4,
+        "expected bilinear interpolation across upsampled boundary, only {diff_pairs} pairs differed"
+    );
+}
+
+#[test]
+fn test_sam_hover_action_runs_before_edge_preview() {
+    let w = 32u32;
+    let h = 32u32;
+    let mut green_rgb = vec![0u8; (w * h * 3) as usize];
+    for px in green_rgb.as_chunks_mut::<3>().0 {
+        px[0] = 0;
+        px[1] = 220;
+        px[2] = 0;
+    }
+    let mut sam_data = vec![0u8; (w * h) as usize];
+    for y in 12..20 {
+        for x in 12..20 {
+            sam_data[y * w as usize + x] = 255;
+        }
+    }
+    let sam_mask = GrayImage {
+        width: w,
+        height: h,
+        data: sam_data,
+    };
+
+    // Add + edge_grow=2 grows the SAM selection outward to x=10..22.
+    let mut add_editor = MaskEditorState::new(
+        RgbImage {
+            width: w,
+            height: h,
+            data: green_rgb.clone(),
+        },
+        GrayImage {
+            width: w,
+            height: h,
+            data: vec![0u8; (w * h) as usize],
+        },
+    );
+    add_editor.set_view(MaskView::Cutout);
+    add_editor.set_edge_params(2, 0);
+    add_editor.set_sam_preview(sam_mask.clone());
+    add_editor.set_sam_hover_action(Some(SamApplyAction::Add));
+    let add_rgba = add_editor.render_preview_rgba();
+    assert_eq!(
+        add_rgba[(16 * w as usize + 10) * 4 + 1],
+        220,
+        "Add hover preview must grow SAM selection by edge_grow=2"
+    );
+    assert!(add_rgba[(16 * w as usize + 5) * 4 + 1] <= 52);
+
+    // Replace + edge_grow=2 replaces initial full-mask and grows SAM selection.
+    let mut replace_editor = MaskEditorState::new(
+        RgbImage {
+            width: w,
+            height: h,
+            data: green_rgb.clone(),
+        },
+        GrayImage {
+            width: w,
+            height: h,
+            data: vec![255u8; (w * h) as usize],
+        },
+    );
+    replace_editor.set_view(MaskView::Cutout);
+    replace_editor.set_edge_params(2, 0);
+    replace_editor.set_sam_preview(sam_mask.clone());
+    replace_editor.set_sam_hover_action(Some(SamApplyAction::Replace));
+    let rep_rgba = replace_editor.render_preview_rgba();
+    assert_eq!(
+        rep_rgba[(16 * w as usize + 10) * 4 + 1],
+        220,
+        "Replace hover preview must grow SAM selection by edge_grow=2"
+    );
+    assert!(rep_rgba[(16 * w as usize + 5) * 4 + 1] <= 52);
+
+    // Remove + edge_grow=2 applies Remove before grow, shrinking the hole inward at x=12.
+    let mut remove_editor = MaskEditorState::new(
+        RgbImage {
+            width: w,
+            height: h,
+            data: green_rgb,
+        },
+        GrayImage {
+            width: w,
+            height: h,
+            data: vec![255u8; (w * h) as usize],
+        },
+    );
+    remove_editor.set_view(MaskView::Cutout);
+    remove_editor.set_edge_params(2, 0);
+    remove_editor.set_sam_preview(sam_mask);
+    remove_editor.set_sam_hover_action(Some(SamApplyAction::Remove));
+    let rem_rgba = remove_editor.render_preview_rgba();
+    assert_eq!(
+        rem_rgba[(16 * w as usize + 12) * 4 + 1],
+        220,
+        "Remove hover preview must apply edge_grow after subtracting SAM selection"
+    );
+    assert!(rem_rgba[(16 * w as usize + 16) * 4 + 1] <= 52);
+}
+
+#[test]
+fn test_sam_pins_hit_test_remove_undo_union_and_reset() {
+    use splat_app::mask_canvas::union_masks;
+
+    let mut editor = MaskEditorState::new(
+        synthetic_rgb(32, 32),
+        GrayImage {
+            width: 32,
+            height: 32,
+            data: vec![0u8; 32 * 32],
+        },
+    );
+    editor.add_sam_point(5.0, 5.0, 1);
+    editor.add_sam_point(10.0, 10.0, 0);
+    editor.add_sam_point(12.0, 10.0, 1);
+    assert_eq!(editor.find_sam_point_near(10.5, 10.0, 3.0), Some(1));
+    assert_eq!(editor.find_sam_point_near(11.5, 10.0, 3.0), Some(2));
+    assert_eq!(editor.find_sam_point_near(25.0, 25.0, 3.0), None);
+    assert_eq!(editor.find_sam_point_near(f32::NAN, 5.0, 3.0), None);
+
+    editor.set_sam_preview(GrayImage {
+        width: 32,
+        height: 32,
+        data: vec![200u8; 32 * 32],
+    });
+    assert!(editor.has_sam_preview());
+    assert!(!editor.remove_sam_point(99));
+    assert!(editor.remove_sam_point(1));
+    assert_eq!(editor.sam_points().len(), 2);
+    assert!(editor.has_sam_preview());
+
+    // Undo one pin leaves 1 pin (preview retained); removing last pin clears preview.
+    assert!(editor.undo_sam_point());
+    assert_eq!(editor.sam_points().len(), 1);
+    assert!(editor.has_sam_preview());
+    assert!(editor.remove_sam_point(0));
+    assert!(editor.sam_points().is_empty());
+    assert!(!editor.has_sam_preview());
+
+    // undo_sam_point on last pin also clears preview.
+    editor.add_sam_point(4.0, 4.0, 1);
+    editor.set_sam_preview(GrayImage {
+        width: 32,
+        height: 32,
+        data: vec![200u8; 32 * 32],
+    });
+    assert!(editor.undo_sam_point());
+    assert!(!editor.has_sam_preview());
+    assert!(!editor.undo_sam_point());
+
+    // union_masks combines matching and mismatched dimensions via pixelwise max.
+    let mut m1 = vec![0u8; 8 * 8];
+    m1[0] = 200;
+    let m1 = GrayImage {
+        width: 8,
+        height: 8,
+        data: m1,
+    };
+    let mut m2 = vec![0u8; 4 * 4];
+    m2[3 * 4 + 3] = 250;
+    let m2 = GrayImage {
+        width: 4,
+        height: 4,
+        data: m2,
+    };
+    let u = union_masks(&[&m1, &m2], 8, 8);
+    assert_eq!((u.width, u.height), (8, 8));
+    assert_eq!(u.data[0], 200);
+    assert_eq!(u.data[7 * 8 + 7], 250);
+    assert_eq!(u.data[3 * 8 + 3], 0);
+    let empty_u = union_masks(&[], 8, 8);
+    assert_eq!(empty_u.data, vec![0u8; 64]);
+
+    // reset() restores edge_grow=0, edge_feather=1, defocus_strength=0.5 and clears SAM state.
+    editor.add_sam_point(6.0, 6.0, 1);
+    editor.set_sam_preview(GrayImage {
+        width: 32,
+        height: 32,
+        data: vec![255u8; 32 * 32],
+    });
+    editor.set_sam_hover_action(Some(SamApplyAction::Replace));
+    editor.set_edge_params(7, 15);
+    editor.set_defocus_strength(0.9);
+    editor.reset();
+    assert_eq!(editor.edge_grow(), 0);
+    assert_eq!(editor.edge_feather(), 1);
+    assert!((editor.defocus_strength() - 0.5).abs() < 1e-6);
+    assert!(editor.sam_points().is_empty());
+    assert!(!editor.has_sam_preview());
+}
+
+#[test]
+fn test_sam_instance_mask_ready_union_and_birefnet_clears_sam_state() {
+    use splat_bridge::SamTextInstance;
+
+    let mut state = AppState::new();
+    state.models_ready = true;
+    state.handle_worker_event(WorkerEvent::SegmentFinished {
+        photo_path: PathBuf::from("photo.png"),
+        result: SegmentResult {
+            source_rgb: synthetic_rgb(16, 16),
+            focal: 200.0,
+            mask: GrayImage {
+                width: 16,
+                height: 16,
+                data: vec![0u8; 16 * 16],
+            },
+            coverage: 0.0,
+            no_subject_detected: true,
+            elapsed_s: 0.1,
+        },
+    });
+    assert!(state.show_no_subject_banner);
+
+    state.sam_busy = true;
+    state.handle_worker_event(WorkerEvent::SamTextResults(vec![
+        SamTextInstance {
+            index: 0,
+            score: 0.92,
+            mask_url: None,
+        },
+        SamTextInstance {
+            index: 1,
+            score: 0.81,
+            mask_url: None,
+        },
+    ]));
+    assert_eq!(state.selected_instance_ids, vec![0]);
+    assert!(state.sam_instance_masks.is_empty());
+    assert!(state.sam_busy);
+
+    let mut mask0 = vec![0u8; 16 * 16];
+    mask0[1] = 255;
+    state.handle_worker_event(WorkerEvent::SamInstanceMaskReady {
+        index: 0,
+        mask: GrayImage {
+            width: 16,
+            height: 16,
+            data: mask0,
+        },
+    });
+    assert!(!state.sam_busy);
+    assert!(state.sam_instance_masks.contains_key(&0));
+    assert!(state.mask_editor.as_ref().unwrap().has_sam_preview());
+
+    // Select both instance 0 and instance 1, then receive mask 1 -> union includes both pixels.
+    state.selected_instance_ids.push(1);
+    let mut mask1 = vec![0u8; 16 * 16];
+    mask1[15 * 16 + 15] = 255;
+    state.handle_worker_event(WorkerEvent::SamInstanceMaskReady {
+        index: 1,
+        mask: GrayImage {
+            width: 16,
+            height: 16,
+            data: mask1,
+        },
+    });
+    assert_eq!(state.sam_instance_masks.len(), 2);
+    {
+        let ed = state.mask_editor.as_mut().unwrap();
+        assert!(ed.apply_sam_preview(SamApplyAction::Replace));
+        assert_eq!(ed.working_alpha()[1], 255);
+        assert_eq!(ed.working_alpha()[15 * 16 + 15], 255);
+        assert_eq!(ed.working_alpha()[8 * 16 + 8], 0);
+    }
+
+    // Repopulate SAM state, then BiRefNetRefineFinished clears it and updates no-subject banner.
+    state.sam_instances.push(SamTextInstance {
+        index: 0,
+        score: 0.9,
+        mask_url: None,
+    });
+    state.selected_instance_ids.push(0);
+    state
+        .mask_editor
+        .as_mut()
+        .unwrap()
+        .add_sam_point(2.0, 2.0, 1);
+    state
+        .mask_editor
+        .as_mut()
+        .unwrap()
+        .set_sam_preview(GrayImage {
+            width: 16,
+            height: 16,
+            data: vec![200u8; 16 * 16],
+        });
+    let mut refined = vec![0u8; 16 * 16];
+    for y in 4..12 {
+        for x in 4..12 {
+            refined[y * 16 + x] = 255;
+        }
+    }
+    state.handle_worker_event(WorkerEvent::BiRefNetRefineFinished(GrayImage {
+        width: 16,
+        height: 16,
+        data: refined,
+    }));
+    assert!(state.sam_instances.is_empty());
+    assert!(state.selected_instance_ids.is_empty());
+    assert!(state.sam_instance_masks.is_empty());
+    assert!(!state.mask_editor.as_ref().unwrap().has_sam_preview());
+    assert!(state.mask_editor.as_ref().unwrap().sam_points().is_empty());
+    assert!(
+        !state.show_no_subject_banner,
+        "BiRefNetRefineFinished with 25% subject mask must clear show_no_subject_banner"
+    );
+}

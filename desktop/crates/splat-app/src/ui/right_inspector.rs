@@ -9,7 +9,7 @@ use egui::{
 use splat_core::{DefocusSettings, MAX_EDGE_FEATHER};
 use splat_render::{CameraMode, HybridItemState, HybridShading, HybridViewMode, ObjectDisplayMode};
 
-use crate::mask_canvas::{MaskInteractionMode, MaskTool, MaskView, SamApplyAction};
+use crate::mask_canvas::{union_masks, MaskInteractionMode, MaskTool, MaskView, SamApplyAction};
 use crate::state::{ActiveTask, AppState, ViewTab, WorkerCommand};
 use crate::theme::{
     accent_button, card_frame, dock_label, seg_track_frame, segmented_option, StudioPalette,
@@ -325,6 +325,7 @@ fn render_mask_inspector(
         ui.label(RichText::new("No active mask.").color(pal.muted));
         return;
     };
+    let mut refresh_no_subject = false;
 
     dock_label(ui, pal, "Preview View");
     ui.add_space(4.0);
@@ -437,11 +438,28 @@ fn render_mask_inspector(
             .color(pal.muted),
         );
         ui.horizontal(|ui| {
-            if ui.small_button("Undo Pin").clicked() {
-                editor.undo_sam_point();
+            if ui.small_button("Undo Pin").clicked()
+                && editor.undo_sam_point()
+                && !editor.sam_points().is_empty()
+            {
+                if let Some(job_id) = state.bridge_job_id.clone() {
+                    let points: Vec<(f32, f32, i32)> = editor
+                        .sam_points()
+                        .iter()
+                        .map(|sp| (sp.x, sp.y, sp.label))
+                        .collect();
+                    state.sam_busy = true;
+                    worker.send(WorkerCommand::BridgeSamPoints {
+                        url: state.bridge_url.clone(),
+                        job_id,
+                        points,
+                    });
+                }
             }
             if ui.small_button("Clear Pins").clicked() {
                 editor.clear_sam();
+                state.selected_instance_ids.clear();
+                state.sam_instance_masks.clear();
             }
         });
 
@@ -467,25 +485,77 @@ fn render_mask_inspector(
             }
         });
         if !state.sam_instances.is_empty() {
-            let mut pick_idx: Option<usize> = None;
+            let mut toggle_idx: Option<usize> = None;
+            let mut select_all = false;
+            let mut select_none = false;
+            ui.horizontal(|ui| {
+                if ui.small_button("All").clicked() {
+                    select_all = true;
+                }
+                if ui.small_button("None").clicked() {
+                    select_none = true;
+                }
+            });
             ui.horizontal_wrapped(|ui| {
                 for inst in &state.sam_instances {
-                    if ui
-                        .small_button(format!("#{} ({:.0}%)", inst.index, inst.score * 100.0))
-                        .clicked()
-                    {
-                        pick_idx = Some(inst.index);
+                    let selected = state.selected_instance_ids.contains(&inst.index);
+                    let mut btn =
+                        Button::new(format!("#{} ({:.0}%)", inst.index + 1, inst.score * 100.0))
+                            .small();
+                    if selected {
+                        btn = btn
+                            .fill(pal.accent_soft)
+                            .stroke(Stroke::new(1.0, pal.accent_border));
+                    }
+                    if ui.add(btn).clicked() {
+                        toggle_idx = Some(inst.index);
                     }
                 }
             });
-            if let Some(idx) = pick_idx {
-                if let Some(job_id) = state.bridge_job_id.clone() {
-                    state.sam_busy = true;
-                    worker.send(WorkerCommand::BridgeFetchSamInstance {
-                        url: state.bridge_url.clone(),
-                        job_id,
-                        index: idx,
-                    });
+            let mut needs_sync = false;
+            if let Some(idx) = toggle_idx {
+                if let Some(pos) = state.selected_instance_ids.iter().position(|&id| id == idx) {
+                    state.selected_instance_ids.remove(pos);
+                } else {
+                    state.selected_instance_ids.push(idx);
+                }
+                needs_sync = true;
+            } else if select_all {
+                state.selected_instance_ids = state.sam_instances.iter().map(|i| i.index).collect();
+                needs_sync = true;
+            } else if select_none {
+                state.selected_instance_ids.clear();
+                editor.clear_sam();
+            }
+            if needs_sync {
+                if state.selected_instance_ids.is_empty() {
+                    editor.clear_sam_preview();
+                } else {
+                    let mut cached_masks = Vec::new();
+                    let mut uncached = Vec::new();
+                    for &id in &state.selected_instance_ids {
+                        if let Some(mask) = state.sam_instance_masks.get(&id) {
+                            cached_masks.push(mask);
+                        } else {
+                            uncached.push(id);
+                        }
+                    }
+                    if !cached_masks.is_empty() {
+                        let union = union_masks(&cached_masks, editor.width(), editor.height());
+                        editor.set_sam_preview(union);
+                    }
+                    if !uncached.is_empty() {
+                        if let Some(job_id) = state.bridge_job_id.clone() {
+                            state.sam_busy = true;
+                            for idx in uncached {
+                                worker.send(WorkerCommand::BridgeFetchSamInstance {
+                                    url: state.bridge_url.clone(),
+                                    job_id: job_id.clone(),
+                                    index: idx,
+                                });
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -514,7 +584,12 @@ fn render_mask_inspector(
             });
             editor.set_sam_hover_action(hovered);
             if let Some(act) = clicked {
-                editor.apply_sam_preview(act);
+                if editor.apply_sam_preview(act) {
+                    state.sam_instances.clear();
+                    state.selected_instance_ids.clear();
+                    state.sam_instance_masks.clear();
+                    refresh_no_subject = true;
+                }
             }
         }
     }
@@ -585,10 +660,17 @@ fn render_mask_inspector(
             .clicked()
         {
             editor.reset();
+            state.sam_instances.clear();
+            state.selected_instance_ids.clear();
+            state.sam_instance_masks.clear();
+            refresh_no_subject = true;
         }
         u
     });
 
+    if refresh_no_subject {
+        state.update_no_subject_from_editor();
+    }
     if undo_req.inner {
         state.undo_mask_edit();
     }

@@ -795,6 +795,12 @@ fn render_mask_stage(
         } else if resp.drag_stopped() {
             editor.end_stroke();
             stroke_ended = true;
+        } else if resp.clicked_by(PointerButton::Primary) {
+            if let Some(p) = resp.interact_pointer_pos() {
+                let (x, y) = to_img(p);
+                editor.apply_stroke_segment((x, y), (x, y));
+                stroke_ended = true;
+            }
         }
         if let Some(p) = resp.hover_pos() {
             let r_px = (editor.brush_size() * 0.5) * (draw_rect.width() / img_w);
@@ -806,37 +812,61 @@ fn render_mask_stage(
                 .circle_stroke(p, r_px.max(2.0), Stroke::new(1.5, col));
         }
     } else {
-        // SAM 3 point-click prompting
+        // SAM 3 point-click prompting (left-click pin/toggle-remove, right-click trim).
+        let hit_radius_img = 10.0 * (img_w / draw_rect.width().max(1.0));
+        let mut pins_changed = false;
         if resp.clicked_by(PointerButton::Primary) {
             if let Some(p) = resp.interact_pointer_pos() {
                 let (x, y) = to_img(p);
-                let label = editor.sam_click_label();
-                editor.add_sam_point(x, y, label);
-                if let Some(job_id) = state.bridge_job_id.clone() {
-                    let pts: Vec<(f32, f32, i32)> = editor
-                        .sam_points()
-                        .iter()
-                        .map(|sp| (sp.x, sp.y, sp.label))
-                        .collect();
-                    state.sam_busy = true;
-                    worker.send(WorkerCommand::BridgeSamPoints {
-                        url: state.bridge_url.clone(),
-                        job_id,
-                        points: pts,
-                    });
+                if let Some(idx) = editor.find_sam_point_near(x, y, hit_radius_img) {
+                    pins_changed = editor.remove_sam_point(idx);
+                } else {
+                    editor.add_sam_point(x, y, editor.sam_click_label());
+                    pins_changed = true;
                 }
+            }
+        }
+        if resp.clicked_by(PointerButton::Secondary) {
+            if let Some(p) = resp.interact_pointer_pos() {
+                let (x, y) = to_img(p);
+                editor.add_sam_point(x, y, 0);
+                pins_changed = true;
+            }
+        }
+        if pins_changed {
+            if editor.sam_points().is_empty() {
+                editor.clear_sam();
+            } else if let Some(job_id) = state.bridge_job_id.clone() {
+                let points: Vec<(f32, f32, i32)> = editor
+                    .sam_points()
+                    .iter()
+                    .map(|sp| (sp.x, sp.y, sp.label))
+                    .collect();
+                state.sam_busy = true;
+                worker.send(WorkerCommand::BridgeSamPoints {
+                    url: state.bridge_url.clone(),
+                    job_id,
+                    points,
+                });
             }
         }
         for sp in editor.sam_points() {
             let c = to_screen(sp.x, sp.y);
-            let col = if sp.label == 1 {
-                pal.signal_ok
+            let (col, glyph) = if sp.label == 1 {
+                (pal.signal_ok, "+")
             } else {
-                pal.signal_err
+                (pal.signal_err, "−")
             };
-            ui.painter().circle_filled(c, 5.0, col);
+            ui.painter().circle_filled(c, 7.0, col);
             ui.painter()
-                .circle_stroke(c, 5.0, Stroke::new(1.5, Color32::WHITE));
+                .circle_stroke(c, 7.0, Stroke::new(1.5, Color32::WHITE));
+            ui.painter().text(
+                c,
+                egui::Align2::CENTER_CENTER,
+                glyph,
+                egui::FontId::proportional(11.0),
+                Color32::WHITE,
+            );
         }
     }
     if stroke_ended {

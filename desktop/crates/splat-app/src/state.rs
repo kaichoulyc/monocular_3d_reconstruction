@@ -24,7 +24,7 @@ use splat_render::{
 };
 use splat_video::ExportVideoOptions;
 
-use crate::mask_canvas::{downscale_rgb_preview, MaskEditorState};
+use crate::mask_canvas::{downscale_rgb_preview, union_masks, MaskEditorState};
 
 /// Default maximum Gaussian splats packed into legacy `.splat` export.
 pub const DEFAULT_SPLAT_LIMIT: usize = 1_000_000;
@@ -406,6 +406,10 @@ pub enum WorkerEvent {
         source_name: String,
     },
     SamMaskReady(GrayImage),
+    SamInstanceMaskReady {
+        index: usize,
+        mask: GrayImage,
+    },
     SamTextResults(Vec<SamTextInstance>),
     BridgeEffectsUpdated(SceneEffects),
     BridgeHybridReloadNeeded,
@@ -457,6 +461,7 @@ pub struct AppState {
     pub sam_text: String,
     pub sam_instances: Vec<SamTextInstance>,
     pub selected_instance_ids: Vec<usize>,
+    pub sam_instance_masks: HashMap<usize, GrayImage>,
     pub sam_busy: bool,
     pub biref_busy: bool,
     pub scene_result: Option<Arc<SceneResult>>,
@@ -548,6 +553,7 @@ impl AppState {
             sam_text: String::new(),
             sam_instances: Vec::new(),
             selected_instance_ids: Vec::new(),
+            sam_instance_masks: HashMap::new(),
             sam_busy: false,
             biref_busy: false,
             scene_result: None,
@@ -950,8 +956,7 @@ impl AppState {
         self.preview_revision = self.preview_revision.wrapping_add(1);
         self.segment_result = None;
         self.mask_editor = None;
-        self.sam_instances.clear();
-        self.selected_instance_ids.clear();
+        self.clear_sam_state();
         self.show_no_subject_banner = false;
         self.scene_result = None;
         self.imported_spv1 = None;
@@ -1134,6 +1139,17 @@ impl AppState {
         if let Some(editor) = &self.mask_editor {
             let mask = editor.export_mask();
             self.show_no_subject_banner = is_no_subject(&mask);
+        }
+    }
+
+    /// Clear cached SAM 3 instances, selections, fetched masks, busy flag, and editor preview.
+    pub fn clear_sam_state(&mut self) {
+        self.sam_instances.clear();
+        self.selected_instance_ids.clear();
+        self.sam_instance_masks.clear();
+        self.sam_busy = false;
+        if let Some(editor) = &mut self.mask_editor {
+            editor.clear_sam();
         }
     }
 
@@ -1401,6 +1417,7 @@ impl AppState {
                 self.progress_pct = None;
                 self.current_stage = None;
                 self.stage_started_at = None;
+                self.clear_sam_state();
                 if let Some(editor) = &mut self.mask_editor {
                     editor.replace_working_mask(mask);
                     self.update_no_subject_from_editor();
@@ -1621,10 +1638,41 @@ impl AppState {
                             .to_string();
                 }
             }
-            WorkerEvent::SamTextResults(instances) => {
+            WorkerEvent::SamInstanceMaskReady { index, mask } => {
+                self.sam_instance_masks.insert(index, mask);
                 self.sam_busy = false;
-                self.sam_instances = instances;
+                if self.selected_instance_ids.contains(&index) {
+                    if let Some(editor) = &mut self.mask_editor {
+                        let masks: Vec<&GrayImage> = self
+                            .selected_instance_ids
+                            .iter()
+                            .filter_map(|id| self.sam_instance_masks.get(id))
+                            .collect();
+                        if !masks.is_empty() {
+                            let union = union_masks(&masks, editor.width(), editor.height());
+                            editor.set_sam_preview(union);
+                            self.status_message = format!(
+                                "SAM 3 selection ready ({} instance(s)) — hover & choose Add / Remove / Replace.",
+                                masks.len()
+                            );
+                        }
+                    }
+                }
+            }
+            WorkerEvent::SamTextResults(instances) => {
+                self.sam_instance_masks.clear();
                 self.selected_instance_ids.clear();
+                self.sam_instances = instances;
+                if let Some(first) = self.sam_instances.first() {
+                    self.selected_instance_ids.push(first.index);
+                    // Keep sam_busy true while the worker eagerly fetches the first instance mask.
+                    self.sam_busy = true;
+                } else {
+                    self.sam_busy = false;
+                }
+                if let Some(editor) = &mut self.mask_editor {
+                    editor.clear_sam_preview();
+                }
                 self.status_message =
                     format!("Found {} SAM 3 instances.", self.sam_instances.len());
             }
