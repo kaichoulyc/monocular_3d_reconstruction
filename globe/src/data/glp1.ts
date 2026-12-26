@@ -37,6 +37,16 @@ export class Glp1ParseError extends Error {
 }
 
 export function computePhotoFovYDeg(height: number, focalPx: number): number {
+  if (
+    !Number.isFinite(height) ||
+    !Number.isFinite(focalPx) ||
+    height <= 0 ||
+    focalPx <= 0
+  ) {
+    throw new RangeError(
+      `computePhotoFovYDeg requires finite positive height and focalPx, got height=${height}, focalPx=${focalPx}.`,
+    );
+  }
   return (2 * Math.atan((height * 0.5) / focalPx) * 180) / Math.PI;
 }
 
@@ -88,6 +98,18 @@ function readHeader(view: DataView, byteLength: number): Glp1Header {
   ];
   if (!numericHeader.every(Number.isFinite)) {
     throw new Glp1ParseError("GLP1 header contains non-finite float values.");
+  }
+  if (width === 0) {
+    throw new Glp1ParseError("GLP1 header width must be positive.");
+  }
+  if (height === 0) {
+    throw new Glp1ParseError("GLP1 header height must be positive.");
+  }
+  if (focalPx <= 0) {
+    throw new Glp1ParseError("GLP1 header focalPx must be positive.");
+  }
+  if (centerDepthM <= 0) {
+    throw new Glp1ParseError("GLP1 header centerDepthM must be positive.");
   }
   if (scaleX < 0 || scaleY < 0 || scaleZ < 0) {
     throw new Glp1ParseError("GLP1 header boundsScale must be non-negative.");

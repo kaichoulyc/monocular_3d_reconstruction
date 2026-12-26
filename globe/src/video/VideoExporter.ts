@@ -3,6 +3,7 @@ import type { DirectorHost, FinaleDurations } from "../types/state";
 import {
   evaluateFinaleState,
   getTotalFinaleDuration,
+  resolveExportDims,
   type FinaleEvalContext,
 } from "./FinaleTimeline";
 
@@ -36,8 +37,18 @@ export interface ExportResult {
   usedFallback: boolean;
 }
 
-const H264_CODEC = "avc1.640028";
-const H264_LABEL = "H.264 High Profile (avc1.640028) · MP4";
+interface H264LevelSpec {
+  codec: string;
+  maxMbs: number;
+  maxMbPerSec: number;
+}
+
+const H264_LEVEL_SPECS: readonly H264LevelSpec[] = [
+  { codec: "avc1.640028", maxMbs: 8_192, maxMbPerSec: 245_760 }, // Level 4.0
+  { codec: "avc1.64002a", maxMbs: 8_704, maxMbPerSec: 522_240 }, // Level 4.2
+  { codec: "avc1.640033", maxMbs: 36_864, maxMbPerSec: 983_040 }, // Level 5.1
+  { codec: "avc1.640034", maxMbs: 36_864, maxMbPerSec: 2_073_600 }, // Level 5.2
+];
 const ENCODE_QUEUE_LIMIT = 4;
 const WEBM_MIME_CANDIDATES = [
   "video/webm;codecs=vp9",
@@ -45,9 +56,30 @@ const WEBM_MIME_CANDIDATES = [
   "video/webm",
 ] as const;
 
-function toEvenDim(value: number): number {
-  const safe = Number.isFinite(value) ? Math.max(2, Math.round(value)) : 2;
-  return Math.max(2, safe - (safe % 2));
+function formatH264Label(codec: string): string {
+  return `H.264 High Profile (${codec}) · MP4`;
+}
+
+/**
+ * Returns candidate H.264 High Profile codec strings ordered from the
+ * lowest level meeting the requested macroblock capacity up through Level 5.2.
+ */
+export function selectH264CodecCandidates(
+  width: number,
+  height: number,
+  fps: number,
+): string[] {
+  const dims = resolveExportDims("match", width, height);
+  const frameMbs = Math.ceil(dims.width / 16) * Math.ceil(dims.height / 16);
+  const mbPerSec = frameMbs * Math.max(1, fps);
+  const sufficient = H264_LEVEL_SPECS.filter(
+    (spec) => spec.maxMbs >= frameMbs && spec.maxMbPerSec >= mbPerSec,
+  ).map((spec) => spec.codec);
+
+  if (sufficient.length > 0) {
+    return sufficient;
+  }
+  return [H264_LEVEL_SPECS[H264_LEVEL_SPECS.length - 1].codec];
 }
 
 function throwIfAborted(signal: AbortSignal): void {
@@ -82,8 +114,51 @@ function pickSupportedWebmMime(): string {
 }
 
 /**
+ * Probes WebCodecs H.264 High Profile levels sufficient for the requested
+ * output dimensions and frame rate, returning the first supported codec string
+ * or `null` if none are available.
+ */
+export async function findSupportedH264Codec(
+  width: number,
+  height: number,
+  fps: number,
+  bitrateBps: number,
+): Promise<string | null> {
+  if (
+    typeof VideoEncoder === "undefined" ||
+    typeof VideoFrame === "undefined" ||
+    typeof VideoEncoder.isConfigSupported !== "function"
+  ) {
+    return null;
+  }
+
+  const dims = resolveExportDims("match", width, height);
+  const safeBitrate = Math.max(500_000, Math.round(bitrateBps));
+  const candidates = selectH264CodecCandidates(dims.width, dims.height, fps);
+
+  for (const codec of candidates) {
+    try {
+      const support = await VideoEncoder.isConfigSupported({
+        codec,
+        width: dims.width,
+        height: dims.height,
+        bitrate: safeBitrate,
+        framerate: fps,
+        avc: { format: "avc" },
+      });
+      if (support.supported === true) {
+        return codec;
+      }
+    } catch {
+      // Try next higher H.264 level candidate.
+    }
+  }
+  return null;
+}
+
+/**
  * Checks whether the current browser supports WebCodecs H.264 High Profile
- * (`avc1.640028`) encoding for the requested output dimensions and rate.
+ * encoding for the requested output dimensions and rate.
  */
 export async function isWebCodecsH264Supported(
   width: number,
@@ -91,27 +166,7 @@ export async function isWebCodecsH264Supported(
   fps: number,
   bitrateBps: number,
 ): Promise<boolean> {
-  if (
-    typeof VideoEncoder === "undefined" ||
-    typeof VideoFrame === "undefined" ||
-    typeof VideoEncoder.isConfigSupported !== "function"
-  ) {
-    return false;
-  }
-
-  try {
-    const support = await VideoEncoder.isConfigSupported({
-      codec: H264_CODEC,
-      width: toEvenDim(width),
-      height: toEvenDim(height),
-      bitrate: Math.max(500_000, Math.round(bitrateBps)),
-      framerate: fps,
-      avc: { format: "avc" },
-    });
-    return support.supported === true;
-  } catch {
-    return false;
-  }
+  return (await findSupportedH264Codec(width, height, fps, bitrateBps)) !== null;
 }
 
 function buildEvalContext(
@@ -134,6 +189,7 @@ async function encodeWithWebCodecsMp4(
   app: DirectorHost,
   opts: FinaleExportOptions,
   evalContext: FinaleEvalContext,
+  h264Codec: string,
   width: number,
   height: number,
   totalFrames: number,
@@ -141,6 +197,7 @@ async function encodeWithWebCodecsMp4(
   onProgress: (progress: ExportProgress) => void,
   signal: AbortSignal,
 ): Promise<ExportResult> {
+  const codecLabel = formatH264Label(h264Codec);
   const canvas = app.getCanvas();
   const target = new ArrayBufferTarget();
   const muxer = new Muxer({
@@ -169,7 +226,7 @@ async function encodeWithWebCodecsMp4(
 
   try {
     encoder.configure({
-      codec: H264_CODEC,
+      codec: h264Codec,
       width,
       height,
       bitrate: bitrateBps,
@@ -212,7 +269,7 @@ async function encodeWithWebCodecsMp4(
         totalFrames,
         timeSec,
         fraction: (frameIndex + 1) / totalFrames,
-        codecLabel: H264_LABEL,
+        codecLabel,
       });
     }
 
@@ -227,17 +284,20 @@ async function encodeWithWebCodecsMp4(
       totalFrames,
       timeSec: getTotalFinaleDuration(opts.durations),
       fraction: 1,
-      codecLabel: H264_LABEL,
+      codecLabel,
     });
 
     await encoder.flush();
+    if (encoderError) {
+      throw encoderError;
+    }
     muxer.finalize();
 
     const placeSlug = sanitizeFilenameSegment(opts.placeId);
     return {
       blob: new Blob([target.buffer], { type: "video/mp4" }),
       filename: `point-cloud-globe-${placeSlug}-${width}x${height}-${opts.fps}fps.mp4`,
-      codecLabel: H264_LABEL,
+      codecLabel,
       usedFallback: false,
     };
   } finally {
@@ -271,32 +331,36 @@ async function encodeWithWebmFallback(
   const firstState = evaluateFinaleState(0, opts.durations, evalContext);
   app.renderAtEvalState(firstState, width, height);
 
-  const stream = canvas.captureStream(opts.fps);
   const chunks: Blob[] = [];
-  const recorder = mimeType
-    ? new MediaRecorder(stream, {
-        mimeType,
-        videoBitsPerSecond: bitrateBps,
-      })
-    : new MediaRecorder(stream, { videoBitsPerSecond: bitrateBps });
-
-  recorder.ondataavailable = (event: BlobEvent) => {
-    if (event.data.size > 0) {
-      chunks.push(event.data);
-    }
-  };
-
-  const stoppedPromise = new Promise<void>((resolve, reject) => {
-    recorder.onstop = () => resolve();
-    recorder.onerror = () => {
-      reject(new Error("MediaRecorder failed while encoding WebM fallback."));
-    };
-  });
-
   const frameIntervalMs = 1000 / opts.fps;
+  let stream: MediaStream | null = null;
+  let recorder: MediaRecorder | null = null;
+  let stoppedPromise: Promise<void> | null = null;
 
   try {
-    recorder.start(250);
+    stream = canvas.captureStream(opts.fps);
+    recorder = mimeType
+      ? new MediaRecorder(stream, {
+          mimeType,
+          videoBitsPerSecond: bitrateBps,
+        })
+      : new MediaRecorder(stream, { videoBitsPerSecond: bitrateBps });
+
+    const activeRecorder = recorder;
+    activeRecorder.ondataavailable = (event: BlobEvent) => {
+      if (event.data.size > 0) {
+        chunks.push(event.data);
+      }
+    };
+
+    stoppedPromise = new Promise<void>((resolve, reject) => {
+      activeRecorder.onstop = () => resolve();
+      activeRecorder.onerror = () => {
+        reject(new Error("MediaRecorder failed while encoding WebM fallback."));
+      };
+    });
+
+    activeRecorder.start(250);
 
     for (let frameIndex = 0; frameIndex < totalFrames; frameIndex++) {
       throwIfAborted(signal);
@@ -327,7 +391,7 @@ async function encodeWithWebmFallback(
       codecLabel,
     });
 
-    recorder.stop();
+    activeRecorder.stop();
     await stoppedPromise;
 
     const placeSlug = sanitizeFilenameSegment(opts.placeId);
@@ -338,12 +402,16 @@ async function encodeWithWebmFallback(
       usedFallback: true,
     };
   } finally {
-    if (recorder.state !== "inactive") {
+    if (recorder && recorder.state !== "inactive") {
       recorder.stop();
     }
-    void stoppedPromise.catch(() => undefined);
-    for (const track of stream.getTracks()) {
-      track.stop();
+    if (stoppedPromise) {
+      void stoppedPromise.catch(() => undefined);
+    }
+    if (stream) {
+      for (const track of stream.getTracks()) {
+        track.stop();
+      }
     }
   }
 }
@@ -360,8 +428,7 @@ export async function exportFinaleVideo(
   onProgress: (progress: ExportProgress) => void,
   signal: AbortSignal,
 ): Promise<ExportResult> {
-  const width = toEvenDim(opts.width);
-  const height = toEvenDim(opts.height);
+  const { width, height } = resolveExportDims("match", opts.width, opts.height);
   const bitrateBps = Math.max(500_000, Math.round(opts.bitrateMbps * 1_000_000));
   const totalDuration = getTotalFinaleDuration(opts.durations);
   const totalFrames = Math.max(1, Math.round(totalDuration * opts.fps));
@@ -372,13 +439,15 @@ export async function exportFinaleVideo(
 
   try {
     throwIfAborted(signal);
-    const useWebCodecs = await isWebCodecsH264Supported(
+    const h264Codec = await findSupportedH264Codec(
       width,
       height,
       opts.fps,
       bitrateBps,
     );
-    const preparingLabel = useWebCodecs ? H264_LABEL : "WebM Fallback";
+    const preparingLabel = h264Codec
+      ? formatH264Label(h264Codec)
+      : "WebM Fallback";
     onProgress({
       phase: "preparing",
       frameIndex: 0,
@@ -391,11 +460,12 @@ export async function exportFinaleVideo(
     await app.preloadPlaceForDirector(opts.placeId, opts.startPhotoId);
     throwIfAborted(signal);
 
-    if (useWebCodecs) {
+    if (h264Codec) {
       return await encodeWithWebCodecsMp4(
         app,
         opts,
         evalContext,
+        h264Codec,
         width,
         height,
         totalFrames,

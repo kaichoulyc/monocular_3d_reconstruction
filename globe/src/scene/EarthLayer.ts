@@ -50,7 +50,10 @@ const DOT_VERTEX_SHADER = /* glsl */ `
     float frontScale = mix(0.68, 1.0, smoothstep(-0.15, 0.35, vFacing));
     float rippleBoost = 1.0 + 1.1 * min(vRipple, 1.0);
     float baseSize = 3.8 * jitter * frontScale * rippleBoost;
-    gl_PointSize = baseSize * (2.6 / max(0.6, -mvPosition.z)) * uPixelRatio;
+    gl_PointSize = min(
+      baseSize * (2.6 / max(0.6, -mvPosition.z)) * uPixelRatio,
+      24.0 * uPixelRatio
+    );
     gl_Position = projectionMatrix * mvPosition;
   }
 `;
@@ -71,7 +74,7 @@ const DOT_FRAGMENT_SHADER = /* glsl */ `
       discard;
     }
 
-    float disc = smoothstep(0.5, 0.14, r);
+    float disc = 1.0 - smoothstep(0.14, 0.5, r);
     float frontMask = smoothstep(-0.18, 0.38, vFacing);
     vec3 baseColor = mix(uBackColor, uFrontColor, frontMask);
     vec3 color = mix(baseColor, uAccentColor, clamp(vRipple * 0.95, 0.0, 1.0));
@@ -107,7 +110,7 @@ const SHELL_FRAGMENT_SHADER = /* glsl */ `
 
   void main() {
     float ndotv = clamp(dot(normalize(vWorldNormal), normalize(vViewDir)), 0.0, 1.0);
-    float fresnel = pow(1.0 - ndotv, 3.2);
+    float fresnel = pow(max(1.0 - ndotv, 1e-4), 3.2);
     vec3 color = mix(uBodyColor, uRimColor, fresnel * 0.85);
     float dimScale = 1.0 - 0.65 * clamp(uDimFactor, 0.0, 1.0);
     float alpha = (0.14 + 0.28 * fresnel) * dimScale;

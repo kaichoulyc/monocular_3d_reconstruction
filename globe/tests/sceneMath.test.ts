@@ -360,6 +360,57 @@ describe("CameraRig", () => {
     expect(forward.y).toBeCloseTo(0, 5);
     expect(forward.z).toBeCloseTo(-1, 5);
   });
+
+  it("smoothly bridges camera position and FOV across collapse_to_container and interactive blends", () => {
+    const rig = new CameraRig();
+    const photo = { width: 1024, height: 768, focal_px: 920.5 };
+    rig.setActivePhoto(photo);
+    const photoFov = computePhotoFovYDeg(768, 920.5);
+
+    rig.applyDeterministicPose(
+      makeEvalState({
+        level: "container",
+        phase: "collapse_to_container",
+        globeDistance: 1.95,
+        collapseProgress: 0,
+      }),
+    );
+    expect(rig.camera.position.z).toBeCloseTo(0, 5);
+    expect(rig.camera.fov).toBeCloseTo(photoFov, 5);
+
+    rig.applyDeterministicPose(
+      makeEvalState({
+        level: "container",
+        phase: "collapse_to_container",
+        globeDistance: 1.95,
+        collapseProgress: 0.425,
+      }),
+    );
+    expect(rig.camera.position.z).toBeGreaterThan(0);
+    expect(rig.camera.position.z).toBeLessThan(1.95);
+    expect(rig.camera.fov).toBeCloseTo((photoFov + 42) * 0.5, 4);
+
+    rig.applyDeterministicPose(
+      makeEvalState({
+        level: "container",
+        phase: "collapse_to_container",
+        globeDistance: 1.95,
+        collapseProgress: 0.85,
+      }),
+    );
+    expect(rig.camera.position.z).toBeCloseTo(1.95, 5);
+    expect(rig.camera.fov).toBeCloseTo(42, 5);
+
+    rig.setGlobeTarget(35, 135, 2.2);
+    rig.resetToHome();
+    rig.applyBlendedInteractivePose(0);
+    expect(rig.camera.position.z).toBeCloseTo(0, 5);
+    expect(rig.camera.fov).toBeCloseTo(photoFov, 5);
+
+    rig.applyBlendedInteractivePose(1);
+    expect(rig.camera.position.z).toBeCloseTo(2.2, 5);
+    expect(rig.camera.fov).toBeCloseTo(42, 5);
+  });
 });
 
 describe("EarthLayer", () => {
@@ -459,6 +510,40 @@ describe("EarthLayer", () => {
     expect(shellMat.uniforms.uDimFactor.value).toBeCloseTo(0.2, 6);
     expect(dotsMat.uniforms.uTime.value).toBe(4.5);
     expect(arcsGroup?.visible).toBe(false);
+
+    layer.dispose();
+  });
+
+  it("keeps EarthLayer GLSL ES shaders free of inverted smoothstep, unguarded pow, and uncapped point sizes", () => {
+    const layer = new EarthLayer(makeTestDots(8));
+    const dotsPoints = layer.group.children.find(
+      (child): child is THREE.Points => child instanceof THREE.Points,
+    )!;
+    const shellMesh = layer.group.children.find(
+      (child): child is THREE.Mesh => child instanceof THREE.Mesh,
+    )!;
+    const dotsMat = dotsPoints.material as THREE.ShaderMaterial;
+    const shellMat = shellMesh.material as THREE.ShaderMaterial;
+
+    const shaders: Array<[string, string]> = [
+      ["EarthLayer dot vertex", dotsMat.vertexShader],
+      ["EarthLayer dot fragment", dotsMat.fragmentShader],
+      ["EarthLayer shell vertex", shellMat.vertexShader],
+      ["EarthLayer shell fragment", shellMat.fragmentShader],
+    ];
+    const smoothstepRe = /smoothstep\(\s*(-?\d*\.?\d+)\s*,\s*(-?\d*\.?\d+)\s*,/g;
+    for (const [label, glsl] of shaders) {
+      for (const match of glsl.matchAll(smoothstepRe)) {
+        const edge0 = Number.parseFloat(match[1]);
+        const edge1 = Number.parseFloat(match[2]);
+        expect(edge0, `${label}: inverted smoothstep(${edge0}, ${edge1}, ...)`).toBeLessThan(edge1);
+      }
+    }
+
+    expect(shellMat.fragmentShader).not.toMatch(/\bpow\(\s*1\.0\s*-\s*ndotv\s*,/);
+    expect(shellMat.fragmentShader).toMatch(/pow\(\s*max\(\s*1\.0\s*-\s*ndotv\s*,/);
+    expect(dotsMat.vertexShader).toMatch(/gl_PointSize\s*=\s*min\(/);
+    expect(dotsMat.vertexShader).toContain("24.0 * uPixelRatio");
 
     layer.dispose();
   });

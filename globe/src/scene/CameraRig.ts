@@ -25,6 +25,15 @@ const MAX_FULL_RADIUS = 12.0;
 const FULL_PITCH_LIMIT_RAD = 1.35;
 const INERTIA_DAMPING = 6.5;
 
+function smoothstep01(edge0: number, edge1: number, x: number): number {
+  const t = THREE.MathUtils.clamp(
+    (x - edge0) / Math.max(edge1 - edge0, 1e-6),
+    0,
+    1,
+  );
+  return t * t * (3 - 2 * t);
+}
+
 export interface GlobePose {
   lat: number;
   lon: number;
@@ -241,6 +250,18 @@ export class CameraRig {
     );
   }
 
+  applyBlendedInteractivePose(collapseProgress: number): void {
+    const globeWeight = smoothstep01(0, 0.85, collapseProgress);
+    this.configureBlendedPose(
+      this.orbitYawRad,
+      this.orbitPitchRad,
+      this.orbitRadius,
+      this.orbitTarget,
+      this.globeDistance,
+      globeWeight,
+    );
+  }
+
   applyDeterministicPose(state: SceneEvalState): void {
     if (state.level === "full") {
       const target = new THREE.Vector3(0, 0, -HOME_DEPTH_M);
@@ -258,7 +279,58 @@ export class CameraRig {
       MIN_GLOBE_DISTANCE,
       MAX_GLOBE_DISTANCE,
     );
+
+    if (state.phase === "collapse_to_container") {
+      const globeWeight = smoothstep01(0, 0.85, state.collapseProgress);
+      this.configureBlendedPose(
+        state.cameraArcDeg * DEG2RAD,
+        0,
+        HOME_DEPTH_M,
+        new THREE.Vector3(0, 0, -HOME_DEPTH_M),
+        dist,
+        globeWeight,
+      );
+      return;
+    }
+
     this.configureGlobeCamera(dist);
+  }
+
+  private configureBlendedPose(
+    yawRad: number,
+    pitchRad: number,
+    radius: number,
+    target: THREE.Vector3,
+    globeDistance: number,
+    globeWeight: number,
+  ): void {
+    const w = THREE.MathUtils.clamp(globeWeight, 0, 1);
+    if (w <= 1e-6) {
+      this.configureFullCamera(yawRad, pitchRad, radius, target);
+      return;
+    }
+    if (w >= 1 - 1e-6) {
+      this.configureGlobeCamera(globeDistance);
+      return;
+    }
+
+    this.configureFullCamera(yawRad, pitchRad, radius, target);
+    const fullPos = this.camera.position.clone();
+    const fullQuat = this.camera.quaternion.clone();
+    const fullFov = this.camera.fov;
+    const fullFar = this.camera.far;
+
+    const globePos = new THREE.Vector3(0, 0, globeDistance);
+    const globeQuat = new THREE.Quaternion();
+
+    this.camera.position.lerpVectors(fullPos, globePos, w);
+    this.camera.quaternion.copy(fullQuat).slerp(globeQuat, w);
+    this.camera.fov = THREE.MathUtils.lerp(fullFov, GLOBE_FOV_Y_DEG, w);
+    this.camera.aspect = this.viewportAspect;
+    this.camera.near = 0.05;
+    this.camera.far = THREE.MathUtils.lerp(fullFar, 50, w);
+    this.camera.updateProjectionMatrix();
+    this.camera.updateMatrixWorld(true);
   }
 
   private configureGlobeCamera(distance: number): void {

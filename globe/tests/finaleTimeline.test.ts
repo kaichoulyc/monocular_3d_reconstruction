@@ -5,10 +5,14 @@ import {
   getTotalFinaleDuration,
   resolveExportDims,
 } from "../src/video/FinaleTimeline";
+import { selectH264CodecCandidates } from "../src/video/VideoExporter";
 
 describe("FinaleTimeline", () => {
-  it("evaluates t = 0 as black-backdrop hold_full with chrome hidden", () => {
-    const state = evaluateFinaleState(0, DEFAULT_FINALE_DURATIONS);
+  it("evaluates t = 0 as black-backdrop hold_full with chrome hidden and zero camera/shift drift", () => {
+    const state = evaluateFinaleState(0, DEFAULT_FINALE_DURATIONS, {
+      livingShiftEnabled: true,
+      cameraArcDeg: 5,
+    });
 
     expect(state.phase).toBe("hold_full");
     expect(state.level).toBe("full");
@@ -19,6 +23,8 @@ describe("FinaleTimeline", () => {
     expect(state.backdropBlend).toBe(0);
     expect(state.bgHex.toLowerCase()).toBe("#000000");
     expect(state.hideChrome).toBe(true);
+    expect(state.livingShiftEnabled).toBe(false);
+    expect(state.cameraArcDeg).toBe(0);
     expect(state.impactRippleActive).toBe(false);
   });
 
@@ -166,5 +172,24 @@ describe("FinaleTimeline", () => {
       expect(dims.width).toBeGreaterThanOrEqual(2);
       expect(dims.height).toBeGreaterThanOrEqual(2);
     }
+  });
+
+  it("selectH264CodecCandidates selects minimal sufficient H.264 level first with higher fallbacks", () => {
+    expect(selectH264CodecCandidates(1920, 1080, 30)).toEqual([
+      "avc1.640028",
+      "avc1.64002a",
+      "avc1.640033",
+      "avc1.640034",
+    ]);
+    expect(selectH264CodecCandidates(1920, 1080, 60)).toEqual([
+      "avc1.64002a",
+      "avc1.640033",
+      "avc1.640034",
+    ]);
+    expect(selectH264CodecCandidates(3840, 2160, 30)).toEqual([
+      "avc1.640033",
+      "avc1.640034",
+    ]);
+    expect(selectH264CodecCandidates(3840, 2160, 60)).toEqual(["avc1.640034"]);
   });
 });

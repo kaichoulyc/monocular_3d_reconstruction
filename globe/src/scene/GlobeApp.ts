@@ -66,6 +66,10 @@ export interface TransitionStepResult {
   impactRipplePlaceId: string | null;
 }
 
+export function getFullCloudKey(photo: PhotoEntry): string {
+  return photo.full_cloud;
+}
+
 function clamp01(value: number): number {
   return Math.max(0, Math.min(1, value));
 }
@@ -133,7 +137,11 @@ export class TransitionController {
     return false;
   }
 
-  closeContainer(): boolean {
+  closeContainer(hasLoadedClouds = true): boolean {
+    if (this.phase === "opening_container" && !hasLoadedClouds) {
+      this.resetToGlobe();
+      return true;
+    }
     if (this.phase === "container" || this.phase === "opening_container") {
       this.phase = "closing_container";
       this.phaseElapsedSec = 0;
@@ -141,6 +149,14 @@ export class TransitionController {
       return true;
     }
     return false;
+  }
+
+  resetToGlobe(): void {
+    this.phase = "globe";
+    this.phaseElapsedSec = 0;
+    this.activePlaceId = null;
+    this.activePhotoId = null;
+    this.impactRippleFired = false;
   }
 
   step(dtSec: number): TransitionStepResult {
@@ -382,10 +398,11 @@ export class GlobeApp implements DirectorHost {
   private activeSlots: GridSlot[] = [];
 
   private activePhotoIndex = 0;
-  private loadedFullPhotoId: string | null = null;
+  private loadedFullCloudKey: string | null = null;
   private fullLoading = false;
   private fullError: string | null = null;
 
+  private directorMutatedScene = false;
   private directorRippleActivePrev = false;
   private directorLastTimeSec = -1;
 
@@ -536,6 +553,23 @@ export class GlobeApp implements DirectorHost {
   }
 
   restoreInteractiveViewport(): void {
+    if (this.directorMutatedScene) {
+      this.directorMutatedScene = false;
+      this.transitions.resetToGlobe();
+      this.loadedContainerPlaceId = null;
+      this.loadedFullCloudKey = null;
+      this.activePhotoIndex = 0;
+      this.activeSlots = [];
+      this.containerError = null;
+      this.containerLoading = false;
+      this.fullError = null;
+      this.fullLoading = false;
+      this.cameraRig.setActivePhoto(null);
+      this.cameraRig.resetToHome();
+      this.containerLayer.setVisible(false);
+      this.fullCloudLayer.setVisible(false);
+    }
+
     const rect = this.container.getBoundingClientRect();
     this.viewportWidth = Math.max(1, Math.round(rect.width || window.innerWidth));
     this.viewportHeight = Math.max(1, Math.round(rect.height || window.innerHeight));
@@ -568,11 +602,12 @@ export class GlobeApp implements DirectorHost {
     ]);
 
     const pinWorld = this.computePinWorldPosition(place);
+    this.directorMutatedScene = true;
     this.containerLayer.loadPlaceClouds(miniClouds, pinWorld);
     this.loadedContainerPlaceId = place.id;
 
     this.fullCloudLayer.setCloud(fullCloud);
-    this.loadedFullPhotoId = photo.id;
+    this.loadedFullCloudKey = getFullCloudKey(photo);
     this.activePhotoIndex = resolvedIndex;
     this.cameraRig.setActivePhoto(photo);
     this.activeSlots = computeAdaptiveGrid(
@@ -678,7 +713,7 @@ export class GlobeApp implements DirectorHost {
       state.fullVisible &&
       state.fullOpacity > 0.001 &&
       photo !== null &&
-      this.loadedFullPhotoId === photo.id;
+      this.loadedFullCloudKey === getFullCloudKey(photo);
     this.fullCloudLayer.setVisible(showFullLayer);
 
     if (showFullLayer) {
@@ -686,9 +721,14 @@ export class GlobeApp implements DirectorHost {
       this.fullCloudLayer.setCrossfade(1 - state.fullOpacity, state.fullOpacity);
       this.containerLayer.getSlotWorldCenter(photoIdx, this.tmpCellCenter);
       const cellScale = this.containerLayer.getSlotWorldScale(photoIdx);
+      const shiftWeight = state.livingShiftEnabled
+        ? state.phase === "collapse_to_container"
+          ? smoothstep(0.0, 0.25, state.collapseProgress)
+          : 1.0
+        : 0.0;
       this.fullCloudLayer.update(
         state.timeSec,
-        state.livingShiftEnabled,
+        shiftWeight,
         renderH,
         state.collapseProgress,
         this.tmpCellCenter,
@@ -819,7 +859,7 @@ export class GlobeApp implements DirectorHost {
     const fullSettledReady =
       snapshot.phase === "full" &&
       activePhoto !== null &&
-      this.loadedFullPhotoId === activePhoto.id;
+      this.loadedFullCloudKey === getFullCloudKey(activePhoto);
 
     if (fullSettledReady) {
       this.cameraRig.setActivePhoto(activePhoto);
@@ -867,7 +907,7 @@ export class GlobeApp implements DirectorHost {
 
     if (snapshot.phase === "opening_full" || snapshot.phase === "closing_full") {
       this.cameraRig.setActivePhoto(activePhoto);
-      this.cameraRig.applyFullCloudInteractivePose();
+      this.cameraRig.applyBlendedInteractivePose(snapshot.collapseProgress);
     } else {
       this.cameraRig.applyGlobeInteractivePose();
     }
@@ -905,7 +945,7 @@ export class GlobeApp implements DirectorHost {
     const showFull =
       snapshot.fullVisible &&
       activePhoto !== null &&
-      this.loadedFullPhotoId === activePhoto.id;
+      this.loadedFullCloudKey === getFullCloudKey(activePhoto);
     this.fullCloudLayer.setVisible(showFull);
 
     if (showFull) {
@@ -963,7 +1003,10 @@ export class GlobeApp implements DirectorHost {
       opacity: snapshot.containerOpacity,
       place: activePlace,
       slots: this.activeSlots,
-      interactive: snapshot.phase === "container" && !this.containerLoading,
+      interactive:
+        snapshot.phase === "container" &&
+        !this.containerLoading &&
+        this.containerError === null,
       showTitleOnly: false,
       loading: this.containerLoading,
       error: this.containerError,
@@ -1145,20 +1188,24 @@ export class GlobeApp implements DirectorHost {
     const activePlace = snapshot.activePlaceId
       ? (this.placesById.get(snapshot.activePlaceId) ?? null)
       : null;
+    const hasLoadedClouds =
+      activePlace !== null && this.loadedContainerPlaceId === activePlace.id;
 
-    if (!this.transitions.closeContainer()) {
+    if (!this.transitions.closeContainer(hasLoadedClouds)) {
       return;
     }
     this.containerError = null;
     this.containerLoading = false;
     this.lastInteractionTimeSec = this.simTimeSec;
 
-    if (activePlace) {
+    if (activePlace && hasLoadedClouds) {
       this.globeTween = {
         lat: activePlace.lat,
         lon: activePlace.lon,
         distance: Math.max(this.cameraRig.getGlobeState().distance, 2.35),
       };
+    } else if (!hasLoadedClouds) {
+      this.globeTween = null;
     }
   }
 
@@ -1171,7 +1218,7 @@ export class GlobeApp implements DirectorHost {
     }
     this.activePhotoIndex = index;
     this.fullError = null;
-    this.fullLoading = !this.fullCloudCache.has(photo.id);
+    this.fullLoading = !this.fullCloudCache.has(getFullCloudKey(photo));
     this.cameraRig.setActivePhoto(photo);
     this.cameraRig.resetToHome();
 
@@ -1189,7 +1236,7 @@ export class GlobeApp implements DirectorHost {
         return;
       }
       this.fullCloudLayer.setCloud(cloud);
-      this.loadedFullPhotoId = photo.id;
+      this.loadedFullCloudKey = getFullCloudKey(photo);
       this.fullCloudLayer.setCameraBasis(this.cameraRig.camera);
     } catch (error) {
       if (!isStillActive()) {
@@ -1241,25 +1288,26 @@ export class GlobeApp implements DirectorHost {
   }
 
   private async fetchFullCloud(photo: PhotoEntry): Promise<Glp1Data> {
-    const cached = this.fullCloudCache.get(photo.id);
+    const key = getFullCloudKey(photo);
+    const cached = this.fullCloudCache.get(key);
     if (cached) {
       return cached;
     }
-    const inflight = this.fullCloudInflight.get(photo.id);
+    const inflight = this.fullCloudInflight.get(key);
     if (inflight) {
       return inflight;
     }
 
     const promise = loadGlp1(resolveAssetUrl(photo.full_cloud))
       .then((cloud) => {
-        this.fullCloudCache.set(photo.id, cloud);
+        this.fullCloudCache.set(key, cloud);
         return cloud;
       })
       .finally(() => {
-        this.fullCloudInflight.delete(photo.id);
+        this.fullCloudInflight.delete(key);
       });
 
-    this.fullCloudInflight.set(photo.id, promise);
+    this.fullCloudInflight.set(key, promise);
     return promise;
   }
 

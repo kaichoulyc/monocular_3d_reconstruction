@@ -1,6 +1,6 @@
 import * as THREE from "three";
 import { describe, expect, it } from "vitest";
-import { TransitionController } from "../src/scene/GlobeApp";
+import { getFullCloudKey, TransitionController } from "../src/scene/GlobeApp";
 import type { ClusterMarker } from "../src/scene/Clustering";
 import { deoverlapMarkers } from "../src/ui/BeaconOverlay";
 
@@ -178,6 +178,59 @@ describe("TransitionController", () => {
     controller.step(1.0);
     expect(controller.openPlace("tokyo-shinjuku")).toBe(false);
     expect(controller.closeFull()).toBe(false);
+  });
+
+  it("jumps directly to globe when canceling an unloaded opening_container", () => {
+    const controller = new TransitionController();
+    controller.openPlace("kyoto-gion");
+    controller.step(0.2);
+    expect(controller.getPhase()).toBe("opening_container");
+
+    expect(controller.closeContainer(false)).toBe(true);
+    const snap = controller.getSnapshot();
+    expect(snap.phase).toBe("globe");
+    expect(snap.level).toBe("globe");
+    expect(snap.activePlaceId).toBeNull();
+    expect(snap.containerVisible).toBe(false);
+    expect(controller.step(1.0).impactRipplePlaceId).toBeNull();
+  });
+
+  it("resetToGlobe clears container and full state immediately", () => {
+    const controller = new TransitionController();
+    controller.openPlace("kyoto-gion");
+    controller.step(1.0);
+    controller.openPhoto("dsc_01");
+    controller.step(1.2);
+    expect(controller.getPhase()).toBe("full");
+
+    controller.resetToGlobe();
+    const snap = controller.getSnapshot();
+    expect(snap.phase).toBe("globe");
+    expect(snap.activePlaceId).toBeNull();
+    expect(snap.activePhotoId).toBeNull();
+    expect(snap.showBeacons).toBe(true);
+  });
+
+  it("getFullCloudKey avoids collisions across places sharing photo.id", () => {
+    const a = {
+      id: "photo_01",
+      title: "Kyoto 1",
+      width: 1024,
+      height: 768,
+      focal_px: 900,
+      mini_cloud: "places/kyoto/p1_mini.glp1",
+      full_cloud: "places/kyoto/p1_full.glp1",
+      hybrid: null,
+    };
+    const b = {
+      ...a,
+      title: "Osaka 1",
+      mini_cloud: "places/osaka/p1_mini.glp1",
+      full_cloud: "places/osaka/p1_full.glp1",
+    };
+    expect(getFullCloudKey(a)).toBe("places/kyoto/p1_full.glp1");
+    expect(getFullCloudKey(b)).toBe("places/osaka/p1_full.glp1");
+    expect(getFullCloudKey(a)).not.toBe(getFullCloudKey(b));
   });
 });
 

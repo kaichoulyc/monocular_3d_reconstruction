@@ -207,6 +207,8 @@ export function evaluateFinaleState(
       collapseProgress: 0,
       fullVisible: true,
       fullOpacity: 1,
+      livingShiftEnabled: false,
+      cameraArcDeg: 0,
       impactRippleActive: false,
     };
   }

@@ -234,7 +234,7 @@ export class FullCloudLayer {
 
   update(
     timeSec: number,
-    shiftEnabled: boolean,
+    shiftEnabled: boolean | number,
     viewportHeight: number,
     collapseProgress: number,
     targetCellCenter: THREE.Vector3,
@@ -242,9 +242,15 @@ export class FullCloudLayer {
   ): void {
     const uniforms = this.points.material.uniforms;
     const clampedCollapse = clamp01(collapseProgress);
+    const shiftValue =
+      typeof shiftEnabled === "number"
+        ? clamp01(shiftEnabled)
+        : shiftEnabled
+          ? 1.0
+          : 0.0;
 
     uniforms.uTimeSec.value = timeSec;
-    uniforms.uShiftEnabled.value = shiftEnabled ? 1.0 : 0.0;
+    uniforms.uShiftEnabled.value = shiftValue;
     uniforms.uViewportHeight.value = Math.max(viewportHeight, 1);
     uniforms.uCollapseProgress.value = clampedCollapse;
     (uniforms.uTargetCellCenter.value as THREE.Vector3).copy(targetCellCenter);

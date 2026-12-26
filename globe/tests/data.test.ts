@@ -35,6 +35,7 @@ function makeGlp1Buffer(
     boundsMin?: [number, number, number];
     boundsScale?: [number, number, number];
     focalPx?: number;
+    centerDepthM?: number;
     width?: number;
     height?: number;
   },
@@ -51,7 +52,7 @@ function makeGlp1Buffer(
   view.setUint32(12, options?.width ?? 1024, true);
   view.setUint32(16, options?.height ?? 768, true);
   view.setFloat32(20, options?.focalPx ?? 900, true);
-  view.setFloat32(24, 3.0, true);
+  view.setFloat32(24, options?.centerDepthM ?? 3.0, true);
   const [minX, minY, minZ] = options?.boundsMin ?? [-1, -2, -5];
   const [scaleX, scaleY, scaleZ] = options?.boundsScale ?? [2, 4, 2];
   view.setFloat32(28, minX, true);
@@ -182,6 +183,27 @@ describe("parseGlp1", () => {
     view.setFloat32(28, Number.NaN, true);
     expect(() => parseGlp1(buf)).toThrow(Glp1ParseError);
   });
+
+  it("throws Glp1ParseError on non-positive width, height, focalPx, or centerDepthM", () => {
+    expect(() => parseGlp1(makeGlp1Buffer([], { width: 0 }))).toThrow(
+      Glp1ParseError,
+    );
+    expect(() => parseGlp1(makeGlp1Buffer([], { height: 0 }))).toThrow(
+      Glp1ParseError,
+    );
+    expect(() => parseGlp1(makeGlp1Buffer([], { focalPx: 0 }))).toThrow(
+      Glp1ParseError,
+    );
+    expect(() => parseGlp1(makeGlp1Buffer([], { focalPx: -120 }))).toThrow(
+      Glp1ParseError,
+    );
+    expect(() => parseGlp1(makeGlp1Buffer([], { centerDepthM: 0 }))).toThrow(
+      Glp1ParseError,
+    );
+    expect(() => parseGlp1(makeGlp1Buffer([], { centerDepthM: -2.5 }))).toThrow(
+      Glp1ParseError,
+    );
+  });
 });
 
 describe("computePhotoFovYDeg", () => {
@@ -189,6 +211,17 @@ describe("computePhotoFovYDeg", () => {
     const expected = (2 * Math.atan(384 / 900) * 180) / Math.PI;
     expect(computePhotoFovYDeg(768, 900)).toBeCloseTo(expected, 6);
     expect(computePhotoFovYDeg(1000, 500)).toBeCloseTo(90, 6);
+  });
+
+  it("rejects non-positive or non-finite inputs", () => {
+    expect(() => computePhotoFovYDeg(0, 900)).toThrow(RangeError);
+    expect(() => computePhotoFovYDeg(-768, 900)).toThrow(RangeError);
+    expect(() => computePhotoFovYDeg(768, 0)).toThrow(RangeError);
+    expect(() => computePhotoFovYDeg(768, -900)).toThrow(RangeError);
+    expect(() => computePhotoFovYDeg(Number.NaN, 900)).toThrow(RangeError);
+    expect(() => computePhotoFovYDeg(768, Number.POSITIVE_INFINITY)).toThrow(
+      RangeError,
+    );
   });
 });
 
