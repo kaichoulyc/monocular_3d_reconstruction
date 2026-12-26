@@ -1890,3 +1890,87 @@ fn test_can_save_local_effects_guards_needs_reload() {
     state.hybrid_ui.needs_reload = false;
     assert!(can_save_local_effects(&state));
 }
+
+#[test]
+fn test_project_splat_path_overlay_projects_in_front_and_culls_behind() {
+    use splat_app::ui::viewport_stage::project_splat_path_overlay;
+    use splat_render::{view_direction, world_to_camera_matrix};
+
+    let draw_rect =
+        egui::Rect::from_min_max(egui::Pos2::new(100.0, 50.0), egui::Pos2::new(500.0, 350.0));
+    let center = draw_rect.center();
+    let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let pts = [[0.0, 0.0, 5.0], [2.0, 0.0, 5.0], [0.0, 0.0, -1.0]];
+
+    let projected = project_splat_path_overlay(&pts, identity, [0.0, 0.0, 0.0], 500.0, draw_rect);
+    assert_eq!(projected.len(), 2, "behind-camera point must be culled");
+    assert!((projected[0].x - center.x).abs() < 1e-4);
+    assert!((projected[0].y - center.y).abs() < 1e-4);
+    assert!(projected[1].x > center.x);
+    assert!((projected[1].x - (center.x + 200.0)).abs() < 1e-4);
+    assert!((projected[1].y - center.y).abs() < 1e-4);
+
+    // Rotated camera confirms column-major `Mat3::to_cols_array_2d()` convention.
+    let (yaw, pitch) = (0.4_f32, -0.25_f32);
+    let rot_cols = world_to_camera_matrix(yaw, pitch).to_cols_array_2d();
+    let fwd = view_direction(yaw, pitch);
+    let cam_pos = [1.0, -0.5, 2.0];
+    let target = [
+        cam_pos[0] + fwd[0] * 5.0,
+        cam_pos[1] + fwd[1] * 5.0,
+        cam_pos[2] + fwd[2] * 5.0,
+    ];
+    let behind = [
+        cam_pos[0] - fwd[0] * 1.0,
+        cam_pos[1] - fwd[1] * 1.0,
+        cam_pos[2] - fwd[2] * 1.0,
+    ];
+    let rot_proj =
+        project_splat_path_overlay(&[target, behind], rot_cols, cam_pos, 500.0, draw_rect);
+    assert_eq!(rot_proj.len(), 1);
+    assert!((rot_proj[0].x - center.x).abs() < 1e-3);
+    assert!((rot_proj[0].y - center.y).abs() < 1e-3);
+}
+
+#[test]
+fn test_resolve_export_uses_hybrid_respects_switcher_when_both_available() {
+    use splat_app::state::resolve_export_uses_hybrid;
+
+    let mut state = AppState::new();
+    assert!(!resolve_export_uses_hybrid(&state));
+
+    // Only SPV1 loaded -> always false regardless of toggle.
+    let g = Gaussians3D {
+        means: vec![[0.0, 0.0, 4.0]],
+        scales: vec![[0.1, 0.1, 0.1]],
+        quats: vec![[1.0, 0.0, 0.0, 0.0]],
+        colors_lin: vec![[0.5, 0.5, 0.5]],
+        opacities: vec![0.9],
+    };
+    let spv =
+        splat_core::pack_gaussians_to_spv1(&g, 1280, 720, 1000.0, splat_core::DEFAULT_SPV1_LIMIT)
+            .unwrap();
+    state.imported_spv1 = Some(Arc::new(spv));
+    state.video_source_hybrid = true;
+    assert!(!resolve_export_uses_hybrid(&state));
+    state.video_source_hybrid = false;
+    assert!(!resolve_export_uses_hybrid(&state));
+
+    // Only Hybrid loaded -> always true regardless of toggle.
+    state.imported_spv1 = None;
+    state.hybrid_ui.scene_json_path = Some(PathBuf::from("hybrid/scene.json"));
+    state.video_source_hybrid = false;
+    assert!(resolve_export_uses_hybrid(&state));
+    state.video_source_hybrid = true;
+    assert!(resolve_export_uses_hybrid(&state));
+
+    // Both loaded -> honors video_source_hybrid switcher.
+    let spv2 =
+        splat_core::pack_gaussians_to_spv1(&g, 1280, 720, 1000.0, splat_core::DEFAULT_SPV1_LIMIT)
+            .unwrap();
+    state.imported_spv1 = Some(Arc::new(spv2));
+    state.video_source_hybrid = false;
+    assert!(!resolve_export_uses_hybrid(&state));
+    state.video_source_hybrid = true;
+    assert!(resolve_export_uses_hybrid(&state));
+}

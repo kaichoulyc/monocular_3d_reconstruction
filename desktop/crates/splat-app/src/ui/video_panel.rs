@@ -8,8 +8,10 @@ use splat_render::{
 };
 use splat_video::{resolve_motion_timeline, CameraMotionSampler};
 
-use crate::state::{ActiveTask, AppState, WorkerCommand};
-use crate::theme::{accent_button, card_frame, dock_label, seg_track_frame, StudioPalette};
+use crate::state::{resolve_export_uses_hybrid, ActiveTask, AppState, WorkerCommand};
+use crate::theme::{
+    accent_button, card_frame, dock_label, seg_track_frame, segmented_option, StudioPalette,
+};
 use crate::worker::WorkerHandle;
 
 const PRESETS: &[(&str, &str)] = &[
@@ -588,9 +590,40 @@ pub fn render_video_panel(
         }
     });
 
+    if state.has_hybrid() && state.active_spv1().is_some() {
+        let idle = state.busy_task.is_none();
+        ui.label(RichText::new("Export Source").size(11.0).color(pal.muted));
+        seg_track_frame(pal).show(ui, |ui| {
+            ui.columns(2, |cols| {
+                segmented_option(
+                    &mut cols[0],
+                    pal,
+                    &mut state.video_source_hybrid,
+                    true,
+                    "Hybrid 3D",
+                    idle,
+                );
+                segmented_option(
+                    &mut cols[1],
+                    pal,
+                    &mut state.video_source_hybrid,
+                    false,
+                    "3D Splat",
+                    idle,
+                );
+            });
+        });
+        ui.add_space(4.0);
+    }
+
+    let uses_hybrid = resolve_export_uses_hybrid(state);
     ui.add_space(6.0);
     let can_export = state.busy_task.is_none()
-        && ((is_hybrid && state.has_hybrid()) || (!is_hybrid && state.active_spv1().is_some()));
+        && if uses_hybrid {
+            state.has_hybrid()
+        } else {
+            state.active_spv1().is_some()
+        };
     if accent_button(ui, pal, "Export MP4", can_export, true).clicked() {
         let stem = state
             .active_photo_path
@@ -614,7 +647,7 @@ pub fn render_video_panel(
                 } else {
                     None
                 };
-            if is_hybrid {
+            if uses_hybrid {
                 if let Some(hyb_path) = state.hybrid_ui.scene_json_path.clone() {
                     let home_pose =
                         (!state.hybrid_ui.needs_reload).then(|| home_camera_pose_cv(state, true));

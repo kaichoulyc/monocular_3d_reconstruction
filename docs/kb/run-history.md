@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `2106bed` (+ Phase 3 final review fixes)
+Verified against: `9fa9516` (+ Phase 4 Task 4: 3D Splat path overlay, `Export Source` switcher & dead `ExportMp4` removal)
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -754,3 +754,15 @@ Verified against: `2106bed` (+ Phase 3 final review fixes)
   - `cargo fmt --manifest-path desktop/Cargo.toml --all --check`: **passed**.
   - `cargo clippy --workspace --all-targets --manifest-path desktop/Cargo.toml -- -D warnings`: **passed (0 warnings)**.
   - `cargo test --workspace --manifest-path desktop/Cargo.toml`: **`192 passed, 0 failed, 1 ignored`** (`splat-app`: 13 unit + 30 `mask_canvas`, `splat-bridge`: 2, `splat-core`: 52 unit + 7 `golden_parity`, `splat-infer`: 16 + 1 ignored, `splat-models`: 2 unit + 11 `downloader`, `splat-render`: 7 unit + 43 `camera_and_offscreen`, `splat-video`: 2 unit + 7 `orbit_and_encode`).
+
+## 2026-12-26 — Phase 4: Video Export & Camera Path Parity (`desktop/`)
+- **Commits**: `ef07324`, `5bfe1e6`, `97333a2`, `9fa9516`, plus Task 4.
+- **Changes**:
+  - **One-way timestamps, target upscaling, bilinear photo fade & 50 Mbps MF fallback (`ef07324`)**: Added `CameraMotionSampler::{is_one_way, sample_frame_time_sec}` so `one_way` paths span `[0, total_duration_s]` evenly (final frame hits `u == 1.0` and outro opacity `1.0`), `resolve_export_dimensions` for proportional upscaling/downscaling to even `max_edge` dims, `MAX_H264_BITRATE_BPS` (`50_000_000`), bilinear cover-fit `fit_photo_overlay_rgba`, and Windows Media Foundation frame-0 software retry on hardware `WriteSample` error.
+  - **Live-vs-export `HybridRenderSnapshot` & full-res photo loader (`5bfe1e6`)**: Added `HybridRenderSnapshot` and `HybridRenderer::apply_render_snapshot` (`hybrid.rs`), `AppState::hybrid_render_snapshot` (`state.rs`), and `load_full_res_overlay_photo` (`worker.rs`, decoding source `photo_path` at full resolution with `preview_photo` fallback).
+  - **Framed keyframe capture/jump, world-space home pose & preview sync/cancel (`97333a2`, `9fa9516`)**: Added `current_camera_pose_for_view` (Framed `framed_to_free` conversion), `home_camera_pose_cv(state, is_hybrid)` (world-space `default_free_camera` scenes & source-aware export home pose), `AppState::camera_preview_time_s` & `stop_camera_preview` (stopping on drag/scroll/WASD/tab switch/`Go` and resetting `compare_opacity` when Photo Fade is enabled), `Go` switching `Framed -> Free3D`, `needs_reload` guard on `item_overrides`, and `can_save_local_effects` guarding `SaveLocalEffects` during `needs_reload`.
+  - **3D Splat path overlay, `Export Source` switcher & dead `ExportMp4` cleanup (Task 4)**: Added `project_splat_path_overlay` + `render_splat_path_overlay` (`viewport_stage.rs`, clipped C2 polyline with culled-gap splitting + numbered keyframe dots using column-major `Mat3::to_cols_array_2d()` OpenCV projection), `resolve_export_uses_hybrid` (`state.rs`), `Export Source` (`Hybrid 3D | 3D Splat`) segmented toggle in `video_panel.rs` and `left_dock.rs`, and removed the dead `WorkerCommand::ExportMp4` fallback branch from `left_dock.rs` (`test_project_splat_path_overlay_projects_in_front_and_culls_behind`, `test_resolve_export_uses_hybrid_respects_switcher_when_both_available`).
+- **Quality gates (Windows x64)**:
+  - `cargo fmt --manifest-path desktop/Cargo.toml --all --check`: **passed**.
+  - `cargo clippy --workspace --all-targets --manifest-path desktop/Cargo.toml -- -D warnings`: **passed (0 warnings)**.
+  - `cargo test --workspace --manifest-path desktop/Cargo.toml`: **`203 passed, 0 failed, 1 ignored`** (`splat-app`: 14 unit + 35 `mask_canvas`, `splat-bridge`: 2, `splat-core`: 52 unit + 7 `golden_parity`, `splat-infer`: 16 + 1 ignored, `splat-models`: 2 unit + 11 `downloader`, `splat-render`: 7 unit + 44 `camera_and_offscreen`, `splat-video`: 2 unit + 11 `orbit_and_encode`).

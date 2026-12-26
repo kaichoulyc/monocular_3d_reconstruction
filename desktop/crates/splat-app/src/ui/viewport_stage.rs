@@ -50,6 +50,134 @@ pub fn project_axis_gizmo_axes(yaw: f32, pitch: f32) -> [(AxisPreset, [f32; 3]);
     axes
 }
 
+fn project_cv_point(
+    p: [f32; 3],
+    cam_rot: [[f32; 3]; 3],
+    cam_pos: [f32; 3],
+    focal_px: f32,
+    draw_rect: Rect,
+) -> Option<Pos2> {
+    if !focal_px.is_finite() || focal_px <= 0.0 {
+        return None;
+    }
+    let dx = p[0] - cam_pos[0];
+    let dy = p[1] - cam_pos[1];
+    let dz = p[2] - cam_pos[2];
+    let cx = cam_rot[0][0] * dx + cam_rot[1][0] * dy + cam_rot[2][0] * dz;
+    let cy = cam_rot[0][1] * dx + cam_rot[1][1] * dy + cam_rot[2][1] * dz;
+    let cz = cam_rot[0][2] * dx + cam_rot[1][2] * dy + cam_rot[2][2] * dz;
+    if !cx.is_finite() || !cy.is_finite() || !cz.is_finite() || cz <= 0.05 {
+        return None;
+    }
+    let inv_z = 1.0 / cz;
+    let center = draw_rect.center();
+    Some(Pos2::new(
+        center.x + cx * inv_z * focal_px,
+        center.y + cy * inv_z * focal_px,
+    ))
+}
+
+/// Project OpenCV world-space points (`+X` right, `+Y` down, `+Z` forward) onto `draw_rect`,
+/// skipping points behind the camera (`z <= 0.05`).
+///
+/// `cam_rot` is the column-major world-to-camera matrix (`Mat3::to_cols_array_2d()`).
+pub fn project_splat_path_overlay(
+    points_cv: &[[f32; 3]],
+    cam_rot: [[f32; 3]; 3],
+    cam_pos: [f32; 3],
+    focal_px: f32,
+    draw_rect: egui::Rect,
+) -> Vec<egui::Pos2> {
+    points_cv
+        .iter()
+        .filter_map(|&p| project_cv_point(p, cam_rot, cam_pos, focal_px, draw_rect))
+        .collect()
+}
+
+fn render_splat_path_overlay(
+    painter: &egui::Painter,
+    pal: &StudioPalette,
+    state: &AppState,
+    focus_center: [f32; 3],
+    scene_dims: (u32, u32, f32),
+    draw_rect: Rect,
+) {
+    let motion = &state.hybrid_ui.effects.camera_motion;
+    if !state.show_path_overlay || motion.mode != "custom_path" || motion.keyframes.len() < 2 {
+        return;
+    }
+    let (sw, sh, focal) = scene_dims;
+    let fit = fit_scale(
+        sw,
+        sh,
+        draw_rect.width().max(1.0) as u32,
+        draw_rect.height().max(1.0) as u32,
+    );
+    let (rot, cam_pos, focal_px, proj_rect) = match state.camera_mode {
+        CameraMode::Framed => {
+            let (r, pos, _) = splat_render::framed_camera_pose(
+                focus_center,
+                state.camera.yaw,
+                state.camera.pitch,
+            );
+            let f_px = focal.max(1.0) * fit * state.camera.zoom;
+            let shifted = draw_rect.translate(Vec2::new(
+                state.camera.pan[0] * draw_rect.width(),
+                state.camera.pan[1] * draw_rect.height(),
+            ));
+            (r, pos, f_px, shifted)
+        }
+        CameraMode::Free3D => {
+            let (r, pos, _) = free_orbit_camera_pose(&state.free_camera);
+            let base_half_tan = (0.5 * sh.max(1) as f32) / focal.max(1.0);
+            let free_half_tan = (0.5 * state.free_camera.fov_deg.clamp(5.0, 140.0).to_radians())
+                .tan()
+                .max(1e-4);
+            let f_px = focal.max(1.0) * fit * (base_half_tan / free_half_tan);
+            (r, pos, f_px, draw_rect)
+        }
+    };
+    let cam_rot = rot.to_cols_array_2d();
+    let home_cv = crate::ui::video_panel::home_camera_pose_cv(state, false);
+    let home_gltf = CameraPose {
+        position: splat_render::cv_to_gltf_pos(home_cv.position),
+        target: splat_render::cv_to_gltf_pos(home_cv.target),
+        fov_deg: home_cv.fov_deg,
+    };
+    let clipped = painter.with_clip_rect(draw_rect);
+    let line_stroke = Stroke::new(2.0, pal.accent.gamma_multiply(0.9));
+    let samples_gltf = splat_video::sample_camera_path_positions(motion, &home_gltf, 64);
+    let mut run = Vec::with_capacity(samples_gltf.len());
+    for pt_gltf in samples_gltf {
+        let pt_cv = splat_render::gltf_to_cv_pos(pt_gltf);
+        if let Some(pos) = project_cv_point(pt_cv, cam_rot, cam_pos, focal_px, proj_rect) {
+            run.push(pos);
+        } else if run.len() >= 2 {
+            clipped.add(egui::Shape::line(std::mem::take(&mut run), line_stroke));
+        } else {
+            run.clear();
+        }
+    }
+    if run.len() >= 2 {
+        clipped.add(egui::Shape::line(run, line_stroke));
+    }
+
+    for (idx, kf) in motion.keyframes.iter().enumerate() {
+        let kf_cv = splat_render::gltf_to_cv_pos(kf.position);
+        if let Some(pos) = project_cv_point(kf_cv, cam_rot, cam_pos, focal_px, proj_rect) {
+            clipped.circle_filled(pos, 7.5, pal.panel.gamma_multiply(0.92));
+            clipped.circle_stroke(pos, 7.5, Stroke::new(1.5, pal.accent));
+            clipped.text(
+                pos,
+                egui::Align2::CENTER_CENTER,
+                format!("{}", idx + 1),
+                egui::FontId::monospace(8.5),
+                pal.text,
+            );
+        }
+    }
+}
+
 /// Contain-fit a `(scene_w, scene_h)` frame centered inside `viewport`.
 pub fn framed_photo_rect(viewport: Rect, scene_w: u32, scene_h: u32) -> Rect {
     let sw = scene_w.max(1) as f32;
@@ -1099,6 +1227,17 @@ fn render_splat_stage(
 
     handle_splat_keyboard(ui, state, res, (sw, sh, focal, max_tilt_deg));
 
+    let focus_center = spv
+        .as_ref()
+        .and_then(|s| s.focus_center.filter(|c| c.iter().all(|v| v.is_finite())))
+        .unwrap_or([
+            0.0,
+            0.0,
+            spv.as_ref()
+                .map(|s| s.center_depth.max(0.05))
+                .unwrap_or(2.0),
+        ]);
+
     let cb = SplatViewportCallback {
         rect: draw_rect,
         camera_mode: state.camera_mode,
@@ -1114,6 +1253,16 @@ fn render_splat_stage(
         rect: draw_rect,
         callback: Arc::new(cb),
     });
+
+    // C2 custom camera path spline overlay + numbered keyframe markers
+    render_splat_path_overlay(
+        ui.painter(),
+        pal,
+        state,
+        focus_center,
+        (sw, sh, focal),
+        draw_rect,
+    );
 
     // Original photo compare overlay (C shortcut or slider)
     if state.compare_opacity > 0.01 {

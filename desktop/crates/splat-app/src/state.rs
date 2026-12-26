@@ -1794,6 +1794,18 @@ impl AppState {
     }
 }
 
+/// Resolve whether MP4 export should render the Hybrid 3D scene or the 3D Splat scene.
+///
+/// Honors `state.video_source_hybrid` when both sources are available, and safely falls back
+/// to whichever source exists when only one is loaded.
+pub fn resolve_export_uses_hybrid(state: &AppState) -> bool {
+    match (state.has_hybrid(), state.active_spv1().is_some()) {
+        (true, true) => state.video_source_hybrid,
+        (true, false) => true,
+        (false, _) => false,
+    }
+}
+
 /// Apply a guarded Hybrid display shortcut (`M`/`S`/`H`) to the currently selected item.
 ///
 /// Enforces `item.has_mesh` for [`ObjectDisplayMode::Mesh`] and `item.has_splat` for
