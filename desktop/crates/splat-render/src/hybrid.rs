@@ -211,9 +211,7 @@ struct LoadedGlbPrimitive {
     indices: Vec<u32>,
     wire_indices: Vec<u32>,
     triangles: Vec<[[f32; 3]; 3]>,
-    albedo_rgba: Vec<u8>,
-    albedo_w: u32,
-    albedo_h: u32,
+    albedo_image_idx: Option<usize>,
     sampler_key: GlbSamplerKey,
     base_color_factor: [f32; 4],
     alpha_mode: GlbAlphaMode,
@@ -223,6 +221,7 @@ struct LoadedGlbPrimitive {
 /// Loaded CPU data for a `.glb` mesh scene graph prior to GPU upload.
 struct LoadedGlbAsset {
     primitives: Vec<LoadedGlbPrimitive>,
+    images: HashMap<usize, (Vec<u8>, u32, u32)>,
     bounds_min: [f32; 3],
     bounds_max: [f32; 3],
 }
@@ -247,6 +246,7 @@ pub struct HybridRenderer {
     color_size: (u32, u32),
     street_splats: SplatRenderer,
     composed_splats: SplatRenderer,
+    use_composed_splats: bool,
     composed_signature: Vec<String>,
     fused_splats: Option<SplatRenderer>,
     street_spv1: Option<Arc<Spv1Scene>>,
@@ -656,6 +656,7 @@ impl HybridRenderer {
             color_size: (0, 0),
             street_splats: SplatRenderer::new(device, target_format),
             composed_splats: SplatRenderer::new(device, target_format),
+            use_composed_splats: false,
             composed_signature: Vec::new(),
             fused_splats: None,
             street_spv1: None,
@@ -765,6 +766,7 @@ impl HybridRenderer {
         self.phase_b_spv1 = None;
         self.object_spv1_cache.clear();
         self.failed_splat_paths.clear();
+        self.use_composed_splats = false;
         self.composed_signature.clear();
         self.street_splat_count_cached = 0;
         self.street_splats.clear_scene();
@@ -940,6 +942,7 @@ impl HybridRenderer {
         splat_ids.sort_unstable();
 
         let include_phase_b = self.effects.water.enabled && self.phase_b_spv1.is_some();
+        let need_composed = !splat_ids.is_empty() || include_phase_b;
         let mut sig = Vec::with_capacity(splat_ids.len() + 2);
         sig.push(format!(
             "street_rev:{}:present:{}",
@@ -953,6 +956,13 @@ impl HybridRenderer {
         sig.push(format!("phase_b:{}", u8::from(include_phase_b)));
 
         if sig == self.composed_signature {
+            return;
+        }
+
+        if !need_composed {
+            self.composed_splats.clear_scene();
+            self.use_composed_splats = false;
+            self.composed_signature = sig;
             return;
         }
 
@@ -973,9 +983,22 @@ impl HybridRenderer {
 
         if layers.is_empty() {
             self.composed_splats.clear_scene();
+            self.use_composed_splats = false;
         } else {
-            let merged = merge_spv1_layers(&layers, MAX_COMPOSED_SPLATS);
+            let limits = device.limits();
+            let effective_cap = compute_composed_splat_cap(
+                limits.max_buffer_size,
+                limits.max_storage_buffer_binding_size,
+            );
+            let total_input: usize = layers.iter().map(|(s, _)| s.count).sum();
+            if total_input > effective_cap {
+                eprintln!(
+                    "[hybrid] composed splat count ({total_input}) exceeds cap ({effective_cap}); subsampling layers"
+                );
+            }
+            let merged = merge_spv1_layers(&layers, effective_cap);
             self.composed_splats.upload_spv1(device, queue, &merged);
+            self.use_composed_splats = true;
         }
         self.composed_signature = sig;
     }
@@ -990,7 +1013,7 @@ impl HybridRenderer {
         if !self.mesh_cache.contains_key(rel) {
             let path = resolve_safe_rel(base_dir, rel)?;
             let loaded = load_glb_asset(&path)?;
-            let gpu = upload_glb_mesh(device, queue, &mut self.sampler_cache, &loaded);
+            let gpu = upload_glb_mesh(device, queue, &mut self.sampler_cache, loaded);
             self.mesh_cache.insert(rel.to_string(), gpu);
         }
         self.mesh_cache.get(rel)
@@ -1170,7 +1193,11 @@ impl HybridRenderer {
             fx_lights.len() as f32,
         ];
         let active_splats = match self.view_mode {
-            HybridViewMode::Hybrid => Some(&mut self.composed_splats),
+            HybridViewMode::Hybrid => Some(if self.use_composed_splats {
+                &mut self.composed_splats
+            } else {
+                &mut self.street_splats
+            }),
             HybridViewMode::Street => Some(&mut self.street_splats),
             HybridViewMode::Fused => Some(
                 self.fused_splats
@@ -1399,7 +1426,32 @@ impl HybridRenderer {
                         }
                     }
                 }
-                // 1b. Alpha-blended `.glb` primitives (no depth write, after opaque/masked meshes)
+            }
+
+            // 2. Depth-tested Gaussian splats
+            match self.view_mode {
+                HybridViewMode::Fused => {
+                    if let Some(fused) = &self.fused_splats {
+                        fused.draw_depth_tested(&mut pass);
+                    } else {
+                        self.street_splats.draw_depth_tested(&mut pass);
+                    }
+                }
+                HybridViewMode::Street => {
+                    self.street_splats.draw_depth_tested(&mut pass);
+                }
+                HybridViewMode::Hybrid => {
+                    if self.use_composed_splats {
+                        self.composed_splats.draw_depth_tested(&mut pass);
+                    } else {
+                        self.street_splats.draw_depth_tested(&mut pass);
+                    }
+                }
+                HybridViewMode::Meshes => {}
+            }
+
+            // 2b. Alpha-blended `.glb` primitives (depth-tested against opaque meshes, composited over splats)
+            if !self.wireframe && !draw_list.is_empty() {
                 pass.set_pipeline(&self.mesh_blend_pipeline);
                 for (item_id, rel) in &draw_list {
                     if let (Some(mesh), Some(slot)) =
@@ -1418,24 +1470,6 @@ impl HybridRenderer {
                         }
                     }
                 }
-            }
-
-            // 2. Depth-tested Gaussian splats
-            match self.view_mode {
-                HybridViewMode::Fused => {
-                    if let Some(fused) = &self.fused_splats {
-                        fused.draw_depth_tested(&mut pass);
-                    } else {
-                        self.street_splats.draw_depth_tested(&mut pass);
-                    }
-                }
-                HybridViewMode::Street => {
-                    self.street_splats.draw_depth_tested(&mut pass);
-                }
-                HybridViewMode::Hybrid => {
-                    self.composed_splats.draw_depth_tested(&mut pass);
-                }
-                HybridViewMode::Meshes => {}
             }
 
             // 3. Selection boxes, camera path overlays & transformed per-item wireframes
@@ -2309,7 +2343,8 @@ fn load_splat_with_neg_cache(
     }
     match import_scene_file(&path, DEFAULT_SPV1_LIMIT) {
         Ok(spv) => Some(spv),
-        Err(_) => {
+        Err(e) => {
+            eprintln!("[hybrid] failed to load splat {rel}: {e}");
             failed.insert(rel.to_string());
             None
         }
@@ -2539,13 +2574,30 @@ fn generate_mip_chain(base_rgba: &[u8], w: u32, h: u32) -> Vec<(Vec<u8>, u32, u3
     levels
 }
 
+fn compute_composed_splat_cap(max_buffer_size: u64, max_storage_buffer_binding_size: u64) -> usize {
+    let max_buf_bytes = max_buffer_size.min(max_storage_buffer_binding_size);
+    let cap_from_buf = usize::try_from(max_buf_bytes / 16).unwrap_or(usize::MAX);
+    MAX_COMPOSED_SPLATS.min(cap_from_buf).max(1)
+}
+
+fn validate_decoded_rgba(width: u32, height: u32, rgba: Vec<u8>) -> Option<(Vec<u8>, u32, u32)> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4));
+    (expected == Some(rgba.len())).then_some((rgba, width, height))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn append_gltf_mesh(
     mesh: &gltf::Mesh<'_>,
     world_gltf: Mat4,
     buffers: &[gltf::buffer::Data],
     images: &[gltf::image::Data],
-    decoded_images: &mut HashMap<usize, (Vec<u8>, u32, u32, bool)>,
+    decoded_images: &mut HashMap<usize, (Vec<u8>, u32, u32)>,
+    failed_images: &mut HashSet<usize>,
     out_primitives: &mut Vec<LoadedGlbPrimitive>,
     lo: &mut [f32; 3],
     hi: &mut [f32; 3],
@@ -2590,10 +2642,6 @@ fn append_gltf_mesh(
             let n_cv = (normal_mat_cv * n_cv_local)
                 .normalize_or(Vec3::NEG_Y)
                 .to_array();
-            for axis in 0..3 {
-                lo[axis] = lo[axis].min(p_cv[axis]);
-                hi[axis] = hi[axis].max(p_cv[axis]);
-            }
             vertices.push(MeshVertex {
                 pos: p_cv,
                 normal: n_cv,
@@ -2626,6 +2674,13 @@ fn append_gltf_mesh(
         if indices.is_empty() {
             continue;
         }
+        for &idx in &indices {
+            let p_cv = vertices[idx as usize].pos;
+            for axis in 0..3 {
+                lo[axis] = lo[axis].min(p_cv[axis]);
+                hi[axis] = hi[axis].max(p_cv[axis]);
+            }
+        }
 
         let mat = prim.material();
         let pbr = mat.pbr_metallic_roughness();
@@ -2637,32 +2692,27 @@ fn append_gltf_mesh(
             }
             gltf::material::AlphaMode::Blend => GlbAlphaMode::Blend,
         };
-        let (albedo_rgba, albedo_w, albedo_h, sampler_key, has_texture) =
+        let (albedo_image_idx, sampler_key, has_texture) =
             if let Some(info) = pbr.base_color_texture() {
                 let tex = info.texture();
                 let img_idx = tex.source().index();
                 let s_key = gltf_sampler_key(&tex.sampler());
-                if let Some(img) = images.get(img_idx) {
-                    let decoded = decoded_images.entry(img_idx).or_insert_with(|| {
+                if !decoded_images.contains_key(&img_idx) && !failed_images.contains(&img_idx) {
+                    if let Some(img) = images.get(img_idx) {
                         let rgba = gltf_image_to_rgba(img);
-                        if !rgba.is_empty() && img.width > 0 && img.height > 0 {
-                            (rgba, img.width, img.height, true)
+                        if let Some(valid) = validate_decoded_rgba(img.width, img.height, rgba) {
+                            decoded_images.insert(img_idx, valid);
                         } else {
-                            (vec![255, 255, 255, 255], 1, 1, false)
+                            failed_images.insert(img_idx);
                         }
-                    });
-                    (decoded.0.clone(), decoded.1, decoded.2, s_key, decoded.3)
-                } else {
-                    (vec![255, 255, 255, 255], 1, 1, s_key, false)
+                    } else {
+                        failed_images.insert(img_idx);
+                    }
                 }
+                let valid_idx = decoded_images.contains_key(&img_idx).then_some(img_idx);
+                (valid_idx, s_key, valid_idx.is_some())
             } else {
-                (
-                    vec![255, 255, 255, 255],
-                    1,
-                    1,
-                    GlbSamplerKey::default(),
-                    false,
-                )
+                (None, GlbSamplerKey::default(), false)
             };
 
         out_primitives.push(LoadedGlbPrimitive {
@@ -2670,9 +2720,7 @@ fn append_gltf_mesh(
             indices,
             wire_indices,
             triangles,
-            albedo_rgba,
-            albedo_w,
-            albedo_h,
+            albedo_image_idx,
             sampler_key,
             base_color_factor,
             alpha_mode,
@@ -2687,7 +2735,8 @@ fn walk_gltf_node(
     parent_gltf: Mat4,
     buffers: &[gltf::buffer::Data],
     images: &[gltf::image::Data],
-    decoded_images: &mut HashMap<usize, (Vec<u8>, u32, u32, bool)>,
+    decoded_images: &mut HashMap<usize, (Vec<u8>, u32, u32)>,
+    failed_images: &mut HashSet<usize>,
     out_primitives: &mut Vec<LoadedGlbPrimitive>,
     lo: &mut [f32; 3],
     hi: &mut [f32; 3],
@@ -2701,6 +2750,7 @@ fn walk_gltf_node(
             buffers,
             images,
             decoded_images,
+            failed_images,
             out_primitives,
             lo,
             hi,
@@ -2713,6 +2763,7 @@ fn walk_gltf_node(
             buffers,
             images,
             decoded_images,
+            failed_images,
             out_primitives,
             lo,
             hi,
@@ -2725,7 +2776,8 @@ fn load_glb_asset(path: &Path) -> Option<LoadedGlbAsset> {
     let mut primitives = Vec::new();
     let mut lo = [f32::INFINITY; 3];
     let mut hi = [f32::NEG_INFINITY; 3];
-    let mut decoded_images: HashMap<usize, (Vec<u8>, u32, u32, bool)> = HashMap::new();
+    let mut decoded_images: HashMap<usize, (Vec<u8>, u32, u32)> = HashMap::new();
+    let mut failed_images: HashSet<usize> = HashSet::new();
 
     let mut has_scene = false;
     if let Some(scene) = doc.default_scene().or_else(|| doc.scenes().next()) {
@@ -2737,6 +2789,7 @@ fn load_glb_asset(path: &Path) -> Option<LoadedGlbAsset> {
                 &buffers,
                 &images,
                 &mut decoded_images,
+                &mut failed_images,
                 &mut primitives,
                 &mut lo,
                 &mut hi,
@@ -2751,6 +2804,7 @@ fn load_glb_asset(path: &Path) -> Option<LoadedGlbAsset> {
                 &buffers,
                 &images,
                 &mut decoded_images,
+                &mut failed_images,
                 &mut primitives,
                 &mut lo,
                 &mut hi,
@@ -2763,6 +2817,7 @@ fn load_glb_asset(path: &Path) -> Option<LoadedGlbAsset> {
     }
     Some(LoadedGlbAsset {
         primitives,
+        images: decoded_images,
         bounds_min: lo,
         bounds_max: hi,
     })
@@ -2810,14 +2865,71 @@ fn gltf_image_to_rgba(img: &gltf::image::Data) -> Vec<u8> {
     }
 }
 
+fn upload_rgba_texture_view(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    rgba: &[u8],
+    w: u32,
+    h: u32,
+) -> wgpu::TextureView {
+    // Always upload raw sRGB bytes as Rgba8Unorm; hybrid_mesh.wgsl decodes sRGB -> linear once.
+    let mips = generate_mip_chain(rgba, w, h);
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("hybrid-albedo"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: mips.len() as u32,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    for (mip_level, (bytes, mw, mh)) in mips.iter().enumerate() {
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: mip_level as u32,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(mw * 4),
+                rows_per_image: Some(*mh),
+            },
+            wgpu::Extent3d {
+                width: *mw,
+                height: *mh,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+    tex.create_view(&wgpu::TextureViewDescriptor::default())
+}
+
 fn upload_glb_mesh(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     sampler_cache: &mut HashMap<GlbSamplerKey, wgpu::Sampler>,
-    asset: &LoadedGlbAsset,
+    asset: LoadedGlbAsset,
 ) -> GpuMesh {
+    let mut uploaded_views: HashMap<usize, wgpu::TextureView> =
+        HashMap::with_capacity(asset.images.len());
+    for (img_idx, (rgba, w, h)) in asset.images {
+        uploaded_views.insert(
+            img_idx,
+            upload_rgba_texture_view(device, queue, &rgba, w, h),
+        );
+    }
+    let mut fallback_view: Option<wgpu::TextureView> = None;
+
     let mut primitives = Vec::with_capacity(asset.primitives.len());
-    for prim in &asset.primitives {
+    for prim in asset.primitives {
         sampler_cache
             .entry(prim.sampler_key)
             .or_insert_with(|| create_glb_sampler(device, prim.sampler_key));
@@ -2841,45 +2953,18 @@ fn upload_glb_mesh(
             },
             usage: wgpu::BufferUsages::INDEX,
         });
-
-        // Always upload raw sRGB bytes as Rgba8Unorm; hybrid_mesh.wgsl decodes sRGB -> linear once.
-        let mips = generate_mip_chain(&prim.albedo_rgba, prim.albedo_w, prim.albedo_h);
-        let tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("hybrid-albedo"),
-            size: wgpu::Extent3d {
-                width: prim.albedo_w,
-                height: prim.albedo_h,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: mips.len() as u32,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        for (mip_level, (bytes, mw, mh)) in mips.iter().enumerate() {
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &tex,
-                    mip_level: mip_level as u32,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                bytes,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(mw * 4),
-                    rows_per_image: Some(*mh),
-                },
-                wgpu::Extent3d {
-                    width: *mw,
-                    height: *mh,
-                    depth_or_array_layers: 1,
-                },
-            );
-        }
-        let tex_view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let tex_view = prim
+            .albedo_image_idx
+            .and_then(|idx| uploaded_views.get(&idx))
+            .cloned()
+            .unwrap_or_else(|| {
+                fallback_view
+                    .get_or_insert_with(|| {
+                        upload_rgba_texture_view(device, queue, &[255, 255, 255, 255], 1, 1)
+                    })
+                    .clone()
+            });
+        let first_normal_cv = prim.vertices.first().map_or([0.0, -1.0, 0.0], |v| v.normal);
 
         primitives.push(GpuPrimitive {
             vertex_buf,
@@ -2893,8 +2978,8 @@ fn upload_glb_mesh(
             alpha_mode: prim.alpha_mode,
             has_texture: prim.has_texture,
             vertex_count: prim.vertices.len(),
-            first_normal_cv: prim.vertices.first().map_or([0.0, -1.0, 0.0], |v| v.normal),
-            triangles: prim.triangles.clone(),
+            first_normal_cv,
+            triangles: prim.triangles,
         });
     }
 
@@ -2902,5 +2987,250 @@ fn upload_glb_mesh(
         primitives,
         bounds_min: asset.bounds_min,
         bounds_max: asset.bounds_max,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::renderer::create_headless_device;
+    use splat_core::{export_metric_ply, Gaussians3D};
+
+    fn pack_glb(json: &str, mut bin: Vec<u8>) -> Vec<u8> {
+        let mut jb = json.as_bytes().to_vec();
+        while !jb.len().is_multiple_of(4) {
+            jb.push(b' ');
+        }
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        let total = 12 + 8 + jb.len() + 8 + bin.len();
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(b"glTF");
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&(jb.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"JSON");
+        out.extend_from_slice(&jb);
+        out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"BIN\0");
+        out.extend_from_slice(&bin);
+        out
+    }
+
+    #[test]
+    fn test_compute_composed_splat_cap_bounds_to_adapter_limits() {
+        assert_eq!(
+            compute_composed_splat_cap(u64::MAX, u64::MAX),
+            MAX_COMPOSED_SPLATS
+        );
+        assert_eq!(compute_composed_splat_cap(1600, 1024), 64);
+        assert_eq!(compute_composed_splat_cap(800, 4096), 50);
+        assert_eq!(compute_composed_splat_cap(0, 0), 1);
+    }
+
+    #[test]
+    fn test_validate_decoded_rgba_rejects_zero_overflow_and_length_mismatch() {
+        assert!(validate_decoded_rgba(0, 4, vec![]).is_none());
+        assert!(validate_decoded_rgba(4, 0, vec![]).is_none());
+        assert!(validate_decoded_rgba(2, 2, vec![255; 12]).is_none());
+        assert!(validate_decoded_rgba(2, 2, vec![255; 20]).is_none());
+        assert!(validate_decoded_rgba(u32::MAX, 2, vec![]).is_none());
+        let ok = validate_decoded_rgba(2, 2, vec![255; 16]).expect("valid 2x2 RGBA");
+        assert_eq!((ok.1, ok.2, ok.0.len()), (2, 2, 16));
+    }
+
+    #[test]
+    fn test_glb_texture_dedup_and_empty_index_bounds_guard() {
+        let mut bin = Vec::new();
+        let push_aligned = |b: &mut Vec<u8>, bytes: &[u8]| -> (usize, usize) {
+            while !b.len().is_multiple_of(4) {
+                b.push(0);
+            }
+            let off = b.len();
+            b.extend_from_slice(bytes);
+            (off, bytes.len())
+        };
+        let push_f32 = |b: &mut Vec<u8>, vals: &[f32]| -> (usize, usize) {
+            let mut raw = Vec::with_capacity(vals.len() * 4);
+            for v in vals {
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+            push_aligned(b, &raw)
+        };
+        let push_u32 = |b: &mut Vec<u8>, vals: &[u32]| -> (usize, usize) {
+            let mut raw = Vec::with_capacity(vals.len() * 4);
+            for v in vals {
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+            push_aligned(b, &raw)
+        };
+
+        // Primitive 0: valid triangle in [0, 1] x [0, 1] x [0, 0] + unreferenced far vertex [100, 100, 100]
+        let (op0, lp0) = push_f32(
+            &mut bin,
+            &[
+                0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 100.0, 100.0, 100.0,
+            ],
+        );
+        let (oi0, li0) = push_u32(&mut bin, &[0, 1, 2]);
+        // Primitive 1: empty-result out-of-bounds index referencing vertex 99 (skipped)
+        let (op1, lp1) = push_f32(
+            &mut bin,
+            &[50.0, 50.0, 50.0, 60.0, 50.0, 50.0, 50.0, 60.0, 50.0],
+        );
+        let (oi1, li1) = push_u32(&mut bin, &[99, 100, 101]);
+        // Valid 1x1 PNG shared by two textured primitives (output prim 0 and prim 1).
+        let mut img = image::RgbaImage::new(1, 1);
+        img.put_pixel(0, 0, image::Rgba([255, 0, 0, 255]));
+        let mut png_cur = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut png_cur, image::ImageFormat::Png).unwrap();
+        let (oimg, limg) = push_aligned(&mut bin, &png_cur.into_inner());
+
+        let json = format!(
+            r#"{{
+                "asset": {{"version": "2.0"}},
+                "buffers": [{{"byteLength": {}}}],
+                "bufferViews": [
+                    {{"buffer": 0, "byteOffset": {op0}, "byteLength": {lp0}}},
+                    {{"buffer": 0, "byteOffset": {oi0}, "byteLength": {li0}}},
+                    {{"buffer": 0, "byteOffset": {op1}, "byteLength": {lp1}}},
+                    {{"buffer": 0, "byteOffset": {oi1}, "byteLength": {li1}}},
+                    {{"buffer": 0, "byteOffset": {oimg}, "byteLength": {limg}}}
+                ],
+                "accessors": [
+                    {{"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3", "min": [0,0,0], "max": [100,100,100]}},
+                    {{"bufferView": 1, "componentType": 5125, "count": 3, "type": "SCALAR"}},
+                    {{"bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC3", "min": [50,50,50], "max": [60,60,50]}},
+                    {{"bufferView": 3, "componentType": 5125, "count": 3, "type": "SCALAR"}}
+                ],
+                "images": [{{"bufferView": 4, "mimeType": "image/png"}}],
+                "textures": [{{"source": 0}}],
+                "materials": [
+                    {{"pbrMetallicRoughness": {{"baseColorTexture": {{"index": 0}}}}}},
+                    {{"pbrMetallicRoughness": {{"baseColorFactor": [1, 1, 1, 1]}}}}
+                ],
+                "meshes": [{{
+                    "primitives": [
+                        {{"attributes": {{"POSITION": 0}}, "indices": 1, "material": 0}},
+                        {{"attributes": {{"POSITION": 2}}, "indices": 3, "material": 0}},
+                        {{"attributes": {{"POSITION": 0}}, "indices": 1, "material": 0}},
+                        {{"attributes": {{"POSITION": 0}}, "indices": 1, "material": 1}},
+                        {{"attributes": {{"POSITION": 0}}, "indices": 1, "material": 1}}
+                    ]
+                }}],
+                "nodes": [{{"mesh": 0}}],
+                "scenes": [{{"nodes": [0]}}],
+                "scene": 0
+            }}"#,
+            bin.len()
+        );
+        let tmp_path = std::env::temp_dir().join("splat_render_dedup_bounds_unit.glb");
+        fs::write(&tmp_path, pack_glb(&json, bin)).unwrap();
+        let asset = load_glb_asset(&tmp_path).expect("load glb");
+        let _ = fs::remove_file(&tmp_path);
+
+        assert_eq!(asset.images.len(), 1);
+        assert_eq!(asset.primitives.len(), 4);
+        assert_eq!(asset.primitives[0].albedo_image_idx, Some(0));
+        assert_eq!(asset.primitives[1].albedo_image_idx, Some(0));
+        assert_eq!(asset.primitives[2].albedo_image_idx, None);
+        assert_eq!(asset.primitives[3].albedo_image_idx, None);
+        // Bounds must exclude both skipped prim 1 ([50..60]) and unreferenced vertex [100, 100, 100].
+        assert_eq!(asset.bounds_min, [0.0, -1.0, 0.0]);
+        assert_eq!(asset.bounds_max, [1.0, 0.0, 0.0]);
+
+        let (device, queue) = create_headless_device().expect("headless device");
+        let mut samplers = HashMap::new();
+        let gpu = upload_glb_mesh(&device, &queue, &mut samplers, asset);
+        assert_eq!(gpu.primitives[0].tex_view, gpu.primitives[1].tex_view);
+        assert_eq!(gpu.primitives[2].tex_view, gpu.primitives[3].tex_view);
+        assert_ne!(gpu.primitives[0].tex_view, gpu.primitives[2].tex_view);
+    }
+
+    #[test]
+    fn test_hybrid_avoids_duplicating_street_splats_when_no_extra_layers() {
+        let tmp_dir = std::env::temp_dir().join("splat_render_no_dup_street_test");
+        let obj_dir = tmp_dir.join("objects");
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&obj_dir).unwrap();
+
+        let street = Gaussians3D {
+            means: vec![[0.0, 0.0, 4.0]],
+            scales: vec![[2.0, 2.0, 0.1]],
+            quats: vec![[1.0, 0.0, 0.0, 0.0]],
+            colors_lin: vec![[0.0, 1.0, 0.0]],
+            opacities: vec![0.99],
+        };
+        export_metric_ply(&street, 128.0, 128, 128, &tmp_dir.join("street.ply")).unwrap();
+        let obj = Gaussians3D {
+            means: vec![[0.0, 0.0, 6.0]],
+            scales: vec![[1.0, 1.0, 0.1]],
+            quats: vec![[1.0, 0.0, 0.0, 0.0]],
+            colors_lin: vec![[1.0, 0.0, 0.0]],
+            opacities: vec![0.99],
+        };
+        export_metric_ply(&obj, 128.0, 128, 128, &obj_dir.join("obj.ply")).unwrap();
+
+        let manifest_path = tmp_dir.join("scene.json");
+        fs::write(
+            &manifest_path,
+            r#"{
+                "schema_version": 1,
+                "street_rev": 1,
+                "street_ply": "street.ply",
+                "objects": [{
+                    "id": "obj_0",
+                    "label": "prop",
+                    "splat_file": "objects/obj.ply",
+                    "depth_m": 6.0,
+                    "display": "mesh"
+                }]
+            }"#,
+        )
+        .unwrap();
+
+        let (device, queue) = create_headless_device().expect("headless device");
+        let mut hybrid = HybridRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        hybrid.clear_color = wgpu::Color::BLACK;
+        hybrid.view_mode = HybridViewMode::Hybrid;
+        hybrid
+            .load_scene_json(&device, &queue, &manifest_path)
+            .expect("load scene");
+
+        assert!(!hybrid.use_composed_splats);
+        assert_eq!(hybrid.street_splats.splat_count(), 1);
+        assert_eq!(hybrid.composed_splats.splat_count(), 0);
+
+        // Rendering in Hybrid mode must draw street_splats directly when no extra layers are active.
+        let pose = CameraPose {
+            position: [0.0, 0.0, 0.0],
+            target: [0.0, 0.0, 4.0],
+            fov_deg: 45.0,
+        };
+        let rgba = hybrid
+            .render_offscreen_rgba(&device, &queue, &pose, (64, 64))
+            .expect("render hybrid via street_splats");
+        let c = (32 * 64 + 32) * 4;
+        assert!(
+            rgba[c + 1] > 180,
+            "expected green street splat, got {:?}",
+            &rgba[c..c + 4]
+        );
+
+        // Enabling an object splat activates composed_splats.
+        hybrid.items[0].display = ObjectDisplayMode::Splat;
+        hybrid.ensure_object_splat_loaded(&device, &queue, "obj_0");
+        hybrid.rebuild_composed_splats(&device, &queue);
+        assert!(hybrid.use_composed_splats);
+        assert_eq!(hybrid.composed_splats.splat_count(), 2);
+
+        // Switching back clears composed_splats and routes back to street_splats.
+        hybrid.items[0].display = ObjectDisplayMode::Off;
+        hybrid.rebuild_composed_splats(&device, &queue);
+        assert!(!hybrid.use_composed_splats);
+        assert_eq!(hybrid.composed_splats.splat_count(), 0);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

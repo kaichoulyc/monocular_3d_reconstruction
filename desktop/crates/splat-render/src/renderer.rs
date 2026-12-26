@@ -551,11 +551,15 @@ impl SplatRenderer {
     }
 
     pub(crate) fn clear_scene(&mut self) {
+        self.scene_generation = self.scene_generation.wrapping_add(1);
         self.splat_count = 0;
         self.visible_count = 0;
         self.scene_meta = None;
         self.pending_sort = None;
-        self.positions_cpu = Arc::new(Vec::new());
+        let empty = Arc::new(Vec::new());
+        self.async_sorter
+            .set_positions(self.scene_generation, Arc::clone(&empty));
+        self.positions_cpu = empty;
     }
 
     fn upload_sort_indices(
@@ -1159,5 +1163,39 @@ mod tests {
             !renderer.async_sorter.is_in_flight(),
             "stale pending_sort must not trigger a sort when camera no longer needs one"
         );
+    }
+
+    #[test]
+    fn test_clear_scene_bumps_generation_and_drops_sorter_positions() {
+        let (device, queue) = create_headless_device().expect("headless wgpu device");
+        let mut renderer = SplatRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        let packed = pack_scene(
+            &Gaussians3D {
+                means: vec![[0.0, 0.0, 4.0], [0.5, 0.0, 6.0]],
+                scales: vec![[0.1, 0.1, 0.1]; 2],
+                quats: vec![[1.0, 0.0, 0.0, 0.0]; 2],
+                colors_lin: vec![[0.8, 0.2, 0.2]; 2],
+                opacities: vec![0.9; 2],
+            },
+            10,
+            (1.0, 1.0),
+            (64, 64, 64.0),
+        );
+        renderer.upload_scene(&device, &queue, &packed);
+        let gen_before = renderer.scene_generation;
+        let weak_old = Arc::downgrade(&renderer.positions_cpu);
+        assert!(weak_old.strong_count() >= 2);
+
+        renderer.clear_scene();
+
+        assert_eq!(renderer.scene_generation, gen_before.wrapping_add(1));
+        assert!(renderer.positions_cpu.is_empty());
+        assert_eq!(
+            weak_old.strong_count(),
+            0,
+            "clear_scene must drop old positions from both renderer and async_sorter"
+        );
+        assert!(!renderer.async_sorter.is_in_flight());
+        assert!(renderer.async_sorter.try_take_result(gen_before).is_none());
     }
 }

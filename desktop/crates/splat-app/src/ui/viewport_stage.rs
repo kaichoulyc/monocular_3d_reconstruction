@@ -3,6 +3,7 @@
 //! viewfinder corner ticks, optical telemetry pill, Axis Gizmo, bottom glass HUD, and drag-and-drop overlay.
 
 use std::f32::consts::PI;
+use std::path::Path;
 use std::sync::Arc;
 
 use egui::{
@@ -355,6 +356,15 @@ impl ViewportResources {
                 let mut hyb = HybridRenderer::new(&rs.device, rs.target_format);
                 hyb.set_sort_wake_callback(self.sort_wake_callback());
                 if hyb.load_scene_json(&rs.device, &rs.queue, &path).is_ok() {
+                    let prev_scene_dir = self
+                        .hybrid
+                        .as_ref()
+                        .and_then(|cur| cur.scene_dir.as_deref());
+                    apply_hybrid_scene_reload_reset(
+                        &mut state.hybrid_ui,
+                        prev_scene_dir,
+                        hyb.scene_dir.as_deref(),
+                    );
                     state.hybrid_ui.items = hyb.items.clone();
                     state.hybrid_ui.effects = hyb.effects.clone();
                     state.hybrid_ui.street_has_backup = hyb.street_has_backup;
@@ -700,6 +710,18 @@ fn render_mask_stage(
     }
     if stroke_ended {
         state.update_no_subject_from_editor();
+    }
+}
+
+pub(crate) fn apply_hybrid_scene_reload_reset(
+    hybrid_ui: &mut crate::state::HybridUiState,
+    prev_scene_dir: Option<&Path>,
+    next_scene_dir: Option<&Path>,
+) {
+    if prev_scene_dir != next_scene_dir {
+        hybrid_ui.class_filter = "all".into();
+        hybrid_ui.selected_id = None;
+        hybrid_ui.hovered_id = None;
     }
 }
 
@@ -1964,5 +1986,39 @@ mod tests {
             egui::Modifiers { alt: true, ..none },
             true
         ));
+    }
+
+    #[test]
+    fn test_apply_hybrid_scene_reload_reset_clears_only_on_different_scene() {
+        let mut ui = crate::state::HybridUiState {
+            class_filter: "lantern".into(),
+            selected_id: Some("obj_1".into()),
+            hovered_id: Some("obj_2".into()),
+            ..Default::default()
+        };
+
+        let scene_a = Path::new("/scenes/a");
+        let scene_b = Path::new("/scenes/b");
+
+        // Same-scene reload preserves active filter and selection.
+        apply_hybrid_scene_reload_reset(&mut ui, Some(scene_a), Some(scene_a));
+        assert_eq!(ui.class_filter, "lantern");
+        assert_eq!(ui.selected_id.as_deref(), Some("obj_1"));
+        assert_eq!(ui.hovered_id.as_deref(), Some("obj_2"));
+
+        // Different-scene reload resets filter, selection, and hover.
+        apply_hybrid_scene_reload_reset(&mut ui, Some(scene_a), Some(scene_b));
+        assert_eq!(ui.class_filter, "all");
+        assert_eq!(ui.selected_id, None);
+        assert_eq!(ui.hovered_id, None);
+
+        // First load (None -> Some) also resets any stale state.
+        ui.class_filter = "car".into();
+        ui.selected_id = Some("stale".into());
+        ui.hovered_id = Some("stale_h".into());
+        apply_hybrid_scene_reload_reset(&mut ui, None, Some(scene_a));
+        assert_eq!(ui.class_filter, "all");
+        assert_eq!(ui.selected_id, None);
+        assert_eq!(ui.hovered_id, None);
     }
 }

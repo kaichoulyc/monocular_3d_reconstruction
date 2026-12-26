@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `574fa40` (+ Phase 2 Task 5: Outliner parity, guarded `M`/`S`/`H` shortcuts & docs sync)
+Verified against: `d792fed` (+ Phase 2 final review fixes: blend pass order, GLB texture dedup, compositor VRAM & guards)
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -714,3 +714,16 @@ Verified against: `574fa40` (+ Phase 2 Task 5: Outliner parity, guarded `M`/`S`/
   - `cargo fmt --manifest-path desktop/Cargo.toml --all --check`: **passed**.
   - `cargo clippy --workspace --all-targets --manifest-path desktop/Cargo.toml -- -D warnings`: **passed (0 warnings)**.
   - `cargo test --workspace --manifest-path desktop/Cargo.toml`: **`169 passed, 0 failed, 1 ignored`** (`splat-app`: 11 unit + 25 `mask_canvas`, `splat-bridge`: 2, `splat-core`: 52 unit + 7 `golden_parity`, `splat-infer`: 16 + 1 ignored, `splat-models`: 2 unit + 11 `downloader`, `splat-render`: 2 unit + 32 `camera_and_offscreen`, `splat-video`: 2 unit + 7 `orbit_and_encode`).
+
+## 2026-12-26 — Phase 2 Final Review Fixes (`desktop/`)
+- **Base commit**: `d792fed`.
+- **Changes**:
+  - **Alpha-blended mesh pass order (`hybrid.rs`)**: Moved the `mesh_blend_pipeline` draw pass to immediately after the depth-tested Gaussian splat pass so translucent meshes still depth-test against opaque meshes while alpha-compositing over background splats (`test_hybrid_blended_mesh_stays_visible_over_farther_street_splat`).
+  - **`clear_scene()` generation bump (`renderer.rs`)**: Incremented `scene_generation` and reset `positions_cpu` + `async_sorter` to an empty `Arc` so stale in-flight sorts never retain old positions or wake the UI (`test_clear_scene_bumps_generation_and_drops_sorter_positions`).
+  - **Shared GLB albedo deduplication & guards (`hybrid.rs`, `hybrid_mesh.wgsl`)**: Moved decoded images to `LoadedGlbAsset::images` with `albedo_image_idx: Option<usize>` per primitive, moved `asset` by value into `upload_glb_mesh` uploading each unique image once (plus one shared 1×1 white fallback `TextureView`) and moving `triangles` directly, updated bounds only after `!indices.is_empty()` from indexed vertices, rejected malformed/overflowed RGBA lengths (`test_validate_decoded_rgba_rejects_zero_overflow_and_length_mismatch`, `test_glb_texture_dedup_and_empty_index_bounds_guard`), and guarded `linear_to_srgb` with `pow(max(l, vec3<f32>(1e-7)), ...)` against D3D12/DXC `pow(0.0, ...)` NaNs.
+  - **Adapter-bounded compositor cap & street-splat dedup (`hybrid.rs`)**: Computed `effective_cap` from `min(MAX_COMPOSED_SPLATS, min(max_buffer_size, max_storage_buffer_binding_size) / 16).max(1)` with a stderr warning on subsampling (`test_compute_composed_splat_cap_bounds_to_adapter_limits`); added `use_composed_splats` so default Hybrid scenes route directly to `street_splats` without duplicating VRAM or load-time sorting (`test_hybrid_avoids_duplicating_street_splats_when_no_extra_layers`).
+  - **Minor cleanups (`hybrid_types.rs`, `hybrid.rs`, `viewport_stage.rs`)**: Treated empty/whitespace `display` strings as `None` in `resolve_initial_display`, logged `import_scene_file` errors in `load_splat_with_neg_cache`, and reset `class_filter`, `selected_id`, and `hovered_id` when reloading a different Hybrid scene (`test_apply_hybrid_scene_reload_reset_clears_only_on_different_scene`).
+- **Quality gates (Windows x64)**:
+  - `cargo fmt --manifest-path desktop/Cargo.toml --all --check`: **passed**.
+  - `cargo clippy --workspace --all-targets --manifest-path desktop/Cargo.toml -- -D warnings`: **passed (0 warnings)**.
+  - `cargo test --workspace --manifest-path desktop/Cargo.toml`: **`176 passed, 0 failed, 1 ignored`** (`splat-app`: 12 unit + 25 `mask_canvas`, `splat-bridge`: 2, `splat-core`: 52 unit + 7 `golden_parity`, `splat-infer`: 16 + 1 ignored, `splat-models`: 2 unit + 11 `downloader`, `splat-render`: 7 unit + 33 `camera_and_offscreen`, `splat-video`: 2 unit + 7 `orbit_and_encode`).

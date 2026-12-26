@@ -41,7 +41,7 @@ fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
 fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
     let l = max(c, vec3<f32>(0.0));
     let low = l * 12.92;
-    let high = 1.055 * pow(l, vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055);
+    let high = 1.055 * pow(max(l, vec3<f32>(1e-7)), vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055);
     return select(high, low, l <= vec3<f32>(0.0031308));
 }
 

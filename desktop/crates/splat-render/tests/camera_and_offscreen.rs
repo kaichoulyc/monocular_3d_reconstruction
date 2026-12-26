@@ -1073,6 +1073,22 @@ fn test_hybrid_manifest_preserves_anisotropic_scale_visible_tint_and_sway() {
         resolve_initial_display(m.instances[1].display.as_deref(), m.instances[1].visible),
         ObjectDisplayMode::Splat
     );
+    assert_eq!(
+        resolve_initial_display(Some(""), Some(false)),
+        ObjectDisplayMode::Off
+    );
+    assert_eq!(
+        resolve_initial_display(Some("   "), Some(false)),
+        ObjectDisplayMode::Off
+    );
+    assert_eq!(
+        resolve_initial_display(Some("   "), Some(true)),
+        ObjectDisplayMode::Mesh
+    );
+    assert_eq!(
+        resolve_initial_display(Some("  "), None),
+        ObjectDisplayMode::Mesh
+    );
 }
 
 #[test]
@@ -1796,6 +1812,75 @@ fn test_hybrid_blended_mesh_does_not_occlude_opaque_mesh_behind() {
     );
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_hybrid_blended_mesh_stays_visible_over_farther_street_splat() {
+    use splat_core::{export_metric_ply, Gaussians3D};
+    use splat_render::{CameraPose, HybridRenderer, HybridShading, HybridViewMode};
+
+    let tmp_dir = std::env::temp_dir().join("splat_render_blend_over_splat_test");
+    let obj_dir = tmp_dir.join("objects");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&obj_dir).unwrap();
+
+    // Front semi-transparent red mesh at z_gltf=-8 (OpenCV z=8).
+    std::fs::write(
+        obj_dir.join("windshield.glb"),
+        build_quad_glb_bytes(-8.0, 2.5, [1.0, 0.0, 0.0, 0.3], "BLEND"),
+    )
+    .unwrap();
+
+    // Farther opaque green street splat at OpenCV z=12 covering the center pixel.
+    let street = Gaussians3D {
+        means: vec![[0.0, 0.0, 12.0]],
+        scales: vec![[4.0, 4.0, 0.1]],
+        quats: vec![[1.0, 0.0, 0.0, 0.0]],
+        colors_lin: vec![[0.0, 1.0, 0.0]],
+        opacities: vec![0.99],
+    };
+    export_metric_ply(&street, 128.0, 128, 128, &tmp_dir.join("street.ply")).unwrap();
+
+    let manifest_path = tmp_dir.join("scene.json");
+    std::fs::write(
+        &manifest_path,
+        r#"{
+            "schema_version": 1,
+            "street_rev": 1,
+            "street_ply": "street.ply",
+            "camera": { "fov_y_deg": 45.0, "focal_px": 128.0, "image_hw": [128, 128], "pivot_depth_m": 10.0 },
+            "objects": [
+                { "id": "windshield", "label": "glass", "glb_file": "objects/windshield.glb", "depth_m": 8.0, "display": "mesh" }
+            ]
+        }"#,
+    )
+    .unwrap();
+
+    let (device, queue) = headless_device_queue();
+    let mut hybrid = HybridRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    hybrid.clear_color = wgpu::Color::BLACK;
+    hybrid.view_mode = HybridViewMode::Hybrid;
+    hybrid.shading = HybridShading::Unlit;
+    hybrid
+        .load_scene_json(&device, &queue, &manifest_path)
+        .expect("load blended mesh over street splat scene");
+
+    let pose = CameraPose {
+        position: [0.0, 0.0, 0.0],
+        target: [0.0, 0.0, 10.0],
+        fov_deg: 45.0,
+    };
+    let rgba = hybrid
+        .render_offscreen_rgba(&device, &queue, &pose, (128, 128))
+        .expect("render blend over splat scene");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    let c = (64 * 128 + 64) * 4;
+    let center = &rgba[c..c + 4];
+    assert!(
+        center[1] > 140 && center[0] > 50 && center[0] < 160,
+        "expected alpha=0.3 red mesh to composite over farther green street splat, got {center:?}"
+    );
 }
 
 fn build_box_glb_bytes(lo_gltf: [f32; 3], hi_gltf: [f32; 3]) -> Vec<u8> {

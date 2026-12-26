@@ -159,8 +159,7 @@ pub struct HybridInstanceMeta {
 
 /// Resolve the initial object display mode from `scene.json`'s `display` and `visible` fields.
 pub fn resolve_initial_display(display: Option<&str>, visible: Option<bool>) -> ObjectDisplayMode {
-    if let Some(d) = display {
-        let trimmed = d.trim();
+    if let Some(trimmed) = display.map(str::trim).filter(|s| !s.is_empty()) {
         if trimmed.eq_ignore_ascii_case("splat") {
             ObjectDisplayMode::Splat
         } else if trimmed.eq_ignore_ascii_case("off") {
