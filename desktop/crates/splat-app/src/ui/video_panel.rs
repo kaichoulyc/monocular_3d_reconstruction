@@ -6,9 +6,218 @@ use std::path::PathBuf;
 use egui::{Align, Button, CornerRadius, Frame as EguiFrame, Layout, Margin, RichText, Stroke};
 use splat_render::{
     cv_to_gltf_pos, framed_to_free, free_orbit_camera_pose, gltf_to_cv_pos, CameraKeyframeData,
-    CameraMode, CameraPose, IntroTransitionMode, OutroTransitionMode,
+    CameraMode, CameraPose, IntroTransitionMode, OutroTransitionMode, OverlayTransitionData,
 };
-use splat_video::{resolve_motion_timeline, CameraMotionSampler};
+
+/// Update `intro_mode` while keeping the legacy photo-fade `enabled` flag synchronized.
+pub fn set_bookend_intro_mode(ov: &mut OverlayTransitionData, mode: IntroTransitionMode) {
+    ov.intro_mode = Some(mode);
+    ov.enabled = matches!(
+        mode,
+        IntroTransitionMode::Photo | IntroTransitionMode::PhotoToPointCloud
+    );
+}
+
+/// Update `outro_mode` while keeping the legacy photo-fade `outro_enabled` flag synchronized.
+pub fn set_bookend_outro_mode(ov: &mut OverlayTransitionData, mode: OutroTransitionMode) {
+    ov.outro_mode = Some(mode);
+    ov.outro_enabled = mode == OutroTransitionMode::Photo;
+}
+
+const INTRO_MODES: &[(IntroTransitionMode, &str)] = &[
+    (IntroTransitionMode::None, "None"),
+    (IntroTransitionMode::Photo, "Photo"),
+    (IntroTransitionMode::PointCloud, "Point Cloud"),
+    (IntroTransitionMode::PhotoToPointCloud, "Photo → Cloud"),
+];
+
+const OUTRO_MODES: &[(OutroTransitionMode, &str)] = &[
+    (OutroTransitionMode::None, "None"),
+    (OutroTransitionMode::Photo, "Photo"),
+    (OutroTransitionMode::PointCloud, "Point Cloud"),
+];
+
+fn intro_mode_label(mode: IntroTransitionMode) -> &'static str {
+    INTRO_MODES
+        .iter()
+        .find(|(m, _)| *m == mode)
+        .map(|(_, l)| *l)
+        .unwrap_or("None")
+}
+
+fn outro_mode_label(mode: OutroTransitionMode) -> &'static str {
+    OUTRO_MODES
+        .iter()
+        .find(|(m, _)| *m == mode)
+        .map(|(_, l)| *l)
+        .unwrap_or("None")
+}
+
+fn overlay_uses_point_cloud(ov: &OverlayTransitionData) -> bool {
+    matches!(
+        ov.effective_intro_mode(),
+        IntroTransitionMode::PointCloud | IntroTransitionMode::PhotoToPointCloud
+    ) || ov.effective_outro_mode() == OutroTransitionMode::PointCloud
+}
+
+fn render_hybrid_bookend_controls(
+    ui: &mut egui::Ui,
+    pal: &StudioPalette,
+    motion: &mut splat_render::CameraMotionData,
+    saved_presets: &[splat_render::PointCloudPreset],
+    home_gltf: CameraPose,
+    has_photo: bool,
+) -> (bool, bool) {
+    let mut fx_dirty = false;
+    let mut discrete_fx_dirty = false;
+    let ov = &mut motion.overlay_transition;
+    let intro_mode = ov.effective_intro_mode();
+    let outro_mode = ov.effective_outro_mode();
+
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Intro Mode").size(11.0).color(pal.muted));
+        egui::ComboBox::from_id_salt("hyb_intro_mode_cb")
+            .selected_text(intro_mode_label(intro_mode))
+            .width(142.0)
+            .show_ui(ui, |ui| {
+                for &(mode, lbl) in INTRO_MODES {
+                    let needs_photo = matches!(
+                        mode,
+                        IntroTransitionMode::Photo | IntroTransitionMode::PhotoToPointCloud
+                    );
+                    let enabled = !needs_photo || has_photo;
+                    let resp = ui
+                        .add_enabled_ui(enabled, |ui| ui.selectable_label(intro_mode == mode, lbl))
+                        .inner;
+                    if resp.clicked() {
+                        set_bookend_intro_mode(ov, mode);
+                        fx_dirty = true;
+                        discrete_fx_dirty = true;
+                    } else if !enabled {
+                        resp.on_disabled_hover_text("Load a source photo to enable Photo intro");
+                    }
+                }
+            });
+    });
+    if intro_mode != IntroTransitionMode::None {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Intro").size(11.0).color(pal.muted));
+            if ui
+                .add(
+                    egui::Slider::new(&mut ov.intro_s, 0.2..=4.0)
+                        .suffix(" s")
+                        .max_decimals(1),
+                )
+                .changed()
+            {
+                fx_dirty = true;
+            }
+        });
+    }
+    if intro_mode == IntroTransitionMode::PhotoToPointCloud {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Photo → Cloud").size(11.0).color(pal.muted));
+            if ui
+                .add(
+                    egui::Slider::new(&mut ov.photo_to_cloud_s, 0.2..=4.0)
+                        .suffix(" s")
+                        .max_decimals(1),
+                )
+                .changed()
+            {
+                fx_dirty = true;
+            }
+        });
+    }
+
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Outro Mode").size(11.0).color(pal.muted));
+        egui::ComboBox::from_id_salt("hyb_outro_mode_cb")
+            .selected_text(outro_mode_label(outro_mode))
+            .width(142.0)
+            .show_ui(ui, |ui| {
+                for &(mode, lbl) in OUTRO_MODES {
+                    let needs_photo = mode == OutroTransitionMode::Photo;
+                    let enabled = !needs_photo || has_photo;
+                    let resp = ui
+                        .add_enabled_ui(enabled, |ui| ui.selectable_label(outro_mode == mode, lbl))
+                        .inner;
+                    if resp.clicked() {
+                        set_bookend_outro_mode(ov, mode);
+                        fx_dirty = true;
+                        discrete_fx_dirty = true;
+                    } else if !enabled {
+                        resp.on_disabled_hover_text("Load a source photo to enable Photo outro");
+                    }
+                }
+            });
+    });
+    if outro_mode != OutroTransitionMode::None {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Outro").size(11.0).color(pal.muted));
+            if ui
+                .add(
+                    egui::Slider::new(&mut ov.outro_s, 0.2..=4.0)
+                        .suffix(" s")
+                        .max_decimals(1),
+                )
+                .changed()
+            {
+                fx_dirty = true;
+            }
+        });
+    }
+
+    if overlay_uses_point_cloud(ov) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("PC Preset").size(11.0).color(pal.muted));
+            egui::ComboBox::from_id_salt("hyb_pc_preset_cb")
+                .selected_text(&ov.point_cloud_preset)
+                .width(142.0)
+                .show_ui(ui, |ui| {
+                    for preset in saved_presets {
+                        let active = preset.name.eq_ignore_ascii_case(&ov.point_cloud_preset);
+                        if ui.selectable_label(active, &preset.name).clicked() {
+                            ov.point_cloud_preset = preset.name.clone();
+                            fx_dirty = true;
+                            discrete_fx_dirty = true;
+                        }
+                    }
+                });
+        });
+        if ui
+            .checkbox(&mut ov.point_cloud_continuous_leak, "Continuous Leak")
+            .on_hover_text("Allow Leak embers to keep flowing across the Hybrid cut frame")
+            .changed()
+        {
+            fx_dirty = true;
+            discrete_fx_dirty = true;
+        }
+    }
+
+    if (intro_mode != IntroTransitionMode::None || outro_mode != OutroTransitionMode::None)
+        && ui
+            .small_button("Insert Home as #1")
+            .on_hover_text("Insert exact photo-match camera view at start of Custom Path")
+            .clicked()
+    {
+        motion.mode = "custom_path".to_string();
+        motion.keyframes.insert(
+            0,
+            CameraKeyframeData {
+                id: next_keyframe_id(&motion.keyframes),
+                position: home_gltf.position,
+                target: home_gltf.target,
+                fov: home_gltf.fov_deg,
+            },
+        );
+        fx_dirty = true;
+        discrete_fx_dirty = true;
+    }
+
+    (fx_dirty, discrete_fx_dirty)
+}
+use splat_video::{evaluate_bookend_weights, resolve_motion_timeline, CameraMotionSampler};
 
 use crate::state::{
     is_supported_image_path, resolve_export_uses_hybrid, ActiveTask, AppState, WorkerCommand,
@@ -561,47 +770,44 @@ pub fn render_video_panel(
         }
     });
 
-    // Photo -> Scene Fade intro/outro
+    // Bookend intro/outro transitions (Path 1 Hybrid modes or legacy Photo fade for 3D Splat).
     ui.add_space(4.0);
-    let ov = &mut motion.overlay_transition;
-    if ui
-        .add_enabled(
+    if is_hybrid {
+        let (bk_dirty, bk_discrete) = render_hybrid_bookend_controls(
+            ui,
+            pal,
+            motion,
+            &state.point_cloud_ui.saved_presets,
+            home_gltf,
             has_photo,
-            egui::Checkbox::new(&mut ov.enabled, "Photo → Scene Fade"),
-        )
-        .on_disabled_hover_text("Load a source photo to enable fade")
-        .changed()
-    {
-        fx_dirty = true;
-        discrete_fx_dirty = true;
-    }
-    if has_photo && ov.enabled {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Intro").size(11.0).color(pal.muted));
-            if ui
-                .add(
-                    egui::Slider::new(&mut ov.intro_s, 0.2..=4.0)
-                        .suffix(" s")
-                        .max_decimals(1),
-                )
-                .changed()
-            {
-                fx_dirty = true;
-            }
-        });
+        );
+        fx_dirty |= bk_dirty;
+        discrete_fx_dirty |= bk_discrete;
+    } else {
+        let ov = &mut motion.overlay_transition;
         if ui
-            .checkbox(&mut ov.outro_enabled, "Outro fade back to photo")
+            .add_enabled(
+                has_photo,
+                egui::Checkbox::new(&mut ov.enabled, "Photo → Scene Fade"),
+            )
+            .on_disabled_hover_text("Load a source photo to enable fade")
             .changed()
         {
+            let mode = if ov.enabled {
+                IntroTransitionMode::Photo
+            } else {
+                IntroTransitionMode::None
+            };
+            set_bookend_intro_mode(ov, mode);
             fx_dirty = true;
             discrete_fx_dirty = true;
         }
-        if ov.outro_enabled {
+        if has_photo && ov.enabled {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Outro").size(11.0).color(pal.muted));
+                ui.label(RichText::new("Intro").size(11.0).color(pal.muted));
                 if ui
                     .add(
-                        egui::Slider::new(&mut ov.outro_s, 0.2..=4.0)
+                        egui::Slider::new(&mut ov.intro_s, 0.2..=4.0)
                             .suffix(" s")
                             .max_decimals(1),
                     )
@@ -610,24 +816,52 @@ pub fn render_video_panel(
                     fx_dirty = true;
                 }
             });
-        }
-        if ui
-            .small_button("Insert Home as #1")
-            .on_hover_text("Insert exact photo-match camera view at start of Custom Path")
-            .clicked()
-        {
-            motion.mode = "custom_path".to_string();
-            motion.keyframes.insert(
-                0,
-                CameraKeyframeData {
-                    id: next_keyframe_id(&motion.keyframes),
-                    position: home_gltf.position,
-                    target: home_gltf.target,
-                    fov: home_gltf.fov_deg,
-                },
-            );
-            fx_dirty = true;
-            discrete_fx_dirty = true;
+            if ui
+                .checkbox(&mut ov.outro_enabled, "Outro fade back to photo")
+                .changed()
+            {
+                let mode = if ov.outro_enabled {
+                    OutroTransitionMode::Photo
+                } else {
+                    OutroTransitionMode::None
+                };
+                set_bookend_outro_mode(ov, mode);
+                fx_dirty = true;
+                discrete_fx_dirty = true;
+            }
+            if ov.outro_enabled {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Outro").size(11.0).color(pal.muted));
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut ov.outro_s, 0.2..=4.0)
+                                .suffix(" s")
+                                .max_decimals(1),
+                        )
+                        .changed()
+                    {
+                        fx_dirty = true;
+                    }
+                });
+            }
+            if ui
+                .small_button("Insert Home as #1")
+                .on_hover_text("Insert exact photo-match camera view at start of Custom Path")
+                .clicked()
+            {
+                motion.mode = "custom_path".to_string();
+                motion.keyframes.insert(
+                    0,
+                    CameraKeyframeData {
+                        id: next_keyframe_id(&motion.keyframes),
+                        position: home_gltf.position,
+                        target: home_gltf.target,
+                        fov: home_gltf.fov_deg,
+                    },
+                );
+                fx_dirty = true;
+                discrete_fx_dirty = true;
+            }
         }
     }
 
@@ -675,6 +909,9 @@ pub fn render_video_panel(
                 }
             } else {
                 state.stop_camera_preview(true);
+                if is_hybrid {
+                    state.compare_opacity = 0.0;
+                }
             }
         }
     });
@@ -688,16 +925,23 @@ pub fn render_video_panel(
         let t = ((now_s - started).max(0.0) as f32)
             .rem_euclid(sampler.timeline.total_duration_s.max(0.5));
         state.camera_preview_time_s = Some(t);
-        let p_cv = pose_gltf_to_cv(sampler.evaluate_at_time(t));
+        let ov = &state.hybrid_ui.effects.camera_motion.overlay_transition;
+        let ov_enabled = ov.enabled;
+        let use_bookend_pose = is_hybrid && overlay_uses_point_cloud(ov);
+        let p_cv = pose_gltf_to_cv(if use_bookend_pose {
+            sampler.evaluate_at_time_with_home_return(t)
+        } else {
+            sampler.evaluate_at_time(t)
+        });
         jump_free_camera_to(state, p_cv.position, p_cv.target, p_cv.fov_deg);
-        if has_photo
-            && state
-                .hybrid_ui
-                .effects
-                .camera_motion
-                .overlay_transition
-                .enabled
-        {
+        if is_hybrid {
+            let weights = evaluate_bookend_weights(
+                t,
+                &sampler.timeline,
+                &state.hybrid_ui.effects.camera_motion,
+            );
+            state.compare_opacity = if has_photo { weights.photo_alpha } else { 0.0 };
+        } else if has_photo && ov_enabled {
             state.compare_opacity = sampler.overlay_opacity_at_time(t);
         }
         ui.ctx().request_repaint();

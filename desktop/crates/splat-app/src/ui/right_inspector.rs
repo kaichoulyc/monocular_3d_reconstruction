@@ -19,6 +19,7 @@ use crate::theme::{
     accent_button, card_frame, dock_label, seg_track_frame, segmented_option, StudioPalette,
 };
 use crate::ui::effects_panel::render_effects_panel;
+use crate::ui::point_cloud_panel::render_point_cloud_inspector;
 use crate::ui::video_panel::render_video_panel;
 use crate::worker::WorkerHandle;
 
@@ -227,7 +228,9 @@ pub fn render_right_inspector(
                     ViewTab::Hybrid => {
                         actions = render_hybrid_inspector(ui, pal, state, worker, flow_brush_open);
                     }
-                    ViewTab::PointCloud => {}
+                    ViewTab::PointCloud => {
+                        render_point_cloud_inspector(ui, pal, state, worker);
+                    }
                 });
         });
 
