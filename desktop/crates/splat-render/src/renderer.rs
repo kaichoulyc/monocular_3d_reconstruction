@@ -707,8 +707,12 @@ impl SplatRenderer {
         let (rot, cam_pos, _view_dir) = free_orbit_camera_pose(camera);
         let vw = viewport_px.0.max(1) as f32;
         let vh = viewport_px.1.max(1) as f32;
-        let half_fov = (camera.fov_deg.clamp(5.0, 140.0) * 0.5).to_radians();
-        let focal = (0.5 * vh) / half_fov.tan().max(0.05);
+        let fit = fit_scale(meta.width, meta.height, viewport_px.0, viewport_px.1);
+        let base_half_tan = (0.5 * meta.height.max(1) as f32) / meta.focal.max(1.0);
+        let free_half_tan = (0.5 * camera.fov_deg.clamp(5.0, 140.0).to_radians())
+            .tan()
+            .max(1e-4);
+        let focal = meta.focal * fit * (base_half_tan / free_half_tan);
         self.write_uniforms(
             queue,
             &meta,
@@ -1038,7 +1042,11 @@ impl SplatRenderer {
 pub fn opencv_look_at_rot(position: [f32; 3], target: [f32; 3]) -> Mat3 {
     let forward = (Vec3::from_array(target) - Vec3::from_array(position)).normalize_or(Vec3::Z);
     let world_down = if forward.y.abs() > 0.96 {
-        Vec3::Z
+        if forward.y > 0.0 {
+            -Vec3::Z
+        } else {
+            Vec3::Z
+        }
     } else {
         Vec3::Y
     };
@@ -1048,4 +1056,61 @@ pub fn opencv_look_at_rot(position: [f32; 3], target: [f32; 3]) -> Mat3 {
     Mat3::from_cols_array(&[
         right.x, down.x, forward.x, right.y, down.y, forward.y, right.z, down.z, forward.z,
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::camera::framed_to_free;
+    use splat_core::{pack_scene, Gaussians3D};
+
+    #[test]
+    fn test_framed_and_free_render_match_on_portrait_400x900_at_zoom_2() {
+        let (device, queue) = create_headless_device().expect("headless wgpu device");
+        let mut renderer = SplatRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        let packed = pack_scene(
+            &Gaussians3D {
+                means: vec![[0.0, 0.0, 4.0]],
+                scales: vec![[0.35, 0.35, 0.05]],
+                quats: vec![[1.0, 0.0, 0.0, 0.0]],
+                colors_lin: vec![[0.9, 0.25, 0.2]],
+                opacities: vec![0.98],
+            },
+            10,
+            (1.0, 1.0),
+            (1280, 720, 720.0),
+        );
+        renderer.upload_scene(&device, &queue, &packed);
+
+        let cam = CameraState {
+            yaw: 0.0,
+            pitch: 0.0,
+            zoom: 2.0,
+            pan: [0.0, 0.0],
+        };
+        let free = framed_to_free(&cam, [0.0, 0.0, 4.0], 720, 720.0);
+        let size = (400u32, 900u32);
+        let framed_px = renderer
+            .render_offscreen_rgba(&device, &queue, &cam, size)
+            .expect("framed render");
+        renderer.prepare_free_uniforms(&queue, &free, size, 1.0);
+        let free_px = renderer
+            .render_offscreen_current(&device, &queue, size)
+            .expect("free render");
+
+        let count_lit = |buf: &[u8]| {
+            buf.as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| px[0] > 40)
+                .count() as i64
+        };
+        let framed_lit = count_lit(&framed_px);
+        let free_lit = count_lit(&free_px);
+        assert!(framed_lit > 100, "framed splat too small: {framed_lit}");
+        assert!(
+            (framed_lit - free_lit).abs() * 20 <= framed_lit,
+            "zoom jump on 400x900 portrait: framed_lit={framed_lit} free_lit={free_lit}"
+        );
+    }
 }

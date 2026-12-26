@@ -2,9 +2,11 @@ use std::f32::consts::PI;
 
 use splat_core::{pack_scene, Gaussians3D, PackedScene};
 use splat_render::{
-    center_depth, clamp_dpr, clamp_pan, clamp_tilt, clamp_zoom, create_headless_device,
-    max_tilt_angle, zoom_around_point, CameraState, SplatRenderer, BG_CLEAR_RGBA, MAX_TILT,
-    MAX_ZOOM, MIN_ZOOM, TILT_COVERAGE,
+    apply_axis_preset, center_depth, clamp_dpr, clamp_pan, clamp_scene_tilt, clamp_tilt,
+    clamp_zoom, create_headless_device, fly_move_free_camera, framed_to_free,
+    free_orbit_camera_pose, free_to_framed, max_tilt_angle, opencv_look_at_rot, pan_free_camera,
+    wrap_angle_delta, zoom_around_point, AxisPreset, CameraState, FreeCameraState, SplatRenderer,
+    BG_CLEAR_RGBA, MAX_TILT, MAX_ZOOM, MIN_ZOOM, TILT_COVERAGE,
 };
 
 fn headless_device_queue() -> (wgpu::Device, wgpu::Queue) {
@@ -237,11 +239,11 @@ fn test_free_camera_continuity_and_depth_sort() {
     let (_rot, cam_pos, dir) = free_orbit_camera_pose(&free);
     assert!(cam_pos[2] < 3.0 && dir[2] > 0.9);
 
-    let back = free_to_framed(&free, 1280, 720, 900.0);
+    let back = free_to_framed(&free, [0.0, 0.0, 3.0], 1280, 720, 900.0);
     assert!((back.yaw - cam.yaw).abs() < 1e-5);
 
     let top = apply_axis_preset(AxisPreset::Top, [0.0, 0.0, 5.0], 4.0);
-    assert!(top.pitch < -1.0);
+    assert!(top.pitch > 1.0);
 
     let fly = compute_fly_to_pose([-1.0, -1.0, 4.0], [1.0, 1.0, 6.0], [0.0, 0.0, 0.0], 45.0);
     assert!((fly.target[2] - 5.0).abs() < 1e-4);
@@ -736,4 +738,148 @@ fn test_async_sorter_fires_wake_callback_on_completion() {
     );
     let res = sorter.try_take_result(1).expect("sorted result ready");
     assert_eq!(res.visible_count, 1);
+}
+
+#[test]
+fn test_axis_preset_top_looks_down_and_left_right_match_web() {
+    let top = apply_axis_preset(AxisPreset::Top, [0.0, 0.0, 5.0], 4.0);
+    let (_, pos_top, dir_top) = free_orbit_camera_pose(&top);
+    assert!(
+        pos_top[1] < 0.0 && dir_top[1] > 0.9,
+        "Top should be above (-Y) looking down (+Y): pos={pos_top:?} dir={dir_top:?}"
+    );
+    let bottom = apply_axis_preset(AxisPreset::Bottom, [0.0, 0.0, 5.0], 4.0);
+    let (_, pos_bot, dir_bot) = free_orbit_camera_pose(&bottom);
+    assert!(
+        pos_bot[1] > 0.0 && dir_bot[1] < -0.9,
+        "Bottom should be below (+Y) looking up (-Y): pos={pos_bot:?} dir={dir_bot:?}"
+    );
+    let right = apply_axis_preset(AxisPreset::Right, [0.0, 0.0, 5.0], 4.0);
+    let (_, pos_right, _) = free_orbit_camera_pose(&right);
+    assert!(
+        pos_right[0] > 0.0,
+        "Right preset should place camera at +X: {pos_right:?}"
+    );
+    let left = apply_axis_preset(AxisPreset::Left, [0.0, 0.0, 5.0], 4.0);
+    let (_, pos_left, _) = free_orbit_camera_pose(&left);
+    assert!(
+        pos_left[0] < 0.0,
+        "Left preset should place camera at -X: {pos_left:?}"
+    );
+}
+
+#[test]
+fn test_opencv_look_at_rot_no_roll_flip_through_steep_downward_pitch() {
+    let mut prev_right = None;
+    for deg in (0..=88).step_by(2) {
+        let r = (deg as f32).to_radians();
+        let target = [0.0, r.sin(), r.cos()];
+        let rot = opencv_look_at_rot([0.0, 0.0, 0.0], target);
+        let right = rot.row(0);
+        if let Some(pr) = prev_right {
+            assert!(right.dot(pr) > 0.9, "roll flip at {deg} deg");
+        }
+        prev_right = Some(right);
+    }
+    let mut prev_up_right = None;
+    for deg in (0..=88).step_by(2) {
+        let r = (deg as f32).to_radians();
+        let target = [0.0, -r.sin(), r.cos()];
+        let rot = opencv_look_at_rot([0.0, 0.0, 0.0], target);
+        let right = rot.row(0);
+        if let Some(pr) = prev_up_right {
+            assert!(right.dot(pr) > 0.9, "upward roll flip at -{deg} deg");
+        }
+        prev_up_right = Some(right);
+    }
+}
+
+#[test]
+fn test_pan_free_camera_moves_along_camera_right_when_orbited_90() {
+    let mut free = FreeCameraState {
+        target: [0.0, 0.0, 5.0],
+        distance: 5.0,
+        yaw: std::f32::consts::FRAC_PI_2,
+        pitch: 0.0,
+        fov_deg: 45.0,
+    };
+    pan_free_camera(&mut free, 100.0, 0.0, 500.0);
+    assert!(
+        free.target[0].abs() < 1e-3,
+        "should not pan world X when yaw=90: {:?}",
+        free.target
+    );
+    assert!(
+        (free.target[2] - 5.0).abs() > 0.5,
+        "should pan along Z when yaw=90: {:?}",
+        free.target
+    );
+}
+
+#[test]
+fn test_framed_free_roundtrip_preserves_zoom_and_fov() {
+    let cam = CameraState {
+        yaw: 0.05,
+        pitch: -0.02,
+        zoom: 2.0,
+        pan: [0.0, 0.0],
+    };
+    let free = framed_to_free(&cam, [0.0, 0.0, 4.0], 720, 720.0);
+    assert!(
+        (free.distance - 2.0).abs() < 1e-3,
+        "zoom should scale distance, not FOV: {free:?}"
+    );
+    let back = free_to_framed(&free, [0.0, 0.0, 4.0], 1280, 720, 720.0);
+    assert!(
+        (back.zoom - 2.0).abs() < 1e-3,
+        "roundtrip lost zoom: {back:?}"
+    );
+    assert!((back.yaw - 0.05).abs() < 1e-3);
+    assert!((back.pitch + 0.02).abs() < 1e-3);
+}
+
+#[test]
+fn test_wrap_angle_delta_takes_shortest_arc() {
+    let d = wrap_angle_delta(3.0, -3.0);
+    assert!(d > 0.0 && d < 0.5, "expected short positive wrap, got {d}");
+    let d_neg = wrap_angle_delta(-3.0, 3.0);
+    assert!(
+        d_neg < 0.0 && d_neg > -0.5,
+        "expected short negative wrap, got {d_neg}"
+    );
+}
+
+#[test]
+fn test_clamp_scene_tilt_respects_max_tilt_deg_and_caps_at_30() {
+    let (y_none, p_none) = clamp_scene_tilt(1.0, 0.0, 1000, 1000, 1000.0, None);
+    assert!((y_none - MAX_TILT).abs() < 1e-6);
+    assert_eq!(p_none, 0.0);
+
+    let (y_20, _) = clamp_scene_tilt(1.0, 0.0, 1000, 1000, 1000.0, Some(20.0));
+    assert!((y_20 - 20.0_f32.to_radians()).abs() < 1e-5);
+
+    let (y_cap, _) = clamp_scene_tilt(1.0, 0.0, 1000, 1000, 1000.0, Some(60.0));
+    assert!((y_cap - 30.0_f32.to_radians()).abs() < 1e-5);
+}
+
+#[test]
+fn test_fly_move_free_camera_scales_with_dt() {
+    let mut a = FreeCameraState {
+        target: [0.0, 0.0, 5.0],
+        distance: 5.0,
+        yaw: 0.0,
+        pitch: 0.0,
+        fov_deg: 45.0,
+    };
+    let mut b = a;
+    fly_move_free_camera(&mut a, 1.0, 0.0, 0.0, 0.02);
+    fly_move_free_camera(&mut b, 1.0, 0.0, 0.0, 0.04);
+    let da = a.target[2] - 5.0;
+    let db = b.target[2] - 5.0;
+    assert!(da > 0.0 && (db - 2.0 * da).abs() < 1e-4, "da={da} db={db}");
+
+    let mut c = FreeCameraState::default();
+    let start = c.target;
+    fly_move_free_camera(&mut c, 1.0, 1.0, 1.0, 0.0);
+    assert_eq!(c.target, start);
 }

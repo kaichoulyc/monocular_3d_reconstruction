@@ -8,12 +8,12 @@ pub mod renderer;
 pub mod sort;
 
 pub use camera::{
-    apply_axis_preset, center_depth, clamp_dpr, clamp_pan, clamp_tilt, clamp_zoom,
-    compute_fly_to_pose, fit_scale, fly_move_free_camera, framed_camera_pose, framed_to_free,
-    free_orbit_camera_pose, free_to_framed, max_tilt_angle, view_direction, world_to_camera_matrix,
-    zoom_around_point, AxisPreset, CameraMode, CameraPose, CameraState, FreeCameraState,
-    BG_CLEAR_COLOR, BG_CLEAR_RGBA, MAX_DPR, MAX_FREE_PITCH, MAX_TILT, MAX_ZOOM, MIN_ZOOM,
-    TILT_COVERAGE,
+    apply_axis_preset, center_depth, clamp_dpr, clamp_pan, clamp_scene_tilt, clamp_tilt,
+    clamp_zoom, compute_fly_to_pose, fit_scale, fly_move_free_camera, framed_camera_pose,
+    framed_to_free, free_orbit_camera_pose, free_to_framed, max_tilt_angle, pan_free_camera,
+    view_direction, world_to_camera_matrix, wrap_angle_delta, zoom_around_point, AxisPreset,
+    CameraMode, CameraPose, CameraState, FreeCameraState, BG_CLEAR_COLOR, BG_CLEAR_RGBA, MAX_DPR,
+    MAX_FREE_PITCH, MAX_TILT, MAX_ZOOM, MIN_ZOOM, TILT_COVERAGE,
 };
 pub use hybrid::{HybridItemState, HybridRenderer, ProjectedTag};
 pub use hybrid_types::{

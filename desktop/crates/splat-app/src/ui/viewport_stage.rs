@@ -11,9 +11,10 @@ use egui::{
 };
 use splat_core::Spv1Scene;
 use splat_render::{
-    apply_axis_preset, clamp_dpr, clamp_pan, clamp_tilt, compute_fly_to_pose, fit_scale,
-    free_orbit_camera_pose, zoom_around_point, AxisPreset, CameraMode, CameraPose, CameraState,
-    FreeCameraState, HybridRenderer, SplatRenderer, MAX_FREE_PITCH, MAX_ZOOM, MIN_ZOOM,
+    apply_axis_preset, clamp_dpr, clamp_pan, clamp_scene_tilt, clamp_zoom, compute_fly_to_pose,
+    fit_scale, free_orbit_camera_pose, pan_free_camera, wrap_angle_delta, zoom_around_point,
+    AxisPreset, CameraMode, CameraPose, CameraState, FreeCameraState, HybridRenderer,
+    SplatRenderer, MAX_FREE_PITCH, MAX_ZOOM, MIN_ZOOM,
 };
 
 use crate::mask_canvas::{MaskInteractionMode, MaskTool, MaskView};
@@ -21,6 +22,40 @@ use crate::state::{AppState, StageView, ViewTab, WorkerCommand};
 use crate::theme::{glass_pill_frame, paint_viewfinder_ticks, stroke_inside, StudioPalette};
 use crate::ui::model_setup::render_model_setup;
 use crate::worker::WorkerHandle;
+
+/// Contain-fit a `(scene_w, scene_h)` frame centered inside `viewport`.
+pub fn framed_photo_rect(viewport: Rect, scene_w: u32, scene_h: u32) -> Rect {
+    let sw = scene_w.max(1) as f32;
+    let sh = scene_h.max(1) as f32;
+    let vw = viewport.width().max(1.0);
+    let vh = viewport.height().max(1.0);
+    let scale = (vw / sw).min(vh / sh);
+    Rect::from_center_size(viewport.center(), Vec2::new(sw * scale, sh * scale))
+}
+
+/// Compute the photo compare overlay rect aligned to the active viewport projection.
+pub fn compare_overlay_rect(
+    viewport: Rect,
+    photo_w: u32,
+    photo_h: u32,
+    mode: CameraMode,
+    cam: &CameraState,
+    is_hybrid: bool,
+) -> Rect {
+    if is_hybrid {
+        let vh = viewport.height().max(1.0);
+        let aspect = photo_w.max(1) as f32 / photo_h.max(1) as f32;
+        return Rect::from_center_size(viewport.center(), Vec2::new(vh * aspect, vh));
+    }
+    let base = framed_photo_rect(viewport, photo_w, photo_h);
+    if mode == CameraMode::Framed {
+        let zoom = clamp_zoom(cam.zoom);
+        let center =
+            base.center() + Vec2::new(cam.pan[0] * base.width(), cam.pan[1] * base.height());
+        return Rect::from_center_size(center, base.size() * zoom);
+    }
+    base
+}
 
 pub struct SplatGpuResource {
     pub renderer: SplatRenderer,
@@ -77,8 +112,16 @@ impl egui_wgpu::CallbackTrait for SplatViewportCallback {
                 let size = (vp.width_px.max(1) as u32, vp.height_px.max(1) as u32);
                 match self.camera_mode {
                     CameraMode::Framed => {
+                        let focus_center = spv
+                            .focus_center
+                            .filter(|c| c.iter().all(|v| v.is_finite()))
+                            .unwrap_or([0.0, 0.0, spv.center_depth.max(0.05)]);
+                        let orbit_distance = spv
+                            .orbit_distance
+                            .filter(|d| d.is_finite() && *d > 0.05)
+                            .unwrap_or(spv.center_depth.max(1.0));
                         let (_, pos, dir) = splat_render::framed_camera_pose(
-                            [0.0, 0.0, spv.center_depth.max(0.05)],
+                            focus_center,
                             self.camera.yaw,
                             self.camera.pitch,
                         );
@@ -87,7 +130,7 @@ impl egui_wgpu::CallbackTrait for SplatViewportCallback {
                             queue,
                             dir,
                             pos,
-                            spv.center_depth.max(1.0),
+                            orbit_distance,
                         );
                         resource
                             .renderer
@@ -352,12 +395,12 @@ pub fn render_viewport_stage(
             fc.target[k] += (goal.target[k] - fc.target[k]) * alpha;
         }
         fc.distance += (goal.distance - fc.distance) * alpha;
-        fc.yaw += (goal.yaw - fc.yaw) * alpha;
+        let yaw_delta = wrap_angle_delta(fc.yaw, goal.yaw);
+        fc.yaw += yaw_delta * alpha;
         fc.pitch += (goal.pitch - fc.pitch) * alpha;
         fc.fov_deg += (goal.fov_deg - fc.fov_deg) * alpha;
-        let err = (goal.distance - fc.distance).abs()
-            + (goal.yaw - fc.yaw).abs()
-            + (goal.pitch - fc.pitch).abs();
+        let err =
+            (goal.distance - fc.distance).abs() + yaw_delta.abs() + (goal.pitch - fc.pitch).abs();
         if err < 0.005 {
             *fc = goal;
             res.fly_anim = None;
@@ -635,6 +678,121 @@ fn render_mask_stage(
     }
 }
 
+fn handle_free_fly_keys(ui: &egui::Ui, free: &mut FreeCameraState) {
+    if ui.ctx().egui_wants_keyboard_input() {
+        return;
+    }
+    let (fwd, right, up, dt) = ui.input(|i| {
+        let mut fwd = 0.0_f32;
+        let mut right = 0.0_f32;
+        let mut up = 0.0_f32;
+        if i.key_down(egui::Key::W) {
+            fwd += 1.0;
+        }
+        if i.key_down(egui::Key::S) {
+            fwd -= 1.0;
+        }
+        if i.key_down(egui::Key::D) {
+            right += 1.0;
+        }
+        if i.key_down(egui::Key::A) {
+            right -= 1.0;
+        }
+        if i.key_down(egui::Key::E) {
+            up += 1.0;
+        }
+        if i.key_down(egui::Key::Q) {
+            up -= 1.0;
+        }
+        (fwd, right, up, i.stable_dt)
+    });
+    if fwd != 0.0 || right != 0.0 || up != 0.0 {
+        splat_render::fly_move_free_camera(free, fwd, right, up, dt);
+        ui.ctx().request_repaint();
+    }
+}
+
+fn handle_splat_keyboard(
+    ui: &egui::Ui,
+    state: &mut AppState,
+    res: &mut ViewportResources,
+    scene_dims: (u32, u32, f32, Option<f32>),
+) {
+    if ui.ctx().egui_wants_keyboard_input() {
+        return;
+    }
+    let (sw, sh, focal, max_tilt_deg) = scene_dims;
+    let step = PI / 90.0;
+    let (dyaw, dpitch, zoom_factor, reset_home) = ui.input(|i| {
+        let mut dyaw = 0.0_f32;
+        let mut dpitch = 0.0_f32;
+        if i.key_pressed(egui::Key::ArrowLeft) {
+            dyaw -= step;
+        }
+        if i.key_pressed(egui::Key::ArrowRight) {
+            dyaw += step;
+        }
+        if i.key_pressed(egui::Key::ArrowUp) {
+            dpitch -= step;
+        }
+        if i.key_pressed(egui::Key::ArrowDown) {
+            dpitch += step;
+        }
+        let mut zoom = 1.0_f32;
+        if i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals) {
+            zoom *= 1.1;
+        }
+        if i.key_pressed(egui::Key::Minus) {
+            zoom /= 1.1;
+        }
+        (dyaw, dpitch, zoom, i.key_pressed(egui::Key::Home))
+    });
+    if reset_home {
+        state.camera = CameraState::default();
+        state.free_camera = state.home_free_camera();
+        res.fly_anim = None;
+        return;
+    }
+    if dyaw != 0.0 || dpitch != 0.0 {
+        match state.camera_mode {
+            CameraMode::Framed => {
+                let (y, p) = clamp_scene_tilt(
+                    state.camera.yaw + dyaw,
+                    state.camera.pitch + dpitch,
+                    sw,
+                    sh,
+                    focal,
+                    max_tilt_deg,
+                );
+                state.camera.yaw = y;
+                state.camera.pitch = p;
+            }
+            CameraMode::Free3D => {
+                state.free_camera.yaw += dyaw;
+                state.free_camera.pitch =
+                    (state.free_camera.pitch + dpitch).clamp(-MAX_FREE_PITCH, MAX_FREE_PITCH);
+            }
+        }
+    }
+    if (zoom_factor - 1.0).abs() > 1e-4 {
+        match state.camera_mode {
+            CameraMode::Framed => {
+                let (z, p) =
+                    zoom_around_point(state.camera.pan, state.camera.zoom, zoom_factor, [0.0, 0.0]);
+                state.camera.zoom = z.clamp(MIN_ZOOM, MAX_ZOOM);
+                state.camera.pan = p;
+            }
+            CameraMode::Free3D => {
+                state.free_camera.distance =
+                    (state.free_camera.distance / zoom_factor).clamp(0.05, 2000.0);
+            }
+        }
+    }
+    if state.camera_mode == CameraMode::Free3D {
+        handle_free_fly_keys(ui, &mut state.free_camera);
+    }
+}
+
 fn render_splat_stage(
     ui: &mut egui::Ui,
     pal: &StudioPalette,
@@ -644,6 +802,24 @@ fn render_splat_stage(
     let rect = ui.available_rect_before_wrap();
     let resp = ui.allocate_rect(rect, Sense::click_and_drag());
     let spv = state.active_spv1();
+    let (sw, sh, focal, max_tilt_deg) = spv
+        .as_ref()
+        .map(|s| (s.width, s.height, s.focal, s.max_tilt_deg))
+        .unwrap_or((1280, 720, 1000.0, None));
+    let draw_rect = match state.camera_mode {
+        CameraMode::Framed => framed_photo_rect(rect, sw, sh),
+        CameraMode::Free3D => rect,
+    };
+
+    if resp.double_clicked_by(PointerButton::Primary) {
+        match state.camera_mode {
+            CameraMode::Framed => state.camera = CameraState::default(),
+            CameraMode::Free3D => {
+                res.fly_anim = Some((state.home_free_camera(), 0.0));
+                ui.ctx().request_repaint();
+            }
+        }
+    }
 
     // Pointer interactions
     if resp.drag_started_by(PointerButton::Primary) {
@@ -696,13 +872,16 @@ fn render_splat_stage(
                 } => {
                     let dx = pos.x - origin_pos.x;
                     let dy = pos.y - origin_pos.y;
-                    let raw_yaw = start_yaw - (dx / rect.width().max(1.0)) * PI * 0.45;
-                    let raw_pitch = start_pitch - (dy / rect.height().max(1.0)) * PI * 0.45;
-                    let (sw, sh, focal) = spv
-                        .as_ref()
-                        .map(|s| (s.width, s.height, s.focal))
-                        .unwrap_or((1280, 720, 1000.0));
-                    let (y, p) = clamp_tilt(raw_yaw, raw_pitch, sw, sh, focal);
+                    let fit = fit_scale(
+                        sw,
+                        sh,
+                        draw_rect.width().max(1.0) as u32,
+                        draw_rect.height().max(1.0) as u32,
+                    );
+                    let eff_focal = (focal.max(1.0) * fit * state.camera.zoom).max(1.0);
+                    let raw_yaw = start_yaw - dx.atan2(eff_focal);
+                    let raw_pitch = start_pitch - dy.atan2(eff_focal);
+                    let (y, p) = clamp_scene_tilt(raw_yaw, raw_pitch, sw, sh, focal, max_tilt_deg);
                     state.camera.yaw = y;
                     state.camera.pitch = p;
                 }
@@ -715,14 +894,14 @@ fn render_splat_stage(
                     let dy = pos.y - origin_pos.y;
                     state.free_camera.yaw = start_yaw - dx * 0.0055;
                     state.free_camera.pitch =
-                        (start_pitch + dy * 0.0055).clamp(-MAX_FREE_PITCH, MAX_FREE_PITCH);
+                        (start_pitch - dy * 0.0055).clamp(-MAX_FREE_PITCH, MAX_FREE_PITCH);
                 }
                 ViewportDrag::PanFramed {
                     origin_pos,
                     start_pan,
                 } => {
-                    let dx = (pos.x - origin_pos.x) / rect.width().max(1.0);
-                    let dy = (pos.y - origin_pos.y) / rect.height().max(1.0);
+                    let dx = (pos.x - origin_pos.x) / draw_rect.width().max(1.0);
+                    let dy = (pos.y - origin_pos.y) / draw_rect.height().max(1.0);
                     state.camera.pan =
                         clamp_pan([start_pan[0] + dx, start_pan[1] + dy], state.camera.zoom);
                 }
@@ -730,11 +909,25 @@ fn render_splat_stage(
                     origin_pos,
                     start_target,
                 } => {
-                    let pan_scale = state.free_camera.distance.max(0.5) * 0.0015;
-                    let dx = (pos.x - origin_pos.x) * pan_scale;
-                    let dy = (pos.y - origin_pos.y) * pan_scale;
-                    state.free_camera.target =
-                        [start_target[0] - dx, start_target[1] - dy, start_target[2]];
+                    let fit = fit_scale(
+                        sw,
+                        sh,
+                        draw_rect.width().max(1.0) as u32,
+                        draw_rect.height().max(1.0) as u32,
+                    );
+                    let base_half_tan = (0.5 * sh.max(1) as f32) / focal.max(1.0);
+                    let free_half_tan = (0.5 * state.free_camera.fov_deg.clamp(5.0, 140.0))
+                        .to_radians()
+                        .tan()
+                        .max(1e-4);
+                    let focal_px = focal.max(1.0) * fit * (base_half_tan / free_half_tan);
+                    state.free_camera.target = start_target;
+                    pan_free_camera(
+                        &mut state.free_camera,
+                        pos.x - origin_pos.x,
+                        pos.y - origin_pos.y,
+                        focal_px,
+                    );
                 }
             }
         }
@@ -753,8 +946,8 @@ fn render_splat_stage(
                         .hover_pos()
                         .map(|p| {
                             [
-                                ((p.x - rect.left()) / rect.width().max(1.0)) - 0.5,
-                                ((p.y - rect.top()) / rect.height().max(1.0)) - 0.5,
+                                ((p.x - draw_rect.left()) / draw_rect.width().max(1.0)) - 0.5,
+                                ((p.y - draw_rect.top()) / draw_rect.height().max(1.0)) - 0.5,
                             ]
                         })
                         .unwrap_or([0.0, 0.0]);
@@ -771,36 +964,10 @@ fn render_splat_stage(
         }
     }
 
-    if state.camera_mode == CameraMode::Free3D && !ui.ctx().egui_wants_keyboard_input() {
-        let (mut fwd, mut right, mut up) = (0.0, 0.0, 0.0);
-        ui.input(|i| {
-            if i.key_down(egui::Key::W) {
-                fwd += 1.0;
-            }
-            if i.key_down(egui::Key::S) {
-                fwd -= 1.0;
-            }
-            if i.key_down(egui::Key::D) {
-                right += 1.0;
-            }
-            if i.key_down(egui::Key::A) {
-                right -= 1.0;
-            }
-            if i.key_down(egui::Key::E) {
-                up += 1.0;
-            }
-            if i.key_down(egui::Key::Q) {
-                up -= 1.0;
-            }
-        });
-        if fwd != 0.0 || right != 0.0 || up != 0.0 {
-            splat_render::fly_move_free_camera(&mut state.free_camera, fwd, right, up);
-            ui.ctx().request_repaint();
-        }
-    }
+    handle_splat_keyboard(ui, state, res, (sw, sh, focal, max_tilt_deg));
 
     let cb = SplatViewportCallback {
-        rect,
+        rect: draw_rect,
         camera_mode: state.camera_mode,
         camera: state.camera,
         free_camera: state.free_camera,
@@ -811,7 +978,7 @@ fn render_splat_stage(
         sort_wake_cb: res.sort_wake_callback(),
     };
     ui.painter().add(egui::PaintCallback {
-        rect,
+        rect: draw_rect,
         callback: Arc::new(cb),
     });
 
@@ -826,14 +993,15 @@ fn render_splat_stage(
                 (state.compare_opacity.clamp(0.0, 1.0) * 255.0) as u8,
             );
             let ts = tex.resolution_vec2();
-            let fit = fit_scale(
+            let dr = compare_overlay_rect(
+                draw_rect,
                 ts.x as u32,
                 ts.y as u32,
-                rect.width() as u32,
-                rect.height() as u32,
+                state.camera_mode,
+                &state.camera,
+                false,
             );
-            let dr = Rect::from_center_size(rect.center(), ts * fit);
-            ui.painter().image(
+            ui.painter().with_clip_rect(draw_rect).image(
                 tex.id(),
                 dr,
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
@@ -880,7 +1048,9 @@ fn render_hybrid_stage(
                 }
             });
         }
-    } else if resp.drag_started_by(PointerButton::Secondary) {
+    } else if resp.drag_started_by(PointerButton::Secondary)
+        || resp.drag_started_by(PointerButton::Middle)
+    {
         if let Some(origin) = resp.interact_pointer_pos() {
             res.drag = Some(ViewportDrag::PanFree {
                 origin_pos: origin,
@@ -897,19 +1067,22 @@ fn render_hybrid_stage(
                     start_pitch,
                 } => {
                     state.free_camera.yaw = start_yaw - (pos.x - origin_pos.x) * 0.0055;
-                    state.free_camera.pitch = (start_pitch + (pos.y - origin_pos.y) * 0.0055)
+                    state.free_camera.pitch = (start_pitch - (pos.y - origin_pos.y) * 0.0055)
                         .clamp(-MAX_FREE_PITCH, MAX_FREE_PITCH);
                 }
                 ViewportDrag::PanFree {
                     origin_pos,
                     start_target,
                 } => {
-                    let s = state.free_camera.distance.max(0.5) * 0.0015;
-                    state.free_camera.target = [
-                        start_target[0] - (pos.x - origin_pos.x) * s,
-                        start_target[1] - (pos.y - origin_pos.y) * s,
-                        start_target[2],
-                    ];
+                    let half_fov = (0.5 * state.free_camera.fov_deg.clamp(5.0, 140.0)).to_radians();
+                    let focal_px = (0.5 * rect.height().max(1.0)) / half_fov.tan().max(1e-4);
+                    state.free_camera.target = start_target;
+                    pan_free_camera(
+                        &mut state.free_camera,
+                        pos.x - origin_pos.x,
+                        pos.y - origin_pos.y,
+                        focal_px,
+                    );
                 }
                 _ => {}
             }
@@ -925,6 +1098,7 @@ fn render_hybrid_stage(
             state.free_camera.distance = (state.free_camera.distance / factor).clamp(0.05, 2000.0);
         }
     }
+    handle_free_fly_keys(ui, &mut state.free_camera);
 
     let dpr = clamp_dpr(ui.ctx().pixels_per_point());
     let px_w = ((rect.width() * dpr).round() as u32).max(16);
@@ -1046,14 +1220,15 @@ fn render_hybrid_stage(
                 (state.compare_opacity.clamp(0.0, 1.0) * 255.0) as u8,
             );
             let ts = tex.resolution_vec2();
-            let fit = fit_scale(
+            let dr = compare_overlay_rect(
+                rect,
                 ts.x as u32,
                 ts.y as u32,
-                rect.width() as u32,
-                rect.height() as u32,
+                state.camera_mode,
+                &state.camera,
+                true,
             );
-            let dr = Rect::from_center_size(rect.center(), ts * fit);
-            ui.painter().image(
+            ui.painter().with_clip_rect(rect).image(
                 tex.id(),
                 dr,
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),

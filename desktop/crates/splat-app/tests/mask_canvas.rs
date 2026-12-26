@@ -1142,3 +1142,56 @@ fn test_home_free_camera_uses_world_framing_and_metadata_overrides() {
     assert!((home_d.distance - 4.5).abs() < 1e-4);
     assert_eq!(home_d, state.home_free_camera());
 }
+
+#[test]
+fn test_compare_overlay_rect_height_fits_hybrid_on_portrait_viewport() {
+    use splat_app::ui::viewport_stage::{compare_overlay_rect, framed_photo_rect};
+    use splat_render::{CameraMode, CameraState};
+
+    let vp = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(400.0, 900.0));
+    let rect = compare_overlay_rect(
+        vp,
+        1600,
+        900,
+        CameraMode::Free3D,
+        &CameraState::default(),
+        true,
+    );
+    assert!(
+        (rect.height() - 900.0).abs() < 0.5,
+        "expected height-fit 900px, got {}",
+        rect.height()
+    );
+    assert!(
+        (rect.width() - 1600.0).abs() < 0.5,
+        "expected aspect-preserved 1600px, got {}",
+        rect.width()
+    );
+
+    // Splat Free 3D uses contain-fit matching SplatRenderer's unified focal.
+    let free_rect = compare_overlay_rect(
+        vp,
+        1600,
+        900,
+        CameraMode::Free3D,
+        &CameraState::default(),
+        false,
+    );
+    let base_fit = framed_photo_rect(vp, 1600, 900);
+    assert!((free_rect.width() - 400.0).abs() < 0.5);
+    assert!((free_rect.height() - 225.0).abs() < 0.5);
+    assert_eq!(free_rect, base_fit);
+
+    // Splat Framed applies zoom and pan relative to framed_photo_rect.
+    let zoomed_cam = CameraState {
+        yaw: 0.0,
+        pitch: 0.0,
+        zoom: 2.0,
+        pan: [0.25, -0.5],
+    };
+    let framed_rect = compare_overlay_rect(vp, 1600, 900, CameraMode::Framed, &zoomed_cam, false);
+    assert!((framed_rect.width() - 800.0).abs() < 0.5);
+    assert!((framed_rect.height() - 450.0).abs() < 0.5);
+    assert!((framed_rect.center().x - (base_fit.center().x + 100.0)).abs() < 0.5);
+    assert!((framed_rect.center().y - (base_fit.center().y - 112.5)).abs() < 0.5);
+}

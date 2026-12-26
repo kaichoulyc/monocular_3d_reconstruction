@@ -523,17 +523,39 @@ fn render_scene_inspector(
     });
     if cmode != state.camera_mode {
         if cmode == CameraMode::Free3D {
-            let (w, h, focal, center_z) = if let Some(spv) = state.active_spv1() {
-                (spv.width, spv.height, spv.focal, spv.center_depth)
+            let (h, focal, focus_center) = if let Some(spv) = state.active_spv1() {
+                let fc = spv
+                    .focus_center
+                    .filter(|c| c.iter().all(|v| v.is_finite()))
+                    .unwrap_or([0.0, 0.0, spv.center_depth.max(0.05)]);
+                (spv.height, spv.focal, fc)
             } else {
-                (1280, 720, 1000.0, 2.0)
+                (720, 1000.0, [0.0, 0.0, 2.0])
             };
-            state.free_camera =
-                splat_render::framed_to_free(&state.camera, [0.0, 0.0, center_z], h, focal);
-            let _ = w;
+            state.free_camera = splat_render::framed_to_free(&state.camera, focus_center, h, focal);
         } else if let Some(spv) = state.active_spv1() {
-            state.camera =
-                splat_render::free_to_framed(&state.free_camera, spv.width, spv.height, spv.focal);
+            let fc = spv
+                .focus_center
+                .filter(|c| c.iter().all(|v| v.is_finite()))
+                .unwrap_or([0.0, 0.0, spv.center_depth.max(0.05)]);
+            let mut next = splat_render::free_to_framed(
+                &state.free_camera,
+                fc,
+                spv.width,
+                spv.height,
+                spv.focal,
+            );
+            let (y, p) = splat_render::clamp_scene_tilt(
+                state.free_camera.yaw,
+                state.free_camera.pitch,
+                spv.width,
+                spv.height,
+                spv.focal,
+                spv.max_tilt_deg,
+            );
+            next.yaw = y;
+            next.pitch = p;
+            state.camera = next;
         }
         state.camera_mode = cmode;
     }
