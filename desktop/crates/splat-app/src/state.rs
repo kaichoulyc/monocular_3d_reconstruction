@@ -230,6 +230,7 @@ pub struct PointCloudUiState {
     pub aspect_mode: PointCloudAspectMode,
     pub camera: FreeCameraState,
     pub camera_override: bool,
+    last_pair_error: Option<String>,
 }
 
 impl Default for PointCloudUiState {
@@ -264,6 +265,7 @@ impl Default for PointCloudUiState {
                 fov_deg: 45.0,
             },
             camera_override: false,
+            last_pair_error: None,
         }
     }
 }
@@ -292,6 +294,7 @@ impl PointCloudUiState {
                 self.paired = None;
                 self.pair_revision = self.pair_revision.wrapping_add(1);
             }
+            self.clear_stale_pair_error();
             return Ok(());
         };
         let result = (|| -> Result<PairedPointClouds, String> {
@@ -312,13 +315,23 @@ impl PointCloudUiState {
             Ok(paired) => {
                 self.paired = Some(Arc::new(paired));
                 self.pair_revision = self.pair_revision.wrapping_add(1);
+                self.clear_stale_pair_error();
                 Ok(())
             }
             Err(err) => {
                 self.paired = None;
                 self.pair_revision = self.pair_revision.wrapping_add(1);
+                self.last_pair_error = Some(err.clone());
                 self.slot_a.error = Some(err.clone());
                 Err(err)
+            }
+        }
+    }
+
+    fn clear_stale_pair_error(&mut self) {
+        if let Some(prev) = self.last_pair_error.take() {
+            if self.slot_a.error.as_deref() == Some(prev.as_str()) {
+                self.slot_a.error = None;
             }
         }
     }
@@ -2370,13 +2383,14 @@ impl AppState {
                 cloud,
                 model_tag,
             } => {
-                if let Some(slot) = self.point_cloud_ui.slot_mut(slot_index) {
-                    slot.source_path = Some(source_path);
-                    slot.cloud = Some(cloud);
-                    slot.model_tag = Some(model_tag);
-                    slot.loading = false;
-                    slot.error = None;
-                }
+                let Some(slot) = self.point_cloud_ui.slot_mut(slot_index) else {
+                    return;
+                };
+                slot.source_path = Some(source_path);
+                slot.cloud = Some(cloud);
+                slot.model_tag = Some(model_tag);
+                slot.loading = false;
+                slot.error = None;
                 let pair_err = self.point_cloud_ui.recompute_paired_clouds().err();
                 let engine_lbl = if model_tag == 3 {
                     "MoGe-3 CUDA"
@@ -2976,5 +2990,52 @@ mod tests {
         // Symmetry check: swapping A and B still warns.
         std::mem::swap(&mut ui_state.slot_a, &mut ui_state.slot_b);
         assert!(ui_state.aspect_mismatch_warning().is_some());
+    }
+
+    #[test]
+    fn test_recompute_clears_stale_pair_error_and_ignores_invalid_slot_index() {
+        let mut state = AppState::new();
+        state.point_cloud_ui.preset.point_budget = 4;
+
+        // Invalid cloud triggers a pairing error recorded on slot_a.error.
+        state.point_cloud_ui.slot_a.cloud = Some(Arc::new(make_test_cloud(100, 100, 0.0, 3)));
+        assert!(state.point_cloud_ui.recompute_paired_clouds().is_err());
+        assert!(state.point_cloud_ui.slot_a.error.is_some());
+        assert!(state.point_cloud_ui.paired.is_none());
+
+        // Subsequent valid pairing clears the stale pairing error without touching slot_b.error.
+        state.point_cloud_ui.slot_b.error = Some("unrelated b load error".to_string());
+        state.point_cloud_ui.slot_a.cloud = Some(Arc::new(make_test_cloud(100, 100, 3.0, 3)));
+        assert!(state.point_cloud_ui.recompute_paired_clouds().is_ok());
+        assert!(state.point_cloud_ui.slot_a.error.is_none());
+        assert_eq!(
+            state.point_cloud_ui.slot_b.error.as_deref(),
+            Some("unrelated b load error")
+        );
+
+        // Genuine load error on slot_a is preserved when slot_b finishes pairing.
+        state.point_cloud_ui.slot_a.error = Some("genuine a load error".to_string());
+        state.handle_worker_event(WorkerEvent::PointCloudSlotReady {
+            slot_index: POINT_CLOUD_SLOT_B,
+            source_path: PathBuf::from("b.jpg"),
+            cloud: Arc::new(make_test_cloud(100, 100, 3.0, 3)),
+            model_tag: 3,
+        });
+        assert_eq!(
+            state.point_cloud_ui.slot_a.error.as_deref(),
+            Some("genuine a load error")
+        );
+
+        // Invalid slot_index returns early without bumping pair_revision or changing status_message.
+        let rev_before = state.point_cloud_ui.pair_revision;
+        state.status_message = "unchanged".to_string();
+        state.handle_worker_event(WorkerEvent::PointCloudSlotReady {
+            slot_index: 99,
+            source_path: PathBuf::from("ignored.jpg"),
+            cloud: Arc::new(make_test_cloud(100, 100, 3.0, 3)),
+            model_tag: 3,
+        });
+        assert_eq!(state.point_cloud_ui.pair_revision, rev_before);
+        assert_eq!(state.status_message, "unchanged");
     }
 }

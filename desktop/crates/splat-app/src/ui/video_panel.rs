@@ -195,13 +195,16 @@ pub fn build_mp4_export_command(state: &AppState, out_path: PathBuf) -> Option<W
                 .point_cloud_ui
                 .resolve_preset_by_name(&ov.point_cloud_preset),
         );
-        let source_photo_path = photo_path.clone().or_else(|| {
-            state
-                .active_photo_path
-                .as_deref()
-                .filter(|p| is_supported_image_path(p))
-                .map(PathBuf::from)
-        });
+        let source_photo_path = photo_path
+            .as_deref()
+            .filter(|p| is_supported_image_path(p))
+            .or_else(|| {
+                state
+                    .active_photo_path
+                    .as_deref()
+                    .filter(|p| is_supported_image_path(p))
+            })
+            .map(PathBuf::from);
         Some(WorkerCommand::ExportHybridMp4 {
             scene_json_path: hyb_path,
             snapshot: Box::new(state.hybrid_render_snapshot()),
@@ -777,5 +780,46 @@ pub fn render_video_panel(
             }
         }
         state.hybrid_ui.effects_dirty = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_build_mp4_export_command_filters_non_image_source_photo_path() {
+        let mut state = AppState::new();
+        state.hybrid_ui.scene_json_path = Some(PathBuf::from("hybrid/scene.json"));
+        state.video_source_hybrid = true;
+        state.preview_photo = Some(splat_core::RgbImage {
+            width: 4,
+            height: 4,
+            data: vec![128; 4 * 4 * 3],
+        });
+        state.active_photo_path = Some(PathBuf::from("imported/scene.ply"));
+
+        match build_mp4_export_command(&state, PathBuf::from("out.mp4"))
+            .expect("hybrid export command should build")
+        {
+            WorkerCommand::ExportHybridMp4 {
+                source_photo_path, ..
+            } => {
+                assert!(source_photo_path.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        state.active_photo_path = Some(PathBuf::from("photos/shot.jpg"));
+        match build_mp4_export_command(&state, PathBuf::from("out.mp4"))
+            .expect("hybrid export command should build")
+        {
+            WorkerCommand::ExportHybridMp4 {
+                source_photo_path, ..
+            } => {
+                assert_eq!(source_photo_path, Some(PathBuf::from("photos/shot.jpg")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }

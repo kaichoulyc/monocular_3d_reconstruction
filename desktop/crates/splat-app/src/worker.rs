@@ -46,8 +46,9 @@ use crate::bridge_launcher::{
 };
 use crate::mask_canvas::downscale_rgb_preview;
 use crate::state::{
-    ActiveTask, AppMode, ExportKind, SavedSceneEntry, SavedSceneOrigin, WorkerCommand, WorkerEvent,
-    DEFAULT_POINT_CLOUD_EXTRACT_EDGE, DEFAULT_SPLAT_LIMIT, EXAMPLE_WEBP_BYTES, PREVIEW_MAX_EDGE,
+    is_supported_image_path, ActiveTask, AppMode, ExportKind, SavedSceneEntry, SavedSceneOrigin,
+    WorkerCommand, WorkerEvent, DEFAULT_POINT_CLOUD_EXTRACT_EDGE, DEFAULT_SPLAT_LIMIT,
+    EXAMPLE_WEBP_BYTES, PREVIEW_MAX_EDGE,
 };
 
 const POINTCLOUD_MIN_EDGE: u32 = 256;
@@ -2156,7 +2157,7 @@ pub(crate) fn resolve_point_cloud_source(
     scene_json_path: &Path,
     fallback_rgb: Option<&RgbImage>,
 ) -> Result<ResolvedPointCloudSource, String> {
-    if let Some(path) = source_photo_path.filter(|p| p.is_file()) {
+    if let Some(path) = source_photo_path.filter(|p| p.is_file() && is_supported_image_path(p)) {
         match fs::read(path) {
             Ok(image_bytes) => {
                 let filename = path
@@ -2297,10 +2298,6 @@ fn resolve_point_cloud_preset_for_export(
         if p.name.eq_ignore_ascii_case(preset_name) {
             return p;
         }
-        return PointCloudPresetStore::list_all(&point_cloud_presets_dir(data_dir))
-            .into_iter()
-            .find(|cand| cand.name.eq_ignore_ascii_case(preset_name))
-            .unwrap_or(p);
     }
     PointCloudPresetStore::list_all(&point_cloud_presets_dir(data_dir))
         .into_iter()
@@ -2480,26 +2477,30 @@ fn handle_export_hybrid_mp4(
     if snapshot.effects.is_none() {
         opts.camera_motion = hybrid.effects.camera_motion.clone();
     }
-    let home_pose = home_pose.unwrap_or_else(|| hybrid.home_camera_pose());
     let intro_mode = opts.camera_motion.overlay_transition.effective_intro_mode();
     let outro_mode = opts.camera_motion.overlay_transition.effective_outro_mode();
     let needs_pc_bookend = matches!(
         intro_mode,
         IntroTransitionMode::PointCloud | IntroTransitionMode::PhotoToPointCloud
     ) || outro_mode == OutroTransitionMode::PointCloud;
+    let home_pose = if needs_pc_bookend {
+        hybrid.home_camera_pose()
+    } else {
+        home_pose.unwrap_or_else(|| hybrid.home_camera_pose())
+    };
     let photo_overlay_needed = matches!(
         intro_mode,
         IntroTransitionMode::Photo | IntroTransitionMode::PhotoToPointCloud
     ) || outro_mode == OutroTransitionMode::Photo;
+    let image_source_path = source_photo_path
+        .filter(|p| is_supported_image_path(p))
+        .or_else(|| photo_path.filter(|p| is_supported_image_path(p)));
     let pc_fallback_rgb = needs_pc_bookend
         .then(|| opts.overlay_photo.clone())
         .flatten();
     let fallback = opts.overlay_photo.take();
-    opts.overlay_photo = load_full_res_overlay_photo(
-        source_photo_path.or(photo_path),
-        fallback,
-        photo_overlay_needed,
-    );
+    opts.overlay_photo =
+        load_full_res_overlay_photo(image_source_path, fallback, photo_overlay_needed);
 
     let mut pc_renderer_storage: Option<PointCloudRenderer> = None;
     let mut pc_preset_storage: Option<PointCloudPreset> = None;
@@ -2517,7 +2518,7 @@ fn handle_export_hybrid_mp4(
         let preset =
             resolve_point_cloud_preset_for_export(data_dir, &preset_name, point_cloud_preset);
         let source = match resolve_point_cloud_source(
-            source_photo_path.or(photo_path),
+            image_source_path,
             scene_json_path,
             pc_fallback_rgb.as_ref(),
         ) {
@@ -4522,6 +4523,43 @@ mod tests {
 
         // Neither source path, nor autosave source.*, nor preview -> Err.
         assert!(resolve_point_cloud_source(None, &scene_json, None).is_err());
+
+        // Non-image source path (.ply) on disk is skipped in favor of autosave source.png.
+        let ply_path = root.join("scene.ply");
+        fs::write(&ply_path, b"ply\nformat ascii 1.0\n").unwrap();
+        fs::write(&autosave_source, &img_bytes).unwrap();
+        let from_autosave = resolve_point_cloud_source(Some(&ply_path), &scene_json, None)
+            .expect("should skip .ply and resolve autosave source.png");
+        assert_eq!(from_autosave.image_bytes, img_bytes);
+        assert_eq!(from_autosave.filename, "source.png");
+        assert!(from_autosave.warning.is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_resolve_point_cloud_preset_for_export_rejects_mismatched_supplied_preset() {
+        let root = std::env::temp_dir().join(format!(
+            "splat_app_preset_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        let other = PointCloudPreset {
+            name: "Other Scene Preset".to_string(),
+            point_budget: 123_456,
+            ..Default::default()
+        };
+        let resolved_missing =
+            resolve_point_cloud_preset_for_export(&root, "Deleted Preset", Some(other.clone()));
+        assert_eq!(resolved_missing, PointCloudPreset::default());
+
+        let resolved_match =
+            resolve_point_cloud_preset_for_export(&root, "other scene preset", Some(other.clone()));
+        assert_eq!(resolved_match, other);
 
         let _ = fs::remove_dir_all(&root);
     }
