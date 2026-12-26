@@ -1,6 +1,6 @@
 # MoGe-3 Point-Cloud Presentation & Transitions (`desktop/`, `splat_studio/`)
 
-Verified against: `27eb9ff (+ final review fixes)`
+Verified against: `ebc9bcd (+ moge3_photo_point_cloud merge)`
 
 ## Purpose
 
@@ -25,10 +25,10 @@ Photo A / B (or Hybrid source.*)
         │     Warm PointCloudExtractor (60s idle TTL, unloaded before heavy jobs)
         │     ──▶ MGP1 binary payload (model_tag = 3)
         │
-        └─ Offline / bridge unavailable fallback:
-              splat-infer::extract_moge2_point_cloud (local moge2.onnx)
-              EXIF focal_px scaled proportionally to keep fov_x invariant
-              ──▶ MGP1 binary payload (model_tag = 2)
+        └─ Offline / backend unavailable:
+              Reuses cached MGP1 clouds (`m3` before legacy `m2`);
+              on cache miss, fails with a message to start the Python backend
+              (standalone ONNX MoGe-2 was retired with `splat-infer`)
         │
         ▼
 splat_core::normalize_point_cloud   (k = 3.0m / center_depth_m about origin)
@@ -79,9 +79,9 @@ Implemented identically in Python ([point_cloud.py](../../../splat_studio/point_
   - `_unload_point_cloud` releases the warm extractor before heavy GPU jobs (reconstruction, matting, SAM, or full-scene work) to prevent VRAM contention.
 - **Rust bridge client (`desktop/crates/splat-bridge/src/lib.rs`):**
   - `BridgeClient::extract_moge3_point_cloud` clamps `max_edge` to `256..=1536`, URL-encodes optional `filename`, posts raw image bytes, and validates the response with `parse_mgp1_bytes` (rejecting truncated/corrupt responses as `BridgeError::InvalidResponse`).
-- **Offline MoGe-2 ONNX fallback (`desktop/crates/splat-infer/src/pipeline.rs`):**
-  - `InferenceEngine::extract_moge2_point_cloud` runs local `moge2.onnx` with existing `ModelEpPolicy` and GPU→CPU fallback, downscales the image to `max_edge` (`256..=1536`), and rescales `focal_px` proportionally (`focal_px * work_rgb.width / rgb.width`) so horizontal FOV `fov_x` stays invariant for EXIF-conditioned depth prediction.
-  - UI surfaces exact provenance per slot via `MoGe-3 CUDA` (`model_tag == 3`) vs. `MoGe-2 Local` (`model_tag == 2`) badges.
+- **Offline behavior (unified 5-crate architecture):**
+  - Previously cached `.mgp1` clouds (`m3` preferred over legacy `m2`) load and render offline without the Python backend. On a cache miss while the backend is disabled/offline, extraction returns a clear actionable error prompting the user to start the local Python backend (local ONNX `splat-infer` was retired on `main`).
+  - UI surfaces exact provenance per slot via `MoGe-3 CUDA` (`model_tag == 3`) vs. `MoGe-2 Cached` (`model_tag == 2`) badges.
   - **Path 1 source resolution (`resolve_point_cloud_source`):** checks explicit `source_photo_path` → autosave `source.*` (`source.jpg`, `source.jpeg`, `source.png`, `source.webp`, `source.img`) → `preview_photo` (with a non-fatal warning).
 
 ## Depth Normalization, Pairing & `MorphTarget` Hook

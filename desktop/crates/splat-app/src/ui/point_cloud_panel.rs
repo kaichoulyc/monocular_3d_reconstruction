@@ -168,7 +168,6 @@ pub fn assign_point_cloud_slot(
     slot.loading = true;
     slot.error = None;
     let bridge_url = state.bridge_ready().then(|| state.bridge_url.clone());
-    let compute_device = state.compute_device;
     state.switch_view_tab(ViewTab::PointCloud);
     state.status_message = format!("Extracting point cloud for {label}…");
     worker.send(WorkerCommand::ExtractPointCloudSlot {
@@ -176,7 +175,6 @@ pub fn assign_point_cloud_slot(
         path,
         max_edge: DEFAULT_POINT_CLOUD_EXTRACT_EDGE,
         bridge_url,
-        compute_device,
     });
 }
 
@@ -258,8 +256,8 @@ pub(crate) fn point_cloud_model_badge(
         ),
         Some(_) => (
             pal.signal_warn,
-            "MoGe-2 Local",
-            "Extracted offline via standalone ONNX MoGe-2 fallback.",
+            "MoGe-2 Cached",
+            "Loaded from a cached MoGe-2 MGP1 point cloud on disk.",
         ),
         None => (
             pal.muted,

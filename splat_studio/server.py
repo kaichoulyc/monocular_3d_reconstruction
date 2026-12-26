@@ -8,7 +8,6 @@ import functools
 import json
 import logging
 import math
-import mimetypes
 import os
 import re
 import tempfile
@@ -21,10 +20,8 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, Response
-from fastapi.staticfiles import StaticFiles
 
 ROOT = Path(__file__).resolve().parents[1]
-WEB = ROOT / "web"
 LIMIT = int(os.environ.get("SPLAT_VIEW_SPLATS", "2500000"))
 MAX_UPLOAD = 20 * 1024 * 1024
 MAX_IMPORT_BYTES = 1_500_000_000
@@ -35,11 +32,6 @@ MAX_FINISHED = 8
 TTL = int(os.environ.get("SPLAT_JOB_TTL", "86400"))
 PAUSED_TTL = 1800
 LOG = logging.getLogger("splat_studio")
-
-# Windows registry can map .js to text/plain, breaking ES module imports.
-mimetypes.add_type("application/javascript", ".js")
-mimetypes.add_type("application/javascript", ".mjs")
-mimetypes.add_type("text/css", ".css")
 
 if LIMIT < 1:
     raise ValueError("Choose a positive splat limit.")
@@ -353,9 +345,6 @@ async def process_full_job(
             scene["hybrid_scene_url"] = (
                 f"/api/jobs/{job['id']}/hybrid/scene.json"
             )
-            scene["hybrid_url"] = (
-                f"/?hybrid=/api/jobs/{job['id']}/hybrid/scene.json"
-            )
         await _maybe_autosave(state, job, target, source, None, scene)
         job.update(phase="ready", progress=100, scene=scene)
     except ValueError as exc:
@@ -489,12 +478,16 @@ def runtime_device() -> str:
     return device_for().type
 
 
+@app.get("/")
+async def root():
+    return {"service": "splat-studio", "status": "ok"}
+
+
 @app.get("/api/status")
 async def status():
     from splat_studio.layered.gs_refine_bridge import gs_refine_status
     from splat_studio.layered.sam3_refine import sam3_status
     from splat_studio.layered.sam3d import sam3d_status
-    from splat_studio.layered.video import is_ffmpeg_available
     from splat_studio.scene_objects.blender_export import blender_status
 
     gs_refine_available, gs_refine_detail = gs_refine_status()
@@ -506,7 +499,6 @@ async def status():
         "backend": "torch",
         "device": runtime_device(),
         "detail": None,
-        "example": (WEB / "assets/example.json").is_file(),
         "max_bytes": MAX_UPLOAD,
         "max_import_bytes": MAX_IMPORT_BYTES,
         "gs_refine_available": gs_refine_available,
@@ -515,7 +507,6 @@ async def status():
         "sam3d_detail": sam3d_detail,
         "sam3_available": sam3_available,
         "sam3_detail": sam3_detail,
-        "ffmpeg_available": is_ffmpeg_available(),
         "blender_available": bl_status.available,
         "blender_path": bl_status.executable,
         "blender_detail": bl_status.detail,
@@ -1584,122 +1575,6 @@ async def ply_file(identifier: str, request: Request):
     )
 
 
-@app.post("/api/video/mp4")
-async def convert_video_mp4(request: Request):
-    from splat_studio.layered.video import (
-        MAX_VIDEO_BYTES,
-        FfmpegUnavailableError,
-        VideoTranscodeError,
-        transcode_to_mp4,
-    )
-
-    payload = await request.body()
-    if not payload:
-        raise HTTPException(400, "Video payload is empty.")
-    if len(payload) > MAX_VIDEO_BYTES:
-        raise HTTPException(413, "Video payload exceeds the 256 MB limit.")
-    try:
-        mp4_bytes = await asyncio.to_thread(transcode_to_mp4, payload)
-    except FfmpegUnavailableError as exc:
-        raise HTTPException(503, str(exc)) from exc
-    except VideoTranscodeError as exc:
-        raise HTTPException(422, str(exc)) from exc
-    return Response(
-        content=mp4_bytes,
-        media_type="video/mp4",
-        headers={"Cache-Control": "private, no-store"},
-    )
-
-
-def _get_video_sessions():
-    from splat_studio.layered.video import VideoSessionManager
-
-    manager = getattr(app.state, "video_sessions", None)
-    if manager is None:
-        manager = VideoSessionManager()
-        app.state.video_sessions = manager
-    return manager
-
-
-@app.post("/api/video/sessions")
-async def create_video_session(request: Request):
-    from splat_studio.layered.video import (
-        FfmpegUnavailableError,
-        VideoTranscodeError,
-    )
-
-    body = await request.json()
-    if not isinstance(body, dict):
-        raise HTTPException(400, "Expected JSON object.")
-    try:
-        session_id = _get_video_sessions().create_session(
-            width=int(body.get("width", 0)),
-            height=int(body.get("height", 0)),
-            fps=int(body.get("fps", 30)),
-            crf=int(body.get("crf", 14)),
-            preset=str(body.get("preset", "slow")),
-        )
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from exc
-    except FfmpegUnavailableError as exc:
-        raise HTTPException(503, str(exc)) from exc
-    except VideoTranscodeError as exc:
-        raise HTTPException(429, str(exc)) from exc
-    return {"session_id": session_id}
-
-
-@app.put("/api/video/sessions/{session_id}/frames/{frame_index}")
-async def upload_video_frame(
-    session_id: str, frame_index: int, request: Request
-):
-    from splat_studio.layered.video import MAX_FRAME_BYTES
-
-    payload = await request.body()
-    if not payload:
-        raise HTTPException(400, "Frame payload is empty.")
-    if len(payload) > MAX_FRAME_BYTES:
-        raise HTTPException(413, "Frame payload exceeds the 32 MB limit.")
-    try:
-        await asyncio.to_thread(
-            _get_video_sessions().add_frame, session_id, frame_index, payload
-        )
-    except KeyError as exc:
-        raise HTTPException(404, str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from exc
-    return {"ok": True, "index": frame_index}
-
-
-@app.post("/api/video/sessions/{session_id}/finalize")
-async def finalize_video_session(session_id: str):
-    from splat_studio.layered.video import (
-        FfmpegUnavailableError,
-        VideoTranscodeError,
-    )
-
-    try:
-        mp4_bytes = await asyncio.to_thread(
-            _get_video_sessions().finalize_session, session_id
-        )
-    except KeyError as exc:
-        raise HTTPException(404, str(exc)) from exc
-    except FfmpegUnavailableError as exc:
-        raise HTTPException(503, str(exc)) from exc
-    except VideoTranscodeError as exc:
-        raise HTTPException(422, str(exc)) from exc
-    return Response(
-        content=mp4_bytes,
-        media_type="video/mp4",
-        headers={"Cache-Control": "private, no-store"},
-    )
-
-
-@app.delete("/api/video/sessions/{session_id}")
-async def cancel_video_session(session_id: str):
-    _get_video_sessions().cancel_session(session_id)
-    return {"ok": True}
-
-
 def _resolve_autosave_request_dir(folder: str) -> Path:
     """Resolve an autosave folder from an HTTP request or raise 400/404."""
     from splat_studio.autosave import (
@@ -1933,4 +1808,3 @@ async def autosave_hybrid_asset(folder: str, rel_path: str):
 from splat_studio.scene_effects.routes import router as effects_router
 
 app.include_router(effects_router)
-app.mount("/", StaticFiles(directory=WEB, html=True), name="studio")

@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use splat_app::pipeline_types::{BackendDevice, PipelineEvent, StageTiming};
 use splat_app::worker::{ensure_sample_photo_path, validate_image_header};
 use splat_app::{
     apply_brush_stroke, apply_edge_preview, clamp_edge_params, ActiveTask, AppMode, AppState,
@@ -8,11 +9,33 @@ use splat_app::{
     WorkerEvent, EXAMPLE_WEBP_BYTES,
 };
 use splat_core::{
-    convert_packed_splat_to_spv1, pack_scene, read_image, read_image_bytes, Gaussians3D, GrayImage,
-    MaskSettings, RgbImage,
+    convert_splat_bytes_to_spv1, read_image, read_image_bytes, AccentPreset, GrayImage, RgbImage,
+    Spv1Scene, ThemeMode, UserConfig,
 };
-use splat_infer::{ExecutionDevice, PipelineEvent, SceneResult, SegmentResult};
-use splat_models::{AccentPreset, ComputeDevice, DownloadProgress, ModelId, ThemeMode};
+
+fn make_test_splat_bytes(positions: &[[f32; 3]], scale: f32) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(positions.len() * 32);
+    for p in positions {
+        bytes.extend_from_slice(&p[0].to_le_bytes());
+        bytes.extend_from_slice(&p[1].to_le_bytes());
+        bytes.extend_from_slice(&p[2].to_le_bytes());
+        for _ in 0..3 {
+            bytes.extend_from_slice(&scale.to_le_bytes());
+        }
+        bytes.extend_from_slice(&[200, 180, 160, 240]);
+        bytes.extend_from_slice(&[255, 128, 128, 128]);
+    }
+    bytes
+}
+
+fn make_test_spv1(width: u32, height: u32, focal: f32, positions: &[[f32; 3]]) -> Spv1Scene {
+    let bytes = make_test_splat_bytes(positions, 0.1);
+    convert_splat_bytes_to_spv1(&bytes, width, height, focal).unwrap()
+}
+
+fn make_dummy_spv1() -> Spv1Scene {
+    make_test_spv1(32, 24, 400.0, &[[0.0, 0.0, 2.0]])
+}
 
 fn synthetic_rgb(width: u32, height: u32) -> RgbImage {
     let mut data = Vec::with_capacity((width * height * 3) as usize);
@@ -151,15 +174,16 @@ fn test_edge_preview_grow_erode_and_feather() {
 }
 
 #[test]
-fn test_no_subject_state_shows_warning_and_allows_switch_to_full() {
+fn test_no_subject_state_shows_warning_and_updates_backend_device() {
     let mut state = AppState::new();
-    state.models_ready = true;
     state.stage = StageView::Empty;
 
     let photo_path = PathBuf::from("blank_sky.jpg");
     let width = 32u32;
     let height = 24u32;
-    let seg = SegmentResult {
+    state.handle_worker_event(WorkerEvent::BridgeLayeredSegmentFinished {
+        job_id: "job_blank".to_string(),
+        photo_path,
         source_rgb: synthetic_rgb(width, height),
         focal: 500.0,
         mask: GrayImage {
@@ -167,14 +191,8 @@ fn test_no_subject_state_shows_warning_and_allows_switch_to_full() {
             height,
             data: vec![0u8; (width * height) as usize],
         },
-        coverage: 0.0,
         no_subject_detected: true,
         elapsed_s: 0.42,
-    };
-
-    state.handle_worker_event(WorkerEvent::SegmentFinished {
-        photo_path: photo_path.clone(),
-        result: seg,
     });
 
     assert_eq!(state.stage, StageView::MaskEditor);
@@ -183,26 +201,15 @@ fn test_no_subject_state_shows_warning_and_allows_switch_to_full() {
         "no_subject_detected=true must surface warning banner"
     );
 
-    let cmd = state
-        .switch_to_full_scene_command()
-        .expect("switch_to_full_scene_command must queue ReconstructFull");
-    assert_eq!(state.mode, AppMode::FullScene);
-    assert!(!state.show_no_subject_banner);
-    assert!(
-        matches!(cmd, WorkerCommand::ReconstructFull { ref path, .. } if path == &photo_path),
-        "expected ReconstructFull({photo_path:?}), got {cmd:?}"
-    );
-
     state.handle_worker_event(WorkerEvent::Pipeline(PipelineEvent::DeviceChanged(
-        ExecutionDevice::CpuFallback("DirectML unavailable".to_string()),
+        BackendDevice::Cpu,
     )));
-    assert!(matches!(state.device, ExecutionDevice::CpuFallback(_)));
+    assert_eq!(state.device, BackendDevice::Cpu);
 }
 
 #[test]
 fn test_reconstruct_cancel_and_media_feature_pack_error_recovery() {
     let mut state = AppState::new();
-    state.models_ready = true;
     let photo_path = PathBuf::from("subject.png");
     let mut mask_data = vec![0u8; 32 * 24];
     for y in 6..18 {
@@ -210,73 +217,42 @@ fn test_reconstruct_cancel_and_media_feature_pack_error_recovery() {
             mask_data[y * 32 + x] = 255;
         }
     }
-    state.handle_worker_event(WorkerEvent::SegmentFinished {
+    state.handle_worker_event(WorkerEvent::BridgeLayeredSegmentFinished {
+        job_id: "job_subj".to_string(),
         photo_path,
-        result: SegmentResult {
-            source_rgb: synthetic_rgb(32, 24),
-            focal: 400.0,
-            mask: GrayImage {
-                width: 32,
-                height: 24,
-                data: mask_data,
-            },
-            coverage: 0.25,
-            no_subject_detected: false,
-            elapsed_s: 0.2,
+        source_rgb: synthetic_rgb(32, 24),
+        focal: 400.0,
+        mask: GrayImage {
+            width: 32,
+            height: 24,
+            data: mask_data,
         },
+        no_subject_detected: false,
+        elapsed_s: 0.2,
     });
     assert!(!state.show_no_subject_banner);
 
-    {
-        let editor = state.mask_editor.as_mut().unwrap();
-        editor.set_edge_params(-3, 4);
-        editor.set_inpaint_bg(false);
-    }
-    let cmd = state
-        .reconstruct_layered_command()
-        .expect("reconstruct_layered_command");
-    assert!(matches!(
-        cmd,
-        WorkerCommand::ReconstructLayered {
-            settings: MaskSettings {
-                edge_grow: -3,
-                edge_feather: 4,
-                inpaint_bg: false
-            },
-            ..
-        }
-    ));
-    assert_eq!(state.busy_task, Some(ActiveTask::Reconstructing));
+    state.busy_task = Some(ActiveTask::Reconstructing);
 
     // Cancelling Phase 2 returns cleanly to MaskEditor.
     state.handle_worker_event(WorkerEvent::TaskCancelled(ActiveTask::Reconstructing));
     assert_eq!(state.busy_task, None);
     assert_eq!(state.stage, StageView::MaskEditor);
 
-    // Completing reconstruction opens Viewport3D.
-    let g = Gaussians3D {
-        means: vec![[0.0, 0.0, 2.0]],
-        scales: vec![[0.1, 0.1, 0.02]],
-        quats: vec![[1.0, 0.0, 0.0, 0.0]],
-        colors_lin: vec![[0.8, 0.2, 0.2]],
-        opacities: vec![0.95],
-    };
-    let packed = pack_scene(&g, 100, (1.0, 1.0), (32, 24, 400.0));
-    let spv1 = convert_packed_splat_to_spv1(&packed).unwrap();
-    state.handle_worker_event(WorkerEvent::SceneFinished {
-        mode: AppMode::SubjectFocus,
-        result: SceneResult {
-            packed,
-            spv1: Arc::new(spv1),
-            merged: g,
-            timings: Vec::new(),
-            device: ExecutionDevice::DirectMl,
-        },
+    // Completing bridge reconstruction opens Viewport3D.
+    state.handle_worker_event(WorkerEvent::BridgeJobFinished {
+        job_id: "job_subj".to_string(),
+        spv1: Some(make_dummy_spv1()),
+        hybrid_scene_json: None,
+        source_name: "subject.png".to_string(),
+        stage_timings: Vec::new(),
+        ai_water_flow_available: None,
+        is_full_scene: false,
     });
     assert_eq!(state.stage, StageView::Viewport3D);
-    assert_eq!(Arc::strong_count(state.scene_result.as_ref().unwrap()), 1);
+    assert_eq!(Arc::strong_count(state.imported_spv1.as_ref().unwrap()), 1);
 
-    // Missing Media Feature Pack keeps Viewport3D active so .splat/.ply stay usable.
+    // Missing Media Feature Pack keeps Viewport3D active.
     state.busy_task = Some(ActiveTask::ExportingMp4);
     state.handle_worker_event(WorkerEvent::TaskFailed {
         task: ActiveTask::ExportingMp4,
@@ -377,25 +353,22 @@ fn test_embedded_example_webp_and_header_validation() {
 #[test]
 fn test_panorama_preview_photo_and_rgb_color_image_clamped_to_2048() {
     let mut state = AppState::new();
-    state.models_ready = true;
     let photo_path = PathBuf::from("panorama.jpg");
 
-    // Case 1: apply_segment_result without prior PreviewDecoded must downscale preview_photo.
+    // Case 1: bridge segment without prior PreviewDecoded must downscale preview_photo.
     let pano = synthetic_rgb(9000, 100);
-    state.handle_worker_event(WorkerEvent::SegmentFinished {
-        photo_path: photo_path.clone(),
-        result: SegmentResult {
-            source_rgb: pano.clone(),
-            focal: 4500.0,
-            mask: GrayImage {
-                width: 9000,
-                height: 100,
-                data: vec![255u8; 9000 * 100],
-            },
-            coverage: 1.0,
-            no_subject_detected: true,
-            elapsed_s: 0.5,
+    state.handle_worker_event(WorkerEvent::BridgeLayeredSegmentFinished {
+        job_id: "pano1".to_string(),
+        photo_path,
+        source_rgb: pano.clone(),
+        focal: 4500.0,
+        mask: GrayImage {
+            width: 9000,
+            height: 100,
+            data: vec![255u8; 9000 * 100],
         },
+        no_subject_detected: true,
+        elapsed_s: 0.5,
     });
     assert_eq!(state.active_photo_dims, Some((9000, 100)));
     let preview = state
@@ -409,31 +382,29 @@ fn test_panorama_preview_photo_and_rgb_color_image_clamped_to_2048() {
         preview.height
     );
 
-    // Case 2: existing downscaled preview_photo from PreviewDecoded is preserved on SegmentFinished.
+    // Case 2: existing downscaled preview_photo from PreviewDecoded is preserved on segment.
     let pano_path_2 = PathBuf::from("panorama2.jpg");
     state.select_photo(pano_path_2.clone(), None, Some((9000, 100)), None);
     let pre_decoded = synthetic_rgb(1400, 16);
     state.handle_worker_event(WorkerEvent::PreviewDecoded {
         photo_path: pano_path_2.clone(),
-        preview_rgb: pre_decoded.clone(),
+        preview_rgb: pre_decoded,
         orig_width: 9000,
         orig_height: 100,
     });
     let rev_before = state.preview_revision;
-    state.handle_worker_event(WorkerEvent::SegmentFinished {
+    state.handle_worker_event(WorkerEvent::BridgeLayeredSegmentFinished {
+        job_id: "pano2".to_string(),
         photo_path: pano_path_2,
-        result: SegmentResult {
-            source_rgb: pano.clone(),
-            focal: 4500.0,
-            mask: GrayImage {
-                width: 9000,
-                height: 100,
-                data: vec![0u8; 9000 * 100],
-            },
-            coverage: 0.0,
-            no_subject_detected: true,
-            elapsed_s: 0.4,
+        source_rgb: pano.clone(),
+        focal: 4500.0,
+        mask: GrayImage {
+            width: 9000,
+            height: 100,
+            data: vec![0u8; 9000 * 100],
         },
+        no_subject_detected: true,
+        elapsed_s: 0.4,
     });
     let preserved = state
         .preview_photo
@@ -526,12 +497,13 @@ fn test_mask_editor_proxy_preview_clamped_and_native_export_preserved() {
 }
 
 #[test]
-fn test_switch_to_full_and_scene_finished_clear_mask_editor_and_segment() {
+fn test_bridge_job_finished_clears_mask_editor_and_segment() {
     let mut state = AppState::new();
-    state.models_ready = true;
     let photo_path = PathBuf::from("subject.jpg");
 
-    let seg = SegmentResult {
+    state.handle_worker_event(WorkerEvent::BridgeLayeredSegmentFinished {
+        job_id: "job_1".to_string(),
+        photo_path,
         source_rgb: synthetic_rgb(32, 24),
         focal: 400.0,
         mask: GrayImage {
@@ -539,15 +511,8 @@ fn test_switch_to_full_and_scene_finished_clear_mask_editor_and_segment() {
             height: 24,
             data: vec![0u8; 32 * 24],
         },
-        coverage: 0.0,
         no_subject_detected: true,
         elapsed_s: 0.3,
-    };
-
-    // 1. switch_to_full_scene_command clears mask_editor and segment_result.
-    state.handle_worker_event(WorkerEvent::SegmentFinished {
-        photo_path: photo_path.clone(),
-        result: seg.clone(),
     });
     state
         .mask_editor
@@ -557,185 +522,42 @@ fn test_switch_to_full_and_scene_finished_clear_mask_editor_and_segment() {
     assert!(state.mask_editor.is_some());
     assert!(state.segment_result.is_some());
 
-    let cmd = state
-        .switch_to_full_scene_command()
-        .expect("switch_to_full_scene_command");
-    assert!(matches!(cmd, WorkerCommand::ReconstructFull { .. }));
-    assert!(
-        state.mask_editor.is_none(),
-        "switch_to_full_scene_command must drop mask_editor"
-    );
-    assert!(
-        state.segment_result.is_none(),
-        "switch_to_full_scene_command must drop segment_result"
-    );
-
-    // 2. WorkerEvent::SceneFinished clears mask_editor and segment_result after extracting timings.
-    state.busy_task = None;
-    state.mode = AppMode::SubjectFocus;
-    state.handle_worker_event(WorkerEvent::SegmentFinished {
-        photo_path,
-        result: seg,
-    });
-    state
-        .mask_editor
-        .as_mut()
-        .unwrap()
-        .apply_stroke_segment((4.0, 4.0), (8.0, 4.0));
-    let layered_cmd = state
-        .reconstruct_layered_command()
-        .expect("reconstruct_layered_command");
-    assert!(matches!(
-        layered_cmd,
-        WorkerCommand::ReconstructLayered { .. }
-    ));
-    assert!(state.mask_editor.is_some());
-    assert!(state.segment_result.is_some());
-
-    let g = Gaussians3D {
-        means: vec![[0.0, 0.0, 2.0]],
-        scales: vec![[0.1, 0.1, 0.02]],
-        quats: vec![[1.0, 0.0, 0.0, 0.0]],
-        colors_lin: vec![[0.8, 0.2, 0.2]],
-        opacities: vec![0.95],
-    };
-    let packed = pack_scene(&g, 100, (1.0, 1.0), (32, 24, 400.0));
-    let spv1 = convert_packed_splat_to_spv1(&packed).unwrap();
-    state.handle_worker_event(WorkerEvent::SceneFinished {
-        mode: AppMode::SubjectFocus,
-        result: SceneResult {
-            packed,
-            spv1: Arc::new(spv1),
-            merged: g,
-            timings: Vec::new(),
-            device: ExecutionDevice::DirectMl,
-        },
+    state.handle_worker_event(WorkerEvent::BridgeJobFinished {
+        job_id: "job_1".to_string(),
+        spv1: Some(make_dummy_spv1()),
+        hybrid_scene_json: None,
+        source_name: "subject.jpg".to_string(),
+        stage_timings: Vec::new(),
+        ai_water_flow_available: None,
+        is_full_scene: false,
     });
     assert_eq!(state.stage, StageView::Viewport3D);
     assert!(
         state.mask_editor.is_none(),
-        "SceneFinished must drop mask_editor"
+        "BridgeJobFinished must drop mask_editor"
     );
     assert!(
         state.segment_result.is_none(),
-        "SceneFinished must drop segment_result"
+        "BridgeJobFinished must drop segment_result"
     );
     assert!(state.stage_timings.iter().any(|t| t.stage == "segment"));
 }
 
 #[test]
-fn test_preview_failed_preserves_model_setup_and_busy_task() {
-    let mut state = AppState::new();
-    state.stage = StageView::ModelSetup;
-    state.models_ready = false;
-    state.busy_task = Some(ActiveTask::DownloadingModels);
-    state.status_message = "Downloading birefnet…".to_string();
-
-    state.handle_worker_event(WorkerEvent::PreviewFailed(
-        "Corrupt WebP header".to_string(),
-    ));
-
-    assert_eq!(state.stage, StageView::ModelSetup);
-    assert_eq!(state.busy_task, Some(ActiveTask::DownloadingModels));
-    assert_eq!(state.error_banner.as_deref(), Some("Corrupt WebP header"));
-}
-
-#[test]
-fn test_download_cancel_updates_status_message_and_placeholder_allows_retry() {
-    let mut state = AppState::new();
-    state.handle_worker_event(WorkerEvent::ModelsChecked {
-        statuses: Vec::new(),
-        all_ready: false,
-        download_urls: Vec::new(),
-        has_unconfigured_urls: true,
-        auto_download_skipped: false,
-        models_dir: PathBuf::from("models"),
-        config_path: PathBuf::from("config.json"),
-        compute_device: ComputeDevice::Auto,
-    });
-
-    assert_eq!(state.stage, StageView::ModelSetup);
-    assert!(state.has_unconfigured_urls);
-    assert!(!state.models_ready);
-    assert_eq!(state.busy_task, None);
-    assert!(
-        !state.can_toggle_model_setup(),
-        "Close Setup must be disabled while !models_ready"
-    );
-    assert!(
-        state.can_check_or_retry_download(),
-        "Check / Retry Download must remain clickable even when has_unconfigured_urls is true"
-    );
-
-    let cmd = state
-        .retry_model_check_command()
-        .expect("retry_model_check_command must queue CheckOrDownloadModels");
-    assert!(matches!(
-        cmd,
-        WorkerCommand::CheckOrDownloadModels {
-            skip_auto_download_if_bridge_ready: false
-        }
-    ));
-    assert_eq!(state.busy_task, Some(ActiveTask::CheckingModels));
-    assert!(!state.can_toggle_model_setup());
-
-    // Simulate download progress followed by cancellation.
-    state.handle_worker_event(WorkerEvent::DownloadProgress(DownloadProgress {
-        model: ModelId::BiRefNet,
-        downloaded_bytes: 1024,
-        total_bytes: 4096,
-    }));
-    assert!(state.status_message.contains("Downloading"));
-    assert!(!state.can_toggle_model_setup());
-
-    state.handle_worker_event(WorkerEvent::ModelsDownloadFinished {
-        statuses: Vec::new(),
-        all_ready: false,
-        error: None,
-        cancelled: true,
-    });
-    assert_eq!(state.stage, StageView::ModelSetup);
-    assert_eq!(state.busy_task, None);
-    assert!(
-        !state.status_message.contains("Downloading"),
-        "cancelled download must update status_message, got {:?}",
-        state.status_message
-    );
-    assert_eq!(state.status_message, "Download paused.");
-
-    // Completing ModelsChecked with all_ready unlocks Close Setup.
-    state.handle_worker_event(WorkerEvent::ModelsChecked {
-        statuses: Vec::new(),
-        all_ready: true,
-        download_urls: Vec::new(),
-        has_unconfigured_urls: false,
-        auto_download_skipped: false,
-        models_dir: PathBuf::from("models"),
-        config_path: PathBuf::from("config.json"),
-        compute_device: ComputeDevice::Auto,
-    });
-    assert!(state.models_ready);
-    assert!(state.can_toggle_model_setup());
-}
-
-#[test]
 fn test_undo_mask_edit_guarded_when_busy() {
     let mut state = AppState::new();
-    state.models_ready = true;
-    state.handle_worker_event(WorkerEvent::SegmentFinished {
+    state.handle_worker_event(WorkerEvent::BridgeLayeredSegmentFinished {
+        job_id: "job_undo".to_string(),
         photo_path: PathBuf::from("photo.png"),
-        result: SegmentResult {
-            source_rgb: synthetic_rgb(16, 16),
-            focal: 200.0,
-            mask: GrayImage {
-                width: 16,
-                height: 16,
-                data: vec![0u8; 16 * 16],
-            },
-            coverage: 0.0,
-            no_subject_detected: true,
-            elapsed_s: 0.1,
+        source_rgb: synthetic_rgb(16, 16),
+        focal: 200.0,
+        mask: GrayImage {
+            width: 16,
+            height: 16,
+            data: vec![0u8; 16 * 16],
         },
+        no_subject_detected: true,
+        elapsed_s: 0.1,
     });
     state
         .mask_editor
@@ -757,168 +579,85 @@ fn test_undo_mask_edit_guarded_when_busy() {
 }
 
 #[test]
-fn test_manual_compute_device_selection_propagates_to_commands_and_config_events() {
-    let mut state = AppState::new();
-    assert_eq!(state.compute_device, ComputeDevice::Auto);
-    assert_eq!(state.device, ExecutionDevice::platform_default());
-
-    // Loading config from ModelsChecked applies saved Cpu preference.
-    state.handle_worker_event(WorkerEvent::ModelsChecked {
-        statuses: Vec::new(),
-        all_ready: true,
-        download_urls: Vec::new(),
-        has_unconfigured_urls: false,
-        auto_download_skipped: false,
-        models_dir: PathBuf::from("models"),
-        config_path: PathBuf::from("config.json"),
-        compute_device: ComputeDevice::Cpu,
-    });
-    assert_eq!(state.compute_device, ComputeDevice::Cpu);
-    assert_eq!(state.device, ExecutionDevice::CpuForced);
-
-    // Switching back to Auto while idle returns a persistence command and resets badge.
-    let cmd = state
-        .set_compute_device(ComputeDevice::Auto)
-        .expect("set_compute_device(Auto)");
-    assert!(matches!(
-        cmd,
-        WorkerCommand::SetComputeDevice(ComputeDevice::Auto)
-    ));
-    assert_eq!(state.compute_device, ComputeDevice::Auto);
-    assert_eq!(state.device, ExecutionDevice::platform_default());
-
-    // Blocked while a background task is active.
-    state.busy_task = Some(ActiveTask::Segmenting);
-    assert!(state.set_compute_device(ComputeDevice::Cpu).is_none());
-    assert_eq!(state.compute_device, ComputeDevice::Auto);
-    state.busy_task = None;
-
-    // Switching to Cpu carries ComputeDevice::Cpu into SegmentPhoto, ReconstructLayered, ReconstructFull.
-    let cmd = state
-        .set_compute_device(ComputeDevice::Cpu)
-        .expect("set_compute_device(Cpu)");
-    assert!(matches!(
-        cmd,
-        WorkerCommand::SetComputeDevice(ComputeDevice::Cpu)
-    ));
-    state.select_photo(PathBuf::from("sample.jpg"), None, Some((64, 64)), None);
-    let seg_cmd = state
-        .generate_scene_command()
-        .expect("generate_scene_command");
-    assert!(matches!(
-        seg_cmd,
-        WorkerCommand::SegmentPhoto {
-            compute_device: ComputeDevice::Cpu,
-            ..
-        }
-    ));
-    state.busy_task = None;
-
-    state.mode = AppMode::FullScene;
-    let full_cmd = state
-        .generate_scene_command()
-        .expect("generate_scene_command full");
-    assert!(matches!(
-        full_cmd,
-        WorkerCommand::ReconstructFull {
-            compute_device: ComputeDevice::Cpu,
-            ..
-        }
-    ));
-    state.busy_task = None;
-
-    state.handle_worker_event(WorkerEvent::SegmentFinished {
-        photo_path: PathBuf::from("sample.jpg"),
-        result: SegmentResult {
-            source_rgb: synthetic_rgb(16, 16),
-            focal: 200.0,
-            mask: GrayImage {
-                width: 16,
-                height: 16,
-                data: vec![255u8; 16 * 16],
-            },
-            coverage: 1.0,
-            no_subject_detected: false,
-            elapsed_s: 0.1,
-        },
-    });
-    let layered_cmd = state
-        .reconstruct_layered_command()
-        .expect("reconstruct_layered_command");
-    assert!(matches!(
-        layered_cmd,
-        WorkerCommand::ReconstructLayered {
-            compute_device: ComputeDevice::Cpu,
-            ..
-        }
-    ));
-}
-
-#[test]
-fn test_device_badge_copy_covers_coreml_directml_and_fallbacks() {
+fn test_device_badge_copy_covers_cuda_cpu_and_offline() {
     let emerald = egui::Color32::from_rgb(52, 211, 153);
-    let (color, label, tooltip) = splat_app::ui::device_badge_copy(&ExecutionDevice::CoreMl);
+    let (color, label, tooltip) = splat_app::ui::device_badge_copy(&BackendDevice::Cuda);
     assert_eq!(color, emerald);
-    assert_eq!(label, "GPU: CoreML");
+    assert_eq!(label, "BRIDGE · CUDA");
     assert!(
-        tooltip.contains("CoreML"),
-        "unexpected CoreML tooltip: {tooltip}"
+        tooltip.contains("CUDA"),
+        "unexpected CUDA tooltip: {tooltip}"
     );
 
-    let (color, label, tooltip) = splat_app::ui::device_badge_copy(&ExecutionDevice::DirectMl);
-    assert_eq!(color, emerald);
-    assert_eq!(label, "GPU: DirectML");
+    let (_color, label, tooltip) = splat_app::ui::device_badge_copy(&BackendDevice::Mps);
+    assert_eq!(label, "BRIDGE · MPS");
+    assert!(!label.contains("CUDA"));
+    assert!(tooltip.contains("MPS") && !tooltip.contains("CUDA"));
+
+    let (_color, label, tooltip) = splat_app::ui::device_badge_copy(&BackendDevice::Cpu);
+    assert_eq!(label, "BRIDGE · CPU");
+    assert!(!label.contains("CUDA"));
+    assert!(tooltip.contains("CPU"), "unexpected CPU tooltip: {tooltip}");
+
+    let (_color, label, tooltip) = splat_app::ui::device_badge_copy(&BackendDevice::Offline);
+    assert_eq!(label, "Offline");
     assert!(
-        tooltip.contains("DirectML"),
-        "unexpected DirectML tooltip: {tooltip}"
+        tooltip.contains("Offline"),
+        "unexpected Offline tooltip: {tooltip}"
     );
 
-    let (_color, label, _tooltip) = splat_app::ui::device_badge_copy(&ExecutionDevice::CpuDefault);
-    #[cfg(target_os = "macos")]
-    {
-        assert_eq!(label, "CPU (Apple Silicon)");
-        assert!(_tooltip.contains("Metal"), "unexpected tooltip: {_tooltip}");
+    assert_eq!(
+        BackendDevice::from_bridge_device(Some("cuda:0"), true),
+        BackendDevice::Cuda
+    );
+    assert_eq!(
+        BackendDevice::from_bridge_device(Some(" mps "), true),
+        BackendDevice::Mps
+    );
+    assert_eq!(
+        BackendDevice::from_bridge_device(Some("cpu"), true),
+        BackendDevice::Cpu
+    );
+    assert_eq!(
+        BackendDevice::from_bridge_device(Some("cuda"), false),
+        BackendDevice::Offline
+    );
+
+    let rocm = BackendDevice::from_bridge_device(Some("rocm"), true);
+    assert_eq!(rocm, BackendDevice::Other("ROCM".to_string()));
+    let (_color, label, tooltip) = splat_app::ui::device_badge_copy(&rocm);
+    assert_eq!(label, "BRIDGE · ROCM");
+    assert!(!label.contains("CUDA") && !tooltip.contains("CUDA"));
+
+    for empty in [None, Some("   ")] {
+        let ready = BackendDevice::from_bridge_device(empty, true);
+        assert_eq!(ready, BackendDevice::Other("READY".to_string()));
+        let (_color, label, tooltip) = splat_app::ui::device_badge_copy(&ready);
+        assert_eq!(label, "BRIDGE · READY");
+        assert!(!label.contains("CUDA") && !tooltip.contains("CUDA"));
     }
-    #[cfg(not(target_os = "macos"))]
-    assert_eq!(label, "CPU");
 
-    let (_color, label, _tooltip) = splat_app::ui::device_badge_copy(&ExecutionDevice::CpuForced);
-    assert_eq!(label, "CPU only (manual)");
-
-    let (_color, label, tooltip) =
-        splat_app::ui::device_badge_copy(&ExecutionDevice::CpuFallback("reason".to_string()));
-    #[cfg(target_os = "macos")]
-    assert_eq!(label, "CPU fallback — CoreML unavailable");
-    #[cfg(target_os = "windows")]
-    assert_eq!(label, "CPU fallback — DirectML unavailable");
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    assert_eq!(label, "CPU fallback — GPU unavailable");
-    assert!(
-        tooltip.contains("reason"),
-        "expected fallback tooltip to include reason, got: {tooltip}"
-    );
+    // Dropping from connected to None reports bridge disconnect.
+    let mut state = AppState::new();
+    let url = state.bridge_url.clone();
+    state.device = BackendDevice::Mps;
+    state.handle_worker_event(WorkerEvent::BridgeStatusChecked { url, status: None });
+    assert_eq!(state.device, BackendDevice::Offline);
+    assert_eq!(state.status_message, "Python/CUDA bridge disconnected.");
 }
 
 #[test]
 fn test_cancelling_flag_resets_on_cancel_and_finish_events() {
     let mut state = AppState::new();
-    state.models_ready = true;
     state.select_photo(PathBuf::from("cat.png"), None, Some((64, 64)), None);
 
-    let _cmd = state
-        .generate_scene_command()
-        .expect("generate_scene_command");
-    assert_eq!(state.busy_task, Some(ActiveTask::Segmenting));
-    assert!(!state.cancelling);
-
+    state.busy_task = Some(ActiveTask::Segmenting);
     state.cancelling = true;
     state.handle_worker_event(WorkerEvent::TaskCancelled(ActiveTask::Segmenting));
     assert_eq!(state.busy_task, None);
     assert!(!state.cancelling);
 
-    let _cmd = state
-        .generate_scene_command()
-        .expect("generate_scene_command");
+    state.busy_task = Some(ActiveTask::Segmenting);
     state.cancelling = true;
     state.handle_worker_event(WorkerEvent::TaskFailed {
         task: ActiveTask::Segmenting,
@@ -932,7 +671,6 @@ fn test_cancelling_flag_resets_on_cancel_and_finish_events() {
 #[test]
 fn test_multi_source_selection_removal_and_view_tab_guards() {
     let mut state = AppState::new();
-    state.models_ready = true;
     assert!(state.switch_view_tab(ViewTab::Photo));
     assert!(!state.switch_view_tab(ViewTab::Mask));
     assert!(!state.switch_view_tab(ViewTab::Scene));
@@ -977,7 +715,7 @@ fn test_user_config_theme_accent_roundtrip() {
 
     let cfg = state.to_user_config();
     let json = serde_json::to_string(&cfg).expect("serialize user config");
-    let decoded: splat_models::UserConfig = serde_json::from_str(&json).expect("deserialize");
+    let decoded: UserConfig = serde_json::from_str(&json).expect("deserialize");
 
     let mut restored = AppState::new();
     restored.apply_user_config(&decoded);
@@ -1035,15 +773,7 @@ fn test_mask_defocus_preview_and_sam_two_step_apply_undo() {
 #[test]
 fn test_home_free_camera_uses_telephoto_spv1_and_hybrid_metadata() {
     let mut state = AppState::new();
-    let g = Gaussians3D {
-        means: vec![[0.0, 0.0, 60.0]],
-        scales: vec![[0.1, 0.1, 0.05]],
-        quats: vec![[1.0, 0.0, 0.0, 0.0]],
-        colors_lin: vec![[0.5, 0.5, 0.5]],
-        opacities: vec![0.9],
-    };
-    let packed = pack_scene(&g, 100, (1.0, 1.0), (3664, 4580, 13962.77));
-    let mut spv1 = convert_packed_splat_to_spv1(&packed).unwrap();
+    let mut spv1 = make_test_spv1(3664, 4580, 13962.77, &[[0.0, 0.0, 60.0]]);
     spv1.apply_camera_metadata(Some(3664), Some(4580), Some(13962.77), Some(60.25));
     state.imported_spv1 = Some(Arc::new(spv1));
     state.view_tab = ViewTab::Scene;
@@ -1062,29 +792,10 @@ fn test_home_free_camera_uses_telephoto_spv1_and_hybrid_metadata() {
     assert!((hyb_home.fov_deg - 18.612).abs() < 1e-3);
 }
 
-fn make_dummy_scene_result() -> Arc<SceneResult> {
-    let g = Gaussians3D {
-        means: vec![[0.0, 0.0, 2.0]],
-        scales: vec![[0.1, 0.1, 0.02]],
-        quats: vec![[1.0, 0.0, 0.0, 0.0]],
-        colors_lin: vec![[0.8, 0.2, 0.2]],
-        opacities: vec![0.95],
-    };
-    let packed = pack_scene(&g, 100, (1.0, 1.0), (32, 24, 400.0));
-    let spv1 = Arc::new(convert_packed_splat_to_spv1(&packed).unwrap());
-    Arc::new(SceneResult {
-        packed,
-        spv1,
-        merged: g,
-        timings: Vec::new(),
-        device: ExecutionDevice::DirectMl,
-    })
-}
-
 #[test]
 fn test_active_spv1_returns_same_arc_without_cloning() {
     let mut state = AppState::default();
-    state.scene_result = Some(make_dummy_scene_result());
+    state.imported_spv1 = Some(Arc::new(make_dummy_spv1()));
     let a = state.active_spv1().expect("spv1 present");
     let b = state.active_spv1().expect("spv1 present");
     assert!(std::sync::Arc::ptr_eq(&a, &b));
@@ -1098,15 +809,7 @@ fn test_home_free_camera_uses_world_framing_and_metadata_overrides() {
         p[1] = ((i / 10) as f32 - 4.5) * 0.2;
     }
     positions.push([0.0, 0.0, 10_000.0]);
-    let g = Gaussians3D {
-        means: positions,
-        scales: vec![[0.05, 0.05, 0.05]; 100],
-        quats: vec![[1.0, 0.0, 0.0, 0.0]; 100],
-        colors_lin: vec![[0.5, 0.5, 0.5]; 100],
-        opacities: vec![0.9; 100],
-    };
-    let packed = pack_scene(&g, 100, (1.0, 1.0), (512, 512, 512.0));
-    let mut spv = convert_packed_splat_to_spv1(&packed).unwrap();
+    let mut spv = make_test_spv1(512, 512, 512.0, &positions);
     spv.default_free_camera = true;
     let (expected_center, expected_dist) = spv.world_framing();
 
@@ -1748,16 +1451,7 @@ fn test_video_keyframe_capture_and_jump_in_framed_and_world_space_modes() {
     use splat_render::{framed_to_free, free_orbit_camera_pose, CameraMode, FreeCameraState};
 
     let mut state = AppState::new();
-    let g = Gaussians3D {
-        means: vec![[0.0, 0.0, 4.0]],
-        scales: vec![[0.1, 0.1, 0.1]],
-        quats: vec![[1.0, 0.0, 0.0, 0.0]],
-        colors_lin: vec![[0.5, 0.5, 0.5]],
-        opacities: vec![0.9],
-    };
-    let mut spv =
-        splat_core::pack_gaussians_to_spv1(&g, 1280, 720, 1000.0, splat_core::DEFAULT_SPV1_LIMIT)
-            .unwrap();
+    let mut spv = make_test_spv1(1280, 720, 1000.0, &[[0.0, 0.0, 4.0]]);
     spv.focus_center = Some([0.0, 0.0, 4.0]);
     state.imported_spv1 = Some(Arc::new(spv));
     state.view_tab = ViewTab::Scene;
@@ -1788,9 +1482,7 @@ fn test_video_keyframe_capture_and_jump_in_framed_and_world_space_modes() {
     );
 
     // World-space default_free_camera scene home pose is centered on scene, not origin.
-    let mut world_spv =
-        splat_core::pack_gaussians_to_spv1(&g, 1280, 720, 1000.0, splat_core::DEFAULT_SPV1_LIMIT)
-            .unwrap();
+    let mut world_spv = make_test_spv1(1280, 720, 1000.0, &[[0.0, 0.0, 4.0]]);
     world_spv.default_free_camera = true;
     world_spv.focus_center = Some([10.0, 2.0, -5.0]);
     world_spv.orbit_distance = Some(8.0);
@@ -1867,16 +1559,7 @@ fn test_build_mp4_export_command_overlay_fallback_and_ply_gate() {
     use splat_app::ui::video_panel::build_mp4_export_command;
 
     let mut state = AppState::new();
-    let g = Gaussians3D {
-        means: vec![[0.0, 0.0, 4.0]],
-        scales: vec![[0.1, 0.1, 0.1]],
-        quats: vec![[1.0, 0.0, 0.0, 0.0]],
-        colors_lin: vec![[0.5, 0.5, 0.5]],
-        opacities: vec![0.9],
-    };
-    let spv =
-        splat_core::pack_gaussians_to_spv1(&g, 640, 480, 500.0, splat_core::DEFAULT_SPV1_LIMIT)
-            .unwrap();
+    let spv = make_test_spv1(640, 480, 500.0, &[[0.0, 0.0, 4.0]]);
     state.imported_spv1 = Some(Arc::new(spv));
     state
         .hybrid_ui
@@ -1953,16 +1636,7 @@ fn test_build_mp4_export_command_overlay_fallback_and_ply_gate() {
 #[test]
 fn test_stop_camera_preview_on_tab_switch_resets_compare_opacity() {
     let mut state = AppState::new();
-    let g = Gaussians3D {
-        means: vec![[0.0, 0.0, 4.0]],
-        scales: vec![[0.1, 0.1, 0.1]],
-        quats: vec![[1.0, 0.0, 0.0, 0.0]],
-        colors_lin: vec![[0.5, 0.5, 0.5]],
-        opacities: vec![0.9],
-    };
-    let mut spv =
-        splat_core::pack_gaussians_to_spv1(&g, 1280, 720, 1000.0, splat_core::DEFAULT_SPV1_LIMIT)
-            .unwrap();
+    let mut spv = make_test_spv1(1280, 720, 1000.0, &[[0.0, 0.0, 4.0]]);
     spv.default_free_camera = true;
     spv.focus_center = Some([5.0, 1.0, -3.0]);
     spv.orbit_distance = Some(7.0);
@@ -2063,16 +1737,7 @@ fn test_resolve_export_uses_hybrid_respects_switcher_when_both_available() {
     assert!(!resolve_export_uses_hybrid(&state));
 
     // Only SPV1 loaded -> always false regardless of toggle.
-    let g = Gaussians3D {
-        means: vec![[0.0, 0.0, 4.0]],
-        scales: vec![[0.1, 0.1, 0.1]],
-        quats: vec![[1.0, 0.0, 0.0, 0.0]],
-        colors_lin: vec![[0.5, 0.5, 0.5]],
-        opacities: vec![0.9],
-    };
-    let spv =
-        splat_core::pack_gaussians_to_spv1(&g, 1280, 720, 1000.0, splat_core::DEFAULT_SPV1_LIMIT)
-            .unwrap();
+    let spv = make_test_spv1(1280, 720, 1000.0, &[[0.0, 0.0, 4.0]]);
     state.imported_spv1 = Some(Arc::new(spv));
     state.video_source_hybrid = true;
     assert!(!resolve_export_uses_hybrid(&state));
@@ -2088,9 +1753,7 @@ fn test_resolve_export_uses_hybrid_respects_switcher_when_both_available() {
     assert!(resolve_export_uses_hybrid(&state));
 
     // Both loaded -> honors video_source_hybrid switcher.
-    let spv2 =
-        splat_core::pack_gaussians_to_spv1(&g, 1280, 720, 1000.0, splat_core::DEFAULT_SPV1_LIMIT)
-            .unwrap();
+    let spv2 = make_test_spv1(1280, 720, 1000.0, &[[0.0, 0.0, 4.0]]);
     state.imported_spv1 = Some(Arc::new(spv2));
     state.video_source_hybrid = false;
     assert!(!resolve_export_uses_hybrid(&state));
@@ -2389,21 +2052,18 @@ fn test_sam_instance_mask_ready_union_and_birefnet_clears_sam_state() {
     use splat_bridge::SamTextInstance;
 
     let mut state = AppState::new();
-    state.models_ready = true;
-    state.handle_worker_event(WorkerEvent::SegmentFinished {
+    state.handle_worker_event(WorkerEvent::BridgeLayeredSegmentFinished {
+        job_id: "job_sam".to_string(),
         photo_path: PathBuf::from("photo.png"),
-        result: SegmentResult {
-            source_rgb: synthetic_rgb(16, 16),
-            focal: 200.0,
-            mask: GrayImage {
-                width: 16,
-                height: 16,
-                data: vec![0u8; 16 * 16],
-            },
-            coverage: 0.0,
-            no_subject_detected: true,
-            elapsed_s: 0.1,
+        source_rgb: synthetic_rgb(16, 16),
+        focal: 200.0,
+        mask: GrayImage {
+            width: 16,
+            height: 16,
+            data: vec![0u8; 16 * 16],
         },
+        no_subject_detected: true,
+        elapsed_s: 0.1,
     });
     assert!(state.show_no_subject_banner);
 
@@ -2503,7 +2163,7 @@ fn test_sam_instance_mask_ready_union_and_birefnet_clears_sam_state() {
 }
 
 #[test]
-fn test_autosave_loaded_sets_server_vs_local_bridge_refs_and_reconstruct_layered_metadata() {
+fn test_autosave_loaded_sets_server_vs_local_bridge_refs() {
     use splat_core::LoadedAutosave;
 
     let mut state = AppState::new();
@@ -2548,7 +2208,7 @@ fn test_autosave_loaded_sets_server_vs_local_bridge_refs_and_reconstruct_layered
     assert_eq!(state.hybrid_ui.local_autosave_dir, None);
     assert_eq!(state.hybrid_ui.ai_water_flow_available, Some(true));
 
-    // Local autosave leaves bridge_scene_ref = None and stores local_autosave_dir for Task 4 auto-import.
+    // Local autosave leaves bridge_scene_ref = None and stores local_autosave_dir for auto-import.
     let local_dir = PathBuf::from("/local/autosaves/loc-5678");
     state.handle_worker_event(WorkerEvent::AutosaveLoaded {
         loaded: Box::new(base_loaded("loc-5678")),
@@ -2570,50 +2230,13 @@ fn test_autosave_loaded_sets_server_vs_local_bridge_refs_and_reconstruct_layered
         state.hybrid_ui.bridge_scene_ref.as_deref(),
         Some("autosave:imported-99")
     );
-
-    // reconstruct_layered_command propagates real source_filename, source_path, and autosave_enabled.
-    state.models_ready = true;
-    state.autosave_enabled = false;
-    let photo_path = PathBuf::from("/photos/portrait_hero.webp");
-    state.select_photo(photo_path.clone(), None, Some((16, 16)), None);
-    state.handle_worker_event(WorkerEvent::SegmentFinished {
-        photo_path: photo_path.clone(),
-        result: SegmentResult {
-            source_rgb: synthetic_rgb(16, 16),
-            focal: 200.0,
-            mask: GrayImage {
-                width: 16,
-                height: 16,
-                data: vec![255u8; 16 * 16],
-            },
-            coverage: 1.0,
-            no_subject_detected: false,
-            elapsed_s: 0.1,
-        },
-    });
-    let cmd = state
-        .reconstruct_layered_command()
-        .expect("reconstruct_layered_command");
-    assert!(matches!(
-        cmd,
-        WorkerCommand::ReconstructLayered {
-            autosave_enabled: false,
-            ref source_filename,
-            ref source_path,
-            ..
-        } if source_filename == "portrait_hero.webp" && source_path.as_ref() == Some(&photo_path)
-    ));
 }
 
 #[test]
-fn test_bridge_status_checked_exits_model_setup_and_mid_session_failure_keeps_mask() {
-    use splat_infer::StageTiming;
-
+fn test_bridge_status_checked_updates_device_and_mid_session_failure_keeps_mask() {
     let mut state = AppState::new();
-    state.stage = StageView::ModelSetup;
-    state.models_ready = false;
-    state.busy_task = None;
-    assert!(!state.can_toggle_model_setup());
+    assert_eq!(state.stage, StageView::Empty);
+    assert_eq!(state.device, BackendDevice::Offline);
     assert!(!state.can_run_pipeline());
 
     let bridge_url = state.bridge_url.clone();
@@ -2627,11 +2250,10 @@ fn test_bridge_status_checked_exits_model_setup_and_mid_session_failure_keeps_ma
             sam3_available: true,
             sam3_detail: None,
             ai_water_flow_available: true,
-            ffmpeg_available: true,
         }),
     });
     assert!(state.can_run_pipeline());
-    assert!(state.can_toggle_model_setup());
+    assert_eq!(state.device, BackendDevice::Cuda);
     assert!(state.ai_water_flow_available());
     assert_eq!(state.stage, StageView::Empty);
 
@@ -2657,7 +2279,7 @@ fn test_bridge_status_checked_exits_model_setup_and_mid_session_failure_keeps_ma
     let seg = state
         .segment_result
         .as_ref()
-        .expect("segment_result must be populated for local ONNX fallback");
+        .expect("segment_result must be populated for offline Focus PNG export");
     assert!((seg.focal - 16.0).abs() < 1e-4);
     assert!((seg.coverage - 0.0).abs() < 1e-4);
     assert!(state.show_no_subject_banner);
@@ -2749,15 +2371,7 @@ fn test_bridge_job_finished_clears_stale_hybrid_guards_empty_and_cancel_clears_j
     use splat_render::SceneEffects;
 
     let mut state = AppState::new();
-    let g = Gaussians3D {
-        means: vec![[0.0, 0.0, 2.0]],
-        scales: vec![[0.1, 0.1, 0.1]],
-        quats: vec![[1.0, 0.0, 0.0, 0.0]],
-        colors_lin: vec![[0.5, 0.5, 0.5]],
-        opacities: vec![0.9],
-    };
-    let packed = pack_scene(&g, 100, (1.0, 1.0), (16, 16, 100.0));
-    let spv = convert_packed_splat_to_spv1(&packed).unwrap();
+    let spv = make_test_spv1(16, 16, 100.0, &[[0.0, 0.0, 2.0]]);
 
     // Seed stale hybrid_ui fields before receiving a non-hybrid BridgeJobFinished.
     state.select_photo(PathBuf::from("one.png"), None, Some((16, 16)), None);
@@ -2872,7 +2486,6 @@ fn test_reset_scene_state_on_select_photo_and_remove_source_preserves_ui_prefs()
     use splat_render::{CameraMode, SceneEffects};
 
     let mut state = AppState::new();
-    state.models_ready = true;
     state.select_photo(
         PathBuf::from("first.png"),
         Some("First".into()),
@@ -3015,27 +2628,18 @@ fn test_reset_scene_state_on_select_photo_and_remove_source_preserves_ui_prefs()
     assert_eq!(state.stage, StageView::Empty);
     assert_clean_and_prefs_kept(&state);
 
-    // 4. SceneFinished respects spv.default_free_camera for camera_mode.
-    let g = Gaussians3D {
-        means: vec![[0.0, 0.0, 2.0]],
-        scales: vec![[0.1, 0.1, 0.1]],
-        quats: vec![[1.0, 0.0, 0.0, 0.0]],
-        colors_lin: vec![[0.5, 0.5, 0.5]],
-        opacities: vec![0.9],
-    };
-    let packed = pack_scene(&g, 100, (1.0, 1.0), (16, 16, 100.0));
-    let mut spv_world = convert_packed_splat_to_spv1(&packed).unwrap();
+    // 4. BridgeJobFinished respects spv.default_free_camera for camera_mode.
+    let mut spv_world = make_test_spv1(16, 16, 100.0, &[[0.0, 0.0, 2.0]]);
     spv_world.default_free_camera = true;
-    let spv_framed = convert_packed_splat_to_spv1(&packed).unwrap();
-    state.handle_worker_event(WorkerEvent::SceneFinished {
-        mode: AppMode::FullScene,
-        result: SceneResult {
-            packed,
-            spv1: Arc::new(spv_world.clone()),
-            merged: g,
-            timings: Vec::new(),
-            device: ExecutionDevice::CpuDefault,
-        },
+    let spv_framed = make_test_spv1(16, 16, 100.0, &[[0.0, 0.0, 2.0]]);
+    state.handle_worker_event(WorkerEvent::BridgeJobFinished {
+        job_id: "job_world".to_string(),
+        spv1: Some(spv_world.clone()),
+        hybrid_scene_json: None,
+        source_name: "world.png".to_string(),
+        stage_timings: Vec::new(),
+        ai_water_flow_available: None,
+        is_full_scene: true,
     });
     assert_eq!(state.camera_mode, CameraMode::Free3D);
 
@@ -3125,15 +2729,7 @@ fn test_imported_splat_has_no_photo_and_blocks_photo_tab() {
         );
     }
 
-    let g = Gaussians3D {
-        means: vec![[0.0, 0.0, 2.0]],
-        scales: vec![[0.1, 0.1, 0.1]],
-        quats: vec![[1.0, 0.0, 0.0, 0.0]],
-        colors_lin: vec![[0.5, 0.5, 0.5]],
-        opacities: vec![0.9],
-    };
-    let packed = pack_scene(&g, 100, (1.0, 1.0), (16, 16, 100.0));
-    let spv = convert_packed_splat_to_spv1(&packed).unwrap();
+    let spv = make_test_spv1(16, 16, 100.0, &[[0.0, 0.0, 2.0]]);
 
     for name in ["imported.ply", "imported.splat"] {
         let mut state = AppState::new();
@@ -3156,7 +2752,6 @@ fn test_imported_splat_has_no_photo_and_blocks_photo_tab() {
 #[test]
 fn test_live_total_seconds_and_bridge_full_stage_definitions() {
     use splat_app::ui::telemetry_bar::compute_live_total_seconds;
-    use splat_infer::StageTiming;
 
     let done = vec![
         StageTiming {
@@ -3230,12 +2825,8 @@ fn test_is_autosave_or_hybrid_dir_detection() {
 
 #[test]
 fn test_phase5_final_review_behavioral_regressions() {
-    use splat_infer::StageTiming;
-
-    // Critical #2: ModelsChecked { all_ready: false } keeps studio open when bridge_ready() is true.
     let mut state = AppState::new();
     state.stage = StageView::Empty;
-    state.busy_task = Some(ActiveTask::CheckingModels);
     state.handle_worker_event(WorkerEvent::BridgeStatusChecked {
         url: state.bridge_url.clone(),
         status: Some(splat_bridge::BridgeStatus {
@@ -3246,37 +2837,10 @@ fn test_phase5_final_review_behavioral_regressions() {
             sam3_available: true,
             sam3_detail: None,
             ai_water_flow_available: false,
-            ffmpeg_available: true,
         }),
     });
-    state.handle_worker_event(WorkerEvent::ModelsChecked {
-        statuses: Vec::new(),
-        all_ready: false,
-        download_urls: Vec::new(),
-        has_unconfigured_urls: false,
-        auto_download_skipped: true,
-        models_dir: PathBuf::from("models"),
-        config_path: PathBuf::from("config.json"),
-        compute_device: ComputeDevice::Auto,
-    });
     assert_eq!(state.stage, StageView::Empty);
-    assert_eq!(state.busy_task, None);
-    assert!(state.can_toggle_model_setup());
-    assert!(state.status_message.contains("local ONNX models optional"));
-
-    // Manual Check / Retry Download while bridge is connected keeps DownloadingModels active.
-    state.handle_worker_event(WorkerEvent::ModelsChecked {
-        statuses: Vec::new(),
-        all_ready: false,
-        download_urls: Vec::new(),
-        has_unconfigured_urls: false,
-        auto_download_skipped: false,
-        models_dir: PathBuf::from("models"),
-        config_path: PathBuf::from("config.json"),
-        compute_device: ComputeDevice::Auto,
-    });
-    assert_eq!(state.stage, StageView::ModelSetup);
-    assert_eq!(state.busy_task, Some(ActiveTask::DownloadingModels));
+    assert_eq!(state.device, BackendDevice::Cuda);
 
     // Important #4: ai_water_flow_available() is true for unimported local autosaves when bridge ready.
     state.hybrid_ui.ai_water_flow_available = None;
@@ -3316,7 +2880,7 @@ fn test_phase5_final_review_behavioral_regressions() {
     state.error_banner = Some("stale error".to_string());
     state.handle_worker_event(WorkerEvent::SceneImported {
         path: PathBuf::from("fresh.ply"),
-        spv1: (*make_dummy_scene_result().spv1).clone(),
+        spv1: make_dummy_spv1(),
     });
     assert!(state.stage_timings.is_empty());
     assert!(state.current_stage.is_none());
@@ -3356,7 +2920,7 @@ fn test_phase5_final_review_behavioral_regressions() {
             default_camera_mode: None,
         }),
         preview_rgb: None,
-        spv1: Some((*make_dummy_scene_result().spv1).clone()),
+        spv1: Some(make_dummy_spv1()),
         bridge_scene_ref: Some("autosave:a-12345678".to_string()),
         local_autosave_dir: Some(PathBuf::from("/local/a-12345678")),
         ai_water_flow_available: None,
@@ -3507,17 +3071,17 @@ fn test_bridge_auto_start_state_transitions_and_config_roundtrip() {
             sam3_available: true,
             sam3_detail: None,
             ai_water_flow_available: false,
-            ffmpeg_available: true,
         }),
     });
     assert!(!state.bridge_starting);
     assert!(state.bridge_ready());
+    assert_eq!(state.device, BackendDevice::Cuda);
 
     state.bridge_auto_start = false;
     state.bridge_dir = Some("C:/custom/splat_studio".to_string());
     let cfg = state.to_user_config();
     let json = serde_json::to_string(&cfg).unwrap();
-    let decoded: splat_models::UserConfig = serde_json::from_str(&json).unwrap();
+    let decoded: UserConfig = serde_json::from_str(&json).unwrap();
     let mut restored = AppState::new();
     restored.apply_user_config(&decoded);
     assert!(!restored.bridge_auto_start);
@@ -3525,4 +3089,153 @@ fn test_bridge_auto_start_state_transitions_and_config_roundtrip() {
         restored.bridge_dir.as_deref(),
         Some("C:/custom/splat_studio")
     );
+}
+
+#[test]
+fn test_startup_opens_studio_without_model_setup_gate() {
+    let data_dir =
+        std::env::temp_dir().join(format!("splat_app_startup_gate_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data_dir);
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    let cfg = UserConfig::load(&data_dir).expect("missing config returns defaults");
+    assert!(cfg.python_bridge_enabled);
+    assert!(cfg.python_bridge_auto_start);
+
+    let mut state = AppState::new();
+    state.apply_user_config(&cfg);
+    assert_eq!(state.stage, StageView::Empty);
+    assert_eq!(state.view_tab, ViewTab::Photo);
+    assert_eq!(state.busy_task, None);
+    assert_eq!(state.device, BackendDevice::Offline);
+    assert!(state.bridge_enabled);
+    assert!(state.bridge_auto_start);
+
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn test_offline_autosave_and_spv1_import_with_bridge_disabled() {
+    use splat_core::{
+        import_scene_file, list_autosaves, load_autosave_folder, write_spv1_atomic,
+        DEFAULT_SPV1_LIMIT,
+    };
+
+    let data_dir =
+        std::env::temp_dir().join(format!("splat_app_offline_mode_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let autosave_root = data_dir.join("autosaves");
+    let bundle_dir = autosave_root.join("offline_scene_01");
+    std::fs::create_dir_all(&bundle_dir).unwrap();
+
+    let cfg = UserConfig {
+        python_bridge_enabled: false,
+        python_bridge_auto_start: false,
+        ..UserConfig::default()
+    };
+    cfg.save(&data_dir).unwrap();
+
+    let loaded_cfg = UserConfig::load(&data_dir).unwrap();
+    let mut state = AppState::new();
+    state.apply_user_config(&loaded_cfg);
+    assert!(!state.bridge_enabled);
+    assert!(!state.bridge_ready());
+
+    // 1. Write and import a standalone .spv1 file offline.
+    let spv = make_dummy_spv1();
+    let standalone_spv1 = data_dir.join("standalone.spv1");
+    write_spv1_atomic(&spv, &standalone_spv1).unwrap();
+    let imported = import_scene_file(&standalone_spv1, DEFAULT_SPV1_LIMIT).unwrap();
+    assert_eq!(imported.count, 1);
+    state.handle_worker_event(WorkerEvent::SceneImported {
+        path: standalone_spv1,
+        spv1: imported,
+    });
+    assert_eq!(state.stage, StageView::Viewport3D);
+    assert_eq!(state.view_tab, ViewTab::Scene);
+    assert!(state.has_scene());
+
+    // 2. Write, list, and load an autosave/ bundle offline.
+    let bundle_spv1 = bundle_dir.join("scene.spv1");
+    write_spv1_atomic(&spv, &bundle_spv1).unwrap();
+    let meta = serde_json::json!({
+        "mode": "full",
+        "source_filename": "offline_photo.jpg",
+        "saved_at": "2026-12-26T12:00:00Z",
+        "scene": {
+            "mode": "full",
+            "splats": 1,
+            "width": 32,
+            "height": 24,
+            "focal": 400.0
+        }
+    });
+    std::fs::write(
+        bundle_dir.join("metadata.json"),
+        serde_json::to_vec_pretty(&meta).unwrap(),
+    )
+    .unwrap();
+
+    let listed = list_autosaves(&autosave_root);
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].folder, "offline_scene_01");
+    let loaded = load_autosave_folder(&listed[0].path).unwrap();
+    assert_eq!(loaded.spv1_path.as_deref(), Some(bundle_spv1.as_path()));
+    let loaded_spv = import_scene_file(&bundle_spv1, DEFAULT_SPV1_LIMIT).unwrap();
+    state.handle_worker_event(WorkerEvent::AutosaveLoaded {
+        loaded: Box::new(loaded),
+        preview_rgb: None,
+        spv1: Some(loaded_spv),
+        bridge_scene_ref: None,
+        local_autosave_dir: Some(bundle_dir),
+        ai_water_flow_available: None,
+    });
+    assert_eq!(state.stage, StageView::Viewport3D);
+    assert_eq!(state.view_tab, ViewTab::Scene);
+    assert_eq!(state.active_photo_name, "offline_photo.jpg");
+    assert!(!state.bridge_ready());
+
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn test_disabling_bridge_resets_device_to_offline() {
+    use splat_app::ui::top_bar::effective_badge_device;
+
+    for (raw_dev, expected) in [("cuda", BackendDevice::Cuda), ("cpu", BackendDevice::Cpu)] {
+        let mut state = AppState::new();
+        let url = state.bridge_url.clone();
+        state.handle_worker_event(WorkerEvent::BridgeStatusChecked {
+            url,
+            status: Some(splat_bridge::BridgeStatus {
+                ready: true,
+                device: Some(raw_dev.to_string()),
+                gs_refine_available: true,
+                sam3d_available: true,
+                sam3_available: true,
+                sam3_detail: None,
+                ai_water_flow_available: false,
+            }),
+        });
+        assert!(state.bridge_ready());
+        assert_eq!(state.device, expected);
+        assert_eq!(effective_badge_device(&state), &expected);
+
+        // Even before state.device is updated, top_bar gate must report Offline.
+        state.bridge_enabled = false;
+        assert!(!state.bridge_ready());
+        assert_eq!(effective_badge_device(&state), &BackendDevice::Offline);
+
+        // apply_user_config with python_bridge_enabled: false resets cached state.device.
+        state.bridge_enabled = true;
+        state.device = expected;
+        let disabled_cfg = UserConfig {
+            python_bridge_enabled: false,
+            ..state.to_user_config()
+        };
+        state.apply_user_config(&disabled_cfg);
+        assert!(!state.bridge_ready());
+        assert_eq!(state.device, BackendDevice::Offline);
+        assert_eq!(effective_badge_device(&state), &BackendDevice::Offline);
+    }
 }

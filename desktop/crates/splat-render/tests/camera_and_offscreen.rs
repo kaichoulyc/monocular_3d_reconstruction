@@ -1,6 +1,8 @@
 use std::f32::consts::PI;
 
-use splat_core::{pack_scene, Gaussians3D, PackedScene};
+use std::path::Path;
+
+use splat_core::Spv1Scene;
 use splat_render::{
     apply_axis_preset, center_depth, clamp_dpr, clamp_pan, clamp_scene_tilt, clamp_tilt,
     clamp_zoom, create_headless_device, fly_move_free_camera, framed_to_free,
@@ -8,6 +10,134 @@ use splat_render::{
     wrap_angle_delta, zoom_around_point, AxisPreset, CameraState, FreeCameraState, SplatRenderer,
     BG_CLEAR_RGBA, MAX_TILT, MAX_ZOOM, MIN_ZOOM, TILT_COVERAGE,
 };
+
+fn linear_to_srgb_f32(v: f32) -> f32 {
+    let c = v.clamp(0.0, 1.0);
+    if c <= 0.0031308 {
+        12.92 * c
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+fn build_test_3dgs_ply(
+    means: &[[f32; 3]],
+    scales: &[[f32; 3]],
+    quats: &[[f32; 4]],
+    colors_lin: &[[f32; 3]],
+    opacities: &[f32],
+    cam: (u32, u32, f32),
+) -> Vec<u8> {
+    let (width, height, focal) = cam;
+    let sx = f64::from(width.max(1)) / (2.0 * f64::from(focal.max(1.0)));
+    let sy = f64::from(height.max(1)) / (2.0 * f64::from(focal.max(1.0)));
+    let sh_c0 = (1.0_f64 / (4.0 * std::f64::consts::PI)).sqrt() as f32;
+    let count = means.len();
+    let header = format!(
+        "ply\n\
+         format binary_little_endian 1.0\n\
+         element vertex {count}\n\
+         property float x\n\
+         property float y\n\
+         property float z\n\
+         property float f_dc_0\n\
+         property float f_dc_1\n\
+         property float f_dc_2\n\
+         property float opacity\n\
+         property float scale_0\n\
+         property float scale_1\n\
+         property float scale_2\n\
+         property float rot_0\n\
+         property float rot_1\n\
+         property float rot_2\n\
+         property float rot_3\n\
+         end_header\n"
+    );
+    let mut bytes = Vec::with_capacity(header.len() + count * 14 * 4);
+    bytes.extend_from_slice(header.as_bytes());
+    for i in 0..count {
+        let p = means[i];
+        let s = scales[i];
+        let q = quats[i];
+        let c = colors_lin[i];
+        let a = opacities[i].clamp(1e-5, 1.0 - 1e-4);
+        let vals = [
+            (f64::from(p[0]) * sx) as f32,
+            (f64::from(p[1]) * sy) as f32,
+            p[2],
+            (linear_to_srgb_f32(c[0]) - 0.5) / sh_c0,
+            (linear_to_srgb_f32(c[1]) - 0.5) / sh_c0,
+            (linear_to_srgb_f32(c[2]) - 0.5) / sh_c0,
+            (a / (1.0 - a)).ln(),
+            (f64::from(s[0].max(1e-6)) * sx).ln() as f32,
+            (f64::from(s[1].max(1e-6)) * sy).ln() as f32,
+            s[2].max(1e-6).ln(),
+            q[0],
+            q[1],
+            q[2],
+            q[3],
+        ];
+        for v in vals {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    bytes
+}
+
+fn write_test_3dgs_ply(
+    means: &[[f32; 3]],
+    scales: &[[f32; 3]],
+    colors_lin: &[[f32; 3]],
+    opacities: &[f32],
+    cam: (u32, u32, f32),
+    path: &Path,
+) {
+    let quats = vec![[1.0, 0.0, 0.0, 0.0]; means.len()];
+    let bytes = build_test_3dgs_ply(means, scales, &quats, colors_lin, opacities, cam);
+    std::fs::write(path, bytes).expect("write test 3dgs ply");
+}
+
+fn make_test_spv1(
+    means: &[[f32; 3]],
+    scales: &[[f32; 3]],
+    quats: &[[f32; 4]],
+    colors_lin: &[[f32; 3]],
+    opacities: &[f32],
+    cam: (u32, u32, f32),
+) -> Spv1Scene {
+    let bytes = build_test_3dgs_ply(means, scales, quats, colors_lin, opacities, cam);
+    let mut spv = splat_core::import_ply_bytes_to_spv1(&bytes, 1024).expect("import test 3dgs ply");
+    spv.apply_camera_metadata(Some(cam.0), Some(cam.1), Some(cam.2), None);
+    spv.center_depth = splat_core::center_depth_metric(&spv.pos_alpha, spv.count, 1.0);
+    spv
+}
+
+fn empty_spv1(width: u32, height: u32, focal: f32) -> Spv1Scene {
+    Spv1Scene {
+        count: 0,
+        predicted: 0,
+        sh_degree: 0,
+        antialiased: false,
+        metric: true,
+        ewa_filter: 0.15,
+        sh_scales: [1.0; 3],
+        tex_width: 0,
+        tex_height: 0,
+        width,
+        height,
+        focal,
+        center_depth: 1.0,
+        default_free_camera: false,
+        is_lifted: false,
+        focus_center: None,
+        orbit_distance: None,
+        max_tilt_deg: None,
+        pos_alpha: Vec::new(),
+        geom: Vec::new(),
+        sh_bands: Vec::new(),
+        layer_flags: Vec::new(),
+    }
+}
 
 fn headless_device_queue() -> (wgpu::Device, wgpu::Queue) {
     create_headless_device()
@@ -48,7 +178,7 @@ fn test_camera_math_matches_viewer_zoom_mjs() {
     assert!((tele_yaw - expected_tele).abs() < 1e-6);
     assert_eq!(tele_pitch, 0.0);
 
-    assert!((center_depth(&[], 2.5) - 2.5).abs() < 1e-6);
+    assert!((center_depth(&[], 0, 2.5) - 2.5).abs() < 1e-6);
     assert_eq!(clamp_dpr(3.0), 2.0);
     assert_eq!(clamp_dpr(1.25), 1.25);
 }
@@ -57,15 +187,8 @@ fn test_camera_math_matches_viewer_zoom_mjs() {
 fn test_offscreen_render_empty_scene_clears_to_solid_dark() {
     let (device, queue) = headless_device_queue();
     let mut renderer = SplatRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
-    let empty = PackedScene {
-        splat_bytes: Vec::new(),
-        splat_count: 0,
-        width: 64,
-        height: 64,
-        focal: 64.0,
-        center_depth: 1.0,
-    };
-    renderer.upload_scene(&device, &queue, &empty);
+    let empty = empty_spv1(64, 64, 64.0);
+    renderer.upload_spv1(&device, &queue, &empty);
 
     let rgba = renderer
         .render_offscreen_rgba(&device, &queue, &CameraState::default(), (32, 32))
@@ -87,19 +210,15 @@ fn test_offscreen_render_draws_synthetic_centered_splat() {
     let (device, queue) = headless_device_queue();
     let mut renderer = SplatRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
 
-    let scene = pack_scene(
-        &Gaussians3D {
-            means: vec![[0.0, 0.0, 2.0]],
-            scales: vec![[0.25, 0.25, 0.05]],
-            quats: vec![[1.0, 0.0, 0.0, 0.0]],
-            colors_lin: vec![[1.0, 0.0, 0.0]],
-            opacities: vec![0.99],
-        },
-        10,
-        (1.0, 1.0),
+    let scene = make_test_spv1(
+        &[[0.0, 0.0, 2.0]],
+        &[[0.25, 0.25, 0.05]],
+        &[[1.0, 0.0, 0.0, 0.0]],
+        &[[1.0, 0.0, 0.0]],
+        &[0.99],
         (64, 64, 64.0),
     );
-    renderer.upload_scene(&device, &queue, &scene);
+    renderer.upload_spv1(&device, &queue, &scene);
 
     let rgba = renderer
         .render_offscreen_rgba(&device, &queue, &CameraState::default(), (64, 64))
@@ -127,19 +246,15 @@ fn test_offscreen_render_top_right_orientation() {
     let mut renderer = SplatRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
 
     // Camera space: +x = right, -y = top.
-    let scene = pack_scene(
-        &Gaussians3D {
-            means: vec![[0.5, -0.5, 2.0]],
-            scales: vec![[0.2, 0.2, 0.05]],
-            quats: vec![[1.0, 0.0, 0.0, 0.0]],
-            colors_lin: vec![[0.0, 1.0, 0.0]],
-            opacities: vec![0.99],
-        },
-        10,
-        (1.0, 1.0),
+    let scene = make_test_spv1(
+        &[[0.5, -0.5, 2.0]],
+        &[[0.2, 0.2, 0.05]],
+        &[[1.0, 0.0, 0.0, 0.0]],
+        &[[0.0, 1.0, 0.0]],
+        &[0.99],
         (64, 64, 64.0),
     );
-    renderer.upload_scene(&device, &queue, &scene);
+    renderer.upload_spv1(&device, &queue, &scene);
 
     let rgba = renderer
         .render_offscreen_rgba(&device, &queue, &CameraState::default(), (64, 64))
@@ -173,20 +288,16 @@ fn test_offscreen_render_pan_zoom_cull_and_bgra_target_compat() {
         .render_offscreen_rgba(&device, &queue, &CameraState::default(), (0, 64))
         .is_err());
 
-    // Place one splat at (0, 0, 2) (red) and one behind camera at (0, 0, -1) (blue, skipped by pack_scene -> pack raw bytes too).
-    let scene = pack_scene(
-        &Gaussians3D {
-            means: vec![[0.0, 0.0, 2.0]],
-            scales: vec![[0.2, 0.2, 0.05]],
-            quats: vec![[1.0, 0.0, 0.0, 0.0]],
-            colors_lin: vec![[1.0, 0.0, 0.0]],
-            opacities: vec![0.99],
-        },
-        10,
-        (1.0, 1.0),
+    // Place one splat at (0, 0, 2) (red) for pan/zoom/cull verification.
+    let scene = make_test_spv1(
+        &[[0.0, 0.0, 2.0]],
+        &[[0.2, 0.2, 0.05]],
+        &[[1.0, 0.0, 0.0, 0.0]],
+        &[[1.0, 0.0, 0.0]],
+        &[0.99],
         (64, 64, 64.0),
     );
-    renderer.upload_scene(&device, &queue, &scene);
+    renderer.upload_spv1(&device, &queue, &scene);
 
     // Pan right by +0.25 of viewport (16 px) while zoomed at 2x -> center moves from (32, 32) to (48, 32).
     let cam = CameraState {
@@ -484,7 +595,6 @@ fn test_hybrid_lighting_renders_additive_halo_and_cone() {
 
 #[test]
 fn test_hybrid_mesh_and_splat_toggle_renders_both() {
-    use splat_core::{export_metric_ply, Gaussians3D};
     use splat_render::{HybridRenderer, ObjectDisplayMode};
 
     let tmp_dir = std::env::temp_dir().join("splat_render_mesh_splat_toggle_test");
@@ -498,14 +608,14 @@ fn test_hybrid_mesh_and_splat_toggle_renders_both() {
     std::fs::write(obj_dir.join("obj_0.glb"), glb_bytes).unwrap();
 
     // Minimal splat PLY at OpenCV z = +10.0 (metric radius ~1.5m via sx = 128 / (2 * 128) = 0.5).
-    let g = Gaussians3D {
-        means: vec![[0.0, 0.0, 10.0]],
-        scales: vec![[3.0, 3.0, 0.5]],
-        quats: vec![[1.0, 0.0, 0.0, 0.0]],
-        colors_lin: vec![[0.95, 0.2, 0.2]],
-        opacities: vec![0.99],
-    };
-    export_metric_ply(&g, 128.0, 128, 128, &obj_dir.join("obj_0_splat.ply")).unwrap();
+    write_test_3dgs_ply(
+        &[[0.0, 0.0, 10.0]],
+        &[[3.0, 3.0, 0.5]],
+        &[[0.95, 0.2, 0.2]],
+        &[0.99],
+        (128, 128, 128.0),
+        &obj_dir.join("obj_0_splat.ply"),
+    );
 
     let manifest_path = tmp_dir.join("scene.json");
     std::fs::write(
@@ -576,19 +686,14 @@ fn test_hybrid_mesh_and_splat_toggle_renders_both() {
 }
 
 fn make_centered_grey_spv1() -> splat_core::Spv1Scene {
-    let packed = pack_scene(
-        &Gaussians3D {
-            means: vec![[0.0, 0.0, 2.0]],
-            scales: vec![[0.25, 0.25, 0.05]],
-            quats: vec![[1.0, 0.0, 0.0, 0.0]],
-            colors_lin: vec![[0.45, 0.45, 0.45]],
-            opacities: vec![0.99],
-        },
-        10,
-        (1.0, 1.0),
+    make_test_spv1(
+        &[[0.0, 0.0, 2.0]],
+        &[[0.25, 0.25, 0.05]],
+        &[[1.0, 0.0, 0.0, 0.0]],
+        &[[0.45, 0.45, 0.45]],
+        &[0.99],
         (64, 64, 64.0),
-    );
-    splat_core::convert_packed_splat_to_spv1(&packed).expect("convert grey splat to spv1")
+    )
 }
 
 fn render_single_splat_center_pixel(
@@ -911,19 +1016,14 @@ fn test_opencv_look_at_rot_no_roll_flip_at_yaw_pi_and_top_orbit() {
 #[test]
 fn test_upload_spv1_with_mode_applies_lifted_ewa_override() {
     let (device, queue) = headless_device_queue();
-    let packed = pack_scene(
-        &Gaussians3D {
-            means: vec![[0.0, 0.0, 2.0]],
-            scales: vec![[0.02, 0.02, 0.02]],
-            quats: vec![[1.0, 0.0, 0.0, 0.0]],
-            colors_lin: vec![[1.0, 1.0, 1.0]],
-            opacities: vec![0.99],
-        },
-        10,
-        (1.0, 1.0),
+    let mut spv = make_test_spv1(
+        &[[0.0, 0.0, 2.0]],
+        &[[0.02, 0.02, 0.02]],
+        &[[1.0, 0.0, 0.0, 0.0]],
+        &[[1.0, 1.0, 1.0]],
+        &[0.99],
         (64, 64, 64.0),
     );
-    let mut spv = splat_core::convert_packed_splat_to_spv1(&packed).expect("convert to spv1");
     spv.is_lifted = false;
     spv.sh_degree = 0;
     spv.ewa_filter = 2.0;
@@ -968,16 +1068,12 @@ fn test_update_sort_async_no_stale_wake_when_returning_to_initial_pose() {
 
     let (device, queue) = headless_device_queue();
     let mut renderer = SplatRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
-    let packed = pack_scene(
-        &Gaussians3D {
-            means: vec![[0.0, 0.0, 2.0], [0.5, 0.0, 4.0]],
-            scales: vec![[0.1, 0.1, 0.1]; 2],
-            quats: vec![[1.0, 0.0, 0.0, 0.0]; 2],
-            colors_lin: vec![[0.8, 0.2, 0.2]; 2],
-            opacities: vec![0.9; 2],
-        },
-        10,
-        (1.0, 1.0),
+    let spv = make_test_spv1(
+        &[[0.0, 0.0, 2.0], [0.5, 0.0, 4.0]],
+        &[[0.1, 0.1, 0.1]; 2],
+        &[[1.0, 0.0, 0.0, 0.0]; 2],
+        &[[0.8, 0.2, 0.2]; 2],
+        &[0.9; 2],
         (64, 64, 64.0),
     );
     let wakes = Arc::new(AtomicUsize::new(0));
@@ -985,7 +1081,7 @@ fn test_update_sort_async_no_stale_wake_when_returning_to_initial_pose() {
     renderer.set_sort_wake_callback(Some(Arc::new(move || {
         wakes_cb.fetch_add(1, Ordering::SeqCst);
     })));
-    renderer.upload_scene(&device, &queue, &packed);
+    renderer.upload_spv1(&device, &queue, &spv);
 
     // Calling with the already-sorted initial pose must not dispatch a sort or wake callback.
     renderer.update_sort_async(&device, &queue, [0.0, 0.0, 1.0], [0.0, 0.0, 0.0], 1.0);
@@ -1167,7 +1263,6 @@ fn test_hybrid_load_scene_json_propagates_anisotropic_bounds_and_metadata() {
 
 #[test]
 fn test_hybrid_negative_cache_skips_missing_splat_retries_until_reload() {
-    use splat_core::{export_metric_ply, Gaussians3D};
     use splat_render::HybridRenderer;
 
     let tmp_dir = std::env::temp_dir().join("splat_render_negative_cache_test");
@@ -1207,14 +1302,14 @@ fn test_hybrid_negative_cache_skips_missing_splat_retries_until_reload() {
     assert_eq!(hybrid.loaded_object_splat_count(), 0);
 
     // Materialize the object splat on disk AFTER failure: cached entry must skip disk retry.
-    let g = Gaussians3D {
-        means: vec![[0.0, 0.0, 5.0]],
-        scales: vec![[1.0, 1.0, 0.2]],
-        quats: vec![[1.0, 0.0, 0.0, 0.0]],
-        colors_lin: vec![[0.2, 0.9, 0.2]],
-        opacities: vec![0.99],
-    };
-    export_metric_ply(&g, 128.0, 128, 128, &obj_dir.join("obj_missing_splat.ply")).unwrap();
+    write_test_3dgs_ply(
+        &[[0.0, 0.0, 5.0]],
+        &[[1.0, 1.0, 0.2]],
+        &[[0.2, 0.9, 0.2]],
+        &[0.99],
+        (128, 128, 128.0),
+        &obj_dir.join("obj_missing_splat.ply"),
+    );
     hybrid.ensure_object_splat_loaded(&device, &queue, "obj_missing");
     hybrid.ensure_fused_loaded(&device, &queue);
     assert_eq!(
@@ -1239,7 +1334,6 @@ fn test_hybrid_negative_cache_skips_missing_splat_retries_until_reload() {
 
 #[test]
 fn test_hybrid_unified_compositor_closer_street_occludes_farther_object() {
-    use splat_core::{export_metric_ply, Gaussians3D};
     use splat_render::{CameraPose, HybridRenderer, HybridViewMode};
 
     let tmp_dir = std::env::temp_dir().join("splat_render_unified_occlusion_test");
@@ -1248,24 +1342,24 @@ fn test_hybrid_unified_compositor_closer_street_occludes_farther_object() {
     std::fs::create_dir_all(&obj_dir).unwrap();
 
     // Closer opaque red street splat at z = 2.0.
-    let street = Gaussians3D {
-        means: vec![[0.0, 0.0, 2.0]],
-        scales: vec![[1.2, 1.2, 0.1]],
-        quats: vec![[1.0, 0.0, 0.0, 0.0]],
-        colors_lin: vec![[1.0, 0.0, 0.0]],
-        opacities: vec![0.99],
-    };
-    export_metric_ply(&street, 128.0, 128, 128, &tmp_dir.join("street.ply")).unwrap();
+    write_test_3dgs_ply(
+        &[[0.0, 0.0, 2.0]],
+        &[[1.2, 1.2, 0.1]],
+        &[[1.0, 0.0, 0.0]],
+        &[0.99],
+        (128, 128, 128.0),
+        &tmp_dir.join("street.ply"),
+    );
 
     // Farther opaque green object splat at z = 5.0 aligned on center pixel.
-    let obj = Gaussians3D {
-        means: vec![[0.0, 0.0, 5.0]],
-        scales: vec![[3.0, 3.0, 0.1]],
-        quats: vec![[1.0, 0.0, 0.0, 0.0]],
-        colors_lin: vec![[0.0, 1.0, 0.0]],
-        opacities: vec![0.99],
-    };
-    export_metric_ply(&obj, 128.0, 128, 128, &obj_dir.join("obj_0_splat.ply")).unwrap();
+    write_test_3dgs_ply(
+        &[[0.0, 0.0, 5.0]],
+        &[[3.0, 3.0, 0.1]],
+        &[[0.0, 1.0, 0.0]],
+        &[0.99],
+        (128, 128, 128.0),
+        &obj_dir.join("obj_0_splat.ply"),
+    );
 
     let manifest_path = tmp_dir.join("scene.json");
     std::fs::write(
@@ -1816,7 +1910,6 @@ fn test_hybrid_blended_mesh_does_not_occlude_opaque_mesh_behind() {
 
 #[test]
 fn test_hybrid_blended_mesh_stays_visible_over_farther_street_splat() {
-    use splat_core::{export_metric_ply, Gaussians3D};
     use splat_render::{CameraPose, HybridRenderer, HybridShading, HybridViewMode};
 
     let tmp_dir = std::env::temp_dir().join("splat_render_blend_over_splat_test");
@@ -1832,14 +1925,14 @@ fn test_hybrid_blended_mesh_stays_visible_over_farther_street_splat() {
     .unwrap();
 
     // Farther opaque green street splat at OpenCV z=12 covering the center pixel.
-    let street = Gaussians3D {
-        means: vec![[0.0, 0.0, 12.0]],
-        scales: vec![[4.0, 4.0, 0.1]],
-        quats: vec![[1.0, 0.0, 0.0, 0.0]],
-        colors_lin: vec![[0.0, 1.0, 0.0]],
-        opacities: vec![0.99],
-    };
-    export_metric_ply(&street, 128.0, 128, 128, &tmp_dir.join("street.ply")).unwrap();
+    write_test_3dgs_ply(
+        &[[0.0, 0.0, 12.0]],
+        &[[4.0, 4.0, 0.1]],
+        &[[0.0, 1.0, 0.0]],
+        &[0.99],
+        (128, 128, 128.0),
+        &tmp_dir.join("street.ply"),
+    );
 
     let manifest_path = tmp_dir.join("scene.json");
     std::fs::write(
@@ -2182,19 +2275,16 @@ fn make_water_test_spv1(
     layer_flags: Vec<u32>,
 ) -> splat_core::Spv1Scene {
     let n = means.len();
-    let packed = pack_scene(
-        &Gaussians3D {
-            means,
-            scales: vec![[0.25, 0.25, 0.05]; n],
-            quats: vec![[1.0, 0.0, 0.0, 0.0]; n],
-            colors_lin,
-            opacities,
-        },
-        10,
-        (1.0, 1.0),
+    let scales = vec![[0.25, 0.25, 0.05]; n];
+    let quats = vec![[1.0, 0.0, 0.0, 0.0]; n];
+    let mut spv = make_test_spv1(
+        &means,
+        &scales,
+        &quats,
+        &colors_lin,
+        &opacities,
         (128, 128, 128.0),
     );
-    let mut spv = splat_core::convert_packed_splat_to_spv1(&packed).expect("convert to spv1");
     spv.layer_flags = layer_flags;
     spv
 }
@@ -2520,7 +2610,6 @@ fn test_waterfall_phase_b_splat_hidden_outside_mask_and_fades_in_mask() {
 
 #[test]
 fn test_water_skips_object_splat_and_hybrid_lazy_loads_flow_and_phase_b() {
-    use splat_core::export_metric_ply;
     use splat_render::{CameraPose, HybridRenderer, SplatWaterUniforms};
 
     let (device, queue) = headless_device_queue();
@@ -2584,22 +2673,22 @@ fn test_water_skips_object_splat_and_hybrid_lazy_loads_flow_and_phase_b() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
     std::fs::create_dir_all(&tmp_dir).unwrap();
 
-    let street = Gaussians3D {
-        means: vec![[0.0, 0.5, 4.0]],
-        scales: vec![[1.5, 1.5, 0.1]],
-        quats: vec![[1.0, 0.0, 0.0, 0.0]],
-        colors_lin: vec![[0.2, 0.5, 0.9]],
-        opacities: vec![0.99],
-    };
-    export_metric_ply(&street, 64.0, 64, 64, &tmp_dir.join("street.ply")).unwrap();
-    let phase_b = Gaussians3D {
-        means: vec![[0.0, 0.0, 4.0]],
-        scales: vec![[1.5, 1.5, 0.1]],
-        quats: vec![[1.0, 0.0, 0.0, 0.0]],
-        colors_lin: vec![[0.95, 0.95, 1.0]],
-        opacities: vec![0.99],
-    };
-    export_metric_ply(&phase_b, 64.0, 64, 64, &tmp_dir.join("phase_b.ply")).unwrap();
+    write_test_3dgs_ply(
+        &[[0.0, 0.5, 4.0]],
+        &[[1.5, 1.5, 0.1]],
+        &[[0.2, 0.5, 0.9]],
+        &[0.99],
+        (64, 64, 64.0),
+        &tmp_dir.join("street.ply"),
+    );
+    write_test_3dgs_ply(
+        &[[0.0, 0.0, 4.0]],
+        &[[1.5, 1.5, 0.1]],
+        &[[0.95, 0.95, 1.0]],
+        &[0.99],
+        (64, 64, 64.0),
+        &tmp_dir.join("phase_b.ply"),
+    );
 
     // Write transparent flow_map.png initially (mask=0)
     let mut flow_img = image::RgbaImage::from_pixel(4, 4, image::Rgba([128, 128, 0, 0]));
@@ -3167,22 +3256,28 @@ fn test_wind_sway_pivots_stagger_dual_axis_and_empty_filter() {
 
 #[test]
 fn test_hybrid_fused_splats_receives_flow_map_sync() {
-    use splat_core::export_metric_ply;
     use splat_render::{CameraPose, HybridRenderer, HybridViewMode};
 
     let tmp_dir = std::env::temp_dir().join("splat_render_fused_flow_sync_test");
     let _ = std::fs::remove_dir_all(&tmp_dir);
     std::fs::create_dir_all(&tmp_dir).unwrap();
 
-    let water_splat = Gaussians3D {
-        means: vec![[0.0, 0.5, 4.0]],
-        scales: vec![[1.5, 1.5, 0.1]],
-        quats: vec![[1.0, 0.0, 0.0, 0.0]],
-        colors_lin: vec![[0.2, 0.5, 0.9]],
-        opacities: vec![0.99],
-    };
-    export_metric_ply(&water_splat, 64.0, 64, 64, &tmp_dir.join("street.ply")).unwrap();
-    export_metric_ply(&water_splat, 64.0, 64, 64, &tmp_dir.join("fused.ply")).unwrap();
+    write_test_3dgs_ply(
+        &[[0.0, 0.5, 4.0]],
+        &[[1.5, 1.5, 0.1]],
+        &[[0.2, 0.5, 0.9]],
+        &[0.99],
+        (64, 64, 64.0),
+        &tmp_dir.join("street.ply"),
+    );
+    write_test_3dgs_ply(
+        &[[0.0, 0.5, 4.0]],
+        &[[1.5, 1.5, 0.1]],
+        &[[0.2, 0.5, 0.9]],
+        &[0.99],
+        (64, 64, 64.0),
+        &tmp_dir.join("fused.ply"),
+    );
     image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 128, 220, 255]))
         .save(tmp_dir.join("flow_map.png"))
         .unwrap();

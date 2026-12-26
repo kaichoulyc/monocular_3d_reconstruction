@@ -257,7 +257,7 @@ fn render_photo_inspector(
             RichText::new(
                 "1. Pick a photo or drag & drop an image (or .ply/.splat/.spv1) onto the canvas.\n\
                  2. Choose Focus (layered subject + background) or Full Scene in the left dock.\n\
-                 3. Click Generate Scene to reconstruct 3D Gaussians locally.",
+                 3. Click Generate to reconstruct 3D Gaussians via the local Python/CUDA backend.",
             )
             .size(11.0)
             .color(pal.muted),
@@ -265,7 +265,7 @@ fn render_photo_inspector(
     });
 
     ui.add_space(10.0);
-    dock_label(ui, pal, "Optional Python / CUDA Bridge");
+    dock_label(ui, pal, "Python / CUDA Bridge");
     ui.add_space(4.0);
     ui.label(
         RichText::new(
@@ -277,6 +277,9 @@ fn render_photo_inspector(
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         if ui.checkbox(&mut state.bridge_enabled, "Enabled").changed() {
+            if !state.bridge_enabled {
+                state.device = crate::pipeline_types::BackendDevice::Offline;
+            }
             worker.send(WorkerCommand::SaveUserConfig(state.to_user_config()));
         }
         if ui
@@ -340,7 +343,7 @@ fn render_photo_inspector(
         );
     } else {
         ui.label(
-            RichText::new("Running standalone (ONNX Runtime + wgpu).")
+            RichText::new("Offline — start the Python/CUDA backend to generate new scenes, or import a .ply / .splat / .spv1.")
                 .size(10.0)
                 .color(pal.muted),
         );
@@ -703,7 +706,7 @@ fn render_mask_inspector(
         .clicked();
     let refine_req = ui
         .add_enabled(
-            idle && (bridge_mask_active || (state.models_ready && state.segment_result.is_some())),
+            idle && bridge_mask_active,
             Button::new(if state.biref_busy {
                 "Refining Edges…"
             } else {
@@ -804,81 +807,60 @@ fn render_mask_inspector(
                         Err(err) => state.error_banner = Some(err),
                     }
                 }
-            } else if let Some(seg) = state.segment_result.clone() {
-                state.biref_busy = true;
-                state.busy_task = Some(ActiveTask::RefiningEdges);
-                worker.send(WorkerCommand::RefineBiRefNet {
-                    source_rgb: Arc::new(seg.source_rgb.clone()),
-                    current_mask: mask,
-                    compute_device: state.compute_device,
-                });
             }
         }
     }
 
     ui.add_space(10.0);
-    if accent_button(
-        ui,
-        pal,
-        "Reconstruct 3D",
-        idle && (bridge_mask_active || (state.models_ready && state.segment_result.is_some())),
-        true,
-    )
-    .clicked()
-    {
-        if bridge_mask_active {
-            if let (Some(job_id), Some(ed)) =
-                (state.bridge_job_id.clone(), state.mask_editor.as_ref())
-            {
-                let mask = ed.export_mask();
-                let settings = ed.mask_settings();
-                match encode_gray_png(&mask) {
-                    Ok(mask_png) => {
-                        state.mode = AppMode::SubjectFocus;
-                        state.last_pipeline_mode = Some(AppMode::SubjectFocus);
-                        state.last_pipeline_was_bridge_full = false;
-                        state.error_banner = None;
-                        state.info_banner = None;
-                        state.busy_task = Some(ActiveTask::Reconstructing);
-                        state.cancelling = false;
-                        state.current_stage = Some(if settings.inpaint_bg {
-                            "inpaint".to_string()
-                        } else {
-                            "predict_bg".to_string()
-                        });
-                        state.stage_started_at = Some(Instant::now());
-                        state.progress_pct = Some(10);
-                        state.status_message = if settings.inpaint_bg {
-                            "Inpainting background (CUDA Bridge)…".to_string()
-                        } else {
-                            "Reconstructing background 3D (CUDA Bridge)…".to_string()
-                        };
-                        let cache_dir = worker.data_dir().join("bridge_cache");
-                        let source_name = state.active_photo_name.clone();
-                        worker.send(WorkerCommand::BridgeReconstructLayered {
-                            url: state.bridge_url.clone(),
-                            job_id,
-                            mask_png,
-                            settings,
-                            cache_dir,
-                            source_name,
-                        });
-                    }
-                    Err(err) => state.error_banner = Some(err),
+    if accent_button(ui, pal, "Reconstruct 3D", idle && bridge_mask_active, true).clicked() {
+        if let (Some(job_id), Some(ed)) = (state.bridge_job_id.clone(), state.mask_editor.as_ref())
+        {
+            let mask = ed.export_mask();
+            let settings = ed.mask_settings();
+            match encode_gray_png(&mask) {
+                Ok(mask_png) => {
+                    state.mode = AppMode::SubjectFocus;
+                    state.last_pipeline_mode = Some(AppMode::SubjectFocus);
+                    state.last_pipeline_was_bridge_full = false;
+                    state.error_banner = None;
+                    state.info_banner = None;
+                    state.busy_task = Some(ActiveTask::Reconstructing);
+                    state.cancelling = false;
+                    state.current_stage = Some(if settings.inpaint_bg {
+                        "inpaint".to_string()
+                    } else {
+                        "predict_bg".to_string()
+                    });
+                    state.stage_started_at = Some(Instant::now());
+                    state.progress_pct = Some(10);
+                    state.status_message = if settings.inpaint_bg {
+                        "Inpainting background (CUDA Bridge)…".to_string()
+                    } else {
+                        "Reconstructing background 3D (CUDA Bridge)…".to_string()
+                    };
+                    let cache_dir = worker.data_dir().join("bridge_cache");
+                    let source_name = state.active_photo_name.clone();
+                    worker.send(WorkerCommand::BridgeReconstructLayered {
+                        url: state.bridge_url.clone(),
+                        job_id,
+                        mask_png,
+                        settings,
+                        cache_dir,
+                        source_name,
+                    });
                 }
+                Err(err) => state.error_banner = Some(err),
             }
-        } else if let Some(cmd) = state.reconstruct_layered_command() {
-            worker.send(cmd);
         }
     }
-    if !bridge_mask_active && !state.models_ready {
+    if !bridge_mask_active {
         ui.add_space(6.0);
         let note = if state.show_no_subject_banner && bridge_ok && gs_ok {
             "Server job is no longer active — return to Photo to run Generate again, or click Switch to Full Scene."
         } else if bridge_ok {
             "Server job is no longer active — return to Photo to run Generate again (or Export Focus PNG)."
         } else {
-            "Server job is no longer active and bridge is disconnected — reconnect the bridge, download local ONNX models, or return to Photo."
+            "Bridge is disconnected — reconnect the Python/CUDA backend or return to Photo."
         };
         ui.label(RichText::new(note).size(10.5).color(pal.signal_warn));
         ui.add_space(4.0);
@@ -896,7 +878,7 @@ fn render_mask_inspector(
         ui.add_space(4.0);
         if ui
             .add_enabled(
-                idle && ((bridge_ok && gs_ok) || state.models_ready),
+                idle && bridge_ok && gs_ok,
                 Button::new("Switch to Full Scene"),
             )
             .clicked()
@@ -957,8 +939,6 @@ fn render_mask_inspector(
                         cache_dir,
                     });
                 }
-            } else if let Some(cmd) = state.switch_to_full_scene_command() {
-                worker.send(cmd);
             }
         }
     }
@@ -1006,24 +986,15 @@ fn render_scene_inspector(
     let sh_deg = spv.as_ref().map(|s| s.sh_degree).unwrap_or(0);
     let total_s: f32 = state.stage_timings.iter().map(|t| t.seconds).sum();
 
-    ui.columns(2, |cols| {
+    let t_lbl = if total_s > 0.01 {
+        format!("{total_s:.1}s")
+    } else {
+        "—".to_string()
+    };
+    ui.columns(3, |cols| {
         kpi_card(&mut cols[0], pal, "SPLATS", &format!("{count}"));
         kpi_card(&mut cols[1], pal, "SH DEGREE", &format!("SH{sh_deg}"));
-    });
-    ui.add_space(4.0);
-    ui.columns(2, |cols| {
-        let pred = state
-            .scene_result
-            .as_ref()
-            .map(|r| format!("{}", r.merged.means.len()))
-            .unwrap_or_else(|| "—".to_string());
-        kpi_card(&mut cols[0], pal, "PREDICTED", &pred);
-        let t_lbl = if total_s > 0.01 {
-            format!("{total_s:.1}s")
-        } else {
-            "—".to_string()
-        };
-        kpi_card(&mut cols[1], pal, "BUILD TIME", &t_lbl);
+        kpi_card(&mut cols[2], pal, "BUILD TIME", &t_lbl);
     });
 
     ui.add_space(10.0);

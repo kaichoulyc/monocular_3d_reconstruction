@@ -591,7 +591,6 @@ def _attach_bundle_urls(paths: AutosavePaths, scene: dict[str, object]) -> None:
     if (paths.hybrid_dir / "scene.json").is_file():
         scene["has_hybrid"] = True
         scene["hybrid_scene_url"] = f"{paths.url_prefix}/hybrid/scene.json"
-        scene["hybrid_url"] = f"/?hybrid={paths.url_prefix}/hybrid/scene.json"
     else:
         scene["has_hybrid"] = False
     scene["autosave_folder"] = paths.folder_name

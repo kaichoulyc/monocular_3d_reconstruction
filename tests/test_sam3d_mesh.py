@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import numpy as np
 import torch
 
@@ -20,7 +18,6 @@ from splat_studio.scene_objects.mesh_export import (
     align_mesh_with_pose,
     transform_mesh_to_opencv,
 )
-from splat_studio.scene_objects.serve import build_hybrid_app
 
 
 def _make_sphere_sparse_features(
@@ -141,26 +138,3 @@ def test_mesh_transform_and_pose_alignment() -> None:
     pivot = np.array([0.0, 0.0, 5.0], dtype=np.float64)
     m_aligned = align_mesh_with_pose(m_cv, (params, pivot))
     assert np.allclose(m_aligned.vertices[:, 2], 5.5, atol=1e-4)
-
-
-def test_build_hybrid_app_mounts_scene_and_web(tmp_path: Path) -> None:
-    """Verify FastAPI viewer app mounts /scene and web root cleanly."""
-    hybrid = tmp_path / "hybrid"
-    web = tmp_path / "web"
-    hybrid.mkdir()
-    web.mkdir()
-    (hybrid / "scene.json").write_text("{}", encoding="utf-8")
-    (web / "index.html").write_text("<html></html>", encoding="utf-8")
-    (web / "hybrid.html").write_text("<html></html>", encoding="utf-8")
-    app = build_hybrid_app(hybrid, web_dir=web)
-    paths = {str(getattr(r, "path", "")) for r in app.routes}
-    assert "/scene" in paths
-    assert "" in paths or "/" in paths
-
-
-def test_legacy_hybrid_html_redirects_to_unified_studio() -> None:
-    """Verify web/hybrid.html redirects legacy ?scene= URLs to /?hybrid=."""
-    hybrid_html = Path(__file__).resolve().parents[1] / "web" / "hybrid.html"
-    text = hybrid_html.read_text(encoding="utf-8")
-    assert "window.location.replace" in text
-    assert "/?hybrid=" in text

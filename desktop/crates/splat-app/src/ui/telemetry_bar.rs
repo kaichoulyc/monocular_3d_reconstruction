@@ -1,8 +1,8 @@
 //! 32px bottom Optical Darkroom TelemetryBar with proportional stage meter & expandable cards.
 
 use egui::{Align, CornerRadius, Frame as EguiFrame, Layout, Margin, RichText, Stroke, Vec2};
-use splat_infer::StageTiming;
 
+use crate::pipeline_types::StageTiming;
 use crate::state::{AppMode, AppState, ViewTab};
 use crate::theme::{dock_label, StudioPalette};
 
@@ -424,8 +424,8 @@ mod tests {
     fn expanded_telemetry_bar_keeps_all_stage_cards_inside_viewport() {
         let ctx = egui::Context::default();
         let pal = StudioPalette::from_config(
-            splat_models::ThemeMode::Dark,
-            splat_models::AccentPreset::Amber,
+            splat_core::ThemeMode::Dark,
+            splat_core::AccentPreset::Amber,
         );
         let mut state = AppState::new();
         state.telemetry_expanded = true;

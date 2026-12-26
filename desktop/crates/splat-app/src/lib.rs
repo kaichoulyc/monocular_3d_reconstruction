@@ -3,6 +3,7 @@
 pub mod bridge_launcher;
 pub mod flow_brush;
 pub mod mask_canvas;
+pub mod pipeline_types;
 pub mod state;
 pub mod theme;
 pub mod ui;
@@ -13,8 +14,9 @@ pub use mask_canvas::{
     downscale_rgb_preview, MaskEditorState, MaskInteractionMode, MaskTool, MaskView,
     SamApplyAction, SamPoint, MAX_PREVIEW_EDGE, MAX_UNDO_STEPS,
 };
+pub use pipeline_types::{BackendDevice, PipelineEvent, SegmentResult, StageTiming};
 pub use state::{
     ActiveTask, AppMode, AppState, ExportKind, HybridUiState, SavedSceneEntry, SavedSceneOrigin,
-    SourceItem, SourceKind, StageView, ViewTab, WorkerCommand, WorkerEvent, DEFAULT_SPLAT_LIMIT,
-    EXAMPLE_DISPLAY_NAME, EXAMPLE_WEBP_BYTES, PREVIEW_MAX_EDGE,
+    SourceItem, SourceKind, StageView, ViewTab, WorkerCommand, WorkerEvent, EXAMPLE_DISPLAY_NAME,
+    EXAMPLE_WEBP_BYTES, PREVIEW_MAX_EDGE,
 };

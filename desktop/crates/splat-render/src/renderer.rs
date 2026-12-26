@@ -5,7 +5,7 @@ use std::sync::{mpsc, Arc};
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Vec3};
-use splat_core::{convert_packed_splat_to_spv1, PackedScene, Spv1Scene};
+use splat_core::Spv1Scene;
 use thiserror::Error;
 
 use crate::camera::{
@@ -599,23 +599,6 @@ impl SplatRenderer {
     /// Return `true` if the uploaded scene defaults to `Free 3D` navigation (e.g. negative-Z `.ply`).
     pub fn prefers_free_camera(&self) -> bool {
         self.scene_meta.is_some_and(|m| m.default_free_camera)
-    }
-
-    /// Upload a legacy 32-byte-per-splat [`PackedScene`] by converting to [`Spv1Scene`].
-    pub fn upload_scene(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        scene: &PackedScene,
-    ) {
-        if scene.splat_count == 0 || scene.splat_bytes.len() < 32 {
-            self.clear_scene();
-            return;
-        }
-        match convert_packed_splat_to_spv1(scene) {
-            Ok(spv) => self.upload_spv1(device, queue, &spv),
-            Err(_) => self.clear_scene(),
-        }
     }
 
     /// Upload a GPU-ready [`Spv1Scene`] (SH0–SH3) and perform an initial back-to-front depth sort.
@@ -1351,25 +1334,97 @@ pub fn opencv_look_at_rot(position: [f32; 3], target: [f32; 3]) -> Mat3 {
 mod tests {
     use super::*;
     use crate::camera::framed_to_free;
-    use splat_core::{pack_scene, Gaussians3D};
+
+    fn linear_to_srgb_f32(v: f32) -> f32 {
+        let c = v.clamp(0.0, 1.0);
+        if c <= 0.0031308 {
+            12.92 * c
+        } else {
+            1.055 * c.powf(1.0 / 2.4) - 0.055
+        }
+    }
+
+    fn make_test_spv1(
+        means: &[[f32; 3]],
+        scales: &[[f32; 3]],
+        quats: &[[f32; 4]],
+        colors_lin: &[[f32; 3]],
+        opacities: &[f32],
+        cam: (u32, u32, f32),
+    ) -> Spv1Scene {
+        let (width, height, focal) = cam;
+        let sx = f64::from(width.max(1)) / (2.0 * f64::from(focal.max(1.0)));
+        let sy = f64::from(height.max(1)) / (2.0 * f64::from(focal.max(1.0)));
+        let sh_c0 = (1.0_f64 / (4.0 * std::f64::consts::PI)).sqrt() as f32;
+        let count = means.len();
+        let header = format!(
+            "ply\n\
+             format binary_little_endian 1.0\n\
+             element vertex {count}\n\
+             property float x\n\
+             property float y\n\
+             property float z\n\
+             property float f_dc_0\n\
+             property float f_dc_1\n\
+             property float f_dc_2\n\
+             property float opacity\n\
+             property float scale_0\n\
+             property float scale_1\n\
+             property float scale_2\n\
+             property float rot_0\n\
+             property float rot_1\n\
+             property float rot_2\n\
+             property float rot_3\n\
+             end_header\n"
+        );
+        let mut bytes = Vec::with_capacity(header.len() + count * 14 * 4);
+        bytes.extend_from_slice(header.as_bytes());
+        for i in 0..count {
+            let p = means[i];
+            let s = scales[i];
+            let q = quats[i];
+            let c = colors_lin[i];
+            let a = opacities[i].clamp(1e-5, 1.0 - 1e-4);
+            let vals = [
+                (f64::from(p[0]) * sx) as f32,
+                (f64::from(p[1]) * sy) as f32,
+                p[2],
+                (linear_to_srgb_f32(c[0]) - 0.5) / sh_c0,
+                (linear_to_srgb_f32(c[1]) - 0.5) / sh_c0,
+                (linear_to_srgb_f32(c[2]) - 0.5) / sh_c0,
+                (a / (1.0 - a)).ln(),
+                (f64::from(s[0].max(1e-6)) * sx).ln() as f32,
+                (f64::from(s[1].max(1e-6)) * sy).ln() as f32,
+                s[2].max(1e-6).ln(),
+                q[0],
+                q[1],
+                q[2],
+                q[3],
+            ];
+            for v in vals {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let mut spv =
+            splat_core::import_ply_bytes_to_spv1(&bytes, 1024).expect("import test 3dgs ply");
+        spv.apply_camera_metadata(Some(width), Some(height), Some(focal), None);
+        spv.center_depth = splat_core::center_depth_metric(&spv.pos_alpha, spv.count, 1.0);
+        spv
+    }
 
     #[test]
     fn test_framed_and_free_render_match_on_portrait_400x900_at_zoom_2() {
         let (device, queue) = create_headless_device().expect("headless wgpu device");
         let mut renderer = SplatRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
-        let packed = pack_scene(
-            &Gaussians3D {
-                means: vec![[0.0, 0.0, 4.0]],
-                scales: vec![[0.35, 0.35, 0.05]],
-                quats: vec![[1.0, 0.0, 0.0, 0.0]],
-                colors_lin: vec![[0.9, 0.25, 0.2]],
-                opacities: vec![0.98],
-            },
-            10,
-            (1.0, 1.0),
+        let spv = make_test_spv1(
+            &[[0.0, 0.0, 4.0]],
+            &[[0.35, 0.35, 0.05]],
+            &[[1.0, 0.0, 0.0, 0.0]],
+            &[[0.9, 0.25, 0.2]],
+            &[0.98],
             (1280, 720, 720.0),
         );
-        renderer.upload_scene(&device, &queue, &packed);
+        renderer.upload_spv1(&device, &queue, &spv);
 
         let cam = CameraState {
             yaw: 0.0,
@@ -1407,19 +1462,15 @@ mod tests {
     fn test_update_sort_async_clears_pending_sort_when_not_needed() {
         let (device, queue) = create_headless_device().expect("headless wgpu device");
         let mut renderer = SplatRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
-        let packed = pack_scene(
-            &Gaussians3D {
-                means: vec![[0.0, 0.0, 4.0], [0.5, 0.0, 6.0]],
-                scales: vec![[0.1, 0.1, 0.1]; 2],
-                quats: vec![[1.0, 0.0, 0.0, 0.0]; 2],
-                colors_lin: vec![[0.8, 0.2, 0.2]; 2],
-                opacities: vec![0.9; 2],
-            },
-            10,
-            (1.0, 1.0),
+        let spv = make_test_spv1(
+            &[[0.0, 0.0, 4.0], [0.5, 0.0, 6.0]],
+            &[[0.1, 0.1, 0.1]; 2],
+            &[[1.0, 0.0, 0.0, 0.0]; 2],
+            &[[0.8, 0.2, 0.2]; 2],
+            &[0.9; 2],
             (64, 64, 64.0),
         );
-        renderer.upload_scene(&device, &queue, &packed);
+        renderer.upload_spv1(&device, &queue, &spv);
         assert!(!renderer.async_sorter.is_in_flight());
 
         // Seed a stale queued sort pose from an earlier frame while camera is back at initial pose.
@@ -1443,19 +1494,15 @@ mod tests {
     fn test_clear_scene_bumps_generation_and_drops_sorter_positions() {
         let (device, queue) = create_headless_device().expect("headless wgpu device");
         let mut renderer = SplatRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
-        let packed = pack_scene(
-            &Gaussians3D {
-                means: vec![[0.0, 0.0, 4.0], [0.5, 0.0, 6.0]],
-                scales: vec![[0.1, 0.1, 0.1]; 2],
-                quats: vec![[1.0, 0.0, 0.0, 0.0]; 2],
-                colors_lin: vec![[0.8, 0.2, 0.2]; 2],
-                opacities: vec![0.9; 2],
-            },
-            10,
-            (1.0, 1.0),
+        let spv = make_test_spv1(
+            &[[0.0, 0.0, 4.0], [0.5, 0.0, 6.0]],
+            &[[0.1, 0.1, 0.1]; 2],
+            &[[1.0, 0.0, 0.0, 0.0]; 2],
+            &[[0.8, 0.2, 0.2]; 2],
+            &[0.9; 2],
             (64, 64, 64.0),
         );
-        renderer.upload_scene(&device, &queue, &packed);
+        renderer.upload_spv1(&device, &queue, &spv);
         let gen_before = renderer.scene_generation;
         let weak_old = Arc::downgrade(&renderer.positions_cpu);
         assert!(weak_old.strong_count() >= 2);

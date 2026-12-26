@@ -2,7 +2,6 @@
 
 pub mod effects_panel;
 pub mod left_dock;
-pub mod model_setup;
 pub mod point_cloud_panel;
 pub mod right_inspector;
 pub mod shortcuts;
@@ -15,16 +14,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use egui::{Color32, Key};
-use splat_infer::ExecutionDevice;
-use splat_models::UserConfig;
+use splat_core::UserConfig;
 use splat_render::{CameraState, ObjectDisplayMode, SplatRenderer};
 
 use crate::flow_brush::{show_flow_brush_modal, FlowBrushState};
 use crate::mask_canvas::MAX_PREVIEW_EDGE;
+use crate::pipeline_types::BackendDevice;
 use crate::state::{
     apply_hybrid_display_shortcut, is_autosave_or_hybrid_dir, is_supported_image_path, ActiveTask,
-    AppState, StageView, ViewTab, WorkerCommand, WorkerEvent, EXAMPLE_DISPLAY_NAME,
-    EXAMPLE_WEBP_BYTES,
+    AppState, ViewTab, WorkerCommand, WorkerEvent, EXAMPLE_DISPLAY_NAME, EXAMPLE_WEBP_BYTES,
 };
 use crate::theme::{apply_optical_darkroom_theme, StudioPalette};
 use crate::worker::{ensure_sample_photo_path, validate_image_header, WorkerHandle};
@@ -67,7 +65,7 @@ pub struct SplatStudioApp {
 }
 
 impl SplatStudioApp {
-    /// Initialize `SplatStudioApp`, register `wgpu` callback resources, probe bridge, and check models.
+    /// Initialize `SplatStudioApp`, register `wgpu` callback resources, and start backend probe.
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let initial_state = AppState::new();
         apply_optical_darkroom_theme(&cc.egui_ctx, initial_state.theme, initial_state.accent);
@@ -96,12 +94,8 @@ impl SplatStudioApp {
             state.apply_user_config(&cfg);
             apply_optical_darkroom_theme(&cc.egui_ctx, state.theme, state.accent);
         }
-        state.busy_task = Some(ActiveTask::CheckingModels);
-        // Queue preset loading before model checks so active_cancel stays bound to CheckOrDownloadModels.
         worker.send(WorkerCommand::LoadPointCloudPresets);
-        worker.send(WorkerCommand::CheckOrDownloadModels {
-            skip_auto_download_if_bridge_ready: true,
-        });
+        worker.send(WorkerCommand::StartupBridgeAndAutosaves);
 
         Self {
             state,
@@ -555,7 +549,7 @@ impl eframe::App for SplatStudioApp {
 
         show_shortcuts_dialog(&ctx, &pal, &mut self.state.shortcuts_open);
 
-        if self.state.busy_task.is_some() && self.state.stage != StageView::ModelSetup {
+        if self.state.busy_task.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
         }
     }
@@ -677,75 +671,37 @@ fn select_preferred_adapter(
         })
 }
 
-/// Return `(dot_color, badge_label, hover_tooltip)` for the active ONNX execution device.
-pub fn device_badge_copy(device: &ExecutionDevice) -> (Color32, String, String) {
-    let ok = Color32::from_rgb(52, 211, 153);
-    let amber = Color32::from_rgb(245, 158, 11);
+/// Return `(dot_color, badge_label, hover_tooltip)` for the active backend status.
+pub fn device_badge_copy(device: &BackendDevice) -> (Color32, String, String) {
     match device {
-        ExecutionDevice::DirectMl => (
-            ok,
-            "GPU: DirectML".to_string(),
-            "ONNX Runtime DirectML GPU acceleration (full-resolution LaMa falls back to CPU EP automatically if needed)."
+        BackendDevice::Cuda => (
+            Color32::from_rgb(52, 211, 153),
+            device.label(),
+            "Connected to local Python/CUDA backend bridge (SAM 3, gs-refine, SAM 3D, Effects unlocked)."
                 .to_string(),
         ),
-        ExecutionDevice::CoreMl => (
-            ok,
-            "GPU: CoreML".to_string(),
-            "ONNX Runtime CoreML GPU acceleration (CPUAndGPU + MLProgram).".to_string(),
+        BackendDevice::Mps => (
+            Color32::from_rgb(56, 189, 248),
+            device.label(),
+            "Connected to local Python backend bridge running on Apple Silicon (MPS / Metal)."
+                .to_string(),
         ),
-        ExecutionDevice::CpuDefault => (
-            ok,
-            cpu_default_label().to_string(),
-            cpu_default_tooltip().to_string(),
-        ),
-        ExecutionDevice::CpuForced => (
+        BackendDevice::Cpu => (
             Color32::from_rgb(96, 165, 250),
-            "CPU only (manual)".to_string(),
-            "Manual CPU mode selected in Compute Device. ONNX inference runs on CPU without attempting GPU acceleration."
+            device.label(),
+            "Connected to local Python backend bridge running on CPU.".to_string(),
+        ),
+        BackendDevice::Other(_) => (
+            Color32::from_rgb(96, 165, 250),
+            device.label(),
+            "Connected to local Python backend bridge.".to_string(),
+        ),
+        BackendDevice::Offline => (
+            Color32::from_rgb(139, 147, 161),
+            device.label(),
+            "Offline viewer & import mode. Start the Python/CUDA backend to reconstruct new 3D scenes."
                 .to_string(),
         ),
-        ExecutionDevice::CpuFallback(reason) => (
-            amber,
-            cpu_fallback_label().to_string(),
-            cpu_fallback_tooltip(reason),
-        ),
-    }
-}
-
-fn cpu_default_label() -> &'static str {
-    #[cfg(target_os = "macos")]
-    {
-        "CPU (Apple Silicon)"
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        "CPU"
-    }
-}
-
-fn cpu_default_tooltip() -> &'static str {
-    #[cfg(target_os = "macos")]
-    {
-        "ONNX inference runs on Apple Silicon CPU (MLAS/NEON); 3D rendering and video export use Metal and VideoToolbox."
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        "ONNX inference runs on CPU."
-    }
-}
-
-fn cpu_fallback_label() -> &'static str {
-    #[cfg(target_os = "macos")]
-    {
-        "CPU fallback — CoreML unavailable"
-    }
-    #[cfg(target_os = "windows")]
-    {
-        "CPU fallback — DirectML unavailable"
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        "CPU fallback — GPU unavailable"
     }
 }
 
@@ -755,19 +711,4 @@ pub(crate) fn is_plain_hybrid_shortcut_input(
     secondary_down: bool,
 ) -> bool {
     !modifiers.shift && !secondary_down && !modifiers.ctrl && !modifiers.command && !modifiers.alt
-}
-
-fn cpu_fallback_tooltip(reason: &str) -> String {
-    #[cfg(target_os = "macos")]
-    {
-        format!("CoreML unavailable or failed; running on CPU EP.\nReason: {reason}")
-    }
-    #[cfg(target_os = "windows")]
-    {
-        format!("DirectML unavailable or failed; running on CPU EP.\nReason: {reason}")
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        format!("GPU acceleration unavailable or failed; running on CPU EP.\nReason: {reason}")
-    }
 }

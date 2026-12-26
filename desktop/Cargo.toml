@@ -2,8 +2,6 @@
 resolver = "2"
 members = [
     "crates/splat-core",
-    "crates/splat-models",
-    "crates/splat-infer",
     "crates/splat-render",
     "crates/splat-video",
     "crates/splat-bridge",

@@ -3,8 +3,84 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 
-use splat_core::{pack_scene, Gaussians3D};
+use splat_core::Spv1Scene;
 use splat_render::{create_headless_device, SplatRenderer};
+
+fn linear_to_srgb_f32(v: f32) -> f32 {
+    let c = v.clamp(0.0, 1.0);
+    if c <= 0.0031308 {
+        12.92 * c
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+fn make_test_spv1(
+    means: &[[f32; 3]],
+    scales: &[[f32; 3]],
+    quats: &[[f32; 4]],
+    colors_lin: &[[f32; 3]],
+    opacities: &[f32],
+    cam: (u32, u32, f32),
+) -> Spv1Scene {
+    let (width, height, focal) = cam;
+    let sx = f64::from(width.max(1)) / (2.0 * f64::from(focal.max(1.0)));
+    let sy = f64::from(height.max(1)) / (2.0 * f64::from(focal.max(1.0)));
+    let sh_c0 = (1.0_f64 / (4.0 * std::f64::consts::PI)).sqrt() as f32;
+    let count = means.len();
+    let header = format!(
+        "ply\n\
+         format binary_little_endian 1.0\n\
+         element vertex {count}\n\
+         property float x\n\
+         property float y\n\
+         property float z\n\
+         property float f_dc_0\n\
+         property float f_dc_1\n\
+         property float f_dc_2\n\
+         property float opacity\n\
+         property float scale_0\n\
+         property float scale_1\n\
+         property float scale_2\n\
+         property float rot_0\n\
+         property float rot_1\n\
+         property float rot_2\n\
+         property float rot_3\n\
+         end_header\n"
+    );
+    let mut bytes = Vec::with_capacity(header.len() + count * 14 * 4);
+    bytes.extend_from_slice(header.as_bytes());
+    for i in 0..count {
+        let p = means[i];
+        let s = scales[i];
+        let q = quats[i];
+        let c = colors_lin[i];
+        let a = opacities[i].clamp(1e-5, 1.0 - 1e-4);
+        let vals = [
+            (f64::from(p[0]) * sx) as f32,
+            (f64::from(p[1]) * sy) as f32,
+            p[2],
+            (linear_to_srgb_f32(c[0]) - 0.5) / sh_c0,
+            (linear_to_srgb_f32(c[1]) - 0.5) / sh_c0,
+            (linear_to_srgb_f32(c[2]) - 0.5) / sh_c0,
+            (a / (1.0 - a)).ln(),
+            (f64::from(s[0].max(1e-6)) * sx).ln() as f32,
+            (f64::from(s[1].max(1e-6)) * sy).ln() as f32,
+            s[2].max(1e-6).ln(),
+            q[0],
+            q[1],
+            q[2],
+            q[3],
+        ];
+        for v in vals {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let mut spv = splat_core::import_ply_bytes_to_spv1(&bytes, 1024).expect("import test 3dgs ply");
+    spv.apply_camera_metadata(Some(width), Some(height), Some(focal), None);
+    spv.center_depth = splat_core::center_depth_metric(&spv.pos_alpha, spv.count, 1.0);
+    spv
+}
 #[cfg(target_os = "windows")]
 use splat_video::map_mf_hresult;
 use splat_video::{
@@ -161,19 +237,15 @@ fn test_mf_missing_codec_maps_to_media_feature_pack_error() {
 fn test_export_loop_mp4_with_renderer_and_cancel_cleanup() {
     let (device, queue) = create_headless_device().expect("wgpu device");
     let mut renderer = SplatRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
-    let scene = pack_scene(
-        &Gaussians3D {
-            means: vec![[0.0, 0.0, 2.0]],
-            scales: vec![[0.25, 0.25, 0.05]],
-            quats: vec![[1.0, 0.0, 0.0, 0.0]],
-            colors_lin: vec![[1.0, 0.1, 0.1]],
-            opacities: vec![0.99],
-        },
-        10,
-        (1.0, 1.0),
+    let scene = make_test_spv1(
+        &[[0.0, 0.0, 2.0]],
+        &[[0.25, 0.25, 0.05]],
+        &[[1.0, 0.0, 0.0, 0.0]],
+        &[[1.0, 0.1, 0.1]],
+        &[0.99],
         (129, 97, 128.0),
     );
-    renderer.upload_scene(&device, &queue, &scene);
+    renderer.upload_spv1(&device, &queue, &scene);
 
     let tmp = TempDir::new("export_loop");
     let cancel_path = tmp.path().join("cancelled.mp4");

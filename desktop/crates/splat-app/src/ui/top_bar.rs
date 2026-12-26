@@ -4,9 +4,10 @@ use egui::{
     Align, Button, Color32, CornerRadius, Frame as EguiFrame, Layout, Margin, RichText, Stroke,
     Vec2,
 };
-use splat_models::{AccentPreset, ThemeMode};
+use splat_core::{AccentPreset, ThemeMode};
 
-use crate::state::{AppState, StageView, ViewTab, WorkerCommand};
+use crate::pipeline_types::BackendDevice;
+use crate::state::{AppState, ViewTab, WorkerCommand};
 use crate::theme::{
     accent_colors, accent_label, dock_label, seg_track_frame, segmented_option, status_pill,
     StudioPalette,
@@ -258,50 +259,8 @@ pub fn render_top_bar(
                         state.zen_mode = !state.zen_mode;
                     }
 
-                    let setup_lbl = if state.stage == StageView::ModelSetup {
-                        "Close"
-                    } else {
-                        "Models"
-                    };
-                    if ui
-                        .add_enabled(
-                            state.can_toggle_model_setup(),
-                            Button::new(RichText::new(setup_lbl).size(11.0).color(pal.text))
-                                .fill(pal.elevated)
-                                .stroke(Stroke::new(1.0, pal.border))
-                                .corner_radius(CornerRadius::same(5)),
-                        )
-                        .clicked()
-                    {
-                        if state.stage == StageView::ModelSetup && state.can_run_pipeline() {
-                            state.stage = if state.has_scene() {
-                                StageView::Viewport3D
-                            } else if state.has_mask() {
-                                StageView::MaskEditor
-                            } else {
-                                StageView::Empty
-                            };
-                        } else {
-                            state.stage = StageView::ModelSetup;
-                        }
-                    }
-
                     // Device / Bridge pill
-                    if state.bridge_ready() {
-                        let dev = state
-                            .bridge_status
-                            .as_ref()
-                            .and_then(|s| s.device.as_deref())
-                            .unwrap_or("CUDA")
-                            .to_ascii_uppercase();
-                        status_pill(
-                            ui,
-                            pal,
-                            pal.signal_ok,
-                            &format!("BRIDGE · {dev}"),
-                            "Connected to local Python/CUDA backend bridge (SAM 3, gs-refine, SAM 3D, Effects unlocked).",
-                        );
-                    } else if state.bridge_starting {
+                    if state.bridge_starting && state.bridge_enabled {
                         status_pill(
                             ui,
                             pal,
@@ -310,12 +269,22 @@ pub fn render_top_bar(
                             "Starting local Python/CUDA backend (cold PyTorch/CUDA startup takes ~15–25s)…",
                         );
                     } else {
-                        let (dot, lbl, tip) = device_badge_copy(&state.device);
+                        let (dot, lbl, tip) = device_badge_copy(effective_badge_device(state));
                         status_pill(ui, pal, dot, &lbl, &tip);
                     }
                 });
             });
         });
+}
+
+/// Return the device badge to render, falling back to [`BackendDevice::Offline`]
+/// whenever the bridge is disabled or not ready.
+pub fn effective_badge_device(state: &AppState) -> &BackendDevice {
+    if state.bridge_ready() {
+        &state.device
+    } else {
+        &BackendDevice::Offline
+    }
 }
 
 fn icon_toggle(
