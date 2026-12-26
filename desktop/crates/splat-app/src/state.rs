@@ -106,6 +106,8 @@ pub struct HybridUiState {
     pub scene_json_path: Option<PathBuf>,
     pub bridge_scene_ref: Option<String>,
     pub street_has_backup: bool,
+    pub home_fov_deg: f32,
+    pub home_pivot_depth_m: f32,
     pub fps: Option<u32>,
     pub needs_reload: bool,
     pub sub_tab_effects: bool,
@@ -137,6 +139,8 @@ impl Default for HybridUiState {
             scene_json_path: None,
             bridge_scene_ref: None,
             street_has_backup: false,
+            home_fov_deg: 45.0,
+            home_pivot_depth_m: 20.0,
             fps: None,
             needs_reload: false,
             sub_tab_effects: true,
@@ -599,6 +603,54 @@ impl AppState {
         }
     }
 
+    /// Return the active scene's photo-matched home [`FreeCameraState`].
+    pub fn home_free_camera(&self) -> FreeCameraState {
+        if self.view_tab == ViewTab::Hybrid && self.has_hybrid() {
+            let z = self.hybrid_ui.home_pivot_depth_m.max(0.5);
+            return FreeCameraState {
+                target: [0.0, 0.0, z],
+                distance: z,
+                yaw: 0.0,
+                pitch: 0.0,
+                fov_deg: self.hybrid_ui.home_fov_deg.clamp(5.0, 140.0),
+            };
+        }
+        if let Some(spv) = self.active_spv1() {
+            if spv.default_free_camera {
+                let (lo, hi) = spv.bounds();
+                let center = [
+                    0.5 * (lo[0] + hi[0]),
+                    0.5 * (lo[1] + hi[1]),
+                    0.5 * (lo[2] + hi[2]),
+                ];
+                let ext = [
+                    (hi[0] - lo[0]).abs(),
+                    (hi[1] - lo[1]).abs(),
+                    (hi[2] - lo[2]).abs(),
+                ];
+                let radius =
+                    (0.5 * (ext[0] * ext[0] + ext[1] * ext[1] + ext[2] * ext[2]).sqrt()).max(0.25);
+                let dist = (radius / 22.5_f32.to_radians().sin()).max(0.5) * 1.1;
+                return FreeCameraState {
+                    target: center,
+                    distance: dist,
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    fov_deg: 45.0,
+                };
+            }
+            let z = spv.center_depth.max(0.25);
+            return FreeCameraState {
+                target: [0.0, 0.0, z],
+                distance: z,
+                yaw: 0.0,
+                pitch: 0.0,
+                fov_deg: spv.vertical_fov_deg(),
+            };
+        }
+        FreeCameraState::default()
+    }
+
     /// Return the currently displayed [`Spv1Scene`], whether generated or imported.
     pub fn active_spv1(&self) -> Option<Arc<Spv1Scene>> {
         if let Some(imp) = &self.imported_spv1 {
@@ -728,6 +780,7 @@ impl AppState {
                 StageView::ModelSetup
             };
         }
+        self.free_camera = self.home_free_camera();
     }
 
     /// Stage `(id, label)` list for the given reconstruction mode.
@@ -1267,6 +1320,7 @@ impl AppState {
                 self.scene_id = self.scene_id.wrapping_add(1);
                 self.camera = CameraState::default();
                 self.camera_mode = CameraMode::Framed;
+                self.free_camera = self.home_free_camera();
                 self.viewing_photo_in_scene = false;
                 self.stage = StageView::Viewport3D;
                 self.view_tab = ViewTab::Scene;
@@ -1286,7 +1340,6 @@ impl AppState {
                     .to_string();
                 let count = spv1.count;
                 let free_cam = spv1.default_free_camera;
-                let med = spv1.median_depth();
                 let spv_arc = Arc::new(spv1);
                 self.imported_spv1 = Some(Arc::clone(&spv_arc));
                 self.scene_result = None;
@@ -1298,11 +1351,7 @@ impl AppState {
                 self.preview_photo = None;
                 self.scene_id = self.scene_id.wrapping_add(1);
                 self.camera = CameraState::default();
-                self.free_camera = FreeCameraState {
-                    target: [0.0, 0.0, med],
-                    distance: med.max(1.0),
-                    ..Default::default()
-                };
+                self.free_camera = self.home_free_camera();
                 self.camera_mode = if free_cam {
                     CameraMode::Free3D
                 } else {
@@ -1366,6 +1415,7 @@ impl AppState {
                 } else {
                     ViewTab::Scene
                 };
+                self.free_camera = self.home_free_camera();
                 self.register_source(SourceItem {
                     id: 0,
                     kind: SourceKind::Autosave,
@@ -1436,6 +1486,7 @@ impl AppState {
                     self.view_tab = ViewTab::Scene;
                 }
                 self.stage = StageView::Viewport3D;
+                self.free_camera = self.home_free_camera();
                 self.scene_id = self.scene_id.wrapping_add(1);
                 self.status_message = format!("CUDA reconstruction ready for {source_name}.");
             }

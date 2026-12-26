@@ -1023,3 +1023,33 @@ fn test_mask_defocus_preview_and_sam_two_step_apply_undo() {
     assert!(ed.undo());
     assert_eq!(ed.working_alpha()[15 * 48 + 15], 0);
 }
+
+#[test]
+fn test_home_free_camera_uses_telephoto_spv1_and_hybrid_metadata() {
+    let mut state = AppState::new();
+    let g = Gaussians3D {
+        means: vec![[0.0, 0.0, 60.0]],
+        scales: vec![[0.1, 0.1, 0.05]],
+        quats: vec![[1.0, 0.0, 0.0, 0.0]],
+        colors_lin: vec![[0.5, 0.5, 0.5]],
+        opacities: vec![0.9],
+    };
+    let packed = pack_scene(&g, 100, (1.0, 1.0), (3664, 4580, 13962.77));
+    let mut spv1 = convert_packed_splat_to_spv1(&packed).unwrap();
+    spv1.apply_camera_metadata(Some(3664), Some(4580), Some(13962.77), Some(60.25));
+    state.imported_spv1 = Some(Arc::new(spv1));
+    state.view_tab = ViewTab::Scene;
+
+    let spv_home = state.home_free_camera();
+    assert!((spv_home.distance - 60.25).abs() < 1e-3);
+    assert!((spv_home.fov_deg - 18.628).abs() < 0.1);
+
+    state.hybrid_ui.scene_json_path = Some(PathBuf::from("hybrid/scene.json"));
+    state.hybrid_ui.home_fov_deg = 18.612;
+    state.hybrid_ui.home_pivot_depth_m = 93.8353;
+    state.view_tab = ViewTab::Hybrid;
+
+    let hyb_home = state.home_free_camera();
+    assert!((hyb_home.distance - 93.8353).abs() < 1e-3);
+    assert!((hyb_home.fov_deg - 18.612).abs() < 1e-3);
+}

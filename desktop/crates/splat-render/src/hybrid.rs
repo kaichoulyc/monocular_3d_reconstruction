@@ -14,7 +14,7 @@ use splat_core::import_scene_file;
 use splat_core::DEFAULT_SPV1_LIMIT;
 use wgpu::util::DeviceExt;
 
-use crate::camera::{CameraPose, BG_CLEAR_COLOR};
+use crate::camera::{CameraPose, FreeCameraState, BG_CLEAR_COLOR};
 use crate::hybrid_types::{
     gltf_to_cv_pos, HybridInstanceMeta, HybridObjectMeta, HybridSceneManifest, HybridShading,
     HybridViewMode, LightEmitter, ObjectDisplayMode, SceneEffects,
@@ -153,6 +153,8 @@ pub struct HybridRenderer {
     pub scene_dir: Option<PathBuf>,
     pub focal_px: f32,
     pub image_hw: [u32; 2],
+    pub default_fov_deg: f32,
+    pub pivot_depth_m: f32,
     pub street_has_backup: bool,
     pub fused_ply_rel: Option<String>,
     pub camera_path_points: Vec<[f32; 3]>,
@@ -392,9 +394,32 @@ impl HybridRenderer {
             scene_dir: None,
             focal_px: 1000.0,
             image_hw: [720, 1280],
+            default_fov_deg: 45.0,
+            pivot_depth_m: 20.0,
             street_has_backup: false,
             fused_ply_rel: None,
             camera_path_points: Vec::new(),
+        }
+    }
+
+    /// Return the scene's photo-matched home [`FreeCameraState`] (camera at origin looking down `+Z`).
+    pub fn home_free_camera(&self) -> FreeCameraState {
+        let z = self.pivot_depth_m.max(0.5);
+        FreeCameraState {
+            target: [0.0, 0.0, z],
+            distance: z,
+            yaw: 0.0,
+            pitch: 0.0,
+            fov_deg: self.default_fov_deg.clamp(5.0, 140.0),
+        }
+    }
+
+    /// Return the scene's photo-matched home [`CameraPose`].
+    pub fn home_camera_pose(&self) -> CameraPose {
+        CameraPose {
+            position: [0.0, 0.0, 0.0],
+            target: [0.0, 0.0, self.pivot_depth_m.max(0.5)],
+            fov_deg: self.default_fov_deg.clamp(5.0, 140.0),
         }
     }
 
@@ -414,9 +439,25 @@ impl HybridRenderer {
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
 
+        let cam = manifest.camera.as_ref();
         self.scene_dir = Some(base_dir.clone());
-        self.image_hw = manifest.image_hw.unwrap_or([720, 1280]);
-        self.focal_px = manifest.focal_px.unwrap_or(1000.0);
+        self.image_hw = cam
+            .and_then(|c| c.image_hw)
+            .or(manifest.image_hw)
+            .unwrap_or([720, 1280]);
+        self.focal_px = cam
+            .and_then(|c| c.focal_px)
+            .or(manifest.focal_px)
+            .filter(|f| f.is_finite() && *f > 0.0)
+            .unwrap_or(1000.0);
+        self.default_fov_deg = cam
+            .and_then(|c| c.fov_y_deg)
+            .filter(|v| v.is_finite() && *v > 1.0 && *v < 150.0)
+            .unwrap_or_else(|| {
+                (2.0 * (0.5 * self.image_hw[0].max(1) as f32 / self.focal_px.max(1.0)).atan())
+                    .to_degrees()
+                    .clamp(5.0, 140.0)
+            });
         self.street_has_backup = manifest.street_has_backup;
         self.fused_ply_rel = manifest.fused_ply.clone();
         self.fused_splats = None;
@@ -438,10 +479,12 @@ impl HybridRenderer {
         }
 
         // Load street 3DGS splats if present.
+        let mut street_median_depth = None;
         if let Some(street_rel) = &manifest.street_ply {
             if let Some(p) = resolve_safe_rel(&base_dir, street_rel) {
                 if p.is_file() {
                     if let Ok(spv) = import_scene_file(&p, DEFAULT_SPV1_LIMIT) {
+                        street_median_depth = Some(spv.median_depth());
                         self.street_splats.upload_spv1(device, queue, &spv);
                     }
                 }
@@ -463,8 +506,8 @@ impl HybridRenderer {
             let mut item = item_from_instance(inst);
             if let Some(glb_rel) = &inst.glb {
                 if let Some(mesh) = self.ensure_glb_loaded(device, queue, &base_dir, glb_rel) {
-                    let s = inst.scale.max(0.01);
-                    let pos = inst.position_cv;
+                    let s = item.base_scale.max(0.01);
+                    let pos = item.base_pos;
                     item.bounds_min = [
                         pos[0] + mesh.bounds_min[0] * s,
                         pos[1] + mesh.bounds_min[1] * s,
@@ -479,6 +522,39 @@ impl HybridRenderer {
             }
             self.items.push(item);
         }
+
+        // Preload per-object splats for items whose initial display mode is Splat.
+        let splat_ids: Vec<String> = self
+            .items
+            .iter()
+            .filter(|it| it.display == ObjectDisplayMode::Splat && it.has_splat)
+            .map(|it| it.id.clone())
+            .collect();
+        for id in splat_ids {
+            self.ensure_object_splat_loaded(device, queue, &id);
+        }
+
+        // Resolve pivot depth from manifest camera, else median/first item depth, else street median depth.
+        self.pivot_depth_m = cam
+            .and_then(|c| c.pivot_depth_m)
+            .filter(|z| z.is_finite() && *z > 0.1)
+            .or_else(|| {
+                let mut depths: Vec<f32> = self
+                    .items
+                    .iter()
+                    .filter_map(|it| {
+                        (it.depth_m.is_finite() && it.depth_m > 0.1).then_some(it.depth_m)
+                    })
+                    .collect();
+                if depths.is_empty() {
+                    None
+                } else {
+                    depths.sort_by(f32::total_cmp);
+                    Some(depths[depths.len() / 2])
+                }
+            })
+            .or_else(|| street_median_depth.filter(|z| z.is_finite() && *z > 0.1))
+            .unwrap_or(20.0);
 
         Ok(())
     }
@@ -1344,7 +1420,14 @@ fn item_from_object(o: &HybridObjectMeta) -> HybridItemState {
 }
 
 fn item_from_instance(i: &HybridInstanceMeta) -> HybridItemState {
-    let p = i.position_cv;
+    let p = i.position_gltf.map(gltf_to_cv_pos).unwrap_or(i.position_cv);
+    let yaw_deg = if i.yaw_deg.abs() > 1e-4 {
+        i.yaw_deg
+    } else if let Some(ry) = i.rotation_y {
+        -ry.to_degrees()
+    } else {
+        0.0
+    };
     HybridItemState {
         id: i.id.clone(),
         label: i.label.clone(),
@@ -1364,7 +1447,7 @@ fn item_from_instance(i: &HybridInstanceMeta) -> HybridItemState {
         bounds_max: [p[0] + 0.3, p[1] + 0.3, p[2] + 0.3],
         base_pos: p,
         base_scale: i.scale,
-        yaw_deg: i.yaw_deg,
+        yaw_deg,
         glb_rel: i.glb.clone(),
         splat_rel: i.splat_ply.clone(),
     }
@@ -1407,7 +1490,10 @@ fn load_glb_asset(path: &Path) -> Option<LoadedGlbAsset> {
                 .map(|c| c.into_f32().collect())
                 .unwrap_or_else(|| vec![[0.0, 0.0]; positions.len()]);
 
-            for ((p, n), uv) in positions.into_iter().zip(normals).zip(uvs) {
+            for ((p_gltf, n_gltf), uv) in positions.into_iter().zip(normals).zip(uvs) {
+                // Convert glTF Y-up (+X, +Y, -Z) to OpenCV (+X, -Y, +Z); det=+1 preserves winding.
+                let p = gltf_to_cv_pos(p_gltf);
+                let n = gltf_to_cv_pos(n_gltf);
                 for c in 0..3 {
                     lo[c] = lo[c].min(p[c]);
                     hi[c] = hi[c].max(p[c]);
