@@ -636,8 +636,6 @@ pub fn render_video_panel(
             .add_filter("MP4 Video", &["mp4"])
             .save_file()
         {
-            state.busy_task = Some(ActiveTask::ExportingMp4);
-            state.progress_pct = Some(0);
             let mut opts = state.video_options.clone();
             opts.camera_motion = state.hybrid_ui.effects.camera_motion.clone();
             let photo_path = state.active_photo_path.clone();
@@ -651,6 +649,8 @@ pub fn render_video_panel(
                 if let Some(hyb_path) = state.hybrid_ui.scene_json_path.clone() {
                     let home_pose =
                         (!state.hybrid_ui.needs_reload).then(|| home_camera_pose_cv(state, true));
+                    state.busy_task = Some(ActiveTask::ExportingMp4);
+                    state.progress_pct = Some(0);
                     worker.send(WorkerCommand::ExportHybridMp4 {
                         scene_json_path: hyb_path,
                         snapshot: Box::new(state.hybrid_render_snapshot()),
@@ -662,6 +662,8 @@ pub fn render_video_panel(
                 }
             } else if let Some(spv1) = state.active_spv1() {
                 let home_pose = home_camera_pose_cv(state, false);
+                state.busy_task = Some(ActiveTask::ExportingMp4);
+                state.progress_pct = Some(0);
                 worker.send(WorkerCommand::ExportCameraPathMp4 {
                     spv1,
                     home_pose,

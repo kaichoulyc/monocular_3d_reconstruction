@@ -551,9 +551,15 @@ pub fn render_left_dock(
                         }
 
                         let uses_hybrid = resolve_export_uses_hybrid(state);
+                        let can_export = idle
+                            && if uses_hybrid {
+                                state.has_hybrid()
+                            } else {
+                                state.active_spv1().is_some()
+                            };
                         if ui
                             .add_enabled(
-                                idle,
+                                can_export,
                                 Button::new(if uses_hybrid {
                                     "Export Hybrid MP4"
                                 } else {
@@ -568,8 +574,6 @@ pub fn render_left_dock(
                                 .add_filter("MP4 Video", &["mp4"])
                                 .save_file()
                             {
-                                state.busy_task = Some(ActiveTask::ExportingMp4);
-                                state.progress_pct = Some(0);
                                 let mut opts = state.video_options.clone();
                                 opts.camera_motion = state.hybrid_ui.effects.camera_motion.clone();
                                 let photo_path = state.active_photo_path.clone();
@@ -586,6 +590,8 @@ pub fn render_left_dock(
                                     {
                                         let home_pose = (!state.hybrid_ui.needs_reload)
                                             .then(|| home_camera_pose_cv(state, true));
+                                        state.busy_task = Some(ActiveTask::ExportingMp4);
+                                        state.progress_pct = Some(0);
                                         worker.send(WorkerCommand::ExportHybridMp4 {
                                             scene_json_path: hyb_path,
                                             snapshot: Box::new(state.hybrid_render_snapshot()),
@@ -597,6 +603,8 @@ pub fn render_left_dock(
                                     }
                                 } else if let Some(spv) = state.active_spv1() {
                                     let home_pose = home_camera_pose_cv(state, false);
+                                    state.busy_task = Some(ActiveTask::ExportingMp4);
+                                    state.progress_pct = Some(0);
                                     worker.send(WorkerCommand::ExportCameraPathMp4 {
                                         spv1: spv,
                                         home_pose,
