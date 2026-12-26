@@ -1,0 +1,211 @@
+//! 32px bottom Optical Darkroom TelemetryBar with proportional stage meter & expandable cards.
+
+use egui::{Align, CornerRadius, Frame as EguiFrame, Layout, Margin, RichText, Stroke, Vec2};
+
+use crate::state::{AppMode, AppState};
+use crate::theme::{dock_label, StudioPalette};
+
+pub fn render_telemetry_bar(ui: &mut egui::Ui, pal: &StudioPalette, state: &mut AppState) {
+    if state.zen_mode {
+        return;
+    }
+
+    let display_mode = state.last_pipeline_mode.unwrap_or(state.mode);
+    let stages = AppState::stage_definitions(display_mode);
+    let total_s: f32 = state.stage_timings.iter().map(|t| t.seconds).sum();
+    let slowest_stage = state
+        .stage_timings
+        .iter()
+        .max_by(|a, b| a.seconds.total_cmp(&b.seconds))
+        .map(|t| t.stage.as_str());
+
+    egui::Panel::bottom("optical_telemetry_bar")
+        .frame(
+            EguiFrame::new()
+                .fill(pal.panel)
+                .stroke(Stroke::new(1.0, pal.border))
+                .inner_margin(Margin::symmetric(12, 0)),
+        )
+        .show(ui, |ui| {
+            if state.telemetry_expanded {
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let mode_label = match display_mode {
+                        AppMode::SubjectFocus => "Processing Stages (Focus)",
+                        AppMode::FullScene => "Processing Stages (Full Scene)",
+                    };
+                    dock_label(ui, pal, mode_label);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("Total {}", fmt_duration(total_s)))
+                                .monospace()
+                                .size(11.0)
+                                .color(pal.accent),
+                        );
+                    });
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    for &(id, label) in stages {
+                        let done = state.stage_timings.iter().find(|t| t.stage == id);
+                        let is_active = state.current_stage.as_deref() == Some(id);
+                        let is_slowest = done.is_some() && slowest_stage == Some(id);
+                        let secs = done
+                            .map(|t| t.seconds)
+                            .or_else(|| {
+                                is_active
+                                    .then(|| {
+                                        state.stage_started_at.map(|t0| t0.elapsed().as_secs_f32())
+                                    })
+                                    .flatten()
+                            })
+                            .unwrap_or(0.0);
+                        let share = if total_s > 0.001 {
+                            (secs / total_s).clamp(0.0, 1.0)
+                        } else if is_active {
+                            0.4
+                        } else {
+                            0.0
+                        };
+                        EguiFrame::new()
+                            .fill(if is_active || is_slowest {
+                                pal.accent_soft
+                            } else {
+                                pal.elevated
+                            })
+                            .stroke(Stroke::new(
+                                1.0,
+                                if is_active || is_slowest {
+                                    pal.accent_border
+                                } else {
+                                    pal.border
+                                },
+                            ))
+                            .corner_radius(CornerRadius::same(5))
+                            .inner_margin(Margin::symmetric(8, 5))
+                            .show(ui, |ui| {
+                                ui.set_min_width(126.0);
+                                ui.vertical(|ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(label).size(10.5).color(pal.muted));
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                let t_str = if done.is_some() || is_active {
+                                                    fmt_duration(secs)
+                                                } else {
+                                                    "—".to_string()
+                                                };
+                                                ui.label(
+                                                    RichText::new(t_str)
+                                                        .monospace()
+                                                        .size(10.5)
+                                                        .color(pal.text),
+                                                );
+                                            },
+                                        );
+                                    });
+                                    let (bar_rect, _) = ui.allocate_exact_size(
+                                        Vec2::new(116.0, 3.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().rect_filled(bar_rect, 2.0, pal.control);
+                                    if share > 0.0 {
+                                        let fill = egui::Rect::from_min_size(
+                                            bar_rect.min,
+                                            Vec2::new(bar_rect.width() * share, bar_rect.height()),
+                                        );
+                                        ui.painter().rect_filled(fill, 2.0, pal.accent);
+                                    }
+                                });
+                            });
+                    }
+                });
+                ui.add_space(6.0);
+                ui.separator();
+            }
+
+            ui.set_min_height(30.0);
+            ui.horizontal(|ui| {
+                let (notice_text, notice_color) = if let Some(err) = &state.error_banner {
+                    (err.as_str(), pal.signal_err)
+                } else if let Some(info) = &state.info_banner {
+                    (info.as_str(), pal.text)
+                } else {
+                    (state.status_message.as_str(), pal.muted)
+                };
+                ui.label(RichText::new(notice_text).size(11.0).color(notice_color));
+                if state.error_banner.is_some() && ui.small_button("×").clicked() {
+                    state.error_banner = None;
+                } else if state.info_banner.is_some() && ui.small_button("×").clicked() {
+                    state.info_banner = None;
+                }
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let toggle_lbl = if state.telemetry_expanded {
+                        "Stages ▾"
+                    } else {
+                        "Stages ▴"
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(toggle_lbl).size(10.5).color(pal.muted),
+                            )
+                            .fill(pal.elevated)
+                            .stroke(Stroke::new(1.0, pal.border))
+                            .corner_radius(CornerRadius::same(4)),
+                        )
+                        .clicked()
+                    {
+                        state.telemetry_expanded = !state.telemetry_expanded;
+                    }
+                    if total_s > 0.001 {
+                        ui.label(
+                            RichText::new(fmt_duration(total_s))
+                                .monospace()
+                                .size(11.0)
+                                .color(pal.text),
+                        );
+                        let (meter, _) =
+                            ui.allocate_exact_size(Vec2::new(110.0, 5.0), egui::Sense::hover());
+                        ui.painter().rect_filled(meter, 3.0, pal.control);
+                        let mut x = meter.left();
+                        for t in &state.stage_timings {
+                            let seg_w = (t.seconds / total_s) * meter.width();
+                            if seg_w >= 1.0 {
+                                let col = if slowest_stage == Some(t.stage.as_str()) {
+                                    pal.accent
+                                } else {
+                                    pal.muted.gamma_multiply(0.5)
+                                };
+                                ui.painter().rect_filled(
+                                    egui::Rect::from_min_size(
+                                        egui::pos2(x, meter.top()),
+                                        Vec2::new(seg_w, meter.height()),
+                                    ),
+                                    0.0,
+                                    col,
+                                );
+                                x += seg_w;
+                            }
+                        }
+                    }
+                });
+            });
+        });
+}
+
+pub fn fmt_duration(seconds: f32) -> String {
+    if !seconds.is_finite() {
+        return "—".to_string();
+    }
+    if seconds < 0.1 {
+        "<0.1s".to_string()
+    } else if seconds < 60.0 {
+        format!("{seconds:.1}s")
+    } else {
+        let mins = (seconds / 60.0).floor() as u32;
+        format!("{mins}m {:.1}s", seconds - mins as f32 * 60.0)
+    }
+}

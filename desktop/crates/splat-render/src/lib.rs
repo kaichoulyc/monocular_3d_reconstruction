@@ -1,11 +1,30 @@
-//! Headless and interactive `wgpu` 3D Gaussian splat renderer and camera controller.
+//! Headless and interactive `wgpu` SuperSplat-parity 3D Gaussian splat renderer,
+//! native Hybrid 3D viewer, depth sorter, and camera controller.
 
 pub mod camera;
+pub mod hybrid;
+pub mod hybrid_types;
 pub mod renderer;
+pub mod sort;
 
 pub use camera::{
-    center_depth, clamp_dpr, clamp_pan, clamp_tilt, clamp_zoom, fit_scale, max_tilt_angle,
-    world_to_camera_matrix, zoom_around_point, CameraState, BG_CLEAR_COLOR, BG_CLEAR_RGBA, MAX_DPR,
-    MAX_TILT, MAX_ZOOM, MIN_ZOOM, TILT_COVERAGE,
+    apply_axis_preset, center_depth, clamp_dpr, clamp_pan, clamp_tilt, clamp_zoom,
+    compute_fly_to_pose, fit_scale, fly_move_free_camera, framed_camera_pose, framed_to_free,
+    free_orbit_camera_pose, free_to_framed, max_tilt_angle, view_direction, world_to_camera_matrix,
+    zoom_around_point, AxisPreset, CameraMode, CameraPose, CameraState, FreeCameraState,
+    BG_CLEAR_COLOR, BG_CLEAR_RGBA, MAX_DPR, MAX_FREE_PITCH, MAX_TILT, MAX_ZOOM, MIN_ZOOM,
+    TILT_COVERAGE,
 };
-pub use renderer::{create_headless_device, RenderError, SplatRenderer};
+pub use hybrid::{HybridItemState, HybridRenderer, ProjectedTag};
+pub use hybrid_types::{
+    cv_to_gltf_pos, gltf_to_cv_pos, CameraKeyframeData, CameraMotionData, HybridInstanceMeta,
+    HybridObjectMeta, HybridSceneManifest, HybridShading, HybridViewMode, LightEmitter, MistEffect,
+    ObjectDisplayMode, OverlayTransitionData, SceneEffects, WaterEffect, DEFAULT_LOOP_DURATION_S,
+    EFFECTS_SCHEMA_VERSION,
+};
+pub use renderer::{
+    create_headless_device, opencv_look_at_rot, RenderError, SplatFxLight, SplatRenderer,
+};
+pub use sort::{
+    camera_pos_changed, sort_splats_depth, view_dir_changed, AsyncSplatSorter, SortScratch,
+};

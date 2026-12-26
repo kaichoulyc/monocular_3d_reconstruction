@@ -246,3 +246,93 @@ fn test_export_loop_mp4_with_renderer_and_cancel_cleanup() {
         Err(other) => panic!("unexpected export_loop_mp4 error: {other}"),
     }
 }
+
+#[test]
+fn test_c2_bspline_holds_and_photo_overlay_crossfade() {
+    use splat_render::{CameraKeyframeData, CameraMotionData, OverlayTransitionData};
+    use splat_video::{
+        composite_photo_overlay_rgba, evaluate_overlay_opacity, fit_photo_overlay_rgba,
+        remap_hold_time_to_camera_u, resolve_motion_timeline, ArcLengthSpline,
+    };
+
+    let kfs = vec![
+        CameraKeyframeData {
+            id: "k1".into(),
+            position: [0.0, 0.0, 0.0],
+            target: [0.0, 0.0, 10.0],
+            fov: 45.0,
+        },
+        CameraKeyframeData {
+            id: "k2".into(),
+            position: [2.0, 0.0, 1.0],
+            target: [0.0, 0.0, 10.0],
+            fov: 40.0,
+        },
+        CameraKeyframeData {
+            id: "k3".into(),
+            position: [0.0, 1.0, 3.0],
+            target: [0.0, 0.0, 10.0],
+            fov: 50.0,
+        },
+        CameraKeyframeData {
+            id: "k4".into(),
+            position: [-2.0, 0.0, 1.0],
+            target: [0.0, 0.0, 10.0],
+            fov: 45.0,
+        },
+    ];
+
+    // Closed periodic C2 spline pins start/end seam exactly to keyframe #1.
+    let closed = ArcLengthSpline::build(&kfs, true, 0.5);
+    let p0 = closed.evaluate_fraction(0.0).unwrap();
+    let p1 = closed.evaluate_fraction(1.0).unwrap();
+    assert!((p0.position[0] - kfs[0].position[0]).abs() < 1e-4);
+    assert!((p1.position[0] - kfs[0].position[0]).abs() < 1e-4);
+    let p_near_start = closed.evaluate_fraction(0.001).unwrap();
+    let p_near_end = closed.evaluate_fraction(0.999).unwrap();
+    let seam_jump = ((p_near_start.position[0] - p_near_end.position[0]).powi(2)
+        + (p_near_start.position[1] - p_near_end.position[1]).powi(2)
+        + (p_near_start.position[2] - p_near_end.position[2]).powi(2))
+    .sqrt();
+    assert!(
+        seam_jump < 0.08,
+        "closed seam should be smooth: {seam_jump}"
+    );
+
+    // Additive holds: Total = Start Hold + Motion + End Hold.
+    let motion = CameraMotionData {
+        mode: "custom_path".into(),
+        start_hold_s: 1.5,
+        end_hold_s: 2.0,
+        overlay_transition: OverlayTransitionData {
+            enabled: true,
+            intro_s: 1.0,
+            outro_enabled: true,
+            outro_s: 1.0,
+        },
+        keyframes: kfs,
+        ..Default::default()
+    };
+    let tl = resolve_motion_timeline(6.0, &motion);
+    assert!((tl.total_duration_s - 9.5).abs() < 1e-5);
+    assert_eq!(remap_hold_time_to_camera_u(0.5, &tl), 0.0);
+    assert!((remap_hold_time_to_camera_u(4.5, &tl) - 0.5).abs() < 1e-5);
+    assert_eq!(remap_hold_time_to_camera_u(9.0, &tl), 1.0);
+
+    // Overlay fade starts at 1.0, clears to 0.0 mid-shot, returns to 1.0 at outro end.
+    assert!((evaluate_overlay_opacity(0.0, &tl, &motion) - 1.0).abs() < 1e-5);
+    assert_eq!(evaluate_overlay_opacity(4.5, &tl, &motion), 0.0);
+    assert!((evaluate_overlay_opacity(9.5, &tl, &motion) - 1.0).abs() < 1e-5);
+
+    let photo = splat_core::RgbImage {
+        width: 8,
+        height: 8,
+        data: vec![200u8; 8 * 8 * 3],
+    };
+    let fitted = fit_photo_overlay_rgba(&photo, 16, 8);
+    let mut frame = vec![0u8; 16 * 8 * 4];
+    composite_photo_overlay_rgba(&mut frame, &fitted, 0.5);
+    // Center pixel receives 50% overlay; far side letterbox stays untouched.
+    assert_eq!(frame[(4 * 16 + 8) * 4], 100);
+    assert_eq!(frame[(4 * 16) * 4], 0);
+}

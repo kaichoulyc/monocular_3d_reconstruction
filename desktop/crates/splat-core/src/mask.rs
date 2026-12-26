@@ -4,6 +4,8 @@ use std::f64::consts::PI;
 
 use crate::image_io::{GrayImage, RgbImage};
 
+/// Maximum Gaussian feather radius in pixels, matching `splat_studio/layered/matting.py`.
+pub const MAX_EDGE_FEATHER: i32 = 30;
 /// Maximum viewer tilt angle in radians (`9°`), matching `VIEWER_MAX_TILT_RAD`.
 pub const VIEWER_MAX_TILT_RAD: f64 = PI / 20.0;
 /// Viewer tilt coverage fraction, matching `VIEWER_TILT_COVERAGE`.
@@ -38,11 +40,11 @@ impl Default for MaskSettings {
 }
 
 impl MaskSettings {
-    /// Construct clamped `MaskSettings` (`edge_grow` in `[-10, 10]`, `edge_feather` in `[0, 10]`).
+    /// Construct clamped `MaskSettings` (`edge_grow` in `[-10, 10]`, `edge_feather` in `[0, 30]`).
     pub fn new(edge_grow: i32, edge_feather: i32, inpaint_bg: bool) -> Self {
         Self {
             edge_grow: edge_grow.clamp(-10, 10),
-            edge_feather: edge_feather.clamp(0, 10),
+            edge_feather: edge_feather.clamp(0, MAX_EDGE_FEATHER),
             inpaint_bg,
         }
     }
@@ -71,7 +73,7 @@ pub fn postprocess_mask(mask: &GrayImage, settings: &MaskSettings) -> MaskF32 {
         data = morph_f32(&data, w, h, edge_grow);
     }
 
-    let edge_feather = settings.edge_feather.clamp(0, 10);
+    let edge_feather = settings.edge_feather.clamp(0, MAX_EDGE_FEATHER);
     if edge_feather > 0 {
         data = gaussian_blur_f32(&data, w, h, edge_feather as usize);
     }
@@ -115,9 +117,12 @@ pub fn dilate_inpaint_mask(alpha: &MaskF32) -> GrayImage {
     }
 }
 
-pub(crate) fn dilate_mask_ellipse(src: &[bool], w: usize, h: usize, radius: usize) -> Vec<bool> {
+pub fn dilate_mask_ellipse(src: &[bool], w: usize, h: usize, radius: usize) -> Vec<bool> {
     if w == 0 || h == 0 {
         return Vec::new();
+    }
+    if radius == 0 {
+        return src[..w * h].to_vec();
     }
     let half_widths = ellipse_row_half_widths(radius);
 
@@ -163,6 +168,107 @@ pub(crate) fn dilate_mask_ellipse(src: &[bool], w: usize, h: usize, radius: usiz
         }
     }
     out
+}
+
+/// Erode a binary mask using an elliptical structuring element of `radius`.
+pub fn erode_mask_ellipse(src: &[bool], w: usize, h: usize, radius: usize) -> Vec<bool> {
+    if w == 0 || h == 0 {
+        return Vec::new();
+    }
+    if radius == 0 {
+        return src[..w * h].to_vec();
+    }
+    let inv: Vec<bool> = src[..w * h].iter().map(|&v| !v).collect();
+    // Erode treating out-of-bounds pixels as foreground (OpenCV BORDER_CONSTANT=1 default).
+    let half_widths = ellipse_row_half_widths(radius);
+    let inf = usize::MAX;
+    let mut h_dist = vec![inf; w * h];
+    for y in 0..h {
+        let row_off = y * w;
+        let mut last_bg: Option<usize> = None;
+        for x in 0..w {
+            if inv[row_off + x] {
+                last_bg = Some(x);
+                h_dist[row_off + x] = 0;
+            } else if let Some(px) = last_bg {
+                h_dist[row_off + x] = x - px;
+            }
+        }
+        let mut next_bg: Option<usize> = None;
+        for x in (0..w).rev() {
+            if inv[row_off + x] {
+                next_bg = Some(x);
+            } else if let Some(nx) = next_bg {
+                h_dist[row_off + x] = h_dist[row_off + x].min(nx - x);
+            }
+        }
+    }
+
+    let mut out = vec![true; w * h];
+    let r = radius as isize;
+    for y in 0..h {
+        let out_row = y * w;
+        for (idx, &dx) in half_widths.iter().enumerate() {
+            let sy = y as isize + idx as isize - r;
+            if sy < 0 || sy >= h as isize {
+                continue;
+            }
+            let src_row = (sy as usize) * w;
+            for x in 0..w {
+                if h_dist[src_row + x] <= dx {
+                    out[out_row + x] = false;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Apply separable Gaussian blur with an explicit `sigma` and replicate border handling
+/// (matching `cv2.GaussianBlur(..., (0, 0), sigmaX=sigma, borderType=cv2.BORDER_REPLICATE)`).
+pub fn gaussian_blur_sigma_f32(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
+    if w == 0 || h == 0 || !sigma.is_finite() || sigma <= 0.0 {
+        return src[..w * h].to_vec();
+    }
+    let radius = ((sigma * 3.0).ceil() as usize).max(1);
+    let ksize = 2 * radius + 1;
+    let denom = 2.0 * f64::from(sigma) * f64::from(sigma);
+    let mut kernel = Vec::with_capacity(ksize);
+    let mut sum = 0.0_f64;
+    for i in 0..ksize {
+        let d = (i as isize - radius as isize) as f64;
+        let wt = (-d * d / denom).exp();
+        sum += wt;
+        kernel.push(wt);
+    }
+    let kernel: Vec<f32> = kernel.into_iter().map(|wt| (wt / sum) as f32).collect();
+    let r = radius as isize;
+    let mut tmp = vec![0.0_f32; w * h];
+    let mut dst = vec![0.0_f32; w * h];
+
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let mut acc = 0.0_f32;
+            for (ki, &kw) in kernel.iter().enumerate() {
+                let sx = (x as isize + ki as isize - r).clamp(0, w as isize - 1) as usize;
+                acc += src[row + sx] * kw;
+            }
+            tmp[row + x] = acc;
+        }
+    }
+
+    for y in 0..h {
+        for x in 0..w {
+            let mut acc = 0.0_f32;
+            for (ki, &kw) in kernel.iter().enumerate() {
+                let sy = (y as isize + ki as isize - r).clamp(0, h as isize - 1) as usize;
+                acc += tmp[sy * w + x] * kw;
+            }
+            dst[y * w + x] = acc;
+        }
+    }
+    dst
 }
 
 /// Compute foreground coverage fraction in `[0.0, 1.0]` (`v / 255 > 0.5`, i.e. `v > 127`).
@@ -488,7 +594,7 @@ mod tests {
         let s = MaskSettings::new(-99, 99, false);
         assert_eq!(
             (s.edge_grow, s.edge_feather, s.inpaint_bg),
-            (-10, 10, false)
+            (-10, MAX_EDGE_FEATHER, false)
         );
         let s2 = MaskSettings::new(99, -5, true);
         assert_eq!(

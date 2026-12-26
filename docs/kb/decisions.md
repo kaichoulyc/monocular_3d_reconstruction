@@ -1,6 +1,6 @@
 # Standing Decisions
 
-Verified against: `bef5b08` (+ C2 custom path smoothing, additive holds & photo overlay transition)
+Verified against: `7f397d8` (+ Optical Darkroom native Rust desktop overhaul)
 
 1. **Pure MoGe-2 + Self-Contained Gaussian Math (`Splat Studio`)**:
    - All Apple ML-SHARP checkpoints/sources (`third_party/ml-sharp/`), RK3588/RKNN NPU tooling (`tools/`, `rknn*.py`, `Dockerfile.compiler`, `run.sh`), and `push_bg_behind` ("move background to back") options were removed.
@@ -115,3 +115,8 @@ Verified against: `bef5b08` (+ C2 custom path smoothing, additive holds & photo 
     - Arc-length reparameterization integrates **translation + viewing-angle rotation + FOV change** simultaneously (`hypot(dp, dAngle * refDist * 0.55, dFovRad * refDist * 0.45)`) so pure pans and zooms do not whip past keyframes.
     - **Start Hold** and **End Hold** extend total duration **additively** (`Total = Start Hold + Motion + End Hold`) so holds never compress motion speed; scene effects loop smoothly across `Total` duration while `smootherstep` boundary easing guarantees zero velocity leaving/entering holds.
     - **Photo Overlay Transition** composites the vertical-FOV-aligned source photograph onto a reusable offscreen 2D canvas whenever `alpha > 0` across WebCodecs High, FFmpeg Ultra CRF 14, and 3D Splat exports, and drives live viewport preview via direct `img.style.opacity` updates (avoiding per-frame React state updates).
+
+24. **Optical Darkroom Native Rust Desktop Overhaul & Optional Local Python/CUDA Bridge (`desktop/`)**:
+    - Keeps the Windows/macOS desktop app **pure native Rust** (`eframe`/`egui` + `wgpu` + `ort` + Media Foundation / AVFoundation) with zero WebView2/Tauri overhead and zero end-user prerequisites, replacing monolithic `splat-app/src/ui.rs` with modular `src/ui/` panels (`top_bar`, `left_dock`, `right_inspector`, `viewport_stage`, `model_setup`, `telemetry_bar`, `shortcuts`, `video_panel`, `effects_panel`), `theme.rs` (Dark/Light + 4 live accents), and `flow_brush.rs`.
+    - Ports standalone web parity across crates: `defocus.rs` (halo-free normalized convolution + Focus PNG), `mask.rs` (`MAX_EDGE_FEATHER = 30`), `refine_mask_with_birefnet`, `spv1.rs` (split `wgpu` storage buffers `<= 40 MB` each for 2.5M splats, smallest-3 quats, FP16 log-scales, SH0–3), `ply_import.rs`, `autosave.rs`, `sort.rs` (65k-bucket log-depth async sorter), `camera.rs` (`Framed | Free 3D`, Axis Gizmo, fly-to), `hybrid.rs` (native `wgpu` Hybrid 3D viewer using `gltf`, `LineList` wireframes, per-item uniform buffers, and zero-readback `render_to_color_view` registered via `egui_wgpu::Renderer::register_native_texture`), and `camera_path.rs` (C2 cubic B-spline + additive holds + photo fade + Hybrid MP4).
+    - Adds `splat-bridge` (optional pure-Rust `reqwest` blocking client defaulting to `http://127.0.0.1:8765`, `1.5s` probe / `30s` op timeout) unlocking SAM 3, Full Scene `gs-refine`, SAM 3D Objects, UV PNG meshes, Multi-Item 3D Props, Scene Effects, and AI Water Flow when a local Python/CUDA server is running, while keeping standalone mode and macOS Apple Silicon compilation intact.

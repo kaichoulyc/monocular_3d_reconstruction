@@ -1,0 +1,1544 @@
+//! Native `wgpu` Hybrid 3D engine rendering `.glb` FlexiCubes meshes, hero instances,
+//! depth-tested Gaussian splats, line wireframes, selection highlights, camera paths,
+//! and real-time light/ray/mist/wind effects from `hybrid/scene.json` + `effects.json`.
+
+use std::collections::HashMap;
+use std::f32::consts::TAU;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+
+use bytemuck::{Pod, Zeroable};
+use glam::{Mat3, Mat4, Vec3, Vec4};
+use splat_core::import_scene_file;
+use splat_core::DEFAULT_SPV1_LIMIT;
+use wgpu::util::DeviceExt;
+
+use crate::camera::{CameraPose, BG_CLEAR_COLOR};
+use crate::hybrid_types::{
+    gltf_to_cv_pos, HybridInstanceMeta, HybridObjectMeta, HybridSceneManifest, HybridShading,
+    HybridViewMode, LightEmitter, ObjectDisplayMode, SceneEffects,
+};
+use crate::renderer::{RenderError, SplatFxLight, SplatRenderer};
+
+const HYBRID_NEAR: f32 = 0.1;
+const HYBRID_FAR: f32 = 5000.0;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct MeshVertex {
+    pos: [f32; 3],
+    normal: [f32; 3],
+    uv: [f32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct LineVertex {
+    pos: [f32; 3],
+    color: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct MeshUniforms {
+    view_proj: [[f32; 4]; 4],
+    model: [[f32; 4]; 4],
+    params: [f32; 4], // x=brightness, y=lit_mode, z=alpha, w=0
+    tint: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct LineUniforms {
+    view_proj: [[f32; 4]; 4],
+}
+
+/// Unified runtime entry for both `objects[]` and `instances[]` in the Scene Outliner.
+#[derive(Debug, Clone)]
+pub struct HybridItemState {
+    pub id: String,
+    pub label: String,
+    pub prompt: Option<String>,
+    pub prompt_slug: Option<String>,
+    pub is_instance: bool,
+    pub depth_m: f32,
+    pub display: ObjectDisplayMode,
+    pub has_mesh: bool,
+    pub has_splat: bool,
+    pub cutout_applied: bool,
+    pub length_factor: f32,
+    pub pivot: String,
+    pub axis_long: [f32; 3],
+    pub z_front: f32,
+    pub bounds_min: [f32; 3],
+    pub bounds_max: [f32; 3],
+    pub base_pos: [f32; 3],
+    pub base_scale: f32,
+    pub yaw_deg: f32,
+    pub glb_rel: Option<String>,
+    pub splat_rel: Option<String>,
+}
+
+/// Projected 2D screen-space label tag for a hovered or selected object.
+#[derive(Debug, Clone)]
+pub struct ProjectedTag {
+    pub id: String,
+    pub x: f32,
+    pub y: f32,
+    pub depth_m: f32,
+    pub selected: bool,
+}
+
+struct GpuMesh {
+    vertex_buf: wgpu::Buffer,
+    index_buf: wgpu::Buffer,
+    index_count: u32,
+    wire_buf: wgpu::Buffer,
+    wire_count: u32,
+    tex_view: wgpu::TextureView,
+    bounds_min: [f32; 3],
+    bounds_max: [f32; 3],
+}
+
+struct ItemUniformSlot {
+    uniform_buf: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    glb_rel: String,
+}
+
+/// Loaded CPU data for a `.glb` mesh prior to GPU upload.
+struct LoadedGlbAsset {
+    vertices: Vec<MeshVertex>,
+    indices: Vec<u32>,
+    wire_indices: Vec<u32>,
+    albedo_rgba: Vec<u8>,
+    albedo_w: u32,
+    albedo_h: u32,
+    bounds_min: [f32; 3],
+    bounds_max: [f32; 3],
+}
+
+/// Multi-pass native `wgpu` Hybrid 3D renderer.
+pub struct HybridRenderer {
+    target_format: wgpu::TextureFormat,
+    mesh_pipeline: wgpu::RenderPipeline,
+    line_pipeline: wgpu::RenderPipeline,
+    mesh_bgl: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    line_uniform_buf: wgpu::Buffer,
+    line_bind_group: wgpu::BindGroup,
+    depth_texture: Option<wgpu::Texture>,
+    depth_view: Option<wgpu::TextureView>,
+    depth_size: (u32, u32),
+    color_texture: Option<wgpu::Texture>,
+    color_view: Option<wgpu::TextureView>,
+    color_size: (u32, u32),
+    street_splats: SplatRenderer,
+    fused_splats: Option<SplatRenderer>,
+    object_splats: HashMap<String, SplatRenderer>,
+    mesh_cache: HashMap<String, GpuMesh>,
+    item_uniforms: HashMap<String, ItemUniformSlot>,
+    pub items: Vec<HybridItemState>,
+    pub view_mode: HybridViewMode,
+    pub shading: HybridShading,
+    pub wireframe: bool,
+    pub brightness: f32,
+    pub accent_rgb: [f32; 3],
+    pub clear_color: wgpu::Color,
+    pub selected_id: Option<String>,
+    pub hovered_id: Option<String>,
+    pub effects: SceneEffects,
+    pub anim_time_s: f32,
+    pub scene_dir: Option<PathBuf>,
+    pub focal_px: f32,
+    pub image_hw: [u32; 2],
+    pub street_has_backup: bool,
+    pub fused_ply_rel: Option<String>,
+    pub camera_path_points: Vec<[f32; 3]>,
+}
+
+impl HybridRenderer {
+    /// Create a new Hybrid 3D renderer targeting `target_format`.
+    pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("hybrid-mesh-shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("hybrid_mesh.wgsl").into()),
+        });
+
+        let mesh_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("hybrid-mesh-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: std::num::NonZeroU64::new(
+                            std::mem::size_of::<MeshUniforms>() as u64,
+                        ),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let mesh_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("hybrid-mesh-layout"),
+            bind_group_layouts: &[Some(&mesh_bgl)],
+            immediate_size: 0,
+        });
+
+        let mesh_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("hybrid-mesh-pipeline"),
+            layout: Some(&mesh_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_mesh"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<MeshVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[
+                        wgpu::VertexAttribute {
+                            offset: 0,
+                            shader_location: 0,
+                            format: wgpu::VertexFormat::Float32x3,
+                        },
+                        wgpu::VertexAttribute {
+                            offset: 12,
+                            shader_location: 1,
+                            format: wgpu::VertexFormat::Float32x3,
+                        },
+                        wgpu::VertexAttribute {
+                            offset: 24,
+                            shader_location: 2,
+                            format: wgpu::VertexFormat::Float32x2,
+                        },
+                    ],
+                })],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_mesh"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let line_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("hybrid-line-bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: std::num::NonZeroU64::new(
+                        std::mem::size_of::<LineUniforms>() as u64,
+                    ),
+                },
+                count: None,
+            }],
+        });
+
+        let line_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("hybrid-line-uniform"),
+            size: std::mem::size_of::<LineUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let line_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("hybrid-line-bg"),
+            layout: &line_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: line_uniform_buf.as_entire_binding(),
+            }],
+        });
+
+        let line_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("hybrid-line-layout"),
+            bind_group_layouts: &[Some(&line_bgl)],
+            immediate_size: 0,
+        });
+
+        let line_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("hybrid-line-pipeline"),
+            layout: Some(&line_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_line"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<LineVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[
+                        wgpu::VertexAttribute {
+                            offset: 0,
+                            shader_location: 0,
+                            format: wgpu::VertexFormat::Float32x3,
+                        },
+                        wgpu::VertexAttribute {
+                            offset: 12,
+                            shader_location: 1,
+                            format: wgpu::VertexFormat::Float32x4,
+                        },
+                    ],
+                })],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::LineList,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_line"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("hybrid-albedo-sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+
+        Self {
+            target_format,
+            mesh_pipeline,
+            line_pipeline,
+            mesh_bgl,
+            sampler,
+            line_uniform_buf,
+            line_bind_group,
+            depth_texture: None,
+            depth_view: None,
+            depth_size: (0, 0),
+            color_texture: None,
+            color_view: None,
+            color_size: (0, 0),
+            street_splats: SplatRenderer::new(device, target_format),
+            fused_splats: None,
+            object_splats: HashMap::new(),
+            mesh_cache: HashMap::new(),
+            item_uniforms: HashMap::new(),
+            items: Vec::new(),
+            view_mode: HybridViewMode::Hybrid,
+            shading: HybridShading::Unlit,
+            wireframe: false,
+            brightness: 1.0,
+            accent_rgb: [0.96, 0.65, 0.14],
+            clear_color: BG_CLEAR_COLOR,
+            selected_id: None,
+            hovered_id: None,
+            effects: SceneEffects::default(),
+            anim_time_s: 0.0,
+            scene_dir: None,
+            focal_px: 1000.0,
+            image_hw: [720, 1280],
+            street_has_backup: false,
+            fused_ply_rel: None,
+            camera_path_points: Vec::new(),
+        }
+    }
+
+    /// Load a local `hybrid/scene.json` bundle (plus optional `effects.json`, street splats, and `.glb` meshes).
+    pub fn load_scene_json(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene_json_path: &Path,
+    ) -> Result<(), RenderError> {
+        let raw = fs::read_to_string(scene_json_path)
+            .map_err(|e| RenderError::DeviceRequest(format!("read scene.json failed: {e}")))?;
+        let manifest: HybridSceneManifest = serde_json::from_str(&raw)
+            .map_err(|e| RenderError::DeviceRequest(format!("parse scene.json failed: {e}")))?;
+        let base_dir = scene_json_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+
+        self.scene_dir = Some(base_dir.clone());
+        self.image_hw = manifest.image_hw.unwrap_or([720, 1280]);
+        self.focal_px = manifest.focal_px.unwrap_or(1000.0);
+        self.street_has_backup = manifest.street_has_backup;
+        self.fused_ply_rel = manifest.fused_ply.clone();
+        self.fused_splats = None;
+        self.object_splats.clear();
+        self.mesh_cache.clear();
+        self.item_uniforms.clear();
+        self.items.clear();
+        self.selected_id = None;
+        self.hovered_id = None;
+
+        // Load optional effects.json.
+        let fx_path = base_dir.join("effects.json");
+        if fx_path.is_file() {
+            if let Ok(fx_text) = fs::read_to_string(&fx_path) {
+                if let Ok(fx) = serde_json::from_str::<SceneEffects>(&fx_text) {
+                    self.effects = fx;
+                }
+            }
+        }
+
+        // Load street 3DGS splats if present.
+        if let Some(street_rel) = &manifest.street_ply {
+            if let Some(p) = resolve_safe_rel(&base_dir, street_rel) {
+                if p.is_file() {
+                    if let Ok(spv) = import_scene_file(&p, DEFAULT_SPV1_LIMIT) {
+                        self.street_splats.upload_spv1(device, queue, &spv);
+                    }
+                }
+            }
+        }
+
+        for obj in &manifest.objects {
+            let mut item = item_from_object(obj);
+            if let Some(glb_rel) = &obj.glb {
+                if let Some(mesh) = self.ensure_glb_loaded(device, queue, &base_dir, glb_rel) {
+                    item.bounds_min = mesh.bounds_min;
+                    item.bounds_max = mesh.bounds_max;
+                }
+            }
+            self.items.push(item);
+        }
+
+        for inst in &manifest.instances {
+            let mut item = item_from_instance(inst);
+            if let Some(glb_rel) = &inst.glb {
+                if let Some(mesh) = self.ensure_glb_loaded(device, queue, &base_dir, glb_rel) {
+                    let s = inst.scale.max(0.01);
+                    let pos = inst.position_cv;
+                    item.bounds_min = [
+                        pos[0] + mesh.bounds_min[0] * s,
+                        pos[1] + mesh.bounds_min[1] * s,
+                        pos[2] + mesh.bounds_min[2] * s,
+                    ];
+                    item.bounds_max = [
+                        pos[0] + mesh.bounds_max[0] * s,
+                        pos[1] + mesh.bounds_max[1] * s,
+                        pos[2] + mesh.bounds_max[2] * s,
+                    ];
+                }
+            }
+            self.items.push(item);
+        }
+
+        Ok(())
+    }
+
+    fn ensure_glb_loaded(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        base_dir: &Path,
+        rel: &str,
+    ) -> Option<&GpuMesh> {
+        if !self.mesh_cache.contains_key(rel) {
+            let path = resolve_safe_rel(base_dir, rel)?;
+            let loaded = load_glb_asset(&path)?;
+            let gpu = upload_glb_mesh(device, queue, &loaded);
+            self.mesh_cache.insert(rel.to_string(), gpu);
+        }
+        self.mesh_cache.get(rel)
+    }
+
+    /// Ensure per-object splat `.ply` is uploaded when switching an item to `Splat` display mode.
+    pub fn ensure_object_splat_loaded(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        id: &str,
+    ) {
+        if self.object_splats.contains_key(id) {
+            return;
+        }
+        let Some(base_dir) = &self.scene_dir else {
+            return;
+        };
+        let Some(rel) = self
+            .items
+            .iter()
+            .find(|it| it.id == id)
+            .and_then(|it| it.splat_rel.clone())
+        else {
+            return;
+        };
+        let Some(path) = resolve_safe_rel(base_dir, &rel) else {
+            return;
+        };
+        if let Ok(spv) = import_scene_file(&path, DEFAULT_SPV1_LIMIT) {
+            let mut r = SplatRenderer::new(device, self.target_format);
+            r.upload_spv1(device, queue, &spv);
+            self.object_splats.insert(id.to_string(), r);
+        }
+    }
+
+    /// Lazily load `fused_3dgs.ply` when switching to `HybridViewMode::Fused`.
+    pub fn ensure_fused_loaded(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if self.fused_splats.is_some() {
+            return;
+        }
+        let (Some(base_dir), Some(rel)) = (&self.scene_dir, &self.fused_ply_rel) else {
+            return;
+        };
+        let Some(path) = resolve_safe_rel(base_dir, rel) else {
+            return;
+        };
+        if let Ok(spv) = import_scene_file(&path, DEFAULT_SPV1_LIMIT) {
+            let mut r = SplatRenderer::new(device, self.target_format);
+            r.upload_spv1(device, queue, &spv);
+            self.fused_splats = Some(r);
+        }
+    }
+
+    /// Return the number of street splats loaded in this Hybrid scene.
+    pub fn street_splat_count(&self) -> u32 {
+        self.street_splats.splat_count()
+    }
+
+    /// Ensure the internal `Depth32Float` and color target textures match `(width, height)`.
+    fn ensure_targets(&mut self, device: &wgpu::Device, width: u32, height: u32) {
+        let size = (width.max(1), height.max(1));
+        if self.depth_size != size || self.depth_view.is_none() {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("hybrid-depth"),
+                size: wgpu::Extent3d {
+                    width: size.0,
+                    height: size.1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Depth32Float,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            self.depth_view = Some(tex.create_view(&wgpu::TextureViewDescriptor::default()));
+            self.depth_texture = Some(tex);
+            self.depth_size = size;
+        }
+        if self.color_size != size || self.color_view.is_none() {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("hybrid-color-target"),
+                size: wgpu::Extent3d {
+                    width: size.0,
+                    height: size.1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.target_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            self.color_view = Some(tex.create_view(&wgpu::TextureViewDescriptor::default()));
+            self.color_texture = Some(tex);
+            self.color_size = size;
+        }
+    }
+
+    /// Build a perspective-times-view matrix in OpenCV camera space (`+X` right, `+Y` down, `+Z` forward).
+    pub fn view_proj_matrix(pose: &CameraPose, width: u32, height: u32) -> Mat4 {
+        let aspect = (width.max(1) as f32) / (height.max(1) as f32);
+        let fov_rad = pose.fov_deg.clamp(5.0, 140.0).to_radians();
+        let f = 1.0 / (fov_rad * 0.5).tan().max(0.05);
+        // Maps OpenCV +X right, +Y down -> NDC -Y down, +Z forward -> [0, 1] depth.
+        let proj = Mat4::from_cols(
+            Vec4::new(f / aspect, 0.0, 0.0, 0.0),
+            Vec4::new(0.0, -f, 0.0, 0.0),
+            Vec4::new(0.0, 0.0, HYBRID_FAR / (HYBRID_FAR - HYBRID_NEAR), 1.0),
+            Vec4::new(
+                0.0,
+                0.0,
+                -(HYBRID_FAR * HYBRID_NEAR) / (HYBRID_FAR - HYBRID_NEAR),
+                0.0,
+            ),
+        );
+        let rot = crate::renderer::opencv_look_at_rot(pose.position, pose.target);
+        let p = Vec3::from_array(pose.position);
+        let t = -(rot * p);
+        let view = Mat4::from_cols(
+            rot.x_axis.extend(0.0),
+            rot.y_axis.extend(0.0),
+            rot.z_axis.extend(0.0),
+            t.extend(1.0),
+        );
+        proj * view
+    }
+
+    /// Return the internal rendered color texture for zero-readback `egui_wgpu` display.
+    pub fn color_texture(&self) -> Option<&wgpu::Texture> {
+        self.color_texture.as_ref()
+    }
+
+    /// Return the target texture format used by this renderer.
+    pub fn target_format(&self) -> wgpu::TextureFormat {
+        self.target_format
+    }
+
+    /// Render the complete Hybrid 3D scene into the internal GPU color texture (zero CPU readback).
+    pub fn render_to_color_view(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pose: &CameraPose,
+        size: (u32, u32),
+        sync_sort: bool,
+    ) -> Result<&wgpu::TextureView, RenderError> {
+        let (width, height) = size;
+        if width == 0 || height == 0 {
+            return Err(RenderError::InvalidDimensions { width, height });
+        }
+        self.ensure_targets(device, width, height);
+
+        let view_dir = (Vec3::from_array(pose.target) - Vec3::from_array(pose.position))
+            .normalize_or(Vec3::Z)
+            .to_array();
+        let orbit_dist = (Vec3::from_array(pose.target) - Vec3::from_array(pose.position))
+            .length()
+            .max(1.0);
+        if sync_sort {
+            self.street_splats
+                .sort_sync(device, queue, view_dir, pose.position);
+            if let Some(fused) = &mut self.fused_splats {
+                fused.sort_sync(device, queue, view_dir, pose.position);
+            }
+            for splat in self.object_splats.values_mut() {
+                splat.sort_sync(device, queue, view_dir, pose.position);
+            }
+        } else {
+            self.street_splats.update_sort_async(
+                device,
+                queue,
+                view_dir,
+                pose.position,
+                orbit_dist,
+            );
+            if let Some(fused) = &mut self.fused_splats {
+                fused.update_sort_async(device, queue, view_dir, pose.position, orbit_dist);
+            }
+            for splat in self.object_splats.values_mut() {
+                splat.update_sort_async(device, queue, view_dir, pose.position, orbit_dist);
+            }
+        }
+
+        let vp = Self::view_proj_matrix(pose, width, height);
+        let loop_dur = self.effects.loop_duration_s.max(0.5);
+        let phase_rad = TAU * (self.anim_time_s / loop_dur);
+
+        // Prepare splat FX lights and uniforms.
+        let fx_lights = build_fx_lights(&self.effects.lights, phase_rad);
+        let fx_params = [
+            if self.effects.water.enabled {
+                self.effects.water.amplitude
+            } else {
+                0.0
+            },
+            self.effects.water.speed.max(0.1).round().max(1.0),
+            self.effects.light_boost,
+            fx_lights.len() as f32,
+        ];
+        self.street_splats.upload_fx_lights(queue, &fx_lights);
+        self.street_splats
+            .prepare_pose_uniforms(queue, pose, size, true, phase_rad, fx_params);
+        if let Some(fused) = &self.fused_splats {
+            fused.upload_fx_lights(queue, &fx_lights);
+            fused.prepare_pose_uniforms(queue, pose, size, true, phase_rad, fx_params);
+        }
+        for splat in self.object_splats.values() {
+            splat.prepare_pose_uniforms(queue, pose, size, true, phase_rad, fx_params);
+        }
+
+        // Prepare line overlays (selection/hover boxes, camera path, light halos & rays).
+        let line_verts = self.build_overlay_lines(phase_rad);
+        let line_buf = if !line_verts.is_empty() {
+            queue.write_buffer(
+                &self.line_uniform_buf,
+                0,
+                bytemuck::bytes_of(&LineUniforms {
+                    view_proj: vp.to_cols_array_2d(),
+                }),
+            );
+            Some(
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("hybrid-line-verts"),
+                    contents: bytemuck::cast_slice(&line_verts),
+                    usage: wgpu::BufferUsages::VERTEX,
+                }),
+            )
+        } else {
+            None
+        };
+
+        // Ensure per-item uniform buffers & update transforms so instanced `.glb` meshes never clobber each other.
+        let lit_mode = if self.shading == HybridShading::Lit {
+            1.0
+        } else {
+            0.0
+        };
+        let mut draw_list: Vec<(String, String)> = Vec::new();
+        if matches!(
+            self.view_mode,
+            HybridViewMode::Hybrid | HybridViewMode::Meshes
+        ) {
+            for item in &self.items {
+                if item.display != ObjectDisplayMode::Mesh {
+                    continue;
+                }
+                let Some(rel) = item.glb_rel.as_deref() else {
+                    continue;
+                };
+                if !self.mesh_cache.contains_key(rel) {
+                    continue;
+                }
+                let needs_slot = self
+                    .item_uniforms
+                    .get(&item.id)
+                    .is_none_or(|s| s.glb_rel != rel);
+                if needs_slot {
+                    let mesh = &self.mesh_cache[rel];
+                    let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("hybrid-item-uniform"),
+                        size: std::mem::size_of::<MeshUniforms>() as u64,
+                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("hybrid-item-bg"),
+                        layout: &self.mesh_bgl,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: uniform_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(&mesh.tex_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::Sampler(&self.sampler),
+                            },
+                        ],
+                    });
+                    self.item_uniforms.insert(
+                        item.id.clone(),
+                        ItemUniformSlot {
+                            uniform_buf,
+                            bind_group,
+                            glb_rel: rel.to_string(),
+                        },
+                    );
+                }
+                let model = self.item_model_matrix(item, phase_rad);
+                let u = MeshUniforms {
+                    view_proj: vp.to_cols_array_2d(),
+                    model: model.to_cols_array_2d(),
+                    params: [self.brightness, lit_mode, 1.0, 0.0],
+                    tint: [1.0, 1.0, 1.0, 1.0],
+                };
+                queue.write_buffer(
+                    &self.item_uniforms[&item.id].uniform_buf,
+                    0,
+                    bytemuck::bytes_of(&u),
+                );
+                draw_list.push((item.id.clone(), rel.to_string()));
+            }
+        }
+
+        let color_view = self.color_view.as_ref().expect("color target ensured");
+        let depth_view = self.depth_view.as_ref().expect("depth target ensured");
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("hybrid-encoder"),
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("hybrid-main-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: color_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(self.clear_color),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+
+            // 1. Opaque `.glb` meshes (each instance uses its own uniform buffer & bind group)
+            if !draw_list.is_empty() {
+                pass.set_pipeline(&self.mesh_pipeline);
+                for (item_id, rel) in &draw_list {
+                    if let (Some(mesh), Some(slot)) =
+                        (self.mesh_cache.get(rel), self.item_uniforms.get(item_id))
+                    {
+                        pass.set_bind_group(0, &slot.bind_group, &[]);
+                        pass.set_vertex_buffer(0, mesh.vertex_buf.slice(..));
+                        pass.set_index_buffer(mesh.index_buf.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                    }
+                }
+            }
+
+            // 2. Depth-tested Gaussian splats
+            match self.view_mode {
+                HybridViewMode::Fused => {
+                    if let Some(fused) = &self.fused_splats {
+                        fused.draw_depth_tested(&mut pass);
+                    } else {
+                        self.street_splats.draw_depth_tested(&mut pass);
+                    }
+                }
+                HybridViewMode::Street | HybridViewMode::Hybrid => {
+                    self.street_splats.draw_depth_tested(&mut pass);
+                    if self.view_mode == HybridViewMode::Hybrid {
+                        for item in &self.items {
+                            if item.display == ObjectDisplayMode::Splat {
+                                if let Some(splat) = self.object_splats.get(&item.id) {
+                                    splat.draw_depth_tested(&mut pass);
+                                }
+                            }
+                        }
+                    }
+                }
+                HybridViewMode::Meshes => {}
+            }
+
+            // 3. Wireframe, selection boxes, camera path, light rays & halos
+            if let Some(buf) = &line_buf {
+                pass.set_pipeline(&self.line_pipeline);
+                pass.set_bind_group(0, &self.line_bind_group, &[]);
+                pass.set_vertex_buffer(0, buf.slice(..));
+                pass.draw(0..line_verts.len() as u32, 0..1);
+            }
+            if self.wireframe && !draw_list.is_empty() {
+                pass.set_pipeline(&self.line_pipeline);
+                pass.set_bind_group(0, &self.line_bind_group, &[]);
+                for (_, rel) in &draw_list {
+                    if let Some(mesh) = self.mesh_cache.get(rel) {
+                        if mesh.wire_count > 0 {
+                            pass.set_vertex_buffer(0, mesh.wire_buf.slice(..));
+                            pass.draw(0..mesh.wire_count, 0..1);
+                        }
+                    }
+                }
+            }
+        }
+        queue.submit(Some(encoder.finish()));
+        Ok(self.color_view.as_ref().expect("color view ensured"))
+    }
+
+    /// Render the complete Hybrid 3D scene into an offscreen RGBA8 buffer (for MP4 export or tests).
+    pub fn render_offscreen_rgba(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pose: &CameraPose,
+        size: (u32, u32),
+    ) -> Result<Vec<u8>, RenderError> {
+        let (width, height) = size;
+        let _ = self.render_to_color_view(device, queue, pose, size, true)?;
+        let target_tex = self.color_texture.as_ref().expect("color texture ensured");
+
+        let unpadded = width * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded = unpadded.div_ceil(align) * align;
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("hybrid-readback"),
+            size: u64::from(padded) * u64::from(height),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("hybrid-readback-encoder"),
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: target_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(Some(encoder.finish()));
+
+        let slice = staging.slice(..);
+        let (tx, rx) = mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| RenderError::BufferMap(e.to_string()))?;
+        rx.recv()
+            .map_err(|e| RenderError::BufferMap(e.to_string()))?
+            .map_err(|e| RenderError::BufferMap(e.to_string()))?;
+
+        let mapped = slice
+            .get_mapped_range()
+            .map_err(|e| RenderError::BufferMap(e.to_string()))?;
+        let mut rgba = Vec::with_capacity((unpadded * height) as usize);
+        for row in 0..height as usize {
+            let start = row * padded as usize;
+            let end = start + unpadded as usize;
+            rgba.extend_from_slice(&mapped[start..end]);
+        }
+        drop(mapped);
+        staging.unmap();
+        Ok(rgba)
+    }
+
+    fn item_model_matrix(&self, item: &HybridItemState, phase_rad: f32) -> Mat4 {
+        let mut mat = Mat4::IDENTITY;
+        if item.is_instance {
+            let rot_y = Mat4::from_rotation_y(item.yaw_deg.to_radians());
+            let scale = Mat4::from_scale(Vec3::splat(item.base_scale.max(0.01)));
+            let trans = Mat4::from_translation(Vec3::from_array(item.base_pos));
+            mat = trans * rot_y * scale;
+        } else if (item.length_factor - 1.0).abs() > 1e-3 {
+            // Front-anchored longitudinal stretch along axis_long about z_front.
+            let axis = Vec3::from_array(item.axis_long).normalize_or(Vec3::Z);
+            let k = item.length_factor - 1.0;
+            let s = Mat3::IDENTITY
+                + Mat3::from_cols(
+                    axis * (axis.x * k),
+                    axis * (axis.y * k),
+                    axis * (axis.z * k),
+                );
+            let pivot = Vec3::new(0.0, 0.0, item.z_front);
+            let m3 = Mat4::from_mat3(s);
+            mat = Mat4::from_translation(pivot) * m3 * Mat4::from_translation(-pivot);
+        }
+
+        // Periodic wind sway (pivot-anchored top for hanging lanterns/flags, bottom otherwise).
+        if self.effects.wind_sway > 0.001 && self.item_wind_enabled(item) {
+            let sway_angle = (phase_rad.sin() * 0.06 * self.effects.wind_sway).clamp(-0.35, 0.35);
+            let pivot_y = if item.pivot == "top" {
+                item.bounds_min[1]
+            } else {
+                item.bounds_max[1]
+            };
+            let cx = 0.5 * (item.bounds_min[0] + item.bounds_max[0]);
+            let cz = 0.5 * (item.bounds_min[2] + item.bounds_max[2]);
+            let pivot = Vec3::new(cx, pivot_y, cz);
+            let sway = Mat4::from_translation(pivot)
+                * Mat4::from_rotation_z(sway_angle)
+                * Mat4::from_translation(-pivot);
+            mat = sway * mat;
+        }
+        mat
+    }
+
+    fn item_wind_enabled(&self, item: &HybridItemState) -> bool {
+        let label = item.label.to_ascii_lowercase();
+        if let Some(allowed) = &self.effects.wind_object_types {
+            return allowed.iter().any(|t| t == &label);
+        }
+        label.contains("lantern")
+            || label.contains("banner")
+            || label.contains("flag")
+            || label.contains("plant")
+            || label.contains("tree")
+            || label.contains("hanging")
+    }
+
+    fn build_overlay_lines(&self, phase_rad: f32) -> Vec<LineVertex> {
+        let mut out = Vec::new();
+        let acc = [
+            self.accent_rgb[0],
+            self.accent_rgb[1],
+            self.accent_rgb[2],
+            0.95,
+        ];
+        let hov = [
+            self.accent_rgb[0],
+            self.accent_rgb[1],
+            self.accent_rgb[2],
+            0.45,
+        ];
+
+        if let Some(sel_id) = &self.selected_id {
+            if let Some(item) = self.items.iter().find(|i| &i.id == sel_id) {
+                push_aabb_lines(&mut out, item.bounds_min, item.bounds_max, acc);
+            }
+        }
+        if let Some(hov_id) = &self.hovered_id {
+            if self.selected_id.as_deref() != Some(hov_id.as_str()) {
+                if let Some(item) = self.items.iter().find(|i| &i.id == hov_id) {
+                    push_aabb_lines(&mut out, item.bounds_min, item.bounds_max, hov);
+                }
+            }
+        }
+
+        // Camera path spline preview overlay (converted from glTF Y-up back to OpenCV coords).
+        if self.camera_path_points.len() >= 2 {
+            for pair in self.camera_path_points.windows(2) {
+                let a = gltf_to_cv_pos(pair[0]);
+                let b = gltf_to_cv_pos(pair[1]);
+                out.push(LineVertex { pos: a, color: acc });
+                out.push(LineVertex { pos: b, color: acc });
+            }
+        }
+
+        // Volumetric light cone rays & pulsing emitter crosshairs.
+        for light in &self.effects.lights {
+            if !light.enabled {
+                continue;
+            }
+            let energy = light_energy(light, phase_rad) * self.effects.light_boost;
+            let c = [
+                light.color_rgb[0],
+                light.color_rgb[1],
+                light.color_rgb[2],
+                (0.55 * energy).clamp(0.15, 0.95),
+            ];
+            let p = light.position_cv;
+            let r = 0.25 * light.halo_size.max(0.5);
+            for d in [[r, 0.0, 0.0], [0.0, r, 0.0], [0.0, 0.0, r]] {
+                out.push(LineVertex {
+                    pos: [p[0] - d[0], p[1] - d[1], p[2] - d[2]],
+                    color: c,
+                });
+                out.push(LineVertex {
+                    pos: [p[0] + d[0], p[1] + d[1], p[2] + d[2]],
+                    color: c,
+                });
+            }
+            if light.cone && light.ray_intensity > 0.01 {
+                let yaw = light.cone_yaw_deg.to_radians();
+                let pitch = light.cone_pitch_deg.to_radians();
+                let fwd = Vec3::new(
+                    yaw.sin() * pitch.cos(),
+                    -pitch.sin(),
+                    yaw.cos() * pitch.cos(),
+                )
+                .normalize_or(Vec3::Z);
+                let side = fwd.cross(Vec3::Y).normalize_or(Vec3::X);
+                let up = side.cross(fwd).normalize_or(Vec3::Y);
+                let len = light.cone_length_m.max(1.0);
+                let spread = len * light.cone_angle_rad.tan().max(0.05);
+                let tip = Vec3::from_array(p) + fwd * len;
+                let ray_pulse = 0.65
+                    + 0.35
+                        * (phase_rad * light.ray_speed.max(1.0) * self.effects.ray_speed.max(1.0))
+                            .sin();
+                let rc = [
+                    light.color_rgb[0],
+                    light.color_rgb[1],
+                    light.color_rgb[2],
+                    (0.35 * light.ray_intensity * ray_pulse).clamp(0.08, 0.75),
+                ];
+                for k in 0..8 {
+                    let ang = (k as f32 / 8.0) * TAU;
+                    let rim = tip + side * (ang.cos() * spread) + up * (ang.sin() * spread);
+                    out.push(LineVertex { pos: p, color: rc });
+                    out.push(LineVertex {
+                        pos: rim.to_array(),
+                        color: rc,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// CPU ray-AABB picking returning the closest hit item ID.
+    pub fn pick_object(
+        &self,
+        pose: &CameraPose,
+        size: (u32, u32),
+        norm_xy: [f32; 2],
+    ) -> Option<String> {
+        let vp = Self::view_proj_matrix(pose, size.0, size.1);
+        let inv_vp = vp.inverse();
+        let ndc_x = norm_xy[0] * 2.0 - 1.0;
+        let ndc_y = 1.0 - norm_xy[1] * 2.0;
+        let near4 = inv_vp * Vec4::new(ndc_x, ndc_y, 0.0, 1.0);
+        let far4 = inv_vp * Vec4::new(ndc_x, ndc_y, 1.0, 1.0);
+        let orig = near4.truncate() / near4.w.max(1e-6);
+        let far = far4.truncate() / far4.w.max(1e-6);
+        let dir = (far - orig).normalize_or(Vec3::Z);
+
+        let mut best: Option<(f32, &str)> = None;
+        for item in &self.items {
+            if item.display == ObjectDisplayMode::Off {
+                continue;
+            }
+            if let Some(t) = ray_aabb_intersect(orig, dir, item.bounds_min, item.bounds_max) {
+                if best.is_none_or(|(bt, _)| t < bt) {
+                    best = Some((t, &item.id));
+                }
+            }
+        }
+        best.map(|(_, id)| id.to_string())
+    }
+
+    /// Project the active selected or hovered object's label anchor into viewport pixel coordinates.
+    pub fn project_active_tag(&self, pose: &CameraPose, size: (u32, u32)) -> Option<ProjectedTag> {
+        let (id, selected) = if let Some(sel) = &self.selected_id {
+            (sel, true)
+        } else if let Some(hov) = &self.hovered_id {
+            (hov, false)
+        } else {
+            return None;
+        };
+        let item = self.items.iter().find(|i| &i.id == id)?;
+        let anchor = Vec3::new(
+            0.5 * (item.bounds_min[0] + item.bounds_max[0]),
+            item.bounds_min[1],
+            0.5 * (item.bounds_min[2] + item.bounds_max[2]),
+        );
+        let vp = Self::view_proj_matrix(pose, size.0, size.1);
+        let clip = vp * anchor.extend(1.0);
+        if clip.w <= 0.01 {
+            return None;
+        }
+        let ndc = clip.truncate() / clip.w;
+        if ndc.x.abs() > 1.2 || ndc.y.abs() > 1.2 {
+            return None;
+        }
+        Some(ProjectedTag {
+            id: item.id.clone(),
+            x: (ndc.x * 0.5 + 0.5) * size.0 as f32,
+            y: (0.5 - ndc.y * 0.5) * size.1 as f32,
+            depth_m: item.depth_m,
+            selected,
+        })
+    }
+}
+
+fn build_fx_lights(lights: &[LightEmitter], phase_rad: f32) -> Vec<SplatFxLight> {
+    let mut out = Vec::new();
+    for l in lights {
+        if !l.enabled {
+            continue;
+        }
+        out.push(SplatFxLight {
+            pos_and_radius: [
+                l.position_cv[0],
+                l.position_cv[1],
+                l.position_cv[2],
+                l.radius_m.max(0.15),
+            ],
+            color_and_energy: [
+                l.color_rgb[0],
+                l.color_rgb[1],
+                l.color_rgb[2],
+                light_energy(l, phase_rad),
+            ],
+        });
+        if out.len() >= 32 {
+            break;
+        }
+    }
+    out
+}
+
+fn light_energy(light: &LightEmitter, phase_rad: f32) -> f32 {
+    let speed = light.speed.max(1.0).round().max(1.0);
+    let p = phase_rad * speed + light.phase;
+    let mod_val = match light.preset.as_str() {
+        "lantern_flicker" => 1.0 + light.amplitude * (0.65 * p.sin() + 0.35 * (p * 3.0).sin()),
+        "headlight_flare" => 1.0 + light.amplitude * (0.5 + 0.5 * p.cos()),
+        "taillight_glow" => 1.0 + light.amplitude * p.sin(),
+        "streetlight_shimmer" => 1.0 + light.amplitude * (p * 2.0).sin(),
+        "traffic_blink" => {
+            if p.sin() >= 0.0 {
+                1.0 + light.amplitude
+            } else {
+                0.25
+            }
+        }
+        _ => 1.0,
+    };
+    (light.intensity * mod_val).max(0.0)
+}
+
+fn push_aabb_lines(out: &mut Vec<LineVertex>, lo: [f32; 3], hi: [f32; 3], color: [f32; 4]) {
+    let corners = [
+        [lo[0], lo[1], lo[2]],
+        [hi[0], lo[1], lo[2]],
+        [hi[0], hi[1], lo[2]],
+        [lo[0], hi[1], lo[2]],
+        [lo[0], lo[1], hi[2]],
+        [hi[0], lo[1], hi[2]],
+        [hi[0], hi[1], hi[2]],
+        [lo[0], hi[1], hi[2]],
+    ];
+    const EDGES: [(usize, usize); 12] = [
+        (0, 1),
+        (1, 2),
+        (2, 3),
+        (3, 0),
+        (4, 5),
+        (5, 6),
+        (6, 7),
+        (7, 4),
+        (0, 4),
+        (1, 5),
+        (2, 6),
+        (3, 7),
+    ];
+    for (a, b) in EDGES {
+        out.push(LineVertex {
+            pos: corners[a],
+            color,
+        });
+        out.push(LineVertex {
+            pos: corners[b],
+            color,
+        });
+    }
+}
+
+fn ray_aabb_intersect(orig: Vec3, dir: Vec3, lo: [f32; 3], hi: [f32; 3]) -> Option<f32> {
+    let mut tmin = 0.0_f32;
+    let mut tmax = f32::INFINITY;
+    for i in 0..3 {
+        if dir[i].abs() <= 1e-6 {
+            if orig[i] < lo[i] || orig[i] > hi[i] {
+                return None;
+            }
+            continue;
+        }
+        let inv = 1.0 / dir[i];
+        let mut t0 = (lo[i] - orig[i]) * inv;
+        let mut t1 = (hi[i] - orig[i]) * inv;
+        if t0 > t1 {
+            std::mem::swap(&mut t0, &mut t1);
+        }
+        tmin = tmin.max(t0);
+        tmax = tmax.min(t1);
+        if tmax < tmin {
+            return None;
+        }
+    }
+    Some(tmin)
+}
+
+fn resolve_safe_rel(base_dir: &Path, rel: &str) -> Option<PathBuf> {
+    if rel.contains("..") || rel.contains(':') || rel.starts_with('/') || rel.starts_with('\\') {
+        return None;
+    }
+    let clean = rel.replace('\\', "/");
+    Some(base_dir.join(clean))
+}
+
+fn parse_display(s: &str) -> ObjectDisplayMode {
+    match s.to_ascii_lowercase().as_str() {
+        "splat" => ObjectDisplayMode::Splat,
+        "off" => ObjectDisplayMode::Off,
+        _ => ObjectDisplayMode::Mesh,
+    }
+}
+
+fn item_from_object(o: &HybridObjectMeta) -> HybridItemState {
+    HybridItemState {
+        id: o.id.clone(),
+        label: o.label.clone(),
+        prompt: o.prompt.clone(),
+        prompt_slug: o.prompt_slug.clone(),
+        is_instance: false,
+        depth_m: o.depth_m,
+        display: parse_display(&o.display),
+        has_mesh: o.glb.is_some(),
+        has_splat: o.splat_ply.is_some(),
+        cutout_applied: o.cutout_applied,
+        length_factor: 1.0,
+        pivot: "bottom".to_string(),
+        axis_long: o.axis_long.unwrap_or([0.0, 0.0, 1.0]),
+        z_front: o.z_front.unwrap_or(o.depth_m),
+        bounds_min: [-0.5, -0.5, o.depth_m - 0.5],
+        bounds_max: [0.5, 0.5, o.depth_m + 0.5],
+        base_pos: [0.0, 0.0, 0.0],
+        base_scale: 1.0,
+        yaw_deg: 0.0,
+        glb_rel: o.glb.clone(),
+        splat_rel: o.splat_ply.clone(),
+    }
+}
+
+fn item_from_instance(i: &HybridInstanceMeta) -> HybridItemState {
+    let p = i.position_cv;
+    HybridItemState {
+        id: i.id.clone(),
+        label: i.label.clone(),
+        prompt: i.prompt.clone(),
+        prompt_slug: i.prompt_slug.clone(),
+        is_instance: true,
+        depth_m: i.depth_m,
+        display: parse_display(&i.display),
+        has_mesh: i.glb.is_some(),
+        has_splat: i.splat_ply.is_some(),
+        cutout_applied: i.cutout_applied,
+        length_factor: 1.0,
+        pivot: i.pivot.clone().unwrap_or_else(|| "top".to_string()),
+        axis_long: [0.0, 0.0, 1.0],
+        z_front: i.depth_m,
+        bounds_min: [p[0] - 0.3, p[1] - 0.3, p[2] - 0.3],
+        bounds_max: [p[0] + 0.3, p[1] + 0.3, p[2] + 0.3],
+        base_pos: p,
+        base_scale: i.scale,
+        yaw_deg: i.yaw_deg,
+        glb_rel: i.glb.clone(),
+        splat_rel: i.splat_ply.clone(),
+    }
+}
+
+fn load_glb_asset(path: &Path) -> Option<LoadedGlbAsset> {
+    let (doc, buffers, images) = gltf::import(path).ok()?;
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    let mut wire_indices = Vec::new();
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
+    let mut albedo_rgba = vec![220u8, 220u8, 220u8, 255u8];
+    let mut albedo_w = 1u32;
+    let mut albedo_h = 1u32;
+
+    if let Some(img) = images.first() {
+        let rgba = gltf_image_to_rgba(img);
+        if !rgba.is_empty() && img.width > 0 && img.height > 0 {
+            albedo_rgba = rgba;
+            albedo_w = img.width;
+            albedo_h = img.height;
+        }
+    }
+
+    for mesh in doc.meshes() {
+        for prim in mesh.primitives() {
+            let reader = prim.reader(|buffer| Some(&buffers[buffer.index()]));
+            let Some(pos_iter) = reader.read_positions() else {
+                continue;
+            };
+            let base = vertices.len() as u32;
+            let positions: Vec<[f32; 3]> = pos_iter.collect();
+            let normals: Vec<[f32; 3]> = reader
+                .read_normals()
+                .map(|it| it.collect())
+                .unwrap_or_else(|| vec![[0.0, -1.0, 0.0]; positions.len()]);
+            let uvs: Vec<[f32; 2]> = reader
+                .read_tex_coords(0)
+                .map(|c| c.into_f32().collect())
+                .unwrap_or_else(|| vec![[0.0, 0.0]; positions.len()]);
+
+            for ((p, n), uv) in positions.into_iter().zip(normals).zip(uvs) {
+                for c in 0..3 {
+                    lo[c] = lo[c].min(p[c]);
+                    hi[c] = hi[c].max(p[c]);
+                }
+                vertices.push(MeshVertex {
+                    pos: p,
+                    normal: n,
+                    uv,
+                });
+            }
+            if let Some(ind_iter) = reader.read_indices() {
+                let raw: Vec<u32> = ind_iter.into_u32().map(|i| base + i).collect();
+                for tri in raw.as_chunks::<3>().0 {
+                    indices.extend_from_slice(tri);
+                    wire_indices
+                        .extend_from_slice(&[tri[0], tri[1], tri[1], tri[2], tri[2], tri[0]]);
+                }
+            }
+        }
+    }
+
+    if vertices.is_empty() || indices.is_empty() {
+        return None;
+    }
+    Some(LoadedGlbAsset {
+        vertices,
+        indices,
+        wire_indices,
+        albedo_rgba,
+        albedo_w,
+        albedo_h,
+        bounds_min: lo,
+        bounds_max: hi,
+    })
+}
+
+fn gltf_image_to_rgba(img: &gltf::image::Data) -> Vec<u8> {
+    match img.format {
+        gltf::image::Format::R8G8B8A8 => img.pixels.clone(),
+        gltf::image::Format::R8G8B8 => {
+            let mut out = Vec::with_capacity((img.pixels.len() / 3) * 4);
+            for rgb in img.pixels.as_chunks::<3>().0 {
+                out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+            }
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn upload_glb_mesh(device: &wgpu::Device, queue: &wgpu::Queue, asset: &LoadedGlbAsset) -> GpuMesh {
+    let vertex_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("hybrid-mesh-vb"),
+        contents: bytemuck::cast_slice(&asset.vertices),
+        usage: wgpu::BufferUsages::VERTEX,
+    });
+    let index_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("hybrid-mesh-ib"),
+        contents: bytemuck::cast_slice(&asset.indices),
+        usage: wgpu::BufferUsages::INDEX,
+    });
+
+    // Expand wireframe edges into LineVertex list (avoids needing POLYGON_MODE_LINE).
+    let wire_verts: Vec<LineVertex> = asset
+        .wire_indices
+        .iter()
+        .take(60_000)
+        .filter_map(|&idx| {
+            asset.vertices.get(idx as usize).map(|v| LineVertex {
+                pos: v.pos,
+                color: [1.0, 1.0, 1.0, 0.35],
+            })
+        })
+        .collect();
+    let wire_count = wire_verts.len() as u32;
+    let wire_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("hybrid-mesh-wire"),
+        contents: if wire_verts.is_empty() {
+            bytemuck::bytes_of(&LineVertex {
+                pos: [0.0; 3],
+                color: [0.0; 4],
+            })
+        } else {
+            bytemuck::cast_slice(&wire_verts)
+        },
+        usage: wgpu::BufferUsages::VERTEX,
+    });
+
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("hybrid-albedo"),
+        size: wgpu::Extent3d {
+            width: asset.albedo_w,
+            height: asset.albedo_h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &asset.albedo_rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(asset.albedo_w * 4),
+            rows_per_image: Some(asset.albedo_h),
+        },
+        wgpu::Extent3d {
+            width: asset.albedo_w,
+            height: asset.albedo_h,
+            depth_or_array_layers: 1,
+        },
+    );
+    let tex_view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+    GpuMesh {
+        vertex_buf,
+        index_buf,
+        index_count: asset.indices.len() as u32,
+        wire_buf,
+        wire_count,
+        tex_view,
+        bounds_min: asset.bounds_min,
+        bounds_max: asset.bounds_max,
+    }
+}

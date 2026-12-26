@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use splat_core::{GrayImage, MaskSettings, RgbImage};
+use splat_core::{GrayImage, MaskSettings, RgbImage, MAX_EDGE_FEATHER};
 
 /// Maximum number of undo snapshots retained by [`MaskEditorState`].
 pub const MAX_UNDO_STEPS: usize = 20;
@@ -13,6 +13,7 @@ pub const MAX_PREVIEW_EDGE: u32 = 2048;
 const DEFAULT_BRUSH_SIZE: f32 = 24.0;
 const MIN_BRUSH_SIZE: f32 = 1.0;
 const MAX_BRUSH_SIZE: f32 = 200.0;
+const MAX_DEFOCUS_PREVIEW_EDGE: u32 = 512;
 
 /// Active brush operation in the 2D Mask Editor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,16 +22,42 @@ pub enum MaskTool {
     Erase,
 }
 
+/// Interactive tool mode (`Brush` painting vs. `SAM 3` two-step select-then-apply).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MaskInteractionMode {
+    #[default]
+    Brush,
+    Sam,
+}
+
+/// Two-step SAM 3 mask application action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SamApplyAction {
+    Add,
+    Remove,
+    Replace,
+}
+
+/// Point prompt pinned in image pixel coordinates for SAM 3 selection.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SamPoint {
+    pub x: f32,
+    pub y: f32,
+    /// `1` = Pick (positive), `0` = Trim (negative).
+    pub label: i32,
+}
+
 /// Preview visualization mode for the 2D Mask Editor canvas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MaskView {
     Overlay,
     Cutout,
+    Defocus,
 }
 
-/// Clamp `edge_grow` to `[-10, 10]` and `edge_feather` to `[0, 10]`, matching `web/mask_editor.js`.
+/// Clamp `edge_grow` to `[-10, 10]` and `edge_feather` to `[0, 30]`, matching `web/mask_editor.js`.
 pub fn clamp_edge_params(grow: i32, feather: i32) -> (i32, i32) {
-    (grow.clamp(-10, 10), feather.clamp(0, 10))
+    (grow.clamp(-10, 10), feather.clamp(0, MAX_EDGE_FEATHER))
 }
 
 /// Compute aspect-preserving `(width, height)` clamped so `max(w, h) <= max_edge`.
@@ -225,9 +252,12 @@ pub fn apply_edge_preview(
         current = morph_1d_vertical(&horiz, w, h, r, dilate);
     }
     if f > 0 {
-        let r = f as usize;
-        let horiz = blur_1d_horizontal(&current, w, h, r);
-        current = blur_1d_vertical(&horiz, w, h, r);
+        // Two-pass O(1) sliding-window box blur matching `web/mask_editor.js` for wide 10-30px feathers.
+        let r = ((f as f32) * 0.65).round().max(1.0) as usize;
+        let h1 = blur_1d_horizontal(&current, w, h, r);
+        let v1 = blur_1d_vertical(&h1, w, h, r);
+        let h2 = blur_1d_horizontal(&v1, w, h, r);
+        current = blur_1d_vertical(&h2, w, h, r);
     }
     current
 }
@@ -341,7 +371,13 @@ pub struct MaskEditorState {
     brush_size: f32,
     edge_grow: i32,
     edge_feather: i32,
+    defocus_strength: f32,
     inpaint_bg: bool,
+    interaction_mode: MaskInteractionMode,
+    sam_click_label: i32,
+    sam_points: Vec<SamPoint>,
+    sam_preview_alpha: Option<Vec<u8>>,
+    sam_hover_action: Option<SamApplyAction>,
     dirty: bool,
     drawing: bool,
     last_pt: Option<(f32, f32)>,
@@ -402,7 +438,13 @@ impl MaskEditorState {
             brush_size: DEFAULT_BRUSH_SIZE,
             edge_grow: 0,
             edge_feather: 1,
+            defocus_strength: 0.5,
             inpaint_bg: true,
+            interaction_mode: MaskInteractionMode::Brush,
+            sam_click_label: 1,
+            sam_points: Vec::new(),
+            sam_preview_alpha: None,
+            sam_hover_action: None,
             dirty: false,
             drawing: false,
             last_pt: None,
@@ -474,12 +516,12 @@ impl MaskEditorState {
         self.edge_grow
     }
 
-    /// Current Gaussian/box softness radius in `[0, 10]`.
+    /// Current Gaussian/box softness radius in `[0, 30]`.
     pub fn edge_feather(&self) -> i32 {
         self.edge_feather
     }
 
-    /// Update edge grow and feather parameters (clamped to `[-10, 10]` and `[0, 10]`).
+    /// Update edge grow and feather parameters (clamped to `[-10, 10]` and `[0, 30]`).
     pub fn set_edge_params(&mut self, grow: i32, feather: i32) {
         let (clamped_grow, clamped_feather) = clamp_edge_params(grow, feather);
         if self.edge_grow != clamped_grow || self.edge_feather != clamped_feather {
@@ -487,6 +529,172 @@ impl MaskEditorState {
             self.edge_feather = clamped_feather;
             self.invalidate_cache();
         }
+    }
+
+    /// Current background defocus strength in `[0.0, 1.0]`.
+    pub fn defocus_strength(&self) -> f32 {
+        self.defocus_strength
+    }
+
+    /// Update background defocus strength clamped to `[0.0, 1.0]`.
+    pub fn set_defocus_strength(&mut self, strength: f32) {
+        let s = if strength.is_finite() {
+            strength.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if (self.defocus_strength - s).abs() > 1e-4 {
+            self.defocus_strength = s;
+            if self.view == MaskView::Defocus {
+                self.invalidate_cache();
+            }
+        }
+    }
+
+    pub fn interaction_mode(&self) -> MaskInteractionMode {
+        self.interaction_mode
+    }
+
+    pub fn set_interaction_mode(&mut self, mode: MaskInteractionMode) {
+        if self.interaction_mode != mode {
+            self.interaction_mode = mode;
+            self.invalidate_cache();
+        }
+    }
+
+    pub fn sam_click_label(&self) -> i32 {
+        self.sam_click_label
+    }
+
+    pub fn set_sam_click_label(&mut self, label: i32) {
+        self.sam_click_label = if label == 0 { 0 } else { 1 };
+    }
+
+    pub fn sam_points(&self) -> &[SamPoint] {
+        &self.sam_points
+    }
+
+    pub fn add_sam_point(&mut self, x: f32, y: f32, label: i32) {
+        self.sam_points.push(SamPoint {
+            x: x.clamp(0.0, (self.source_width.saturating_sub(1)) as f32),
+            y: y.clamp(0.0, (self.source_height.saturating_sub(1)) as f32),
+            label: if label == 0 { 0 } else { 1 },
+        });
+        self.invalidate_cache();
+    }
+
+    pub fn undo_sam_point(&mut self) -> bool {
+        let popped = self.sam_points.pop().is_some();
+        if popped {
+            if self.sam_points.is_empty() {
+                self.sam_preview_alpha = None;
+                self.sam_hover_action = None;
+            }
+            self.invalidate_cache();
+        }
+        popped
+    }
+
+    pub fn has_sam_preview(&self) -> bool {
+        self.sam_preview_alpha.is_some()
+    }
+
+    pub fn set_sam_preview(&mut self, mask: GrayImage) {
+        let expected = (self.source_width as usize) * (self.source_height as usize);
+        let mut data = mask.data;
+        if mask.width != self.source_width || mask.height != self.source_height {
+            let sw = mask.width.max(1) as usize;
+            let sh = mask.height.max(1) as usize;
+            let dw = self.source_width.max(1) as usize;
+            let dh = self.source_height.max(1) as usize;
+            let mut resized = vec![0u8; expected];
+            for dy in 0..dh {
+                let sy = ((dy * sh) / dh).min(sh - 1);
+                for dx in 0..dw {
+                    let sx = ((dx * sw) / dw).min(sw - 1);
+                    resized[dy * dw + dx] = data.get(sy * sw + sx).copied().unwrap_or(0);
+                }
+            }
+            data = resized;
+        }
+        if data.len() == expected {
+            self.sam_preview_alpha = Some(data);
+            self.invalidate_cache();
+        }
+    }
+
+    pub fn set_sam_hover_action(&mut self, action: Option<SamApplyAction>) {
+        if self.sam_hover_action != action {
+            self.sam_hover_action = action;
+            self.invalidate_cache();
+        }
+    }
+
+    pub fn clear_sam(&mut self) {
+        if !self.sam_points.is_empty()
+            || self.sam_preview_alpha.is_some()
+            || self.sam_hover_action.is_some()
+        {
+            self.sam_points.clear();
+            self.sam_preview_alpha = None;
+            self.sam_hover_action = None;
+            self.invalidate_cache();
+        }
+    }
+
+    /// Commit the active two-step SAM 3 selection preview onto the working mask as one undo step.
+    pub fn apply_sam_preview(&mut self, action: SamApplyAction) -> bool {
+        let Some(sel) = self.sam_preview_alpha.take() else {
+            return false;
+        };
+        if self.undo_stack.len() >= MAX_UNDO_STEPS {
+            self.undo_stack.pop_front();
+        }
+        self.undo_stack.push_back(self.working_alpha.clone());
+        match action {
+            SamApplyAction::Add => {
+                for (dst, &s) in self.working_alpha.iter_mut().zip(sel.iter()) {
+                    if s > *dst {
+                        *dst = s;
+                    }
+                }
+            }
+            SamApplyAction::Remove => {
+                for (dst, &s) in self.working_alpha.iter_mut().zip(sel.iter()) {
+                    let inv = 255u8.saturating_sub(s);
+                    *dst = ((u16::from(*dst) * u16::from(inv)) / 255) as u8;
+                }
+            }
+            SamApplyAction::Replace => {
+                self.working_alpha = sel;
+            }
+        }
+        self.sam_points.clear();
+        self.sam_hover_action = None;
+        self.dirty = true;
+        self.refresh_proxy_alpha();
+        self.invalidate_cache();
+        true
+    }
+
+    /// Replace the working mask atomically as a single undo step (used by BiRefNet edge refine).
+    pub fn replace_working_mask(&mut self, new_mask: GrayImage) -> bool {
+        let expected = (self.source_width as usize) * (self.source_height as usize);
+        if new_mask.width != self.source_width
+            || new_mask.height != self.source_height
+            || new_mask.data.len() != expected
+        {
+            return false;
+        }
+        if self.undo_stack.len() >= MAX_UNDO_STEPS {
+            self.undo_stack.pop_front();
+        }
+        self.undo_stack.push_back(self.working_alpha.clone());
+        self.working_alpha = new_mask.data;
+        self.dirty = true;
+        self.refresh_proxy_alpha();
+        self.invalidate_cache();
+        true
     }
 
     /// Whether LaMa background inpainting is enabled for Phase 2.
@@ -629,10 +837,86 @@ impl MaskEditorState {
             }
             let (proxy_grow, proxy_feather) = self.scaled_preview_edge_params();
             let proxy_src = self.proxy_alpha.as_deref().unwrap_or(&self.working_alpha);
-            let display_alpha = apply_edge_preview(proxy_src, w, h, proxy_grow, proxy_feather);
+            let mut display_alpha = apply_edge_preview(proxy_src, w, h, proxy_grow, proxy_feather);
             let mut out = vec![0u8; n * 4];
 
+            // Preview active SAM 3 hover action live on the mask.
+            let sam_proxy = self.sam_preview_alpha.as_ref().map(|full| {
+                if (w, h) == (self.source_width, self.source_height) {
+                    full.clone()
+                } else {
+                    let mut p = vec![0u8; n];
+                    downsample_alpha_into(
+                        full,
+                        self.source_width,
+                        self.source_height,
+                        &mut p,
+                        w,
+                        h,
+                    );
+                    p
+                }
+            });
+            if let (Some(action), Some(sel)) = (self.sam_hover_action, sam_proxy.as_deref()) {
+                match action {
+                    SamApplyAction::Add => {
+                        for (dst, &s) in display_alpha.iter_mut().zip(sel.iter()) {
+                            *dst = (*dst).max(s);
+                        }
+                    }
+                    SamApplyAction::Remove => {
+                        for (dst, &s) in display_alpha.iter_mut().zip(sel.iter()) {
+                            let inv = 255u8.saturating_sub(s);
+                            *dst = ((u16::from(*dst) * u16::from(inv)) / 255) as u8;
+                        }
+                    }
+                    SamApplyAction::Replace => {
+                        display_alpha.copy_from_slice(sel);
+                    }
+                }
+            }
+
             match self.view {
+                MaskView::Defocus => {
+                    let (dw, dh) = compute_preview_dims(w, h, MAX_DEFOCUS_PREVIEW_EDGE);
+                    let small_rgb =
+                        downscale_rgb_preview(&self.preview_photo, MAX_DEFOCUS_PREVIEW_EDGE);
+                    let mut small_mask = vec![0u8; (dw as usize) * (dh as usize)];
+                    downsample_alpha_into(&display_alpha, w, h, &mut small_mask, dw, dh);
+                    let blurred = splat_core::apply_background_defocus(
+                        &small_rgb,
+                        &GrayImage {
+                            width: dw,
+                            height: dh,
+                            data: small_mask,
+                        },
+                        &splat_core::DefocusSettings::new(self.defocus_strength, 0, 0),
+                    );
+                    for y in 0..h as usize {
+                        let sy =
+                            ((y * dh as usize) / h as usize).min(dh.saturating_sub(1) as usize);
+                        for x in 0..w as usize {
+                            let sx =
+                                ((x * dw as usize) / w as usize).min(dw.saturating_sub(1) as usize);
+                            let i = y * w as usize + x;
+                            let a = f32::from(display_alpha[i]) / 255.0;
+                            let inv = 1.0 - a;
+                            let rgb_off = i * 3;
+                            let bg_off = (sy * dw as usize + sx) * 3;
+                            let rgba_off = i * 4;
+                            out[rgba_off] = (f32::from(src[rgb_off]) * a
+                                + f32::from(blurred.data[bg_off]) * inv)
+                                .round() as u8;
+                            out[rgba_off + 1] = (f32::from(src[rgb_off + 1]) * a
+                                + f32::from(blurred.data[bg_off + 1]) * inv)
+                                .round() as u8;
+                            out[rgba_off + 2] = (f32::from(src[rgb_off + 2]) * a
+                                + f32::from(blurred.data[bg_off + 2]) * inv)
+                                .round() as u8;
+                            out[rgba_off + 3] = 255;
+                        }
+                    }
+                }
                 MaskView::Cutout => {
                     for y in 0..h as usize {
                         for x in 0..w as usize {
@@ -670,6 +954,39 @@ impl MaskEditorState {
                         out[rgba_off + 2] =
                             (f32::from(src[rgb_off + 2]) * keep + 46.0 * tint).round() as u8;
                         out[rgba_off + 3] = 255;
+                    }
+                }
+            }
+
+            // Composite cyan SAM 3 selection highlight when no hover preview overrides it.
+            if self.sam_hover_action.is_none() {
+                if let Some(sel) = sam_proxy.as_deref() {
+                    let wu = w as usize;
+                    let hu = h as usize;
+                    for y in 0..hu {
+                        for x in 0..wu {
+                            let i = y * wu + x;
+                            if sel[i] < 128 {
+                                continue;
+                            }
+                            let is_edge = x == 0
+                                || y == 0
+                                || x + 1 >= wu
+                                || y + 1 >= hu
+                                || sel[i - 1] < 128
+                                || sel[i + 1] < 128
+                                || sel[i - wu] < 128
+                                || sel[i + wu] < 128;
+                            let rgba_off = i * 4;
+                            let blend = if is_edge { 0.85_f32 } else { 0.32_f32 };
+                            let inv = 1.0 - blend;
+                            out[rgba_off] =
+                                (f32::from(out[rgba_off]) * inv + 34.0 * blend).round() as u8;
+                            out[rgba_off + 1] =
+                                (f32::from(out[rgba_off + 1]) * inv + 211.0 * blend).round() as u8;
+                            out[rgba_off + 2] =
+                                (f32::from(out[rgba_off + 2]) * inv + 238.0 * blend).round() as u8;
+                        }
                     }
                 }
             }

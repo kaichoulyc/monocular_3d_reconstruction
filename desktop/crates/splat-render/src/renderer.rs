@@ -1,39 +1,25 @@
-//! `wgpu` 3D Gaussian splat renderer supporting interactive render passes and offscreen RGBA readback.
+//! SuperSplat-parity `wgpu` 3D Gaussian splat renderer supporting `SPV1`, SH0–SH3,
+//! dynamic depth sorting, `Framed | Free 3D`, explicit `CameraPose`, and Hybrid 3D depth compositing.
 
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 
 use bytemuck::{Pod, Zeroable};
-use splat_core::PackedScene;
+use glam::{Mat3, Vec3};
+use splat_core::{convert_packed_splat_to_spv1, PackedScene, Spv1Scene};
 use thiserror::Error;
 
 use crate::camera::{
-    center_depth, clamp_dpr, fit_scale, world_to_camera_matrix, CameraState, BG_CLEAR_COLOR,
+    clamp_dpr, fit_scale, framed_camera_pose, free_orbit_camera_pose, CameraPose, CameraState,
+    FreeCameraState, BG_CLEAR_COLOR,
+};
+use crate::sort::{
+    camera_pos_changed, sort_splats_depth, view_dir_changed, AsyncSplatSorter, SortScratch,
 };
 
-const SPLAT_STRIDE_BYTES: usize = 32;
-
-const SPLAT_ATTRIBUTES: [wgpu::VertexAttribute; 4] = [
-    wgpu::VertexAttribute {
-        offset: 0,
-        shader_location: 0,
-        format: wgpu::VertexFormat::Float32x3,
-    },
-    wgpu::VertexAttribute {
-        offset: 12,
-        shader_location: 1,
-        format: wgpu::VertexFormat::Float32x3,
-    },
-    wgpu::VertexAttribute {
-        offset: 24,
-        shader_location: 2,
-        format: wgpu::VertexFormat::Unorm8x4,
-    },
-    wgpu::VertexAttribute {
-        offset: 28,
-        shader_location: 3,
-        format: wgpu::VertexFormat::Unorm8x4,
-    },
-];
+const NEAR_PLANE: f32 = 0.01;
+const HYBRID_NEAR: f32 = 0.1;
+const HYBRID_FAR: f32 = 5000.0;
+const MAX_DYN_LIGHTS: usize = 32;
 
 /// Errors produced during headless adapter creation or offscreen rendering.
 #[derive(Debug, Error)]
@@ -50,13 +36,23 @@ pub enum RenderError {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
+pub struct SplatFxLight {
+    pub pos_and_radius: [f32; 4],
+    pub color_and_energy: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 struct SplatUniforms {
     world_to_camera_c0: [f32; 4],
     world_to_camera_c1: [f32; 4],
     world_to_camera_c2: [f32; 4],
-    ndc_to_camera_and_focus: [f32; 4],
+    camera_pos_and_focal: [f32; 4],
     frame_and_pan: [f32; 4],
-    focal_and_pad: [f32; 4],
+    params: [f32; 4],     // x=ewa_filter, y=use_mip_comp, z=near_plane, w=sh_degree
+    sh_scales: [f32; 4],  // xyz=sh_scales, w=time_rad
+    fx_params: [f32; 4],  // x=water_amp, y=water_speed, z=light_boost, w=light_count
+    depth_proj: [f32; 4], // x=far/(far-near), y=-(far*near)/(far-near), z=use_proj_z, w=0
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -64,7 +60,12 @@ struct SceneMeta {
     width: u32,
     height: u32,
     focal: f32,
-    focus_depth: f32,
+    center_depth: f32,
+    sh_degree: u8,
+    sh_scales: [f32; 3],
+    ewa_filter: f32,
+    antialiased: bool,
+    default_free_camera: bool,
 }
 
 /// Request a headless `wgpu` device/queue, preferring hardware and falling back to software.
@@ -88,23 +89,185 @@ pub fn create_headless_device() -> Result<(wgpu::Device, wgpu::Queue), RenderErr
 
     pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("splat-render-headless"),
+        required_limits: adapter.limits(),
         ..Default::default()
     }))
     .map_err(|e| RenderError::DeviceRequest(e.to_string()))
 }
 
-/// `wgpu` 3D Gaussian splat renderer matching `web/viewer.js` projection and blending.
+fn storage_buf<T: Pod>(device: &wgpu::Device, label: &str, data: &[T]) -> wgpu::Buffer {
+    let bytes = if data.is_empty() {
+        &[0u8; 16][..]
+    } else {
+        bytemuck::cast_slice(data)
+    };
+    let size = (bytes.len() as u64).max(16);
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: true,
+    });
+    buffer
+        .slice(..bytes.len() as u64)
+        .get_mapped_range_mut()
+        .expect("mapped_at_creation buffer range")
+        .copy_from_slice(bytes);
+    buffer.unmap();
+    buffer
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    uniform_buffer: &wgpu::Buffer,
+    pos_buf: &wgpu::Buffer,
+    geom_buf: &wgpu::Buffer,
+    sh0_buf: &wgpu::Buffer,
+    sh1_buf: &wgpu::Buffer,
+    sh2_buf: &wgpu::Buffer,
+    lights_buf: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("splat-bind-group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: pos_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: geom_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: sh0_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: sh1_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: sh2_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: lights_buf.as_entire_binding(),
+            },
+        ],
+    })
+}
+
+fn make_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    target_format: wgpu::TextureFormat,
+    depth_test: bool,
+) -> wgpu::RenderPipeline {
+    let depth_stencil = depth_test.then_some(wgpu::DepthStencilState {
+        format: wgpu::TextureFormat::Depth32Float,
+        depth_write_enabled: Some(false),
+        depth_compare: Some(wgpu::CompareFunction::LessEqual),
+        stencil: wgpu::StencilState::default(),
+        bias: wgpu::DepthBiasState::default(),
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(if depth_test {
+            "splat-pipeline-depth"
+        } else {
+            "splat-pipeline"
+        }),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<u32>() as u64,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &[wgpu::VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: wgpu::VertexFormat::Uint32,
+                }],
+            })],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleStrip,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            unclipped_depth: false,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: target_format,
+                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn storage_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::VERTEX,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only: true },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+/// SuperSplat-parity `wgpu` 3D Gaussian splat renderer.
 pub struct SplatRenderer {
     target_format: wgpu::TextureFormat,
     shader: wgpu::ShaderModule,
+    bind_group_layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
     pipeline: wgpu::RenderPipeline,
+    depth_pipeline: wgpu::RenderPipeline,
     uniform_buffer: wgpu::Buffer,
-    uniform_bind_group: wgpu::BindGroup,
-    splat_buffer: Option<wgpu::Buffer>,
-    splat_buffer_capacity: u64,
+    lights_buffer: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    pos_buffer: wgpu::Buffer,
+    geom_buffer: wgpu::Buffer,
+    sh0_buffer: wgpu::Buffer,
+    sh1_buffer: wgpu::Buffer,
+    sh2_buffer: wgpu::Buffer,
+    sort_index_buffer: Option<wgpu::Buffer>,
+    sort_index_capacity: u64,
+    positions_cpu: Arc<Vec<[f32; 3]>>,
+    sort_scratch: SortScratch,
+    sort_out: Vec<u32>,
+    async_sorter: AsyncSplatSorter,
+    scene_generation: u64,
     splat_count: u32,
+    visible_count: u32,
+    last_sort_dir: [f32; 3],
+    last_sort_pos: [f32; 3],
     scene_meta: Option<SceneMeta>,
+    clear_color: wgpu::Color,
 }
 
 impl SplatRenderer {
@@ -116,19 +279,27 @@ impl SplatRenderer {
         });
 
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("splat-uniform-bind-group-layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: std::num::NonZeroU64::new(
-                        std::mem::size_of::<SplatUniforms>() as u64,
-                    ),
+            label: Some("splat-bind-group-layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: std::num::NonZeroU64::new(
+                            std::mem::size_of::<SplatUniforms>() as u64,
+                        ),
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                storage_entry(1),
+                storage_entry(2),
+                storage_entry(3),
+                storage_entry(4),
+                storage_entry(5),
+                storage_entry(6),
+            ],
         });
 
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -138,14 +309,31 @@ impl SplatRenderer {
             mapped_at_creation: false,
         });
 
-        let uniform_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("splat-uniform-bind-group"),
-            layout: &bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buffer.as_entire_binding(),
-            }],
+        let dummy_u32: &[[u32; 4]] = &[[0x8080_8080; 4]];
+        let dummy_f32: &[[f32; 4]] = &[[0.0; 4]];
+        let pos_buffer = storage_buf(device, "splat-pos-dummy", dummy_f32);
+        let geom_buffer = storage_buf(device, "splat-geom-dummy", dummy_u32);
+        let sh0_buffer = storage_buf(device, "splat-sh0-dummy", dummy_u32);
+        let sh1_buffer = storage_buf(device, "splat-sh1-dummy", dummy_u32);
+        let sh2_buffer = storage_buf(device, "splat-sh2-dummy", dummy_u32);
+        let lights_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("splat-lights-buffer"),
+            size: (MAX_DYN_LIGHTS * std::mem::size_of::<SplatFxLight>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
+
+        let bind_group = create_bind_group(
+            device,
+            &bind_group_layout,
+            &uniform_buffer,
+            &pos_buffer,
+            &geom_buffer,
+            &sh0_buffer,
+            &sh1_buffer,
+            &sh2_buffer,
+            &lights_buffer,
+        );
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("splat-pipeline-layout"),
@@ -153,92 +341,257 @@ impl SplatRenderer {
             immediate_size: 0,
         });
 
-        let pipeline = create_pipeline(device, &pipeline_layout, &shader, target_format);
+        let pipeline = make_pipeline(device, &pipeline_layout, &shader, target_format, false);
+        let depth_pipeline = make_pipeline(device, &pipeline_layout, &shader, target_format, true);
 
         Self {
             target_format,
             shader,
+            bind_group_layout,
             pipeline_layout,
             pipeline,
+            depth_pipeline,
             uniform_buffer,
-            uniform_bind_group,
-            splat_buffer: None,
-            splat_buffer_capacity: 0,
+            lights_buffer,
+            bind_group,
+            pos_buffer,
+            geom_buffer,
+            sh0_buffer,
+            sh1_buffer,
+            sh2_buffer,
+            sort_index_buffer: None,
+            sort_index_capacity: 0,
+            positions_cpu: Arc::new(Vec::new()),
+            sort_scratch: SortScratch::default(),
+            sort_out: Vec::new(),
+            async_sorter: AsyncSplatSorter::spawn(),
+            scene_generation: 0,
             splat_count: 0,
+            visible_count: 0,
+            last_sort_dir: [0.0, 0.0, 1.0],
+            last_sort_pos: [0.0, 0.0, 0.0],
             scene_meta: None,
+            clear_color: BG_CLEAR_COLOR,
         }
     }
 
-    /// Return the solid dark clear color matching `#0b0d12`.
+    /// Return the default solid dark clear color matching `#0b0d12`.
     pub fn clear_color() -> wgpu::Color {
         BG_CLEAR_COLOR
     }
 
-    /// Return the number of splats currently uploaded to the GPU.
+    /// Set the clear color used by offscreen renders (supports Optical Darkroom Dark/Light themes).
+    pub fn set_clear_color(&mut self, color: wgpu::Color) {
+        self.clear_color = color;
+    }
+
+    /// Return the total number of splats currently uploaded to the GPU.
     pub fn splat_count(&self) -> u32 {
         self.splat_count
     }
 
-    /// Upload a packed 32-byte-per-splat scene to the GPU instance buffer.
+    /// Return `true` if the uploaded scene defaults to `Free 3D` navigation (e.g. negative-Z `.ply`).
+    pub fn prefers_free_camera(&self) -> bool {
+        self.scene_meta.is_some_and(|m| m.default_free_camera)
+    }
+
+    /// Upload a legacy 32-byte-per-splat [`PackedScene`] by converting to [`Spv1Scene`].
     pub fn upload_scene(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         scene: &PackedScene,
     ) {
-        let valid_count = scene
-            .splat_count
-            .min(scene.splat_bytes.len() / SPLAT_STRIDE_BYTES)
-            .min(u32::MAX as usize);
+        if scene.splat_count == 0 || scene.splat_bytes.len() < 32 {
+            self.clear_scene();
+            return;
+        }
+        match convert_packed_splat_to_spv1(scene) {
+            Ok(spv) => self.upload_spv1(device, queue, &spv),
+            Err(_) => self.clear_scene(),
+        }
+    }
 
-        if valid_count == 0 {
-            self.splat_count = 0;
-            self.scene_meta = None;
+    /// Upload a GPU-ready [`Spv1Scene`] (SH0–SH3) and perform an initial back-to-front depth sort.
+    pub fn upload_spv1(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &Spv1Scene) {
+        let count = scene.count.min(scene.pos_alpha.len()).min(scene.geom.len());
+        if count == 0 {
+            self.clear_scene();
             return;
         }
 
-        let byte_len = (valid_count * SPLAT_STRIDE_BYTES) as u64;
-        let bytes = &scene.splat_bytes[..byte_len as usize];
+        self.scene_generation = self.scene_generation.wrapping_add(1);
+        let dummy_u32: &[[u32; 4]] = &[[0x8080_8080; 4]];
+        self.pos_buffer = storage_buf(device, "splat-pos-buf", &scene.pos_alpha[..count]);
+        self.geom_buffer = storage_buf(device, "splat-geom-buf", &scene.geom[..count]);
+        self.sh0_buffer = storage_buf(
+            device,
+            "splat-sh0-buf",
+            scene
+                .sh_bands
+                .first()
+                .map(|b| &b[..count.min(b.len())])
+                .unwrap_or(dummy_u32),
+        );
+        self.sh1_buffer = storage_buf(
+            device,
+            "splat-sh1-buf",
+            scene
+                .sh_bands
+                .get(1)
+                .map(|b| &b[..count.min(b.len())])
+                .unwrap_or(dummy_u32),
+        );
+        self.sh2_buffer = storage_buf(
+            device,
+            "splat-sh2-buf",
+            scene
+                .sh_bands
+                .get(2)
+                .map(|b| &b[..count.min(b.len())])
+                .unwrap_or(dummy_u32),
+        );
+        self.bind_group = create_bind_group(
+            device,
+            &self.bind_group_layout,
+            &self.uniform_buffer,
+            &self.pos_buffer,
+            &self.geom_buffer,
+            &self.sh0_buffer,
+            &self.sh1_buffer,
+            &self.sh2_buffer,
+            &self.lights_buffer,
+        );
 
-        let needs_alloc = self.splat_buffer.is_none() || self.splat_buffer_capacity < byte_len;
-        if needs_alloc {
-            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("splat-instance-buffer"),
-                size: byte_len,
+        let positions: Vec<[f32; 3]> = scene.pos_alpha[..count]
+            .iter()
+            .map(|p| [p[0], p[1], p[2]])
+            .collect();
+        let initial_dir = [0.0, 0.0, 1.0];
+        let initial_pos = [0.0, 0.0, 0.0];
+        let vis = sort_splats_depth(
+            &positions,
+            initial_dir,
+            initial_pos,
+            &mut self.sort_scratch,
+            &mut self.sort_out,
+        );
+        let vis_buf = self.sort_out[..vis].to_vec();
+        let pos_arc = Arc::new(positions);
+        self.async_sorter
+            .set_positions(self.scene_generation, Arc::clone(&pos_arc));
+        self.positions_cpu = pos_arc;
+        self.splat_count = count as u32;
+        self.upload_sort_indices(device, queue, count, &vis_buf);
+        self.last_sort_dir = initial_dir;
+        self.last_sort_pos = initial_pos;
+
+        self.scene_meta = Some(SceneMeta {
+            width: scene.width.max(1),
+            height: scene.height.max(1),
+            focal: scene.focal.max(1.0),
+            center_depth: scene.center_depth.max(0.05),
+            sh_degree: scene.sh_degree.min(3),
+            sh_scales: scene.sh_scales,
+            ewa_filter: scene.ewa_filter.max(0.01),
+            antialiased: scene.antialiased,
+            default_free_camera: scene.default_free_camera,
+        });
+    }
+
+    fn clear_scene(&mut self) {
+        self.splat_count = 0;
+        self.visible_count = 0;
+        self.scene_meta = None;
+        self.positions_cpu = Arc::new(Vec::new());
+    }
+
+    fn upload_sort_indices(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        capacity_count: usize,
+        visible: &[u32],
+    ) {
+        let cap_bytes = (capacity_count.max(1) * std::mem::size_of::<u32>()) as u64;
+        if self.sort_index_buffer.is_none() || self.sort_index_capacity < cap_bytes {
+            let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("splat-sort-index-buffer"),
+                size: cap_bytes,
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            queue.write_buffer(&buffer, 0, bytes);
-            self.splat_buffer = Some(buffer);
-            self.splat_buffer_capacity = byte_len;
-        } else if let Some(buffer) = &self.splat_buffer {
-            queue.write_buffer(buffer, 0, bytes);
+            self.sort_index_buffer = Some(buf);
+            self.sort_index_capacity = cap_bytes;
         }
-
-        let focus_depth = if scene.center_depth.is_finite() && scene.center_depth > 0.0 {
-            scene.center_depth
-        } else {
-            center_depth(bytes, 1.0).max(0.01)
-        };
-
-        self.splat_count = valid_count as u32;
-        self.scene_meta = if scene.width > 0
-            && scene.height > 0
-            && scene.focal.is_finite()
-            && scene.focal > 0.0
-        {
-            Some(SceneMeta {
-                width: scene.width,
-                height: scene.height,
-                focal: scene.focal,
-                focus_depth,
-            })
-        } else {
-            None
-        };
+        if !visible.is_empty() {
+            if let Some(buf) = &self.sort_index_buffer {
+                queue.write_buffer(buf, 0, bytemuck::cast_slice(visible));
+            }
+        }
+        self.visible_count = visible.len() as u32;
     }
 
-    /// Update GPU uniform buffer for `camera`, physical `viewport_px`, and clamped `dpr`.
+    /// Poll for completed async depth sort results and schedule a new sort when view moves.
+    pub fn update_sort_async(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        view_dir: [f32; 3],
+        camera_pos: [f32; 3],
+        orbit_distance: f32,
+    ) {
+        if self.splat_count == 0 {
+            return;
+        }
+        if let Some(done) = self.async_sorter.try_take_result(self.scene_generation) {
+            let count = self.splat_count as usize;
+            let vis = done.visible_count.min(done.indices.len());
+            self.upload_sort_indices(device, queue, count, &done.indices[..vis]);
+            self.last_sort_dir = done.view_dir;
+            self.last_sort_pos = done.camera_pos;
+        }
+        if view_dir_changed(view_dir, self.last_sort_dir)
+            || camera_pos_changed(camera_pos, self.last_sort_pos, orbit_distance)
+        {
+            self.async_sorter
+                .request_sort(self.scene_generation, view_dir, camera_pos);
+        }
+    }
+
+    /// Synchronously sort splats for deterministic offscreen video frames.
+    pub fn sort_sync(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        view_dir: [f32; 3],
+        camera_pos: [f32; 3],
+    ) {
+        if self.splat_count == 0 {
+            return;
+        }
+        let vis = sort_splats_depth(
+            &self.positions_cpu,
+            view_dir,
+            camera_pos,
+            &mut self.sort_scratch,
+            &mut self.sort_out,
+        );
+        let buf = self.sort_out[..vis].to_vec();
+        self.upload_sort_indices(device, queue, self.splat_count as usize, &buf);
+        self.last_sort_dir = view_dir;
+        self.last_sort_pos = camera_pos;
+    }
+
+    /// Upload dynamic light emitter states for Hybrid 3D emissive glow shading.
+    pub fn upload_fx_lights(&self, queue: &wgpu::Queue, lights: &[SplatFxLight]) {
+        if !lights.is_empty() {
+            let n = lights.len().min(MAX_DYN_LIGHTS);
+            queue.write_buffer(&self.lights_buffer, 0, bytemuck::cast_slice(&lights[..n]));
+        }
+    }
+
+    /// Update uniforms for `Framed` [`CameraState`].
     pub fn prepare_uniforms(
         &self,
         queue: &wgpu::Queue,
@@ -249,32 +602,158 @@ impl SplatRenderer {
         let Some(meta) = self.scene_meta else {
             return;
         };
-        let _effective_dpr = clamp_dpr(dpr);
+        let _ = clamp_dpr(dpr);
+        let (rot, cam_pos, _view_dir) =
+            framed_camera_pose([0.0, 0.0, meta.center_depth], camera.yaw, camera.pitch);
         let vw = viewport_px.0.max(1) as f32;
         let vh = viewport_px.1.max(1) as f32;
         let fit = fit_scale(meta.width, meta.height, viewport_px.0, viewport_px.1);
-        let rot = world_to_camera_matrix(camera.yaw, camera.pitch);
+        let focal = meta.focal * fit * camera.zoom;
+        self.write_uniforms(
+            queue,
+            &meta,
+            rot,
+            cam_pos,
+            focal,
+            (vw, vh),
+            [camera.pan[0] * vw, camera.pan[1] * vh],
+            [0.0; 4],
+            false,
+        );
+    }
 
+    /// Update uniforms for `Free 3D` [`FreeCameraState`].
+    pub fn prepare_free_uniforms(
+        &self,
+        queue: &wgpu::Queue,
+        camera: &FreeCameraState,
+        viewport_px: (u32, u32),
+        dpr: f32,
+    ) {
+        let Some(meta) = self.scene_meta else {
+            return;
+        };
+        let _ = clamp_dpr(dpr);
+        let (rot, cam_pos, _view_dir) = free_orbit_camera_pose(camera);
+        let vw = viewport_px.0.max(1) as f32;
+        let vh = viewport_px.1.max(1) as f32;
+        let half_fov = (camera.fov_deg.clamp(5.0, 140.0) * 0.5).to_radians();
+        let focal = (0.5 * vh) / half_fov.tan().max(0.05);
+        self.write_uniforms(
+            queue,
+            &meta,
+            rot,
+            cam_pos,
+            focal,
+            (vw, vh),
+            [0.0, 0.0],
+            [0.0; 4],
+            false,
+        );
+    }
+
+    /// Update uniforms for an explicit world-space [`CameraPose`] (Hybrid 3D & C2 camera paths).
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_pose_uniforms(
+        &self,
+        queue: &wgpu::Queue,
+        pose: &CameraPose,
+        viewport_px: (u32, u32),
+        use_depth_proj: bool,
+        time_rad: f32,
+        fx_params: [f32; 4],
+    ) {
+        let Some(meta) = self.scene_meta else {
+            return;
+        };
+        let rot = opencv_look_at_rot(pose.position, pose.target);
+        let vw = viewport_px.0.max(1) as f32;
+        let vh = viewport_px.1.max(1) as f32;
+        let half_fov = (pose.fov_deg.clamp(5.0, 140.0) * 0.5).to_radians();
+        let focal = (0.5 * vh) / half_fov.tan().max(0.05);
+        let mut meta_copy = meta;
+        meta_copy.sh_scales = meta.sh_scales;
         let uniforms = SplatUniforms {
             world_to_camera_c0: [rot.x_axis.x, rot.x_axis.y, rot.x_axis.z, 0.0],
             world_to_camera_c1: [rot.y_axis.x, rot.y_axis.y, rot.y_axis.z, 0.0],
             world_to_camera_c2: [rot.z_axis.x, rot.z_axis.y, rot.z_axis.z, 0.0],
-            ndc_to_camera_and_focus: [
-                meta.width as f32 / (2.0 * meta.focal),
-                meta.height as f32 / (2.0 * meta.focal),
-                1.0,
-                meta.focus_depth,
+            camera_pos_and_focal: [pose.position[0], pose.position[1], pose.position[2], focal],
+            frame_and_pan: [vw, vh, 0.0, 0.0],
+            params: [
+                meta_copy.ewa_filter,
+                if meta_copy.antialiased { 1.0 } else { 0.0 },
+                if use_depth_proj {
+                    HYBRID_NEAR
+                } else {
+                    NEAR_PLANE
+                },
+                f32::from(meta_copy.sh_degree),
             ],
-            frame_and_pan: [vw, vh, camera.pan[0] * vw, camera.pan[1] * vh],
-            focal_and_pad: [meta.focal * fit * camera.zoom, 0.0, 0.0, 0.0],
+            sh_scales: [
+                meta_copy.sh_scales[0],
+                meta_copy.sh_scales[1],
+                meta_copy.sh_scales[2],
+                time_rad,
+            ],
+            fx_params,
+            depth_proj: if use_depth_proj {
+                [
+                    HYBRID_FAR / (HYBRID_FAR - HYBRID_NEAR),
+                    -(HYBRID_FAR * HYBRID_NEAR) / (HYBRID_FAR - HYBRID_NEAR),
+                    1.0,
+                    0.0,
+                ]
+            } else {
+                [0.0; 4]
+            },
+        };
+        queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_uniforms(
+        &self,
+        queue: &wgpu::Queue,
+        meta: &SceneMeta,
+        rot: Mat3,
+        cam_pos: [f32; 3],
+        focal: f32,
+        frame: (f32, f32),
+        pan: [f32; 2],
+        fx_params: [f32; 4],
+        use_depth_proj: bool,
+    ) {
+        let uniforms = SplatUniforms {
+            world_to_camera_c0: [rot.x_axis.x, rot.x_axis.y, rot.x_axis.z, 0.0],
+            world_to_camera_c1: [rot.y_axis.x, rot.y_axis.y, rot.y_axis.z, 0.0],
+            world_to_camera_c2: [rot.z_axis.x, rot.z_axis.y, rot.z_axis.z, 0.0],
+            camera_pos_and_focal: [cam_pos[0], cam_pos[1], cam_pos[2], focal],
+            frame_and_pan: [frame.0, frame.1, pan[0], pan[1]],
+            params: [
+                meta.ewa_filter,
+                if meta.antialiased { 1.0 } else { 0.0 },
+                if use_depth_proj {
+                    HYBRID_NEAR
+                } else {
+                    NEAR_PLANE
+                },
+                f32::from(meta.sh_degree),
+            ],
+            sh_scales: [meta.sh_scales[0], meta.sh_scales[1], meta.sh_scales[2], 0.0],
+            fx_params,
+            depth_proj: [0.0; 4],
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
     }
 
     /// Issue draw commands into `pass` using previously prepared uniforms.
-    /// Useful in `egui_wgpu::CallbackTrait::paint` where `queue` is unavailable.
     pub fn draw_pass(&self, pass: &mut wgpu::RenderPass<'_>) {
         self.draw_with_pipeline(pass, &self.pipeline);
+    }
+
+    /// Issue depth-tested draw commands into a Hybrid 3D render pass (`Depth32Float`).
+    pub fn draw_depth_tested(&self, pass: &mut wgpu::RenderPass<'_>) {
+        self.draw_with_pipeline(pass, &self.depth_pipeline);
     }
 
     /// Prepare uniforms and render the uploaded scene into `pass`.
@@ -290,7 +769,7 @@ impl SplatRenderer {
         self.draw_pass(pass);
     }
 
-    /// Render the scene offscreen into an RGBA8 buffer (`size.0 * size.1 * 4` bytes).
+    /// Render the scene offscreen into an RGBA8 buffer using `Framed` [`CameraState`].
     pub fn render_offscreen_rgba(
         &self,
         device: &wgpu::Device,
@@ -302,17 +781,47 @@ impl SplatRenderer {
         if width == 0 || height == 0 {
             return Err(RenderError::InvalidDimensions { width, height });
         }
+        self.prepare_uniforms(queue, camera, (width, height), 1.0);
+        self.render_offscreen_current(device, queue, size)
+    }
 
+    /// Render the scene offscreen into an RGBA8 buffer using an explicit world-space [`CameraPose`].
+    pub fn render_offscreen_pose_rgba(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pose: &CameraPose,
+        size: (u32, u32),
+    ) -> Result<Vec<u8>, RenderError> {
+        let (width, height) = size;
+        if width == 0 || height == 0 {
+            return Err(RenderError::InvalidDimensions { width, height });
+        }
+        let view_dir = Vec3::from_array(pose.target) - Vec3::from_array(pose.position);
+        let dir = view_dir.normalize_or(Vec3::Z);
+        self.sort_sync(device, queue, dir.to_array(), pose.position);
+        self.prepare_pose_uniforms(queue, pose, size, false, 0.0, [0.0; 4]);
+        self.render_offscreen_current(device, queue, size)
+    }
+
+    fn render_offscreen_current(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        size: (u32, u32),
+    ) -> Result<Vec<u8>, RenderError> {
+        let (width, height) = size;
         let offscreen_format = wgpu::TextureFormat::Rgba8Unorm;
         let offscreen_pipeline;
         let pipeline = if self.target_format == offscreen_format {
             &self.pipeline
         } else {
-            offscreen_pipeline = create_pipeline(
+            offscreen_pipeline = make_pipeline(
                 device,
                 &self.pipeline_layout,
                 &self.shader,
                 offscreen_format,
+                false,
             );
             &offscreen_pipeline
         };
@@ -345,8 +854,6 @@ impl SplatRenderer {
             mapped_at_creation: false,
         });
 
-        self.prepare_uniforms(queue, camera, (width, height), 1.0);
-
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("splat-offscreen-encoder"),
         });
@@ -358,7 +865,7 @@ impl SplatRenderer {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(Self::clear_color()),
+                        load: wgpu::LoadOp::Clear(self.clear_color),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -416,65 +923,35 @@ impl SplatRenderer {
         }
         drop(mapped);
         staging.unmap();
-
         Ok(rgba)
     }
 
     fn draw_with_pipeline(&self, pass: &mut wgpu::RenderPass<'_>, pipeline: &wgpu::RenderPipeline) {
-        if self.splat_count == 0 || self.scene_meta.is_none() {
+        if self.visible_count == 0 || self.scene_meta.is_none() {
             return;
         }
-        let Some(buffer) = &self.splat_buffer else {
+        let Some(buf) = &self.sort_index_buffer else {
             return;
         };
         pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &self.uniform_bind_group, &[]);
-        pass.set_vertex_buffer(0, buffer.slice(..));
-        pass.draw(0..4, 0..self.splat_count);
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.set_vertex_buffer(0, buf.slice(..));
+        pass.draw(0..4, 0..self.visible_count);
     }
 }
 
-fn create_pipeline(
-    device: &wgpu::Device,
-    layout: &wgpu::PipelineLayout,
-    shader: &wgpu::ShaderModule,
-    target_format: wgpu::TextureFormat,
-) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("splat-render-pipeline"),
-        layout: Some(layout),
-        vertex: wgpu::VertexState {
-            module: shader,
-            entry_point: Some("vs_main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            buffers: &[Some(wgpu::VertexBufferLayout {
-                array_stride: SPLAT_STRIDE_BYTES as u64,
-                step_mode: wgpu::VertexStepMode::Instance,
-                attributes: &SPLAT_ATTRIBUTES,
-            })],
-        },
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleStrip,
-            strip_index_format: None,
-            front_face: wgpu::FrontFace::Ccw,
-            cull_mode: None,
-            unclipped_depth: false,
-            polygon_mode: wgpu::PolygonMode::Fill,
-            conservative: false,
-        },
-        depth_stencil: None,
-        multisample: wgpu::MultisampleState::default(),
-        fragment: Some(wgpu::FragmentState {
-            module: shader,
-            entry_point: Some("fs_main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            targets: &[Some(wgpu::ColorTargetState {
-                format: target_format,
-                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-        }),
-        multiview_mask: None,
-        cache: None,
-    })
+/// Build an OpenCV camera-space (`+X` right, `+Y` down, `+Z` forward) world-to-camera rotation matrix.
+pub fn opencv_look_at_rot(position: [f32; 3], target: [f32; 3]) -> Mat3 {
+    let forward = (Vec3::from_array(target) - Vec3::from_array(position)).normalize_or(Vec3::Z);
+    let world_down = if forward.y.abs() > 0.96 {
+        Vec3::Z
+    } else {
+        Vec3::Y
+    };
+    let right = world_down.cross(forward).normalize_or(Vec3::X);
+    let down = forward.cross(right).normalize_or(Vec3::Y);
+    // Rows of world_to_camera are [right, down, forward]; Mat3::from_cols_array stores columns.
+    Mat3::from_cols_array(&[
+        right.x, down.x, forward.x, right.y, down.y, forward.y, right.z, down.z, forward.z,
+    ])
 }

@@ -18,6 +18,7 @@ Splat Studio's own source code is licensed under the [MIT License](LICENSE). Thi
 | **LTX-Video** (`Lightricks/LTX-Video`) | `tools/water_flow/` (optional Phase 5 AI water flow) | [`Lightricks/LTX-Video`](https://huggingface.co/Lightricks/LTX-Video) | Apache-2.0 | — |
 | **RAFT** (`torchvision.models.optical_flow.raft_large`) | `tools/water_flow/` | [`pytorch/vision`](https://github.com/pytorch/vision) | BSD-3-Clause | — |
 | **Spark** (`@sparkjsdev/spark`), **Three.js**, **xatlas**, **fast-simplification**, **trimesh**, **mp4-muxer**, **shadcn/ui** | `frontend/`, `splat_studio/scene_objects/` | [`@sparkjsdev/spark`](https://github.com/sparkjsdev/spark), [`mrdoob/three.js`](https://github.com/mrdoob/three.js), [`jpcy/xatlas`](https://github.com/jpcy/xatlas), [`pyvista/fast-simplification`](https://github.com/pyvista/fast-simplification), [`mikedh/trimesh`](https://github.com/mikedh/trimesh), [`Vanilagy/mp4-muxer`](https://github.com/Vanilagy/mp4-muxer), [`shadcn/ui`](https://ui.shadcn.com/) | MIT | [`docs/LICENSE-shadcn.md`](docs/LICENSE-shadcn.md) |
+| **gltf** (Rust), **half** (Rust) | `desktop/` (`splat-render`, `splat-core`) | [`gltf-rs/gltf`](https://github.com/gltf-rs/gltf), [`VoidStarKat/half-rs`](https://github.com/VoidStarKat/half-rs) | MIT / Apache-2.0 | — |
 
 ---
 
@@ -55,6 +56,7 @@ Splat Studio's own source code is licensed under the [MIT License](LICENSE). Thi
 ### 7. Rendering, Mesh & UI Libraries
 - **gsplat** ([`nerfstudio-project/gsplat`](https://github.com/nerfstudio-project/gsplat)): Apache License 2.0.
 - **MIT Libraries:** **Spark** (`@sparkjsdev/spark`), **Three.js**, **xatlas**, **fast-simplification**, **trimesh**, **mp4-muxer**, and **shadcn/ui** ([`docs/LICENSE-shadcn.md`](docs/LICENSE-shadcn.md)).
+- **Desktop Rust Crates (MIT / Apache-2.0):** **gltf** ([`gltf-rs/gltf`](https://github.com/gltf-rs/gltf), `.glb` mesh import for the native `wgpu` Hybrid 3D viewer) and **half** ([`VoidStarKat/half-rs`](https://github.com/VoidStarKat/half-rs), IEEE FP16 packing for `SPV1` scenes).
 
 ---
 

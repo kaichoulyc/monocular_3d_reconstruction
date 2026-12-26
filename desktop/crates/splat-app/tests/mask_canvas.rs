@@ -4,13 +4,15 @@ use std::sync::Arc;
 use splat_app::worker::{ensure_sample_photo_path, validate_image_header};
 use splat_app::{
     apply_brush_stroke, apply_edge_preview, clamp_edge_params, ActiveTask, AppMode, AppState,
-    MaskEditorState, MaskTool, MaskView, StageView, WorkerCommand, WorkerEvent, EXAMPLE_WEBP_BYTES,
+    MaskEditorState, MaskTool, MaskView, SamApplyAction, StageView, ViewTab, WorkerCommand,
+    WorkerEvent, EXAMPLE_WEBP_BYTES,
 };
 use splat_core::{
-    pack_scene, read_image, read_image_bytes, Gaussians3D, GrayImage, MaskSettings, RgbImage,
+    convert_packed_splat_to_spv1, pack_scene, read_image, read_image_bytes, Gaussians3D, GrayImage,
+    MaskSettings, RgbImage,
 };
 use splat_infer::{ExecutionDevice, PipelineEvent, SceneResult, SegmentResult};
-use splat_models::{ComputeDevice, DownloadProgress, ModelId};
+use splat_models::{AccentPreset, ComputeDevice, DownloadProgress, ModelId, ThemeMode};
 
 fn synthetic_rgb(width: u32, height: u32) -> RgbImage {
     let mut data = Vec::with_capacity((width * height * 3) as usize);
@@ -30,9 +32,9 @@ fn synthetic_rgb(width: u32, height: u32) -> RgbImage {
 
 #[test]
 fn test_mask_editor_brush_20_step_undo_reset_and_edge_clamp() {
-    assert_eq!(clamp_edge_params(-99, 99), (-10, 10));
+    assert_eq!(clamp_edge_params(-99, 99), (-10, 30));
     assert_eq!(clamp_edge_params(-25, -5), (-10, 0));
-    assert_eq!(clamp_edge_params(25, 18), (10, 10));
+    assert_eq!(clamp_edge_params(25, 18), (10, 18));
 
     // Direct brush stroke radius parity with tests/mask_editor.test.mjs
     let mut raw = vec![0u8; 5 * 5];
@@ -107,7 +109,7 @@ fn test_mask_editor_brush_20_step_undo_reset_and_edge_clamp() {
     // Edge param clamping and live preview buffer generation.
     editor.set_edge_params(-99, 99);
     assert_eq!(editor.edge_grow(), -10);
-    assert_eq!(editor.edge_feather(), 10);
+    assert_eq!(editor.edge_feather(), 30);
 
     editor.set_view(MaskView::Overlay);
     let overlay_len = editor.render_preview_rgba().len();
@@ -260,10 +262,12 @@ fn test_reconstruct_cancel_and_media_feature_pack_error_recovery() {
         opacities: vec![0.95],
     };
     let packed = pack_scene(&g, 100, (1.0, 1.0), (32, 24, 400.0));
+    let spv1 = convert_packed_splat_to_spv1(&packed).unwrap();
     state.handle_worker_event(WorkerEvent::SceneFinished {
         mode: AppMode::SubjectFocus,
         result: SceneResult {
             packed,
+            spv1,
             merged: g,
             timings: Vec::new(),
             device: ExecutionDevice::DirectMl,
@@ -596,10 +600,12 @@ fn test_switch_to_full_and_scene_finished_clear_mask_editor_and_segment() {
         opacities: vec![0.95],
     };
     let packed = pack_scene(&g, 100, (1.0, 1.0), (32, 24, 400.0));
+    let spv1 = convert_packed_splat_to_spv1(&packed).unwrap();
     state.handle_worker_event(WorkerEvent::SceneFinished {
         mode: AppMode::SubjectFocus,
         result: SceneResult {
             packed,
+            spv1,
             merged: g,
             timings: Vec::new(),
             device: ExecutionDevice::DirectMl,
@@ -859,11 +865,11 @@ fn test_device_badge_copy_covers_coreml_directml_and_fallbacks() {
         "unexpected DirectML tooltip: {tooltip}"
     );
 
-    let (_color, label, tooltip) = splat_app::ui::device_badge_copy(&ExecutionDevice::CpuDefault);
+    let (_color, label, _tooltip) = splat_app::ui::device_badge_copy(&ExecutionDevice::CpuDefault);
     #[cfg(target_os = "macos")]
     {
         assert_eq!(label, "CPU (Apple Silicon)");
-        assert!(tooltip.contains("Metal"), "unexpected tooltip: {tooltip}");
+        assert!(_tooltip.contains("Metal"), "unexpected tooltip: {_tooltip}");
     }
     #[cfg(not(target_os = "macos"))]
     assert_eq!(label, "CPU");
@@ -913,4 +919,107 @@ fn test_cancelling_flag_resets_on_cancel_and_finish_events() {
     });
     assert_eq!(state.busy_task, None);
     assert!(!state.cancelling);
+}
+
+#[test]
+fn test_multi_source_selection_removal_and_view_tab_guards() {
+    let mut state = AppState::new();
+    state.models_ready = true;
+    assert!(state.switch_view_tab(ViewTab::Photo));
+    assert!(!state.switch_view_tab(ViewTab::Mask));
+    assert!(!state.switch_view_tab(ViewTab::Scene));
+    assert!(!state.switch_view_tab(ViewTab::Hybrid));
+
+    state.select_photo(
+        PathBuf::from("a.png"),
+        Some("Alpha".into()),
+        Some((64, 48)),
+        None,
+    );
+    let id_a = state.selected_source_id.expect("source a");
+    state.select_photo(
+        PathBuf::from("b.png"),
+        Some("Beta".into()),
+        Some((80, 60)),
+        None,
+    );
+    let id_b = state.selected_source_id.expect("source b");
+    assert_eq!(state.sources.len(), 2);
+    assert_ne!(id_a, id_b);
+
+    state.select_source_by_id(id_a);
+    assert_eq!(state.active_photo_name, "Alpha");
+    assert_eq!(state.active_photo_dims, Some((64, 48)));
+
+    state.remove_source(id_a);
+    assert_eq!(state.sources.len(), 1);
+    assert_eq!(state.selected_source_id, Some(id_b));
+}
+
+#[test]
+fn test_user_config_theme_accent_roundtrip() {
+    let mut state = AppState::new();
+    state.theme = ThemeMode::Light;
+    state.accent = AccentPreset::Cyan;
+    state.left_dock_open = false;
+    state.right_inspector_open = false;
+    state.autosave_enabled = false;
+    state.bridge_enabled = false;
+    state.bridge_url = "http://127.0.0.1:9999".to_string();
+
+    let cfg = state.to_user_config();
+    let json = serde_json::to_string(&cfg).expect("serialize user config");
+    let decoded: splat_models::UserConfig = serde_json::from_str(&json).expect("deserialize");
+
+    let mut restored = AppState::new();
+    restored.apply_user_config(&decoded);
+    assert_eq!(restored.theme, ThemeMode::Light);
+    assert_eq!(restored.accent, AccentPreset::Cyan);
+    assert!(!restored.left_dock_open);
+    assert!(!restored.right_inspector_open);
+    assert!(!restored.autosave_enabled);
+    assert!(!restored.bridge_enabled);
+    assert_eq!(restored.bridge_url, "http://127.0.0.1:9999");
+}
+
+#[test]
+fn test_mask_defocus_preview_and_sam_two_step_apply_undo() {
+    let rgb = synthetic_rgb(48, 36);
+    let init = GrayImage {
+        width: 48,
+        height: 36,
+        data: vec![0u8; 48 * 36],
+    };
+    let mut ed = MaskEditorState::from_source(&rgb, &init);
+
+    // Defocus preview renders full opaque RGBA frame without panic.
+    ed.set_defocus_strength(0.65);
+    ed.set_view(MaskView::Defocus);
+    let rgba = ed.render_preview_rgba();
+    assert_eq!(rgba.len(), 48 * 36 * 4);
+    assert_eq!(rgba[3], 255);
+
+    // Two-step SAM 3: preview -> hover -> apply Add -> Undo restores empty mask.
+    let mut sam = vec![0u8; 48 * 36];
+    for y in 10..20 {
+        for x in 10..20 {
+            sam[y * 48 + x] = 255;
+        }
+    }
+    ed.set_sam_preview(GrayImage {
+        width: 48,
+        height: 36,
+        data: sam,
+    });
+    assert!(ed.has_sam_preview());
+    ed.set_sam_hover_action(Some(SamApplyAction::Add));
+    let _ = ed.render_preview_rgba();
+
+    assert!(ed.apply_sam_preview(SamApplyAction::Add));
+    assert!(!ed.has_sam_preview());
+    assert_eq!(ed.working_alpha()[15 * 48 + 15], 255);
+    assert!(ed.can_undo());
+
+    assert!(ed.undo());
+    assert_eq!(ed.working_alpha()[15 * 48 + 15], 0);
 }

@@ -8,11 +8,13 @@ use std::time::Instant;
 
 use splat_core::{
     align_moge_background, clean_foreground_edge_depth, compute_coverage, compute_tilt_border_pad,
-    decontaminate_edge_colors, dilate_inpaint_mask, is_no_subject, lift_gaussians, merge_gaussians,
-    moge_postprocess, moge_preprocess, pack_budgeted_scene, pack_scene, pad_for_outpaint,
+    decontaminate_edge_colors, dilate_inpaint_mask, dilate_mask_ellipse, erode_mask_ellipse,
+    gaussian_blur_sigma_f32, is_no_subject, lift_gaussians, merge_gaussians, moge_postprocess,
+    moge_preprocess, pack_budgeted_scene, pack_gaussians_to_spv1, pack_scene, pad_for_outpaint,
     pad_to_multiple_8_gray, pad_to_multiple_8_rgb, postprocess_mask, push_in_hole_bg_behind_fg,
     read_image, unpad_rgb, CoreError, Gaussians3D, GrayImage, LiftConfig, MaskF32, MaskSettings,
-    NormalMap, PackedScene, PointMap, RgbImage, FG_BUDGET_FRACTION, MOGE_DEFAULT_TOKENS,
+    NormalMap, PackedScene, PointMap, RgbImage, Spv1Scene, DEFAULT_SPV1_LIMIT, FG_BUDGET_FRACTION,
+    MOGE_DEFAULT_TOKENS,
 };
 use splat_models::{ComputeDevice, ModelId, ModelStore};
 
@@ -60,6 +62,7 @@ pub struct SegmentResult {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SceneResult {
     pub packed: PackedScene,
+    pub spv1: Spv1Scene,
     pub merged: Gaussians3D,
     pub timings: Vec<StageTiming>,
     pub device: ExecutionDevice,
@@ -275,6 +278,196 @@ impl InferenceEngine {
         })
     }
 
+    /// Rerun BiRefNet tightly on a fixed subject mask for fine hair and garment edge matting.
+    ///
+    /// Exact port of `splat_studio/layered/matting.py::refine_mask_with_birefnet`.
+    pub fn refine_mask_with_birefnet(
+        &self,
+        source_rgb: &RgbImage,
+        current_mask: &GrayImage,
+        on_event: &(dyn Fn(PipelineEvent) + Sync),
+        cancel: &AtomicBool,
+    ) -> Result<GrayImage, InferError> {
+        match self.refine_mask_inner(source_rgb, current_mask, on_event, cancel) {
+            Ok(res) => Ok(res),
+            Err(err @ InferError::Cancelled) => {
+                on_event(PipelineEvent::Cancelled);
+                Err(err)
+            }
+            Err(err) => {
+                on_event(PipelineEvent::Error(err.to_string()));
+                Err(err)
+            }
+        }
+    }
+
+    fn refine_mask_inner(
+        &self,
+        source_rgb: &RgbImage,
+        current_mask: &GrayImage,
+        on_event: &(dyn Fn(PipelineEvent) + Sync),
+        cancel: &AtomicBool,
+    ) -> Result<GrayImage, InferError> {
+        check_cancel(cancel)?;
+        let width = source_rgb.width;
+        let height = source_rgb.height;
+        if width == 0 || height == 0 {
+            return Err(CoreError::InvalidInput("source_rgb has zero dimensions".into()).into());
+        }
+        let sized_mask = resize_gray_bilinear(current_mask, width, height);
+        let w_u = width as usize;
+        let h_u = height as usize;
+
+        let mut min_x = w_u;
+        let mut min_y = h_u;
+        let mut max_x = 0usize;
+        let mut max_y = 0usize;
+        let mut has_fg = false;
+        for y in 0..h_u {
+            let row = y * w_u;
+            for x in 0..w_u {
+                if sized_mask.data[row + x] >= 128 {
+                    has_fg = true;
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        if !has_fg {
+            return Err(
+                CoreError::InvalidInput("mask has no foreground pixels to refine".into()).into(),
+            );
+        }
+
+        let span = (max_x - min_x + 1).max(max_y - min_y + 1);
+        let pad = ((span as f64 * 0.12).round() as usize).max(24);
+        let x0 = min_x.saturating_sub(pad);
+        let y0 = min_y.saturating_sub(pad);
+        let x1 = (max_x + 1 + pad).min(w_u);
+        let y1 = (max_y + 1 + pad).min(h_u);
+        let crop_w = x1 - x0;
+        let crop_h = y1 - y0;
+
+        let mut bin_crop = vec![false; crop_w * crop_h];
+        for y in 0..crop_h {
+            let src_row = (y0 + y) * w_u + x0;
+            let dst_row = y * crop_w;
+            for x in 0..crop_w {
+                bin_crop[dst_row + x] = sized_mask.data[src_row + x] >= 128;
+            }
+        }
+
+        let band = ((crop_w.max(crop_h) as f64 * 0.01).round() as usize).clamp(8, 18);
+        let env_sigma = (band as f32 * 0.25).max(2.0);
+        let outer_bin: Vec<f32> = dilate_mask_ellipse(&bin_crop, crop_w, crop_h, band)
+            .into_iter()
+            .map(|b| if b { 1.0 } else { 0.0 })
+            .collect();
+        let inner_bin: Vec<f32> = erode_mask_ellipse(&bin_crop, crop_w, crop_h, band)
+            .into_iter()
+            .map(|b| if b { 1.0 } else { 0.0 })
+            .collect();
+        let outer_soft = gaussian_blur_sigma_f32(&outer_bin, crop_w, crop_h, env_sigma);
+        let inner_soft = gaussian_blur_sigma_f32(&inner_bin, crop_w, crop_h, env_sigma);
+
+        // Suppress far background distractors outside dilated subject envelope.
+        let rgb_crop = crop_rgb(
+            source_rgb,
+            x0 as u32,
+            y0 as u32,
+            crop_w as u32,
+            crop_h as u32,
+        );
+        let distractor_sigma = (band as f32 * 0.75).max(8.0);
+        let n_crop = crop_w * crop_h;
+        let mut ch_planes = [
+            vec![0.0_f32; n_crop],
+            vec![0.0_f32; n_crop],
+            vec![0.0_f32; n_crop],
+        ];
+        for i in 0..n_crop {
+            let base = i * 3;
+            ch_planes[0][i] = f32::from(rgb_crop.data[base]);
+            ch_planes[1][i] = f32::from(rgb_crop.data[base + 1]);
+            ch_planes[2][i] = f32::from(rgb_crop.data[base + 2]);
+        }
+        let blurred_planes = [
+            gaussian_blur_sigma_f32(&ch_planes[0], crop_w, crop_h, distractor_sigma),
+            gaussian_blur_sigma_f32(&ch_planes[1], crop_w, crop_h, distractor_sigma),
+            gaussian_blur_sigma_f32(&ch_planes[2], crop_w, crop_h, distractor_sigma),
+        ];
+        let mut suppressed_data = vec![0u8; n_crop * 3];
+        for i in 0..n_crop {
+            let wt = (outer_soft[i] * 1.2).clamp(0.0, 1.0);
+            let inv = 1.0 - wt;
+            let base = i * 3;
+            for c in 0..3 {
+                suppressed_data[base + c] = (ch_planes[c][i] * wt + blurred_planes[c][i] * inv)
+                    .clamp(0.0, 255.0)
+                    .round_ties_even() as u8;
+            }
+        }
+        let suppressed_rgb = RgbImage {
+            width: crop_w as u32,
+            height: crop_h as u32,
+            data: suppressed_data,
+        };
+
+        check_cancel(cancel)?;
+        on_event(PipelineEvent::StageStarted("refine_edges".to_string()));
+        on_event(PipelineEvent::Progress(25));
+        let input_chw = prepare_birefnet_input(&suppressed_rgb, BIREFNET_INPUT_SIZE);
+        let mut active_device = self.initial_device();
+        let model_path = self.store.model_path(ModelId::BiRefNet);
+        let expected_logits = (BIREFNET_INPUT_SIZE as usize) * (BIREFNET_INPUT_SIZE as usize);
+        let logits = self.run_stage_with_fallback(
+            ModelId::BiRefNet,
+            &model_path,
+            &mut active_device,
+            on_event,
+            cancel,
+            |sess, cancel| {
+                let out = sess.run_birefnet(
+                    &input_chw,
+                    BIREFNET_INPUT_SIZE,
+                    BIREFNET_INPUT_SIZE,
+                    cancel,
+                )?;
+                validate_birefnet_output(&out, expected_logits)?;
+                Ok(out)
+            },
+        )?;
+        check_cancel(cancel)?;
+
+        let raw_crop = postprocess_birefnet_logits(
+            &logits,
+            BIREFNET_INPUT_SIZE,
+            BIREFNET_INPUT_SIZE,
+            crop_w as u32,
+            crop_h as u32,
+        );
+        let mut out_data = vec![0u8; w_u * h_u];
+        for y in 0..crop_h {
+            let dst_row = (y0 + y) * w_u + x0;
+            let src_row = y * crop_w;
+            for x in 0..crop_w {
+                let i = src_row + x;
+                let biref_f = f32::from(raw_crop.data[i]) / 255.0;
+                let gated = (biref_f * outer_soft[i]).max(inner_soft[i]);
+                out_data[dst_row + x] = (gated * 255.0).clamp(0.0, 255.0).round_ties_even() as u8;
+            }
+        }
+        on_event(PipelineEvent::Progress(100));
+        on_event(PipelineEvent::Completed);
+        Ok(GrayImage {
+            width,
+            height,
+            data: out_data,
+        })
+    }
+
     /// Run Phase 2 layered reconstruction from a prior [`SegmentResult`] and edited grayscale mask.
     pub fn reconstruct_layered(
         &self,
@@ -419,6 +612,8 @@ impl InferenceEngine {
         let t_pack = Instant::now();
         let packed =
             pack_budgeted_scene(&fg_g, &bg_g, splat_limit, camera_xy, (width, height, focal));
+        let spv1 = pack_gaussians_to_spv1(&merged, width, height, focal, DEFAULT_SPV1_LIMIT)
+            .map_err(InferError::Core)?;
         timings.push(StageTiming {
             stage: "pack".to_string(),
             seconds: round_ms(t_pack.elapsed().as_secs_f32()),
@@ -428,6 +623,7 @@ impl InferenceEngine {
         on_event(PipelineEvent::Completed);
         Ok(SceneResult {
             packed,
+            spv1,
             merged,
             timings,
             device,
@@ -706,6 +902,8 @@ impl InferenceEngine {
             height as f32 / (2.0 * focal.max(1e-3)),
         );
         let packed = pack_scene(&gaussians, splat_limit, camera_xy, (width, height, focal));
+        let spv1 = pack_gaussians_to_spv1(&gaussians, width, height, focal, DEFAULT_SPV1_LIMIT)
+            .map_err(InferError::Core)?;
         timings.push(StageTiming {
             stage: "pack".to_string(),
             seconds: round_ms(t_pack.elapsed().as_secs_f32()),
@@ -715,6 +913,7 @@ impl InferenceEngine {
         on_event(PipelineEvent::Completed);
         Ok(SceneResult {
             packed,
+            spv1,
             merged: gaussians,
             timings,
             device,
