@@ -1522,6 +1522,40 @@ fn test_flow_brush_slow_drag_accumulates_past_threshold() {
 }
 
 #[test]
+fn test_flow_brush_canvas_fit_preserves_portrait_and_landscape_aspect() {
+    use splat_app::flow_brush::fit_flow_canvas_size;
+
+    // Portrait 1:2 inside wide modal fits to height 440 -> width 220 (exact 0.5 aspect).
+    let (pw, ph) = fit_flow_canvas_size(680.0, 0.5);
+    assert!(
+        (ph - 440.0).abs() < 1e-4,
+        "expected portrait h=440, got {ph}"
+    );
+    assert!(
+        (pw - 220.0).abs() < 1e-4,
+        "expected portrait w=220, got {pw}"
+    );
+    assert!((pw / ph - 0.5).abs() < 1e-4);
+
+    // Portrait 9:16 photo (0.5625) fits to height 440 -> width 247.5.
+    let (pw2, ph2) = fit_flow_canvas_size(680.0, 9.0 / 16.0);
+    assert!((ph2 - 440.0).abs() < 1e-4);
+    assert!((pw2 / ph2 - 9.0 / 16.0).abs() < 1e-4);
+
+    // Landscape 2:1 inside wide modal fits to width 680 -> height 340 (exact 2.0 aspect).
+    let (lw, lh) = fit_flow_canvas_size(800.0, 2.0);
+    assert!(
+        (lw - 680.0).abs() < 1e-4,
+        "expected landscape w=680, got {lw}"
+    );
+    assert!(
+        (lh - 340.0).abs() < 1e-4,
+        "expected landscape h=340, got {lh}"
+    );
+    assert!((lw / lh - 2.0).abs() < 1e-4);
+}
+
+#[test]
 fn test_apply_light_kind_defaults_covers_traffic_light_and_steady() {
     use splat_app::ui::effects_panel::{apply_light_kind_defaults, LIGHT_KINDS, LIGHT_PRESETS};
     use splat_render::LightEmitter;

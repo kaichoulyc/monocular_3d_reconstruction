@@ -408,6 +408,7 @@ pub enum WorkerEvent {
     SamTextResults(Vec<SamTextInstance>),
     BridgeEffectsUpdated(SceneEffects),
     BridgeHybridReloadNeeded,
+    LocalFlowMapSaved,
     TaskCancelled(ActiveTask),
     TaskFailed {
         task: ActiveTask,
@@ -1572,6 +1573,9 @@ impl AppState {
                 self.hybrid_ui.needs_reload = true;
                 self.status_message = "Hybrid scene updated — reloading…".to_string();
             }
+            WorkerEvent::LocalFlowMapSaved => {
+                self.hybrid_ui.flow_map_rev = self.hybrid_ui.flow_map_rev.wrapping_add(1);
+            }
             WorkerEvent::TaskCancelled(task) => {
                 self.busy_task = None;
                 self.biref_busy = false;
@@ -1863,5 +1867,16 @@ mod tests {
         assert!((h1.distance - partial_dist).abs() < 1e-4);
         assert_eq!(h1, h2);
         assert_eq!(state.world_framing_computes.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn test_local_flow_map_saved_increments_flow_map_rev() {
+        let mut state = AppState::new();
+        assert_eq!(state.hybrid_ui.flow_map_rev, 0);
+        state.handle_worker_event(WorkerEvent::LocalFlowMapSaved);
+        assert_eq!(state.hybrid_ui.flow_map_rev, 1);
+        state.hybrid_ui.flow_map_rev = u64::MAX;
+        state.handle_worker_event(WorkerEvent::LocalFlowMapSaved);
+        assert_eq!(state.hybrid_ui.flow_map_rev, 0);
     }
 }

@@ -432,6 +432,17 @@ pub struct FlowBrushActions {
     pub water_changed: bool,
 }
 
+/// Fit the Flow Brush canvas uniformly inside `(clamp(available_width, 240, 680), 440)`.
+pub fn fit_flow_canvas_size(available_width: f32, aspect: f32) -> (f32, f32) {
+    let max_w = available_width.clamp(240.0, 680.0);
+    let max_h = 440.0_f32;
+    if max_w / aspect > max_h {
+        ((max_h * aspect).max(160.0), max_h)
+    } else {
+        (max_w, (max_w / aspect).max(160.0))
+    }
+}
+
 /// Render the Flow Brush modal window when `state.open` is true.
 pub fn show_flow_brush_modal(
     ctx: &egui::Context,
@@ -483,8 +494,7 @@ pub fn show_flow_brush_modal(
             ui.add_space(6.0);
 
             let aspect = state.width as f32 / state.height.max(1) as f32;
-            let draw_w = ui.available_width().clamp(240.0, 680.0);
-            let draw_h = (draw_w / aspect).clamp(160.0, 440.0);
+            let (draw_w, draw_h) = fit_flow_canvas_size(ui.available_width(), aspect);
             let (rect, resp) =
                 ui.allocate_exact_size(egui::vec2(draw_w, draw_h), Sense::click_and_drag());
             ui.painter().rect_filled(rect, 6.0, pal.bg);

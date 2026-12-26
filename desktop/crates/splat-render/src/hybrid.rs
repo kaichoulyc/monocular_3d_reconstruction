@@ -210,7 +210,7 @@ fn compute_item_sway_angles(
         .filter(|ph| ph.is_finite())
         .unwrap_or(def_phase);
     let angle_z = ((phase_rad + p).sin() * amp * wind_sway).clamp(-0.35, 0.35);
-    let angle_x = ((phase_rad * 0.5 + p * 1.3).cos() * amp * 0.45 * wind_sway).clamp(-0.35, 0.35);
+    let angle_x = ((phase_rad + p * 1.3).cos() * amp * 0.5 * wind_sway).clamp(-0.35, 0.35);
     Some((angle_z, angle_x))
 }
 
@@ -1235,6 +1235,14 @@ impl HybridRenderer {
         self.phase_b_spv1.is_some()
     }
 
+    fn clear_all_flow_maps(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        self.street_splats.clear_flow_map(device, queue);
+        self.composed_splats.clear_flow_map(device, queue);
+        if let Some(fused) = &mut self.fused_splats {
+            fused.clear_flow_map(device, queue);
+        }
+    }
+
     fn sync_flow_map(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         let desired = if self.effects.water.enabled {
             self.scene_dir.as_deref().and_then(|base_dir| {
@@ -1251,8 +1259,7 @@ impl HybridRenderer {
         };
         let Some(flow_path) = desired else {
             if self.loaded_flow_key.is_some() {
-                self.street_splats.clear_flow_map(device, queue);
-                self.composed_splats.clear_flow_map(device, queue);
+                self.clear_all_flow_maps(device, queue);
             }
             self.loaded_flow_key = None;
             self.failed_flow_key = None;
@@ -1273,13 +1280,15 @@ impl HybridRenderer {
                     .upload_flow_map_rgba(device, queue, raw, w, h);
                 self.composed_splats
                     .upload_flow_map_rgba(device, queue, raw, w, h);
+                if let Some(fused) = &mut self.fused_splats {
+                    fused.upload_flow_map_rgba(device, queue, raw, w, h);
+                }
                 self.loaded_flow_key = Some(key);
                 self.failed_flow_key = None;
             }
             Ok(_) => {
                 if self.loaded_flow_key.is_some() {
-                    self.street_splats.clear_flow_map(device, queue);
-                    self.composed_splats.clear_flow_map(device, queue);
+                    self.clear_all_flow_maps(device, queue);
                 }
                 self.loaded_flow_key = None;
                 self.failed_flow_key = Some(key);
@@ -1290,8 +1299,7 @@ impl HybridRenderer {
                     flow_path.display()
                 );
                 if self.loaded_flow_key.is_some() {
-                    self.street_splats.clear_flow_map(device, queue);
-                    self.composed_splats.clear_flow_map(device, queue);
+                    self.clear_all_flow_maps(device, queue);
                 }
                 self.loaded_flow_key = None;
                 self.failed_flow_key = Some(key);
@@ -1461,6 +1469,8 @@ impl HybridRenderer {
             r.set_sort_wake_callback(self.sort_wake_cb.clone());
             r.upload_spv1(device, queue, &spv);
             self.fused_splats = Some(r);
+            self.loaded_flow_key = None;
+            self.failed_flow_key = None;
         }
     }
 
@@ -1628,6 +1638,11 @@ impl HybridRenderer {
             splats.prepare_pose_uniforms(queue, pose, size, true, phase_rad, fx_params);
         }
 
+        let target_is_srgb = if self.target_format.is_srgb() {
+            1.0
+        } else {
+            0.0
+        };
         // Prepare line overlays (selection/hover boxes, light ring, camera path) and additive FX geometry.
         let line_verts = self.build_overlay_lines(Some(pose));
         let fx_verts = self.build_fx_geometry(pose);
@@ -1637,7 +1652,12 @@ impl HybridRenderer {
                 0,
                 bytemuck::bytes_of(&LineUniforms {
                     view_proj: vp.to_cols_array_2d(),
-                    camera_pos: [pose.position[0], pose.position[1], pose.position[2], 1.0],
+                    camera_pos: [
+                        pose.position[0],
+                        pose.position[1],
+                        pose.position[2],
+                        target_is_srgb,
+                    ],
                 }),
             );
         }
@@ -1666,11 +1686,6 @@ impl HybridRenderer {
 
         // Ensure per-item, per-primitive uniform buffers & update transforms so instanced `.glb` meshes never clobber each other.
         let lit_mode = if self.shading == HybridShading::Lit {
-            1.0
-        } else {
-            0.0
-        };
-        let target_is_srgb = if self.target_format.is_srgb() {
             1.0
         } else {
             0.0
@@ -2417,9 +2432,10 @@ impl HybridRenderer {
             }
         }
         let plane_z = self.pivot_depth_m.max(0.5);
+        let max_t = (plane_z * 4.0).clamp(40.0, 180.0);
         if dir.z.abs() > 1e-5 {
             let t = (plane_z - orig.z) / dir.z;
-            if t.is_finite() && t > 0.0 {
+            if t.is_finite() && t > 0.0 && t <= max_t {
                 return Some((orig + dir * t).to_array());
             }
         }

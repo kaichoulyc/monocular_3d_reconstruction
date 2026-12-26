@@ -410,11 +410,10 @@ fn worker_loop(
             WorkerCommand::SaveLocalFlowMap {
                 scene_dir,
                 png_bytes,
-            } => {
-                if let Err(e) = write_bytes_atomic(&png_bytes, &scene_dir.join("flow_map.png")) {
-                    emit(WorkerEvent::ConfigSaveFailed(e));
-                }
-            }
+            } => match write_bytes_atomic(&png_bytes, &scene_dir.join("flow_map.png")) {
+                Ok(()) => emit(WorkerEvent::LocalFlowMapSaved),
+                Err(e) => emit(WorkerEvent::ConfigSaveFailed(e)),
+            },
             WorkerCommand::SaveLocalEffects { scene_dir, effects } => {
                 if let Ok(bytes) = serde_json::to_vec_pretty(&effects) {
                     if let Err(e) = write_bytes_atomic(&bytes, &scene_dir.join("effects.json")) {

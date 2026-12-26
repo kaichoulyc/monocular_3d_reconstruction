@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `5743ce0` (+ Phase 3 Task 5: wind sway parity, water/wind/categories UI, and Flow Brush speed step)
+Verified against: `2106bed` (+ Phase 3 final review fixes)
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -740,3 +740,17 @@ Verified against: `5743ce0` (+ Phase 3 Task 5: wind sway parity, water/wind/cate
   - `cargo fmt --manifest-path desktop/Cargo.toml --all --check`: **passed**.
   - `cargo clippy --workspace --all-targets --manifest-path desktop/Cargo.toml -- -D warnings`: **passed (0 warnings)**.
   - `cargo test --workspace --manifest-path desktop/Cargo.toml`: **`188 passed, 0 failed, 1 ignored`** (`splat-app`: 12 unit + 29 `mask_canvas`, `splat-bridge`: 2, `splat-core`: 52 unit + 7 `golden_parity`, `splat-infer`: 16 + 1 ignored, `splat-models`: 2 unit + 11 `downloader`, `splat-render`: 7 unit + 41 `camera_and_offscreen`, `splat-video`: 2 unit + 7 `orbit_and_encode`).
+
+## 2026-12-26 — Phase 3 Final Review Fixes (`desktop/`)
+- **Base commit**: `2106bed`.
+- **Changes**:
+  - **Async `flow_map_rev` race (`state.rs`, `worker.rs`, `ui/mod.rs`)**: Added `WorkerEvent::LocalFlowMapSaved`, emitted strictly after `write_bytes_atomic` succeeds in `WorkerCommand::SaveLocalFlowMap`; incremented `HybridUiState::flow_map_rev` inside `handle_worker_event` and removed the premature synchronous bump in `ui/mod.rs` (`test_local_flow_map_saved_increments_flow_map_rev`).
+  - **Periodic `angle_x` wind sway loop seam (`hybrid.rs`)**: Changed `angle_x` from `cos(phase_rad * 0.5 + p * 1.3) * amp * 0.45 * wind_sway` to `cos(phase_rad + p * 1.3) * amp * 0.5 * wind_sway` matching `frontend/src/engines/hybridEngine.js:449-450`, and added `0.0` vs `TAU` loop-seam assertions in `test_wind_sway_pivots_stagger_dual_axis_and_empty_filter`.
+  - **`fused_splats` flow map sync (`hybrid.rs`)**: Added `clear_all_flow_maps` and uploaded/cleared `flow_map.png` on `self.fused_splats` inside `sync_flow_map`, and cleared `loaded_flow_key`/`failed_flow_key` in `ensure_fused_loaded` so the active flow map uploads on the next render (`test_hybrid_fused_splats_receives_flow_map_sync`).
+  - **`fs_line` & `fs_fx` `target_is_srgb` parity (`hybrid.rs`, `hybrid_mesh.wgsl`)**: Passed `target_is_srgb` in `LineUniforms::camera_pos.w` (instead of hardcoded `1.0`), linearized `fs_line` RGB on sRGB targets, and linearized `fs_fx` base `col` before multiplying by HDR `energy`/`alpha` across halo/cone/blade branches (`test_hybrid_line_and_fx_srgb_unorm_targets_match_brightness`).
+  - **Portrait Flow Brush canvas fit (`flow_brush.rs`)**: Extracted `fit_flow_canvas_size` to fit portrait and landscape photos uniformly inside `(clamp(available_width, 240, 680), 440)` preserving aspect ratio (`test_flow_brush_canvas_fit_preserves_portrait_and_landscape_aspect`).
+  - **Grazing-angle `pick_world_point` clamp (`hybrid.rs`)**: Accepted `z = pivot_depth_m` fallback intersection only when `t > 0.0 && t <= (plane_z * 4.0).clamp(40.0, 180.0)`, falling back to `orig + dir * plane_z.clamp(4.0, 180.0)` on grazing horizon rays (`test_light_selection_ring_and_pick_world_point_fallback`).
+- **Quality gates (Windows x64)**:
+  - `cargo fmt --manifest-path desktop/Cargo.toml --all --check`: **passed**.
+  - `cargo clippy --workspace --all-targets --manifest-path desktop/Cargo.toml -- -D warnings`: **passed (0 warnings)**.
+  - `cargo test --workspace --manifest-path desktop/Cargo.toml`: **`192 passed, 0 failed, 1 ignored`** (`splat-app`: 13 unit + 30 `mask_canvas`, `splat-bridge`: 2, `splat-core`: 52 unit + 7 `golden_parity`, `splat-infer`: 16 + 1 ignored, `splat-models`: 2 unit + 11 `downloader`, `splat-render`: 7 unit + 43 `camera_and_offscreen`, `splat-video`: 2 unit + 7 `orbit_and_encode`).

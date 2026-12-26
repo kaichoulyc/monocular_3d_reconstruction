@@ -402,8 +402,6 @@ impl eframe::App for SplatStudioApp {
                         Some("flow_map.png".to_string());
                     self.state.hybrid_ui.effects.water.flow_source = "manual_brush".to_string();
                     self.state.hybrid_ui.effects.water.enabled = true;
-                    self.state.hybrid_ui.flow_map_rev =
-                        self.state.hybrid_ui.flow_map_rev.wrapping_add(1);
                     if let Some(dir) = self
                         .state
                         .hybrid_ui

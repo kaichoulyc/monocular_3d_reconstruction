@@ -2995,6 +2995,22 @@ fn test_light_selection_ring_and_pick_world_point_fallback() {
     assert!(hybrid
         .pick_world_point(&pose, (0, 128), (0.0, 0.0))
         .is_none());
+
+    // Grazing horizon ray must clamp fallback distance rather than shooting to infinity.
+    let grazing_pose = splat_render::CameraPose {
+        position: [0.0, 0.0, 0.0],
+        target: [100.0, 0.0, 0.2],
+        fov_deg: 45.0,
+    };
+    let grazing = hybrid
+        .pick_world_point(&grazing_pose, (128, 128), (64.0, 64.0))
+        .expect("grazing ray should return clamped fallback point");
+    let dist = (grazing[0] * grazing[0] + grazing[1] * grazing[1] + grazing[2] * grazing[2]).sqrt();
+    let max_t = (25.0_f32 * 4.0).clamp(40.0, 180.0);
+    assert!(
+        dist <= max_t + 1e-3 && (dist - 25.0).abs() < 0.25,
+        "expected grazing fallback distance clamped to pivot depth 25.0 (<= {max_t}), got {dist} at {grazing:?}"
+    );
 }
 
 #[test]
@@ -3105,6 +3121,18 @@ fn test_wind_sway_pivots_stagger_dual_axis_and_empty_filter() {
         "car must not sway in Auto mode"
     );
 
+    // Seamless periodic loop: phase 0 and TAU must match on both Z and X axes.
+    for id in [&l0.id, &l1.id, &tree.id] {
+        let (az0, ax0) = hybrid.item_sway_angles_at(id, 0.0).unwrap();
+        let (az1, ax1) = hybrid
+            .item_sway_angles_at(id, std::f32::consts::TAU)
+            .unwrap();
+        assert!(
+            (az0 - az1).abs() < 1e-5 && (ax0 - ax1).abs() < 1e-5,
+            "wind sway loop seam on {id}: t=0 ({az0}, {ax0}) != t=TAU ({az1}, {ax1})"
+        );
+    }
+
     // wind_sway == 0 yields identity rotation.
     hybrid.effects.wind_sway = 0.0;
     let m0 = hybrid.item_model_matrix_cols(&l0.id, phase).unwrap();
@@ -3135,4 +3163,250 @@ fn test_wind_sway_pivots_stagger_dual_axis_and_empty_filter() {
             item.id
         );
     }
+}
+
+#[test]
+fn test_hybrid_fused_splats_receives_flow_map_sync() {
+    use splat_core::export_metric_ply;
+    use splat_render::{CameraPose, HybridRenderer, HybridViewMode};
+
+    let tmp_dir = std::env::temp_dir().join("splat_render_fused_flow_sync_test");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let water_splat = Gaussians3D {
+        means: vec![[0.0, 0.5, 4.0]],
+        scales: vec![[1.5, 1.5, 0.1]],
+        quats: vec![[1.0, 0.0, 0.0, 0.0]],
+        colors_lin: vec![[0.2, 0.5, 0.9]],
+        opacities: vec![0.99],
+    };
+    export_metric_ply(&water_splat, 64.0, 64, 64, &tmp_dir.join("street.ply")).unwrap();
+    export_metric_ply(&water_splat, 64.0, 64, 64, &tmp_dir.join("fused.ply")).unwrap();
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 128, 220, 255]))
+        .save(tmp_dir.join("flow_map.png"))
+        .unwrap();
+    std::fs::write(
+        tmp_dir.join("scene.json"),
+        r#"{
+            "schema_version": 1,
+            "street_ply": "street.ply",
+            "fused_ply": "fused.ply",
+            "camera": { "fov_y_deg": 45.0, "focal_px": 64.0, "image_hw": [64, 64], "pivot_depth_m": 4.0 }
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        tmp_dir.join("effects.json"),
+        r#"{
+            "schema_version": 1,
+            "water": {
+                "enabled": true,
+                "preset": "rippling_river",
+                "flow_map_file": "flow_map.png",
+                "speed": 2.0,
+                "amplitude": 1.6,
+                "advection_blend": 1.0,
+                "shimmer": 0.8
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let (device, queue) = headless_device_queue();
+    let mut hybrid = HybridRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    hybrid.clear_color = wgpu::Color::BLACK;
+    hybrid
+        .load_scene_json(&device, &queue, &tmp_dir.join("scene.json"))
+        .expect("load fused flow scene");
+
+    let pose = CameraPose {
+        position: [0.0, 0.0, 0.0],
+        target: [0.0, 0.0, 4.0],
+        fov_deg: (2.0 * (32.0_f32 / 64.0).atan()).to_degrees(),
+    };
+
+    // First render in Street mode populates loaded_flow_key before fused_splats exists.
+    hybrid.view_mode = HybridViewMode::Street;
+    hybrid.anim_time_s = 1.0;
+    let _ = hybrid
+        .render_offscreen_rgba(&device, &queue, &pose, (64, 64))
+        .expect("street render caches flow_map key");
+
+    // Lazily load fused_splats and render with water enabled vs disabled.
+    hybrid.view_mode = HybridViewMode::Fused;
+    hybrid.ensure_fused_loaded(&device, &queue);
+    hybrid.effects.water.enabled = true;
+    let fused_on = hybrid
+        .render_offscreen_rgba(&device, &queue, &pose, (64, 64))
+        .expect("fused render water on");
+
+    hybrid.effects.water.enabled = false;
+    let fused_off = hybrid
+        .render_offscreen_rgba(&device, &queue, &pose, (64, 64))
+        .expect("fused render water off");
+
+    assert_ne!(
+        fused_on, fused_off,
+        "ensure_fused_loaded + sync_flow_map must upload flow_map.png to fused_splats"
+    );
+
+    // Re-enable and clear flow_map via empty mask reload (flow_map_rev bump) to verify clear/update path.
+    hybrid.effects.water.enabled = true;
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([128, 128, 0, 0]))
+        .save(tmp_dir.join("flow_map.png"))
+        .unwrap();
+    hybrid.flow_map_rev = 1;
+    let fused_zero_mask = hybrid
+        .render_offscreen_rgba(&device, &queue, &pose, (64, 64))
+        .expect("fused render zero mask");
+    assert_eq!(
+        fused_zero_mask, fused_off,
+        "sync_flow_map must update fused_splats when flow_map_rev changes"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_hybrid_line_and_fx_srgb_unorm_targets_match_brightness() {
+    use splat_render::{CameraPose, HybridRenderer, HybridViewMode, LightEmitter};
+
+    let (device, queue) = headless_device_queue();
+    let pose = CameraPose {
+        position: [0.0, 0.0, 0.0],
+        target: [0.0, 0.0, 10.0],
+        fov_deg: 45.0,
+    };
+
+    let render_line_ring = |format: wgpu::TextureFormat| -> Vec<u8> {
+        let mut h = HybridRenderer::new(&device, format);
+        h.clear_color = wgpu::Color::BLACK;
+        h.view_mode = HybridViewMode::Meshes;
+        h.accent_rgb = [0.5, 0.5, 0.5];
+        h.effects.lights.push(LightEmitter {
+            id: "ring_only".to_string(),
+            kind: "lantern".to_string(),
+            preset: "steady".to_string(),
+            position_cv: [0.0, 0.0, 10.0],
+            color_rgb: [0.5, 0.5, 0.5],
+            radius_m: 2.0,
+            intensity: 1.0,
+            amplitude: 0.0,
+            speed: 1.0,
+            phase: 0.0,
+            halo_size: 2.0,
+            cone: false,
+            cone_length_m: 4.0,
+            cone_angle_rad: 0.3,
+            cone_yaw_deg: 0.0,
+            cone_pitch_deg: 0.0,
+            ray_intensity: 0.0,
+            ray_speed: 1.0,
+            enabled: false,
+            source_label: "test".to_string(),
+        });
+        h.selected_light_id = Some("ring_only".to_string());
+        h.render_offscreen_rgba(&device, &queue, &pose, (128, 128))
+            .expect("render ring")
+    };
+
+    let line_unorm = render_line_ring(wgpu::TextureFormat::Rgba8Unorm);
+    let line_srgb = render_line_ring(wgpu::TextureFormat::Rgba8UnormSrgb);
+    let (li, _) = line_unorm
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, px)| px[0])
+        .expect("ring pixels");
+    let lu = &line_unorm[li * 4..li * 4 + 4];
+    let ls = &line_srgb[li * 4..li * 4 + 4];
+    assert!(
+        lu[0] > 80 && lu[0] < 160,
+        "expected mid-tone ring pixel, got {lu:?}"
+    );
+    for ch in 0..3 {
+        let diff = (i32::from(lu[ch]) - i32::from(ls[ch])).abs();
+        assert!(
+            diff <= 8,
+            "fs_line sRGB/Unorm mismatch ch={ch}: unorm={lu:?} srgb={ls:?}"
+        );
+    }
+
+    let render_fx_halo = |format: wgpu::TextureFormat| -> Vec<u8> {
+        let mut h = HybridRenderer::new(&device, format);
+        h.clear_color = wgpu::Color::BLACK;
+        h.view_mode = HybridViewMode::Meshes;
+        h.effects.light_boost = 1.0;
+        h.effects.lights.push(LightEmitter {
+            id: "fx_only".to_string(),
+            kind: "traffic_light".to_string(),
+            preset: "steady".to_string(),
+            position_cv: [0.0, 0.0, 10.0],
+            color_rgb: [0.45, 0.25, 0.70],
+            radius_m: 3.0,
+            intensity: 0.4,
+            amplitude: 0.0,
+            speed: 1.0,
+            phase: 0.0,
+            halo_size: 2.5,
+            cone: false,
+            cone_length_m: 4.0,
+            cone_angle_rad: 0.3,
+            cone_yaw_deg: 0.0,
+            cone_pitch_deg: 0.0,
+            ray_intensity: 0.0,
+            ray_speed: 1.0,
+            enabled: true,
+            source_label: "test".to_string(),
+        });
+        h.render_offscreen_rgba(&device, &queue, &pose, (128, 128))
+            .expect("render fx halo")
+    };
+
+    let fx_unorm = render_fx_halo(wgpu::TextureFormat::Rgba8Unorm);
+    let fx_srgb = render_fx_halo(wgpu::TextureFormat::Rgba8UnormSrgb);
+    let (fi, _) = fx_unorm
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .enumerate()
+        .find(|(_, px)| px[2] >= 120 && px[2] <= 210 && px[0] >= 60 && px[0] <= 170)
+        .expect("mid-tone halo pixel");
+    let fu = &fx_unorm[fi * 4..fi * 4 + 4];
+    let fs_px = &fx_srgb[fi * 4..fi * 4 + 4];
+    let lin_to_srgb_byte = |v: u8| -> i32 {
+        let l = (f32::from(v) / 255.0).clamp(0.0, 1.0);
+        let s = if l <= 0.003_130_8 {
+            l * 12.92
+        } else {
+            1.055 * l.powf(1.0 / 2.4) - 0.055
+        };
+        (s * 255.0).round() as i32
+    };
+    let srgb_to_lin = |v: u8| -> f32 {
+        let s = (f32::from(v) / 255.0).clamp(0.0, 1.0);
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    // Because fs_fx linearizes `col` before multiplying by `energy`, linear sRGB output
+    // equals `srgb_to_linear(col) * energy`, staying far darker than double-gamma
+    // `linear_to_srgb(col * energy)` when energy < 1.0 and preserving channel ratios.
+    for ch in 0..3 {
+        let double_gamma = lin_to_srgb_byte(fu[ch]);
+        assert!(
+            i32::from(fs_px[ch]) + 25 <= double_gamma,
+            "fs_fx suffered double-gamma washout on ch={ch}: unorm={fu:?} srgb={fs_px:?} double_gamma={double_gamma}"
+        );
+    }
+    let ratio_r = srgb_to_lin(fs_px[0]) / srgb_to_lin(fu[0]).max(1e-4);
+    let ratio_b = srgb_to_lin(fs_px[2]) / srgb_to_lin(fu[2]).max(1e-4);
+    assert!(
+        (ratio_r - ratio_b).abs() < 0.08,
+        "fs_fx channel hue shifted across sRGB/Unorm targets: unorm={fu:?} srgb={fs_px:?} ratios=({ratio_r:.3}, {ratio_b:.3})"
+    );
 }

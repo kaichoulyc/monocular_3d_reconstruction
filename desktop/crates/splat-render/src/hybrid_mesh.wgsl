@@ -141,7 +141,7 @@ struct LineOut {
 
 struct LineUniforms {
     view_proj: mat4x4<f32>,
-    camera_pos: vec4<f32>,
+    camera_pos: vec4<f32>, // xyz=camera pos, w=target_is_srgb
 };
 
 @group(0) @binding(0) var<uniform> lu: LineUniforms;
@@ -156,7 +156,8 @@ fn vs_line(in: LineInput) -> LineOut {
 
 @fragment
 fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
-    return in.color;
+    let rgb = select(in.color.rgb, srgb_to_linear(in.color.rgb), lu.camera_pos.w > 0.5);
+    return vec4<f32>(rgb, in.color.a);
 }
 
 struct FxInput {
@@ -248,7 +249,9 @@ fn fs_fx(in: FxOut) -> @location(0) vec4<f32> {
             col = mix(u_color, vec3<f32>(1.0, 1.0, 1.0), clamp(core * 0.42, 0.0, 0.55));
         }
         let energy = intensity * edge_mask * u_opacity;
-        return vec4<f32>(col * energy, clamp(energy, 0.0, 1.0));
+        // Linearize base sRGB color before scaling so HDR bloom energy > 1.0 is not clamped.
+        let col_out = select(col, srgb_to_linear(col), lu.camera_pos.w > 0.5);
+        return vec4<f32>(col_out * energy, clamp(energy, 0.0, 1.0));
     }
 
     if eff_type < 1.5 {
@@ -276,7 +279,8 @@ fn fs_fx(in: FxOut) -> @location(0) vec4<f32> {
         let edge = mix(0.32, 1.0, pow(clamp(ndotv, 0.0, 1.0), 1.15));
         let alpha = apex_ramp * len_fade * shaft_mask * flow * dust * edge * u_opacity;
         let col = mix(u_color, vec3<f32>(1.0, 0.99, 0.95), mode_or_core * 0.45 * (1.0 - along * 0.6));
-        return vec4<f32>(col * alpha, clamp(alpha, 0.0, 1.0));
+        let col_out = select(col, srgb_to_linear(col), lu.camera_pos.w > 0.5);
+        return vec4<f32>(col_out * alpha, clamp(alpha, 0.0, 1.0));
     }
 
     // Crossed tapered ray blades matching lightFx.js BEAM_BLADE_FRAG.
@@ -292,7 +296,8 @@ fn fs_fx(in: FxOut) -> @location(0) vec4<f32> {
     let stream = 0.62 + 0.38 * sin(along * 12.56637 - u_phase * 2.0 + across * 2.2);
     let alpha = side_fade * apex_ramp * len_fade * rays * stream * u_opacity;
     let col = mix(u_color, vec3<f32>(1.0, 0.99, 0.96), clamp(r3 * 0.55 * (1.0 - along * 0.5), 0.0, 0.65));
-    return vec4<f32>(col * alpha, clamp(alpha, 0.0, 1.0));
+    let col_out = select(col, srgb_to_linear(col), lu.camera_pos.w > 0.5);
+    return vec4<f32>(col_out * alpha, clamp(alpha, 0.0, 1.0));
 }
 
 struct MistUniforms {
