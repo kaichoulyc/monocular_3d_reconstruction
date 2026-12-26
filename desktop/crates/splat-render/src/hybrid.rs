@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::f32::consts::TAU;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Mat4, Vec3, Vec4};
@@ -147,6 +147,7 @@ pub struct HybridRenderer {
     street_splats: SplatRenderer,
     fused_splats: Option<SplatRenderer>,
     object_splats: HashMap<String, SplatRenderer>,
+    sort_wake_cb: Option<Arc<dyn Fn() + Send + Sync>>,
     mesh_cache: HashMap<String, GpuMesh>,
     item_uniforms: HashMap<String, ItemUniformSlot>,
     pub items: Vec<HybridItemState>,
@@ -461,6 +462,7 @@ impl HybridRenderer {
             street_splats: SplatRenderer::new(device, target_format),
             fused_splats: None,
             object_splats: HashMap::new(),
+            sort_wake_cb: None,
             mesh_cache: HashMap::new(),
             item_uniforms: HashMap::new(),
             items: Vec::new(),
@@ -482,6 +484,19 @@ impl HybridRenderer {
             street_has_backup: false,
             fused_ply_rel: None,
             camera_path_points: Vec::new(),
+        }
+    }
+
+    /// Register a wake callback forwarded to all Hybrid background splat sorters.
+    pub fn set_sort_wake_callback(&mut self, cb: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.sort_wake_cb = cb;
+        self.street_splats
+            .set_sort_wake_callback(self.sort_wake_cb.clone());
+        if let Some(fused) = &mut self.fused_splats {
+            fused.set_sort_wake_callback(self.sort_wake_cb.clone());
+        }
+        for splat in self.object_splats.values_mut() {
+            splat.set_sort_wake_callback(self.sort_wake_cb.clone());
         }
     }
 
@@ -694,6 +709,7 @@ impl HybridRenderer {
         };
         if let Ok(spv) = import_scene_file(&path, DEFAULT_SPV1_LIMIT) {
             let mut r = SplatRenderer::new(device, self.target_format);
+            r.set_sort_wake_callback(self.sort_wake_cb.clone());
             r.upload_spv1(device, queue, &spv);
             self.object_splats.insert(id.to_string(), r);
         }
@@ -712,6 +728,7 @@ impl HybridRenderer {
         };
         if let Ok(spv) = import_scene_file(&path, DEFAULT_SPV1_LIMIT) {
             let mut r = SplatRenderer::new(device, self.target_format);
+            r.set_sort_wake_callback(self.sort_wake_cb.clone());
             r.upload_spv1(device, queue, &spv);
             self.fused_splats = Some(r);
         }

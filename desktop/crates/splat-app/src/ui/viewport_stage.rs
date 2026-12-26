@@ -36,6 +36,7 @@ struct SplatViewportCallback {
     scene_id: u64,
     target_format: wgpu::TextureFormat,
     clear_color: wgpu::Color,
+    sort_wake_cb: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl egui_wgpu::CallbackTrait for SplatViewportCallback {
@@ -54,6 +55,11 @@ impl egui_wgpu::CallbackTrait for SplatViewportCallback {
             });
         }
         if let Some(resource) = callback_resources.get_mut::<SplatGpuResource>() {
+            if let Some(cb) = &self.sort_wake_cb {
+                resource
+                    .renderer
+                    .set_sort_wake_callback(Some(Arc::clone(cb)));
+            }
             resource.renderer.set_clear_color(self.clear_color);
             if let Some(spv) = &self.spv1 {
                 if resource.uploaded_scene_id != Some(self.scene_id) {
@@ -155,6 +161,7 @@ pub struct ViewportResources {
     pub hybrid_tex_id: Option<egui::TextureId>,
     pub hybrid_tex_size: (u32, u32),
     pub fly_anim: Option<(FreeCameraState, f64)>,
+    pub egui_ctx: Option<egui::Context>,
 }
 
 impl ViewportResources {
@@ -170,7 +177,25 @@ impl ViewportResources {
             hybrid_tex_id: None,
             hybrid_tex_size: (0, 0),
             fly_anim: None,
+            egui_ctx: None,
         }
+    }
+
+    pub fn set_egui_ctx(&mut self, ctx: &egui::Context) {
+        if self.egui_ctx.is_none() {
+            self.egui_ctx = Some(ctx.clone());
+            let cb = self.sort_wake_callback();
+            if let (Some(hyb), Some(cb)) = (&mut self.hybrid, cb) {
+                hyb.set_sort_wake_callback(Some(cb));
+            }
+        }
+    }
+
+    fn sort_wake_callback(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        self.egui_ctx
+            .as_ref()
+            .cloned()
+            .map(|ctx| Arc::new(move || ctx.request_repaint()) as Arc<dyn Fn() + Send + Sync>)
     }
 
     pub fn sync_preview_texture(&mut self, ctx: &egui::Context, state: &AppState) {
@@ -253,6 +278,7 @@ impl ViewportResources {
         if state.hybrid_ui.needs_reload {
             if let Some(path) = state.hybrid_ui.scene_json_path.clone() {
                 let mut hyb = HybridRenderer::new(&rs.device, rs.target_format);
+                hyb.set_sort_wake_callback(self.sort_wake_callback());
                 if hyb.load_scene_json(&rs.device, &rs.queue, &path).is_ok() {
                     state.hybrid_ui.items = hyb.items.clone();
                     state.hybrid_ui.effects = hyb.effects.clone();
@@ -274,7 +300,7 @@ impl ViewportResources {
             hyb.wireframe = state.hybrid_ui.wireframe;
             hyb.brightness = state.hybrid_ui.brightness;
             hyb.accent_rgb = pal.accent_rgb_f32();
-            hyb.clear_color = pal.wgpu_clear_color();
+            hyb.clear_color = pal.wgpu_clear_color(rs.target_format.is_srgb());
             hyb.selected_id = state.hybrid_ui.selected_id.clone();
             hyb.hovered_id = state.hybrid_ui.hovered_id.clone();
             hyb.effects = state.hybrid_ui.effects.clone();
@@ -316,6 +342,7 @@ pub fn render_viewport_stage(
     wgpu_rs: Option<&egui_wgpu::RenderState>,
 ) -> ViewportStageActions {
     let mut actions = ViewportStageActions::default();
+    res.set_egui_ctx(ui.ctx());
     // Advance smooth fly-to animation if active.
     if let Some((goal, _)) = res.fly_anim {
         let dt = ui.input(|i| i.stable_dt).clamp(0.001, 0.1);
@@ -780,7 +807,8 @@ fn render_splat_stage(
         spv1: spv,
         scene_id: state.scene_id,
         target_format: res.target_format,
-        clear_color: pal.wgpu_clear_color(),
+        clear_color: pal.wgpu_clear_color(res.target_format.is_srgb()),
+        sort_wake_cb: res.sort_wake_callback(),
     };
     ui.painter().add(egui::PaintCallback {
         rect,

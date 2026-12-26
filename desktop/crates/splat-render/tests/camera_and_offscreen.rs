@@ -569,3 +569,171 @@ fn test_hybrid_mesh_and_splat_toggle_renders_both() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+fn make_centered_grey_spv1() -> splat_core::Spv1Scene {
+    let packed = pack_scene(
+        &Gaussians3D {
+            means: vec![[0.0, 0.0, 2.0]],
+            scales: vec![[0.25, 0.25, 0.05]],
+            quats: vec![[1.0, 0.0, 0.0, 0.0]],
+            colors_lin: vec![[0.45, 0.45, 0.45]],
+            opacities: vec![0.99],
+        },
+        10,
+        (1.0, 1.0),
+        (64, 64, 64.0),
+    );
+    splat_core::convert_packed_splat_to_spv1(&packed).expect("convert grey splat to spv1")
+}
+
+fn render_single_splat_center_pixel(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    spv: &splat_core::Spv1Scene,
+    format: wgpu::TextureFormat,
+) -> [u8; 4] {
+    let (width, height) = (64u32, 64u32);
+    let mut renderer = SplatRenderer::new(device, format);
+    renderer.upload_spv1(device, queue, spv);
+    renderer.prepare_uniforms(queue, &CameraState::default(), (width, height), 1.0);
+
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("splat-srgb-test-target"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let padded_bpr = (width * 4).div_ceil(align) * align;
+    let staging = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("splat-srgb-test-readback"),
+        size: u64::from(padded_bpr) * u64::from(height),
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("splat-srgb-test-encoder"),
+    });
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("splat-srgb-test-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        renderer.draw_pass(&mut pass);
+    }
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &staging,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_bpr),
+                rows_per_image: Some(height),
+            },
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit(Some(encoder.finish()));
+
+    let slice = staging.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |res| {
+        let _ = tx.send(res);
+    });
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    rx.recv().unwrap().unwrap();
+    let mapped = slice.get_mapped_range().unwrap();
+    let off = (32 * padded_bpr + 32 * 4) as usize;
+    let px = [
+        mapped[off],
+        mapped[off + 1],
+        mapped[off + 2],
+        mapped[off + 3],
+    ];
+    drop(mapped);
+    staging.unmap();
+    px
+}
+
+#[test]
+fn test_splat_renderer_srgb_and_unorm_targets_match_brightness() {
+    // Render one bright grey splat onto Bgra8Unorm vs Bgra8UnormSrgb and verify
+    // decoded sRGB byte values match within tolerance (no double gamma washout).
+    let (device, queue) = create_headless_device().unwrap();
+    let spv = make_centered_grey_spv1();
+    let px_unorm =
+        render_single_splat_center_pixel(&device, &queue, &spv, wgpu::TextureFormat::Bgra8Unorm);
+    let px_srgb = render_single_splat_center_pixel(
+        &device,
+        &queue,
+        &spv,
+        wgpu::TextureFormat::Bgra8UnormSrgb,
+    );
+    let diff = (px_unorm[0] as i32 - px_srgb[0] as i32).abs();
+    assert!(
+        diff <= 6,
+        "double-gamma mismatch: unorm={px_unorm:?} srgb={px_srgb:?}"
+    );
+}
+
+#[test]
+fn test_async_sorter_fires_wake_callback_on_completion() {
+    use std::sync::{Arc, Condvar, Mutex};
+    let sorter = splat_render::sort::AsyncSplatSorter::spawn();
+    let fired = Arc::new((Mutex::new(false), Condvar::new()));
+    let f2 = Arc::clone(&fired);
+    sorter.set_wake_callback(Some(Arc::new(move || {
+        let (lock, cvar) = &*f2;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    })));
+    sorter.set_positions(1, Arc::new(vec![[0.0, 0.0, -3.0]]));
+    sorter.request_sort(1, [0.0, 0.0, -1.0], [0.0, 0.0, 0.0]);
+    let (lock, cvar) = &*fired;
+    let guard = lock.lock().unwrap();
+    let (done, _) = cvar
+        .wait_timeout_while(guard, std::time::Duration::from_secs(2), |d| !*d)
+        .unwrap();
+    assert!(
+        *done,
+        "wake callback never fired after async sort completed"
+    );
+    assert!(
+        !sorter.is_in_flight(),
+        "sorter should not report in-flight after wake callback fired"
+    );
+    let res = sorter.try_take_result(1).expect("sorted result ready");
+    assert_eq!(res.visible_count, 1);
+}

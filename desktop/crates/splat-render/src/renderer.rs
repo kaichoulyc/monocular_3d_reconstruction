@@ -52,7 +52,7 @@ struct SplatUniforms {
     params: [f32; 4],     // x=ewa_filter, y=use_mip_comp, z=near_plane, w=sh_degree
     sh_scales: [f32; 4],  // xyz=sh_scales, w=time_rad
     fx_params: [f32; 4],  // x=water_amp, y=water_speed, z=light_boost, w=light_count
-    depth_proj: [f32; 4], // x=far/(far-near), y=-(far*near)/(far-near), z=use_proj_z, w=0
+    depth_proj: [f32; 4], // x=far/(far-near), y=-(far*near)/(far-near), z=use_proj_z, w=target_is_srgb
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -60,7 +60,8 @@ struct SceneMeta {
     width: u32,
     height: u32,
     focal: f32,
-    center_depth: f32,
+    focus_center: [f32; 3],
+    orbit_distance: f32,
     sh_degree: u8,
     sh_scales: [f32; 3],
     ewa_filter: f32,
@@ -261,6 +262,7 @@ pub struct SplatRenderer {
     sort_scratch: SortScratch,
     sort_out: Vec<u32>,
     async_sorter: AsyncSplatSorter,
+    pending_sort: Option<([f32; 3], [f32; 3])>,
     scene_generation: u64,
     splat_count: u32,
     visible_count: u32,
@@ -283,7 +285,7 @@ impl SplatRenderer {
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -365,6 +367,7 @@ impl SplatRenderer {
             sort_scratch: SortScratch::default(),
             sort_out: Vec::new(),
             async_sorter: AsyncSplatSorter::spawn(),
+            pending_sort: None,
             scene_generation: 0,
             splat_count: 0,
             visible_count: 0,
@@ -383,6 +386,11 @@ impl SplatRenderer {
     /// Set the clear color used by offscreen renders (supports Optical Darkroom Dark/Light themes).
     pub fn set_clear_color(&mut self, color: wgpu::Color) {
         self.clear_color = color;
+    }
+
+    /// Register a wake callback invoked when an async background depth sort completes.
+    pub fn set_sort_wake_callback(&self, cb: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.async_sorter.set_wake_callback(cb);
     }
 
     /// Return the total number of splats currently uploaded to the GPU.
@@ -414,6 +422,17 @@ impl SplatRenderer {
 
     /// Upload a GPU-ready [`Spv1Scene`] (SH0–SH3) and perform an initial back-to-front depth sort.
     pub fn upload_spv1(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &Spv1Scene) {
+        self.upload_spv1_with_mode(device, queue, scene, None);
+    }
+
+    /// Upload a GPU-ready [`Spv1Scene`] applying lifted-scene AA/EWA overrides for `mode_hint`.
+    pub fn upload_spv1_with_mode(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Spv1Scene,
+        mode_hint: Option<&str>,
+    ) {
         let count = scene.count.min(scene.pos_alpha.len()).min(scene.geom.len());
         if count == 0 {
             self.clear_scene();
@@ -485,16 +504,29 @@ impl SplatRenderer {
         self.upload_sort_indices(device, queue, count, &vis_buf);
         self.last_sort_dir = initial_dir;
         self.last_sort_pos = initial_pos;
+        self.pending_sort = None;
+
+        let (ewa_filter, antialiased) = scene.effective_ewa_and_aa(mode_hint);
+        let fallback_depth = scene.center_depth.max(0.05);
+        let focus_center = scene
+            .focus_center
+            .filter(|c| c.iter().all(|v| v.is_finite()))
+            .unwrap_or([0.0, 0.0, fallback_depth]);
+        let orbit_distance = scene
+            .orbit_distance
+            .filter(|d| d.is_finite() && *d > 0.05)
+            .unwrap_or(fallback_depth);
 
         self.scene_meta = Some(SceneMeta {
             width: scene.width.max(1),
             height: scene.height.max(1),
             focal: scene.focal.max(1.0),
-            center_depth: scene.center_depth.max(0.05),
+            focus_center,
+            orbit_distance,
             sh_degree: scene.sh_degree.min(3),
             sh_scales: scene.sh_scales,
-            ewa_filter: scene.ewa_filter.max(0.01),
-            antialiased: scene.antialiased,
+            ewa_filter: ewa_filter.max(0.01),
+            antialiased,
             default_free_camera: scene.default_free_camera,
         });
     }
@@ -503,6 +535,7 @@ impl SplatRenderer {
         self.splat_count = 0;
         self.visible_count = 0;
         self.scene_meta = None;
+        self.pending_sort = None;
         self.positions_cpu = Arc::new(Vec::new());
     }
 
@@ -551,11 +584,29 @@ impl SplatRenderer {
             self.last_sort_dir = done.view_dir;
             self.last_sort_pos = done.camera_pos;
         }
-        if view_dir_changed(view_dir, self.last_sort_dir)
-            || camera_pos_changed(camera_pos, self.last_sort_pos, orbit_distance)
-        {
+        let eff_orbit = if orbit_distance.is_finite() && orbit_distance > 0.0 {
+            orbit_distance
+        } else {
+            self.scene_meta.map_or(1.0, |m| m.orbit_distance)
+        };
+        let need_sort = view_dir_changed(view_dir, self.last_sort_dir)
+            || camera_pos_changed(camera_pos, self.last_sort_pos, eff_orbit);
+        if self.async_sorter.is_in_flight() {
+            self.pending_sort = need_sort.then_some((view_dir, camera_pos));
+            return;
+        }
+        let next = if need_sort {
+            self.pending_sort = None;
+            Some((view_dir, camera_pos))
+        } else {
+            self.pending_sort.take().filter(|&(pd, pp)| {
+                view_dir_changed(pd, self.last_sort_dir)
+                    || camera_pos_changed(pp, self.last_sort_pos, eff_orbit)
+            })
+        };
+        if let Some((dir, pos)) = next {
             self.async_sorter
-                .request_sort(self.scene_generation, view_dir, camera_pos);
+                .request_sort(self.scene_generation, dir, pos);
         }
     }
 
@@ -570,6 +621,7 @@ impl SplatRenderer {
         if self.splat_count == 0 {
             return;
         }
+        self.pending_sort = None;
         let vis = sort_splats_depth(
             &self.positions_cpu,
             view_dir,
@@ -599,12 +651,29 @@ impl SplatRenderer {
         viewport_px: (u32, u32),
         dpr: f32,
     ) {
+        self.prepare_uniforms_with_srgb(
+            queue,
+            camera,
+            viewport_px,
+            dpr,
+            self.target_format.is_srgb(),
+        );
+    }
+
+    fn prepare_uniforms_with_srgb(
+        &self,
+        queue: &wgpu::Queue,
+        camera: &CameraState,
+        viewport_px: (u32, u32),
+        dpr: f32,
+        target_is_srgb: bool,
+    ) {
         let Some(meta) = self.scene_meta else {
             return;
         };
         let _ = clamp_dpr(dpr);
         let (rot, cam_pos, _view_dir) =
-            framed_camera_pose([0.0, 0.0, meta.center_depth], camera.yaw, camera.pitch);
+            framed_camera_pose(meta.focus_center, camera.yaw, camera.pitch);
         let vw = viewport_px.0.max(1) as f32;
         let vh = viewport_px.1.max(1) as f32;
         let fit = fit_scale(meta.width, meta.height, viewport_px.0, viewport_px.1);
@@ -619,6 +688,7 @@ impl SplatRenderer {
             [camera.pan[0] * vw, camera.pan[1] * vh],
             [0.0; 4],
             false,
+            target_is_srgb,
         );
     }
 
@@ -649,6 +719,7 @@ impl SplatRenderer {
             [0.0, 0.0],
             [0.0; 4],
             false,
+            self.target_format.is_srgb(),
         );
     }
 
@@ -663,6 +734,28 @@ impl SplatRenderer {
         time_rad: f32,
         fx_params: [f32; 4],
     ) {
+        self.prepare_pose_uniforms_with_srgb(
+            queue,
+            pose,
+            viewport_px,
+            use_depth_proj,
+            time_rad,
+            fx_params,
+            self.target_format.is_srgb(),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_pose_uniforms_with_srgb(
+        &self,
+        queue: &wgpu::Queue,
+        pose: &CameraPose,
+        viewport_px: (u32, u32),
+        use_depth_proj: bool,
+        time_rad: f32,
+        fx_params: [f32; 4],
+        target_is_srgb: bool,
+    ) {
         let Some(meta) = self.scene_meta else {
             return;
         };
@@ -671,8 +764,7 @@ impl SplatRenderer {
         let vh = viewport_px.1.max(1) as f32;
         let half_fov = (pose.fov_deg.clamp(5.0, 140.0) * 0.5).to_radians();
         let focal = (0.5 * vh) / half_fov.tan().max(0.05);
-        let mut meta_copy = meta;
-        meta_copy.sh_scales = meta.sh_scales;
+        let srgb_flag = if target_is_srgb { 1.0 } else { 0.0 };
         let uniforms = SplatUniforms {
             world_to_camera_c0: [rot.x_axis.x, rot.x_axis.y, rot.x_axis.z, 0.0],
             world_to_camera_c1: [rot.y_axis.x, rot.y_axis.y, rot.y_axis.z, 0.0],
@@ -680,19 +772,19 @@ impl SplatRenderer {
             camera_pos_and_focal: [pose.position[0], pose.position[1], pose.position[2], focal],
             frame_and_pan: [vw, vh, 0.0, 0.0],
             params: [
-                meta_copy.ewa_filter,
-                if meta_copy.antialiased { 1.0 } else { 0.0 },
+                meta.ewa_filter,
+                if meta.antialiased { 1.0 } else { 0.0 },
                 if use_depth_proj {
                     HYBRID_NEAR
                 } else {
                     NEAR_PLANE
                 },
-                f32::from(meta_copy.sh_degree),
+                f32::from(meta.sh_degree),
             ],
             sh_scales: [
-                meta_copy.sh_scales[0],
-                meta_copy.sh_scales[1],
-                meta_copy.sh_scales[2],
+                meta.sh_scales[0],
+                meta.sh_scales[1],
+                meta.sh_scales[2],
                 time_rad,
             ],
             fx_params,
@@ -701,10 +793,10 @@ impl SplatRenderer {
                     HYBRID_FAR / (HYBRID_FAR - HYBRID_NEAR),
                     -(HYBRID_FAR * HYBRID_NEAR) / (HYBRID_FAR - HYBRID_NEAR),
                     1.0,
-                    0.0,
+                    srgb_flag,
                 ]
             } else {
-                [0.0; 4]
+                [0.0, 0.0, 0.0, srgb_flag]
             },
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
@@ -722,7 +814,9 @@ impl SplatRenderer {
         pan: [f32; 2],
         fx_params: [f32; 4],
         use_depth_proj: bool,
+        target_is_srgb: bool,
     ) {
+        let srgb_flag = if target_is_srgb { 1.0 } else { 0.0 };
         let uniforms = SplatUniforms {
             world_to_camera_c0: [rot.x_axis.x, rot.x_axis.y, rot.x_axis.z, 0.0],
             world_to_camera_c1: [rot.y_axis.x, rot.y_axis.y, rot.y_axis.z, 0.0],
@@ -741,7 +835,7 @@ impl SplatRenderer {
             ],
             sh_scales: [meta.sh_scales[0], meta.sh_scales[1], meta.sh_scales[2], 0.0],
             fx_params,
-            depth_proj: [0.0; 4],
+            depth_proj: [0.0, 0.0, 0.0, srgb_flag],
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
     }
@@ -781,7 +875,7 @@ impl SplatRenderer {
         if width == 0 || height == 0 {
             return Err(RenderError::InvalidDimensions { width, height });
         }
-        self.prepare_uniforms(queue, camera, (width, height), 1.0);
+        self.prepare_uniforms_with_srgb(queue, camera, (width, height), 1.0, false);
         self.render_offscreen_current(device, queue, size)
     }
 
@@ -800,7 +894,7 @@ impl SplatRenderer {
         let view_dir = Vec3::from_array(pose.target) - Vec3::from_array(pose.position);
         let dir = view_dir.normalize_or(Vec3::Z);
         self.sort_sync(device, queue, dir.to_array(), pose.position);
-        self.prepare_pose_uniforms(queue, pose, size, false, 0.0, [0.0; 4]);
+        self.prepare_pose_uniforms_with_srgb(queue, pose, size, false, 0.0, [0.0; 4], false);
         self.render_offscreen_current(device, queue, size)
     }
 

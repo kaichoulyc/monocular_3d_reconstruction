@@ -7,7 +7,7 @@ struct Uniforms {
     params: vec4<f32>,    // x=ewa_filter, y=use_mip_comp, z=near_plane, w=sh_degree
     sh_scales: vec4<f32>, // xyz=scales for bands 1..3, w=time_rad
     fx_params: vec4<f32>, // x=water_amp, y=water_speed, z=light_boost, w=light_count
-    depth_proj: vec4<f32>, // x=far/(far-near), y=-(far*near)/(far-near), z=use_proj_z, w=0
+    depth_proj: vec4<f32>, // x=far/(far-near), y=-(far*near)/(far-near), z=use_proj_z, w=target_is_srgb
 };
 
 struct DynLight {
@@ -283,6 +283,13 @@ fn vs_main(in: SplatInstance) -> VertexOutput {
     return out;
 }
 
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    let s = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    let low = s / 12.92;
+    let high = pow((s + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
+    return select(high, low, s <= vec3<f32>(0.04045));
+}
+
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let r2 = dot(in.local, in.local);
@@ -293,5 +300,6 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     if alpha < (1.0 / 255.0) {
         discard;
     }
-    return vec4<f32>(in.color.rgb * alpha, alpha);
+    let rgb = select(in.color.rgb, srgb_to_linear(in.color.rgb), u.depth_proj.w > 0.5);
+    return vec4<f32>(rgb * alpha, alpha);
 }
