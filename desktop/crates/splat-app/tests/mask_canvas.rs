@@ -1120,4 +1120,25 @@ fn test_home_free_camera_uses_world_framing_and_metadata_overrides() {
     let home_ov = state.home_free_camera();
     assert_eq!(home_ov.target, [1.0, -2.0, 4.0]);
     assert!((home_ov.distance - 7.5).abs() < 1e-4);
+
+    // Partial overrides preserve the outlier-resistant framing for whichever field is absent.
+    let mut target_only = (*state.imported_spv1.as_ref().unwrap().as_ref()).clone();
+    target_only.focus_center = Some([0.25, -0.5, 2.0]);
+    target_only.orbit_distance = None;
+    let (_, expected_partial_dist) = target_only.world_framing();
+    state.imported_spv1 = Some(Arc::new(target_only));
+    let home_t = state.home_free_camera();
+    assert_eq!(home_t.target, [0.25, -0.5, 2.0]);
+    assert!((home_t.distance - expected_partial_dist).abs() < 1e-4);
+    assert_eq!(home_t, state.home_free_camera());
+
+    let mut dist_only = (*state.imported_spv1.as_ref().unwrap().as_ref()).clone();
+    dist_only.focus_center = None;
+    dist_only.orbit_distance = Some(4.5);
+    let (expected_partial_center, _) = dist_only.world_framing();
+    state.imported_spv1 = Some(Arc::new(dist_only));
+    let home_d = state.home_free_camera();
+    assert_eq!(home_d.target, expected_partial_center);
+    assert!((home_d.distance - 4.5).abs() < 1e-4);
+    assert_eq!(home_d, state.home_free_camera());
 }

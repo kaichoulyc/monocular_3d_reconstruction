@@ -3,7 +3,9 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
 use splat_bridge::{BridgeJobOptions, BridgeStatus, ExtractPropsRequest, SamTextInstance};
@@ -410,6 +412,15 @@ pub enum WorkerEvent {
     },
 }
 
+#[derive(Debug)]
+struct WorldFramingCache {
+    scene_id: u64,
+    spv: Weak<Spv1Scene>,
+    count: usize,
+    center: [f32; 3],
+    distance: f32,
+}
+
 /// Complete UI and pipeline state owned by the main thread.
 #[derive(Debug)]
 pub struct AppState {
@@ -445,6 +456,9 @@ pub struct AppState {
     pub scene_result: Option<Arc<SceneResult>>,
     pub imported_spv1: Option<Arc<Spv1Scene>>,
     pub scene_id: u64,
+    world_framing_cache: Mutex<Option<WorldFramingCache>>,
+    #[cfg(test)]
+    world_framing_computes: AtomicU64,
     pub camera_mode: CameraMode,
     pub camera: CameraState,
     pub free_camera: FreeCameraState,
@@ -531,6 +545,9 @@ impl AppState {
             scene_result: None,
             imported_spv1: None,
             scene_id: 0,
+            world_framing_cache: Mutex::new(None),
+            #[cfg(test)]
+            world_framing_computes: AtomicU64::new(0),
             camera_mode: CameraMode::Framed,
             camera: CameraState::default(),
             free_camera: FreeCameraState::default(),
@@ -621,10 +638,16 @@ impl AppState {
             let custom_target = spv.focus_center.filter(|c| c.iter().all(|v| v.is_finite()));
             let custom_dist = spv.orbit_distance.filter(|d| d.is_finite() && *d > 0.05);
             if spv.default_free_camera {
-                let (center, dist) = spv.world_framing();
+                let (target, distance) = match (custom_target, custom_dist) {
+                    (Some(t), Some(d)) => (t, d),
+                    _ => {
+                        let (center, dist) = self.cached_world_framing(&spv);
+                        (custom_target.unwrap_or(center), custom_dist.unwrap_or(dist))
+                    }
+                };
                 return FreeCameraState {
-                    target: custom_target.unwrap_or(center),
-                    distance: custom_dist.unwrap_or(dist),
+                    target,
+                    distance,
                     yaw: 0.0,
                     pitch: 0.0,
                     fov_deg: 45.0,
@@ -640,6 +663,36 @@ impl AppState {
             };
         }
         FreeCameraState::default()
+    }
+
+    fn cached_world_framing(&self, spv: &Arc<Spv1Scene>) -> ([f32; 3], f32) {
+        if let Some(entry) = self
+            .world_framing_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            if entry.scene_id == self.scene_id
+                && entry.count == spv.count
+                && std::ptr::eq(entry.spv.as_ptr(), Arc::as_ptr(spv))
+            {
+                return (entry.center, entry.distance);
+            }
+        }
+        #[cfg(test)]
+        self.world_framing_computes.fetch_add(1, Ordering::Relaxed);
+        let (center, distance) = spv.world_framing();
+        *self
+            .world_framing_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(WorldFramingCache {
+            scene_id: self.scene_id,
+            spv: Arc::downgrade(spv),
+            count: spv.count,
+            center,
+            distance,
+        });
+        (center, distance)
     }
 
     /// Return the currently displayed [`Spv1Scene`], whether generated or imported.
@@ -1689,5 +1742,86 @@ fn friendly_stage_label(stage: &str) -> &'static str {
         "prepare" => "Preparing image…",
         "predict" => "Estimating depth and 3D geometry…",
         _ => "Processing…",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+
+    use splat_core::{convert_packed_splat_to_spv1, pack_scene};
+
+    use super::*;
+
+    fn make_world_spv1(z_base: f32) -> Spv1Scene {
+        let mut positions = vec![[0.0_f32, 0.0, z_base]; 99];
+        for (i, p) in positions.iter_mut().enumerate() {
+            p[0] = ((i % 10) as f32 - 4.5) * 0.2;
+            p[1] = ((i / 10) as f32 - 4.5) * 0.2;
+        }
+        positions.push([0.0, 0.0, 10_000.0]);
+        let g = Gaussians3D {
+            means: positions,
+            scales: vec![[0.05, 0.05, 0.05]; 100],
+            quats: vec![[1.0, 0.0, 0.0, 0.0]; 100],
+            colors_lin: vec![[0.5, 0.5, 0.5]; 100],
+            opacities: vec![0.9; 100],
+        };
+        let packed = pack_scene(&g, 100, (1.0, 1.0), (512, 512, 512.0));
+        let mut spv = convert_packed_splat_to_spv1(&packed).unwrap();
+        spv.default_free_camera = true;
+        spv
+    }
+
+    #[test]
+    fn test_home_free_camera_caches_world_framing_and_skips_when_overridden() {
+        let mut state = AppState::new();
+        state.view_tab = ViewTab::Scene;
+
+        // 1. Both overrides present: world_framing() is never called.
+        let mut overridden = make_world_spv1(2.0);
+        overridden.focus_center = Some([1.0, -2.0, 4.0]);
+        overridden.orbit_distance = Some(7.5);
+        state.imported_spv1 = Some(Arc::new(overridden));
+        for _ in 0..3 {
+            let home = state.home_free_camera();
+            assert_eq!(home.target, [1.0, -2.0, 4.0]);
+            assert!((home.distance - 7.5).abs() < 1e-4);
+        }
+        assert_eq!(state.world_framing_computes.load(Ordering::Relaxed), 0);
+
+        // 2. Missing metadata: computes once and reuses cache across repeated calls.
+        let raw = make_world_spv1(2.0);
+        let (expected_center, expected_dist) = raw.world_framing();
+        state.imported_spv1 = Some(Arc::new(raw));
+        for _ in 0..5 {
+            let home = state.home_free_camera();
+            assert_eq!(home.target, expected_center);
+            assert!((home.distance - expected_dist).abs() < 1e-4);
+        }
+        assert_eq!(state.world_framing_computes.load(Ordering::Relaxed), 1);
+
+        // 3. Replacing Arc<Spv1Scene> even without bumping scene_id invalidates cache.
+        let raw_shifted = make_world_spv1(6.0);
+        let (shifted_center, shifted_dist) = raw_shifted.world_framing();
+        state.imported_spv1 = Some(Arc::new(raw_shifted));
+        let home_shifted = state.home_free_camera();
+        assert_eq!(home_shifted.target, shifted_center);
+        assert!((home_shifted.distance - shifted_dist).abs() < 1e-4);
+        assert_eq!(state.world_framing_computes.load(Ordering::Relaxed), 2);
+        let _ = state.home_free_camera();
+        assert_eq!(state.world_framing_computes.load(Ordering::Relaxed), 2);
+
+        // 4. Partial override computes once and reuses cached fallback for missing field.
+        let mut partial = make_world_spv1(3.0);
+        partial.focus_center = Some([0.5, 0.5, 3.0]);
+        let (_, partial_dist) = partial.world_framing();
+        state.imported_spv1 = Some(Arc::new(partial));
+        let h1 = state.home_free_camera();
+        let h2 = state.home_free_camera();
+        assert_eq!(h1.target, [0.5, 0.5, 3.0]);
+        assert!((h1.distance - partial_dist).abs() < 1e-4);
+        assert_eq!(h1, h2);
+        assert_eq!(state.world_framing_computes.load(Ordering::Relaxed), 3);
     }
 }
