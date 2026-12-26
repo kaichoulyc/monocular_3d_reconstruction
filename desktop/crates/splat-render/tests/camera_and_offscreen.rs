@@ -2742,3 +2742,257 @@ fn test_hybrid_mist_planes_brighten_dark_scene_when_enabled() {
         "expected enabled mist to brighten dark scene by >10 luma: off={luma_off:.2}, on={luma_on:.2}"
     );
 }
+
+#[test]
+fn test_light_fx_blades_headlight_only_and_full_yaw() {
+    use splat_render::{beam_direction_cv, build_fx_geometry_for_test, CameraPose, LightEmitter};
+
+    let make_light = |id: &str, kind: &str, preset: &str, yaw_deg: f32| LightEmitter {
+        id: id.to_string(),
+        kind: kind.to_string(),
+        preset: preset.to_string(),
+        position_cv: [0.0, 0.0, 20.0],
+        color_rgb: [1.0, 0.9, 0.7],
+        radius_m: 1.0,
+        intensity: 1.5,
+        amplitude: 0.15,
+        speed: 1.0,
+        phase: 0.0,
+        halo_size: 3.2,
+        cone: true,
+        cone_length_m: 11.0,
+        cone_angle_rad: 0.42,
+        cone_yaw_deg: yaw_deg,
+        cone_pitch_deg: 0.0,
+        ray_intensity: 1.25,
+        ray_speed: 1.0,
+        enabled: true,
+        source_label: "test".to_string(),
+    };
+    let pose = CameraPose {
+        position: [0.0, 0.0, 0.0],
+        target: [0.0, 0.0, 20.0],
+        fov_deg: 45.0,
+    };
+
+    let hl = make_light("hl", "headlight", "headlight_flare", 0.0);
+    let sl = make_light("sl", "streetlight", "streetlight_shimmer", 0.0);
+
+    let (hl_cones, hl_blades) =
+        build_fx_geometry_for_test(std::slice::from_ref(&hl), &pose, 1.0, 1.0, 0.0, 4.0);
+    let (sl_cones, sl_blades) = build_fx_geometry_for_test(&[sl], &pose, 1.0, 1.0, 0.0, 4.0);
+    assert!(hl_cones > 0, "headlight must emit beam cones");
+    assert!(hl_blades > 0, "headlight must emit crossed axial blades");
+    assert!(sl_cones > 0, "streetlight must emit beam cones");
+    assert_eq!(sl_blades, 0, "streetlight must emit ZERO axial blades");
+
+    // Full ±180° yaw rotation for headlights (no ±75° clamp).
+    let d0 = beam_direction_cv(&make_light("hl0", "headlight", "headlight_flare", 0.0));
+    let d75 = beam_direction_cv(&make_light("hl75", "headlight", "headlight_flare", 75.0));
+    let d150 = beam_direction_cv(&make_light("hl150", "headlight", "headlight_flare", 150.0));
+    let d180 = beam_direction_cv(&make_light("hl180", "headlight", "headlight_flare", 180.0));
+    let dm180 = beam_direction_cv(&make_light(
+        "hlm180",
+        "headlight",
+        "headlight_flare",
+        -180.0,
+    ));
+    assert!(
+        d0[2] < -0.9,
+        "0 deg headlight should point toward camera (-Z): {d0:?}"
+    );
+    assert!(
+        d180[2] > 0.9,
+        "180 deg headlight should point away (+Z): {d180:?}"
+    );
+    assert!(
+        dm180[2] > 0.9,
+        "-180 deg headlight should point away (+Z): {dm180:?}"
+    );
+    assert!(
+        (d150[2] - d75[2]).abs() > 0.5,
+        "headlight yaw must not clamp at 75 deg: d75={d75:?} d150={d150:?}"
+    );
+}
+
+#[test]
+fn test_lantern_prop_glow_pulses_with_light_boost() {
+    use splat_render::{is_light_prop_type, HybridRenderer};
+
+    for kw in [
+        "lantern",
+        "lamp",
+        "light",
+        "neon",
+        "candle",
+        "torch",
+        "bulb",
+        "chandelier",
+        "glow",
+        "headlight",
+        "taillight",
+    ] {
+        assert!(is_light_prop_type(kw), "missing light prop keyword: {kw}");
+        assert!(
+            is_light_prop_type(&format!("Red {} Prop", kw.to_ascii_uppercase())),
+            "case-insensitive substring match failed for: {kw}"
+        );
+    }
+    assert!(!is_light_prop_type("car"));
+    assert!(!is_light_prop_type("pine tree"));
+
+    let tmp_dir = std::env::temp_dir().join("splat_render_lantern_glow_test");
+    let obj_dir = tmp_dir.join("objects");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&obj_dir).unwrap();
+
+    let glb_bytes =
+        build_minimal_glb_bytes(&[[-2.0, -2.0, -10.0], [2.0, -2.0, -10.0], [0.0, 2.0, -10.0]]);
+    std::fs::write(obj_dir.join("lantern.glb"), glb_bytes).unwrap();
+    std::fs::write(
+        tmp_dir.join("scene.json"),
+        r#"{
+            "schema_version": 1,
+            "camera": { "fov_y_deg": 45.0, "focal_px": 128.0, "image_hw": [128, 128], "pivot_depth_m": 10.0 },
+            "instances": [{
+                "id": "inst_lantern_0",
+                "label": "paper lantern",
+                "hero_glb": "objects/lantern.glb",
+                "position_cv": [0.0, 0.0, 0.0],
+                "scale": [1.0, 1.0, 1.0],
+                "tint_rgb": [0.75, 0.40, 0.20],
+                "depth_m": 10.0,
+                "display": "mesh"
+            }]
+        }"#,
+    )
+    .unwrap();
+
+    let (device, queue) = headless_device_queue();
+    let mut hybrid = HybridRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    hybrid.clear_color = wgpu::Color::BLACK;
+    hybrid
+        .load_scene_json(&device, &queue, &tmp_dir.join("scene.json"))
+        .expect("load lantern scene");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    let pose = hybrid.home_camera_pose();
+    let mean_luma = |rgba: &[u8]| -> f32 {
+        let pixels = rgba.as_chunks::<4>().0;
+        let sum: f32 = pixels
+            .iter()
+            .map(|px| {
+                0.2126 * f32::from(px[0]) + 0.7152 * f32::from(px[1]) + 0.0722 * f32::from(px[2])
+            })
+            .sum();
+        sum / pixels.len().max(1) as f32
+    };
+
+    hybrid.effects.light_boost = 0.2;
+    let dim_rgba = hybrid
+        .render_offscreen_rgba(&device, &queue, &pose, (64, 64))
+        .expect("render dim lantern");
+
+    hybrid.effects.light_boost = 2.5;
+    let bright_rgba = hybrid
+        .render_offscreen_rgba(&device, &queue, &pose, (64, 64))
+        .expect("render bright lantern");
+
+    let dim_luma = mean_luma(&dim_rgba);
+    let bright_luma = mean_luma(&bright_rgba);
+    assert!(
+        bright_luma > dim_luma + 1.5,
+        "expected lantern glow to brighten with light_boost: dim={dim_luma:.2}, bright={bright_luma:.2}"
+    );
+}
+
+#[test]
+fn test_light_selection_ring_and_pick_world_point_fallback() {
+    use splat_render::{HybridRenderer, LightEmitter};
+
+    let tmp_dir = std::env::temp_dir().join("splat_render_light_pick_ring_test");
+    let obj_dir = tmp_dir.join("objects");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&obj_dir).unwrap();
+
+    // Triangle at OpenCV z = 10.0 covering center of screen.
+    let glb_bytes =
+        build_minimal_glb_bytes(&[[-2.0, -2.0, -10.0], [2.0, -2.0, -10.0], [0.0, 2.0, -10.0]]);
+    std::fs::write(obj_dir.join("panel.glb"), glb_bytes).unwrap();
+    std::fs::write(
+        tmp_dir.join("scene.json"),
+        r#"{
+            "schema_version": 1,
+            "camera": { "fov_y_deg": 45.0, "focal_px": 128.0, "image_hw": [128, 128], "pivot_depth_m": 25.0 },
+            "objects": [{
+                "id": "panel_0",
+                "label": "wall",
+                "glb_file": "objects/panel.glb",
+                "depth_m": 10.0,
+                "display": "mesh"
+            }]
+        }"#,
+    )
+    .unwrap();
+
+    let (device, queue) = headless_device_queue();
+    let mut hybrid = HybridRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    hybrid
+        .load_scene_json(&device, &queue, &tmp_dir.join("scene.json"))
+        .expect("load pick scene");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    let baseline_lines = hybrid.overlay_line_count();
+    hybrid.effects.lights.push(LightEmitter {
+        id: "sel_l1".to_string(),
+        kind: "lantern".to_string(),
+        preset: "lantern_flicker".to_string(),
+        position_cv: [0.0, 0.0, 12.0],
+        color_rgb: [1.0, 0.5, 0.2],
+        radius_m: 1.0,
+        intensity: 1.0,
+        amplitude: 0.2,
+        speed: 1.0,
+        phase: 0.0,
+        halo_size: 2.5,
+        cone: false,
+        cone_length_m: 6.0,
+        cone_angle_rad: 0.35,
+        cone_yaw_deg: 0.0,
+        cone_pitch_deg: 0.0,
+        ray_intensity: 1.0,
+        ray_speed: 1.0,
+        enabled: true,
+        source_label: "manual".to_string(),
+    });
+    assert_eq!(hybrid.overlay_line_count(), baseline_lines);
+
+    hybrid.selected_light_id = Some("sel_l1".to_string());
+    assert!(
+        hybrid.overlay_line_count() >= baseline_lines + 32,
+        "selecting a light must add circular ring overlay lines: before={baseline_lines}, after={}",
+        hybrid.overlay_line_count()
+    );
+
+    let pose = hybrid.home_camera_pose();
+    // Center hits mesh at z = 10.0.
+    let hit = hybrid
+        .pick_world_point(&pose, (128, 128), (64.0, 64.0))
+        .expect("center should hit mesh");
+    assert!(
+        (hit[2] - 10.0).abs() < 0.2,
+        "expected mesh hit at z=10.0, got {hit:?}"
+    );
+    // Corner misses mesh and falls back to z = pivot_depth_m = 25.0.
+    let fallback = hybrid
+        .pick_world_point(&pose, (128, 128), (4.0, 4.0))
+        .expect("corner should fall back to pivot depth plane");
+    assert!(
+        (fallback[2] - 25.0).abs() < 0.2,
+        "expected fallback hit at z=25.0, got {fallback:?}"
+    );
+    // Degenerate viewport returns None.
+    assert!(hybrid
+        .pick_world_point(&pose, (0, 128), (0.0, 0.0))
+        .is_none());
+}

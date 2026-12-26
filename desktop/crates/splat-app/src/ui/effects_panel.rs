@@ -10,21 +10,111 @@ use crate::theme::{card_frame, dock_label, StudioPalette};
 use crate::ui::video_panel::render_video_panel;
 use crate::worker::WorkerHandle;
 
-const LIGHT_PRESETS: &[(&str, &str)] = &[
+pub const LIGHT_PRESETS: &[(&str, &str)] = &[
     ("lantern_flicker", "Lantern Flicker"),
     ("headlight_flare", "Headlight Flare"),
     ("taillight_glow", "Taillight Glow"),
     ("streetlight_shimmer", "Streetlight Shimmer"),
     ("traffic_blink", "Traffic Blink"),
+    ("steady", "Steady"),
 ];
 
-const LIGHT_KINDS: &[(&str, &str)] = &[
-    ("lantern", "Lantern"),
+pub const LIGHT_KINDS: &[(&str, &str)] = &[
     ("headlight", "Headlight"),
+    ("lantern", "Lantern"),
     ("taillight", "Taillight"),
     ("streetlight", "Streetlight"),
-    ("traffic", "Traffic"),
+    ("traffic_light", "Traffic Light"),
 ];
+
+/// Apply `EffectsPanel.jsx`'s `KIND_DEFAULT_PATCH` defaults for `kind` to `light`.
+pub fn apply_light_kind_defaults(light: &mut LightEmitter, kind: &str) {
+    light.kind = kind.to_string();
+    match kind {
+        "headlight" => {
+            light.preset = "headlight_flare".to_string();
+            light.cone = true;
+            light.cone_length_m = 11.0;
+            light.cone_angle_rad = 0.42;
+            light.ray_intensity = 1.25;
+            light.ray_speed = 1.0;
+            light.halo_size = 3.2;
+        }
+        "lantern" => {
+            light.preset = "lantern_flicker".to_string();
+            light.cone = false;
+            light.halo_size = 3.0;
+        }
+        "taillight" => {
+            light.preset = "taillight_glow".to_string();
+            light.cone = false;
+            light.halo_size = 2.6;
+        }
+        "streetlight" => {
+            light.preset = "streetlight_shimmer".to_string();
+            light.cone = true;
+            light.cone_length_m = 10.0;
+            light.cone_angle_rad = 0.45;
+            light.ray_intensity = 1.0;
+            light.ray_speed = 1.0;
+            light.halo_size = 3.4;
+        }
+        "traffic_light" => {
+            light.preset = "traffic_blink".to_string();
+            light.cone = false;
+            light.halo_size = 2.4;
+        }
+        _ => {}
+    }
+}
+
+/// Generate a collision-free light emitter ID (`light_1`, `light_2`, ...).
+pub fn next_light_id(lights: &[LightEmitter]) -> String {
+    let mut n = 1usize;
+    loop {
+        let candidate = format!("light_{n}");
+        if !lights.iter().any(|l| l.id == candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// Construct a new manual [`LightEmitter`] initialized with `KIND_DEFAULT_PATCH` for `kind`.
+pub fn make_default_light(id: String, kind: &str, position_cv: [f32; 3]) -> LightEmitter {
+    let (color_rgb, radius_m, intensity, amplitude, speed) = match kind {
+        "headlight" => ([1.0, 0.96, 0.86], 1.0, 1.3, 0.32, 2.0),
+        "lantern" => ([1.0, 0.42, 0.16], 1.0, 1.3, 0.38, 2.0),
+        "taillight" => ([1.0, 0.14, 0.1], 0.8, 1.25, 0.28, 1.0),
+        "streetlight" => ([1.0, 0.88, 0.65], 1.2, 1.25, 0.22, 1.0),
+        "traffic_light" => ([0.2, 1.0, 0.35], 0.8, 1.3, 0.4, 1.0),
+        _ => ([1.0, 0.6, 0.25], 1.0, 1.2, 0.25, 1.0),
+    };
+    let mut light = LightEmitter {
+        id,
+        kind: kind.to_string(),
+        preset: "lantern_flicker".to_string(),
+        position_cv,
+        color_rgb,
+        radius_m,
+        intensity,
+        amplitude,
+        speed,
+        phase: 0.0,
+        halo_size: 2.0,
+        cone: false,
+        cone_length_m: 8.0,
+        cone_angle_rad: 0.35,
+        cone_yaw_deg: 0.0,
+        cone_pitch_deg: 0.0,
+        ray_intensity: 1.0,
+        ray_speed: 1.0,
+        enabled: true,
+        source_label: "manual".to_string(),
+    };
+    apply_light_kind_defaults(&mut light, kind);
+    light
+}
 
 /// Render the Hybrid 3D Scene Effects, Lighting, Multi-Item Prop Transform, Water/Mist/Wind, and Camera Motion panel.
 pub fn render_effects_panel(
@@ -80,30 +170,14 @@ pub fn render_effects_panel(
         dock_label(ui, pal, "Lights & Rays");
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui.small_button("+ Light").clicked() {
-                let next_idx = state.hybrid_ui.effects.lights.len() + 1;
-                let id = format!("light_{next_idx}");
-                state.hybrid_ui.effects.lights.push(LightEmitter {
-                    id: id.clone(),
-                    kind: state.hybrid_ui.place_light_kind.clone(),
-                    preset: "lantern_flicker".to_string(),
-                    position_cv: [0.0, 0.0, 8.0],
-                    color_rgb: [1.0, 0.6, 0.25],
-                    radius_m: 1.0,
-                    intensity: 1.2,
-                    amplitude: 0.25,
-                    speed: 1.0,
-                    phase: 0.0,
-                    halo_size: 2.0,
-                    cone: state.hybrid_ui.place_light_kind == "headlight",
-                    cone_length_m: 8.0,
-                    cone_angle_rad: 0.35,
-                    cone_yaw_deg: 0.0,
-                    cone_pitch_deg: 0.0,
-                    ray_intensity: 1.0,
-                    ray_speed: 1.0,
-                    enabled: true,
-                    source_label: "manual".to_string(),
-                });
+                let id = next_light_id(&state.hybrid_ui.effects.lights);
+                let z = state.hybrid_ui.home_pivot_depth_m.max(8.0);
+                let light = make_default_light(
+                    id.clone(),
+                    &state.hybrid_ui.place_light_kind,
+                    [0.0, 0.0, z],
+                );
+                state.hybrid_ui.effects.lights.push(light);
                 state.hybrid_ui.selected_light_id = Some(id);
             }
             if ui
@@ -125,17 +199,62 @@ pub fn render_effects_panel(
     });
 
     ui.horizontal(|ui| {
+        let selected_kind_lbl = LIGHT_KINDS
+            .iter()
+            .find(|(id, _)| *id == state.hybrid_ui.place_light_kind)
+            .map(|(_, l)| *l)
+            .unwrap_or(&state.hybrid_ui.place_light_kind);
+        egui::ComboBox::from_id_salt("place_light_kind")
+            .selected_text(selected_kind_lbl)
+            .width(104.0)
+            .show_ui(ui, |ui| {
+                for &(id, lbl) in LIGHT_KINDS {
+                    if ui
+                        .selectable_label(state.hybrid_ui.place_light_kind == id, lbl)
+                        .clicked()
+                    {
+                        state.hybrid_ui.place_light_kind = id.to_string();
+                    }
+                }
+            });
+        let place_lbl = if state.hybrid_ui.placing_light {
+            "Click 3D…"
+        } else {
+            "Place Light"
+        };
+        let place_btn = Button::new(RichText::new(place_lbl).size(11.0).color(
+            if state.hybrid_ui.placing_light {
+                pal.accent
+            } else {
+                pal.text
+            },
+        ))
+        .fill(if state.hybrid_ui.placing_light {
+            pal.accent_soft
+        } else {
+            pal.panel
+        });
+        if ui
+            .add(place_btn)
+            .on_hover_text("Click in the Hybrid 3D viewport to place a light")
+            .clicked()
+        {
+            state.hybrid_ui.placing_light = !state.hybrid_ui.placing_light;
+        }
+    });
+
+    ui.horizontal(|ui| {
         ui.label(RichText::new("Boost").size(11.0).color(pal.muted));
         ui.add(egui::Slider::new(
             &mut state.hybrid_ui.effects.light_boost,
-            0.0..=3.0,
+            0.1..=3.0,
         ));
     });
     ui.horizontal(|ui| {
         ui.label(RichText::new("Ray Speed").size(11.0).color(pal.muted));
         ui.add(egui::Slider::new(
             &mut state.hybrid_ui.effects.ray_speed,
-            0.1..=4.0,
+            0.0..=4.0,
         ));
     });
 
@@ -171,13 +290,18 @@ pub fn render_effects_panel(
             });
             if selected {
                 ui.horizontal(|ui| {
+                    let kind_lbl = LIGHT_KINDS
+                        .iter()
+                        .find(|(id, _)| *id == light.kind)
+                        .map(|(_, l)| *l)
+                        .unwrap_or(&light.kind);
                     egui::ComboBox::from_id_salt(("light_kind", idx))
-                        .selected_text(&light.kind)
+                        .selected_text(kind_lbl)
                         .width(96.0)
                         .show_ui(ui, |ui| {
                             for &(id, lbl) in LIGHT_KINDS {
                                 if ui.selectable_label(light.kind == id, lbl).clicked() {
-                                    light.kind = id.to_string();
+                                    apply_light_kind_defaults(light, id);
                                 }
                             }
                         });
@@ -187,7 +311,7 @@ pub fn render_effects_panel(
                                 .iter()
                                 .find(|(id, _)| *id == light.preset)
                                 .map(|(_, l)| *l)
-                                .unwrap_or("Lantern Flicker"),
+                                .unwrap_or(&light.preset),
                         )
                         .width(126.0)
                         .show_ui(ui, |ui| {
@@ -199,8 +323,45 @@ pub fn render_effects_panel(
                         });
                 });
                 ui.horizontal(|ui| {
+                    ui.label(RichText::new("Pos").size(10.5).color(pal.muted));
+                    ui.label(RichText::new("X").size(9.5).color(pal.muted));
+                    ui.add(
+                        egui::DragValue::new(&mut light.position_cv[0])
+                            .speed(0.1)
+                            .max_decimals(2),
+                    );
+                    ui.label(RichText::new("Y").size(9.5).color(pal.muted));
+                    ui.add(
+                        egui::DragValue::new(&mut light.position_cv[1])
+                            .speed(0.1)
+                            .max_decimals(2),
+                    );
+                    ui.label(RichText::new("Z").size(9.5).color(pal.muted));
+                    ui.add(
+                        egui::DragValue::new(&mut light.position_cv[2])
+                            .speed(0.1)
+                            .max_decimals(2),
+                    );
+                });
+                ui.horizontal(|ui| {
                     ui.label(RichText::new("Int").size(10.5).color(pal.muted));
                     ui.add(egui::Slider::new(&mut light.intensity, 0.0..=4.0));
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Pulse").size(10.5).color(pal.muted));
+                    ui.add(egui::Slider::new(&mut light.amplitude, 0.0..=0.85));
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Speed").size(10.5).color(pal.muted));
+                    ui.add(
+                        egui::Slider::new(&mut light.speed, 1.0..=4.0)
+                            .step_by(1.0)
+                            .suffix("×"),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Radius").size(10.5).color(pal.muted));
+                    ui.add(egui::Slider::new(&mut light.radius_m, 0.2..=6.0).suffix(" m"));
                 });
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Halo").size(10.5).color(pal.muted));
@@ -215,23 +376,33 @@ pub fn render_effects_panel(
                         );
                     });
                     ui.horizontal(|ui| {
+                        ui.label(RichText::new("Spread").size(10.5).color(pal.muted));
+                        let mut spread_deg = light.cone_angle_rad.to_degrees().clamp(8.0, 55.0);
+                        if ui
+                            .add(egui::Slider::new(&mut spread_deg, 8.0..=55.0).suffix("°"))
+                            .changed()
+                        {
+                            light.cone_angle_rad = spread_deg.to_radians();
+                        }
+                    });
+                    ui.horizontal(|ui| {
                         ui.label(RichText::new("Ray").size(10.5).color(pal.muted));
                         ui.add(egui::Slider::new(&mut light.ray_intensity, 0.0..=3.0));
                     });
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Speed").size(10.5).color(pal.muted));
+                        ui.label(RichText::new("Ray Spd").size(10.5).color(pal.muted));
                         ui.add(egui::Slider::new(&mut light.ray_speed, 0.0..=4.0).suffix("×"));
                     });
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Yaw").size(10.5).color(pal.muted));
                         ui.add(
-                            egui::Slider::new(&mut light.cone_yaw_deg, -75.0..=75.0).suffix("°"),
+                            egui::Slider::new(&mut light.cone_yaw_deg, -180.0..=180.0).suffix("°"),
                         );
                     });
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Pitch").size(10.5).color(pal.muted));
                         ui.add(
-                            egui::Slider::new(&mut light.cone_pitch_deg, -70.0..=70.0).suffix("°"),
+                            egui::Slider::new(&mut light.cone_pitch_deg, -60.0..=60.0).suffix("°"),
                         );
                     });
                 }
@@ -240,7 +411,10 @@ pub fn render_effects_panel(
         ui.add_space(2.0);
     }
     if let Some(i) = remove_light_idx {
-        state.hybrid_ui.effects.lights.remove(i);
+        let removed_id = state.hybrid_ui.effects.lights.remove(i).id;
+        if state.hybrid_ui.selected_light_id.as_deref() == Some(removed_id.as_str()) {
+            state.hybrid_ui.selected_light_id = None;
+        }
     }
 
     // ─── Multi-Item 3D Prop Transform (Bridge) ──────────────────────────────

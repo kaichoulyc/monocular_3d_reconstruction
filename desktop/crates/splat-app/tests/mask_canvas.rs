@@ -1520,3 +1520,84 @@ fn test_flow_brush_slow_drag_accumulates_past_threshold() {
     fb.end_stroke();
     assert!(!fb.can_undo());
 }
+
+#[test]
+fn test_apply_light_kind_defaults_covers_traffic_light_and_steady() {
+    use splat_app::ui::effects_panel::{apply_light_kind_defaults, LIGHT_KINDS, LIGHT_PRESETS};
+    use splat_render::LightEmitter;
+
+    assert!(
+        LIGHT_KINDS.iter().any(|(id, _)| *id == "traffic_light"),
+        "LIGHT_KINDS must use traffic_light ID"
+    );
+    assert!(
+        !LIGHT_KINDS.iter().any(|(id, _)| *id == "traffic"),
+        "LIGHT_KINDS must not contain legacy traffic ID"
+    );
+    assert!(
+        LIGHT_PRESETS.iter().any(|(id, _)| *id == "steady"),
+        "LIGHT_PRESETS must include steady"
+    );
+
+    let mut light = LightEmitter {
+        id: "l1".to_string(),
+        kind: "lantern".to_string(),
+        preset: "lantern_flicker".to_string(),
+        position_cv: [1.0, 2.0, 15.0],
+        color_rgb: [0.9, 0.8, 0.7],
+        radius_m: 1.0,
+        intensity: 1.2,
+        amplitude: 0.25,
+        speed: 1.0,
+        phase: 0.0,
+        halo_size: 1.0,
+        cone: true,
+        cone_length_m: 5.0,
+        cone_angle_rad: 0.2,
+        cone_yaw_deg: 0.0,
+        cone_pitch_deg: 0.0,
+        ray_intensity: 0.5,
+        ray_speed: 0.5,
+        enabled: true,
+        source_label: "manual".to_string(),
+    };
+
+    apply_light_kind_defaults(&mut light, "traffic_light");
+    assert_eq!(light.kind, "traffic_light");
+    assert_eq!(light.preset, "traffic_blink");
+    assert!(!light.cone);
+    assert!((light.halo_size - 2.4).abs() < 1e-5);
+    assert_eq!(light.position_cv, [1.0, 2.0, 15.0]);
+
+    apply_light_kind_defaults(&mut light, "headlight");
+    assert_eq!(light.kind, "headlight");
+    assert_eq!(light.preset, "headlight_flare");
+    assert!(light.cone);
+    assert!((light.cone_length_m - 11.0).abs() < 1e-5);
+    assert!((light.cone_angle_rad - 0.42).abs() < 1e-5);
+    assert!((light.ray_intensity - 1.25).abs() < 1e-5);
+    assert!((light.ray_speed - 1.0).abs() < 1e-5);
+    assert!((light.halo_size - 3.2).abs() < 1e-5);
+
+    apply_light_kind_defaults(&mut light, "streetlight");
+    assert_eq!(light.kind, "streetlight");
+    assert_eq!(light.preset, "streetlight_shimmer");
+    assert!(light.cone);
+    assert!((light.cone_length_m - 10.0).abs() < 1e-5);
+    assert!((light.cone_angle_rad - 0.45).abs() < 1e-5);
+    assert!((light.ray_intensity - 1.0).abs() < 1e-5);
+    assert!((light.ray_speed - 1.0).abs() < 1e-5);
+    assert!((light.halo_size - 3.4).abs() < 1e-5);
+
+    apply_light_kind_defaults(&mut light, "lantern");
+    assert_eq!(light.kind, "lantern");
+    assert_eq!(light.preset, "lantern_flicker");
+    assert!(!light.cone);
+    assert!((light.halo_size - 3.0).abs() < 1e-5);
+
+    apply_light_kind_defaults(&mut light, "taillight");
+    assert_eq!(light.kind, "taillight");
+    assert_eq!(light.preset, "taillight_glow");
+    assert!(!light.cone);
+    assert!((light.halo_size - 2.6).abs() < 1e-5);
+}

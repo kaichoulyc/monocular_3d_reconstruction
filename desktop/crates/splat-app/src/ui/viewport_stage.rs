@@ -393,6 +393,7 @@ impl ViewportResources {
             hyb.accent_rgb = pal.accent_rgb_f32();
             hyb.clear_color = pal.wgpu_clear_color(rs.target_format.is_srgb());
             hyb.selected_id = state.hybrid_ui.selected_id.clone();
+            hyb.selected_light_id = state.hybrid_ui.selected_light_id.clone();
             hyb.hovered_id = state.hybrid_ui.hovered_id.clone();
             hyb.effects = state.hybrid_ui.effects.clone();
             hyb.flow_map_rev = state.hybrid_ui.flow_map_rev;
@@ -722,6 +723,8 @@ pub(crate) fn apply_hybrid_scene_reload_reset(
     if prev_scene_dir != next_scene_dir {
         hybrid_ui.class_filter = "all".into();
         hybrid_ui.selected_id = None;
+        hybrid_ui.selected_light_id = None;
+        hybrid_ui.placing_light = false;
         hybrid_ui.hovered_id = None;
     }
 }
@@ -1255,8 +1258,32 @@ fn render_hybrid_stage(
             hyb.camera_path_points.clear();
         }
 
-        // Hover & click raycast picking
-        if let Some(hp) = resp.hover_pos().filter(|_| resp.hovered()) {
+        // Hover & click raycast picking (or 3D click-to-place light when placing_light is armed).
+        if state.hybrid_ui.placing_light && resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+            state.hybrid_ui.hovered_id = None;
+            hyb.hovered_id = None;
+            if resp.clicked_by(PointerButton::Primary) {
+                if let Some(cp) = resp.interact_pointer_pos().or_else(|| resp.hover_pos()) {
+                    let cursor_px = ((cp.x - rect.left()) * dpr, (cp.y - rect.top()) * dpr);
+                    if let Some(pos_cv) = hyb.pick_world_point(&pose, (px_w, px_h), cursor_px) {
+                        let id = crate::ui::effects_panel::next_light_id(
+                            &state.hybrid_ui.effects.lights,
+                        );
+                        let light = crate::ui::effects_panel::make_default_light(
+                            id.clone(),
+                            &state.hybrid_ui.place_light_kind,
+                            pos_cv,
+                        );
+                        state.hybrid_ui.effects.lights.push(light);
+                        state.hybrid_ui.selected_light_id = Some(id.clone());
+                        hyb.selected_light_id = Some(id);
+                        hyb.effects = state.hybrid_ui.effects.clone();
+                        state.hybrid_ui.placing_light = false;
+                    }
+                }
+            }
+        } else if let Some(hp) = resp.hover_pos().filter(|_| resp.hovered()) {
             let nxy = [
                 (hp.x - rect.left()) / rect.width().max(1.0),
                 (hp.y - rect.top()) / rect.height().max(1.0),

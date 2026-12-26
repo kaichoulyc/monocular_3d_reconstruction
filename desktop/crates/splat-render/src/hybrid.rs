@@ -82,6 +82,27 @@ struct LineVertex {
     color: [f32; 4],
 }
 
+/// Keywords matching `hybridHelpers.js::LIGHT_PROP_KEYWORDS` for emissive prop glow.
+pub const LIGHT_PROP_KEYWORDS: &[&str] = &[
+    "lantern",
+    "lamp",
+    "light",
+    "neon",
+    "candle",
+    "torch",
+    "bulb",
+    "chandelier",
+    "glow",
+    "headlight",
+    "taillight",
+];
+
+/// Return `true` if `text` matches any emissive light-prop keyword (case-insensitive).
+pub fn is_light_prop_type(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    LIGHT_PROP_KEYWORDS.iter().any(|tok| low.contains(tok))
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct FxVertex {
@@ -89,7 +110,10 @@ struct FxVertex {
     uv: [f32; 2],
     color_opacity: [f32; 4],
     params: [f32; 4], // x=effect_type (0=halo,1=cone,2=blade), y=kind_mode/core, z=phase, w=factor
+    normal: [f32; 3],
 }
+
+const _: () = assert!(std::mem::size_of::<FxVertex>() == 64);
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -172,7 +196,10 @@ pub struct GlbMeshSummary {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct LineUniforms {
     view_proj: [[f32; 4]; 4],
+    camera_pos: [f32; 4],
 }
+
+const _: () = assert!(std::mem::size_of::<LineUniforms>() == 80);
 
 /// Unified runtime entry for both `objects[]` and `instances[]` in the Scene Outliner.
 #[derive(Debug, Clone)]
@@ -314,6 +341,7 @@ pub struct HybridRenderer {
     pub accent_rgb: [f32; 3],
     pub clear_color: wgpu::Color,
     pub selected_id: Option<String>,
+    pub selected_light_id: Option<String>,
     pub hovered_id: Option<String>,
     pub effects: SceneEffects,
     pub anim_time_s: f32,
@@ -525,7 +553,7 @@ impl HybridRenderer {
             label: Some("hybrid-line-bgl"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
@@ -639,6 +667,11 @@ impl HybridRenderer {
                             offset: 36,
                             shader_location: 3,
                             format: wgpu::VertexFormat::Float32x4,
+                        },
+                        wgpu::VertexAttribute {
+                            offset: 52,
+                            shader_location: 4,
+                            format: wgpu::VertexFormat::Float32x3,
                         },
                     ],
                 })],
@@ -835,6 +868,7 @@ impl HybridRenderer {
             accent_rgb: [0.96, 0.65, 0.14],
             clear_color: BG_CLEAR_COLOR,
             selected_id: None,
+            selected_light_id: None,
             hovered_id: None,
             effects: SceneEffects::default(),
             anim_time_s: 0.0,
@@ -940,6 +974,7 @@ impl HybridRenderer {
         self.item_uniforms.clear();
         self.items.clear();
         self.selected_id = None;
+        self.selected_light_id = None;
         self.hovered_id = None;
 
         // Load optional effects.json (phase_b_ply is loaded lazily only for waterfall_cascade).
@@ -1482,8 +1517,8 @@ impl HybridRenderer {
             splats.prepare_pose_uniforms(queue, pose, size, true, phase_rad, fx_params);
         }
 
-        // Prepare line overlays (selection/hover boxes, camera path) and additive FX geometry.
-        let line_verts = self.build_overlay_lines();
+        // Prepare line overlays (selection/hover boxes, light ring, camera path) and additive FX geometry.
+        let line_verts = self.build_overlay_lines(Some(pose));
         let fx_verts = self.build_fx_geometry(pose);
         if !line_verts.is_empty() || !fx_verts.is_empty() {
             queue.write_buffer(
@@ -1491,6 +1526,7 @@ impl HybridRenderer {
                 0,
                 bytemuck::bytes_of(&LineUniforms {
                     view_proj: vp.to_cols_array_2d(),
+                    camera_pos: [pose.position[0], pose.position[1], pose.position[2], 1.0],
                 }),
             );
         }
@@ -1617,6 +1653,28 @@ impl HybridRenderer {
                     phase_rad,
                     self.effects.light_boost,
                 );
+                let is_light_prop = is_light_prop_type(
+                    item.prompt
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(&item.label),
+                );
+                let (item_brightness, lit_glow) = if is_light_prop {
+                    let sway_phase = item.sway_phase.unwrap_or(0.0);
+                    let wave = 0.55 * (phase_rad * 2.0 + sway_phase).sin()
+                        + 0.30 * (phase_rad * 4.0 + sway_phase * 1.7).sin()
+                        + 0.15 * (phase_rad * 6.0).cos();
+                    let boost = self.effects.light_boost.clamp(0.1, 3.0).min(1.8);
+                    let pulse = (1.0 + 0.34 * wave).max(0.75) * boost;
+                    if self.shading == HybridShading::Lit {
+                        let glow_amt = ((pulse - 0.65) * 0.55).max(0.0) * self.brightness;
+                        (self.brightness, glow_amt)
+                    } else {
+                        (self.brightness * (0.95 + 0.25 * pulse), 0.0)
+                    }
+                } else {
+                    (self.brightness, 0.0)
+                };
                 let slot = &self.item_uniforms[&item.id];
                 for (prim, prim_slot) in mesh.primitives.iter().zip(slot.prims.iter()) {
                     let (alpha_cutoff, is_blend) = match prim.alpha_mode {
@@ -1627,13 +1685,13 @@ impl HybridRenderer {
                     let u = MeshUniforms {
                         view_proj: vp.to_cols_array_2d(),
                         model: model.to_cols_array_2d(),
-                        params: [self.brightness, lit_mode, 1.0, pt_count as f32],
+                        params: [item_brightness, lit_mode, 1.0, pt_count as f32],
                         tint,
                         normal_mat_c0: normal_mat.x_axis.extend(0.0).to_array(),
                         normal_mat_c1: normal_mat.y_axis.extend(0.0).to_array(),
                         normal_mat_c2: normal_mat.z_axis.extend(0.0).to_array(),
                         base_color_factor: prim.base_color_factor,
-                        shading_flags: [alpha_cutoff, target_is_srgb, is_blend, 0.0],
+                        shading_flags: [alpha_cutoff, target_is_srgb, is_blend, lit_glow],
                         point_lights_pos: pt_pos,
                         point_lights_col: pt_col,
                     };
@@ -2021,12 +2079,12 @@ impl HybridRenderer {
         (w_lo, w_hi)
     }
 
-    /// Return the number of overlay line vertices (object AABBs and camera path) for the current state.
+    /// Return the number of overlay line vertices (object AABBs, light ring, and camera path) for the current state.
     pub fn overlay_line_count(&self) -> usize {
-        self.build_overlay_lines().len()
+        self.build_overlay_lines(None).len()
     }
 
-    fn build_overlay_lines(&self) -> Vec<LineVertex> {
+    fn build_overlay_lines(&self, pose: Option<&CameraPose>) -> Vec<LineVertex> {
         let mut out = Vec::new();
         let acc = [
             self.accent_rgb[0],
@@ -2069,6 +2127,27 @@ impl HybridRenderer {
             }
         }
 
+        // Circular selection ring around the selected light emitter (billboarded when pose is supplied).
+        if let Some(sel_light_id) = &self.selected_light_id {
+            if let Some(light) = self.effects.lights.iter().find(|l| &l.id == sel_light_id) {
+                let base_pos = Vec3::from_array(light.position_cv);
+                let radius_m = light.radius_m.max(0.25);
+                let ring_r = (radius_m * 1.1).max(0.65) * 0.5;
+                let (center, right, up) = if let Some(p) = pose {
+                    let cam_pos = Vec3::from_array(p.position);
+                    let to_cam = cam_pos - base_pos;
+                    let dist = to_cam.length().max(0.1);
+                    let cam_dir = to_cam / dist;
+                    let halo_bias = (dist * 0.1).min((radius_m * 0.6).max(0.35));
+                    let rot = crate::renderer::opencv_look_at_rot(p.position, p.target);
+                    (base_pos + cam_dir * halo_bias, rot.row(0), -rot.row(1))
+                } else {
+                    (base_pos, Vec3::X, Vec3::NEG_Y)
+                };
+                push_ring_lines(&mut out, center, right, up, ring_r, acc);
+            }
+        }
+
         // Camera path spline preview overlay (converted from glTF Y-up back to OpenCV coords).
         if self.camera_path_points.len() >= 2 {
             for pair in self.camera_path_points.windows(2) {
@@ -2082,167 +2161,17 @@ impl HybridRenderer {
     }
 
     fn build_fx_geometry(&self, pose: &CameraPose) -> Vec<FxVertex> {
-        if self.effects.lights.is_empty() {
-            return Vec::new();
-        }
-        let rot = crate::renderer::opencv_look_at_rot(pose.position, pose.target);
-        let cam_right = rot.row(0);
-        let cam_up = -rot.row(1);
-        let cam_pos = Vec3::from_array(pose.position);
-        let loop_dur = self.effects.loop_duration_s.max(0.5);
-        let boost = self.effects.light_boost.clamp(0.1, 3.0);
-        let global_ray_spd = self.effects.ray_speed.clamp(0.0, 4.0);
-        let mut out = Vec::with_capacity(self.effects.lights.len() * 64);
-
-        for light in &self.effects.lights {
-            if !light.enabled {
-                continue;
-            }
-            let phase = eval_light_phase(light, self.anim_time_s, loop_dur);
-            let ray_phase = eval_ray_phase(light, self.anim_time_s, loop_dur, global_ray_spd);
-            let factor = eval_light_factor(light, phase);
-            if factor <= 0.001 {
-                continue;
-            }
-            let is_headlight = light.kind == "headlight" || light.preset == "headlight_flare";
-            let is_taillight = light.kind == "taillight" || light.preset == "taillight_glow";
-            let is_lantern = light.kind == "lantern" || light.preset == "lantern_flicker";
-            let kind_mode = if is_headlight {
-                1.0
-            } else if is_lantern {
-                2.0
-            } else if is_taillight {
-                3.0
-            } else {
-                0.0
-            };
-
-            let base_pos = Vec3::from_array(light.position_cv);
-            let to_cam = cam_pos - base_pos;
-            let dist = to_cam.length().max(0.1);
-            let cam_dir = to_cam / dist;
-            let radius_m = light.radius_m.max(0.25);
-            let halo_size = light.halo_size.max(0.5);
-
-            // 1. Camera-facing additive halo / starburst billboard pulled slightly toward camera.
-            let halo_bias = (dist * 0.1).min((radius_m * 0.6).max(0.35));
-            let h_center = base_pos + cam_dir * halo_bias;
-            let base_scale = (radius_m * halo_size).max(0.55);
-            let dist_floor = dist * 0.048 * halo_size.sqrt();
-            let pulse_scale = 0.9 + 0.22 * factor.min(2.0);
-            let boost_scale = 0.75 + 0.25 * boost.sqrt();
-            let s = base_scale.max(dist_floor) * pulse_scale * boost_scale;
-            let aspect_x = if is_headlight {
-                1.55
-            } else if is_taillight {
-                1.25
-            } else {
-                1.0
-            };
-            let hw = 0.5 * s * aspect_x;
-            let hh = 0.5 * s;
-            let h_opacity = ((0.62 + 0.52 * factor) * boost).min(1.85);
-            let h_phase = if is_headlight { ray_phase } else { phase }.rem_euclid(TAU);
-            let h_col = [
-                light.color_rgb[0],
-                light.color_rgb[1],
-                light.color_rgb[2],
-                h_opacity,
-            ];
-            let h_params = [0.0, kind_mode, h_phase, factor];
-            let p00 = (h_center - cam_right * hw - cam_up * hh).to_array();
-            let p10 = (h_center + cam_right * hw - cam_up * hh).to_array();
-            let p11 = (h_center + cam_right * hw + cam_up * hh).to_array();
-            let p01 = (h_center - cam_right * hw + cam_up * hh).to_array();
-            push_fx_quad(&mut out, p00, p10, p11, p01, h_col, h_params);
-
-            // 2. Volumetric beam cones & crossed axial ray blades.
-            if light.cone && light.ray_intensity > 0.01 {
-                let beam_bias = (dist * 0.06).min(0.35);
-                let origin = base_pos + cam_dir * beam_bias;
-                let fwd = compute_beam_dir_cv(light);
-                let ref_up = if fwd.y.abs() > 0.9 { Vec3::X } else { Vec3::Y };
-                let side = fwd.cross(ref_up).normalize_or(Vec3::X);
-                let up = side.cross(fwd).normalize_or(Vec3::Y);
-                let len = light.cone_length_m.max(1.0);
-                let spread = len * light.cone_angle_rad.clamp(0.05, 1.2).tan();
-                let kind_scale = if is_headlight { 1.0 } else { 0.62 };
-                let power = factor * light.ray_intensity.max(0.0) * boost * kind_scale;
-                let wrp = ray_phase.rem_euclid(TAU);
-
-                // Outer volumetric cone (16 segments).
-                let outer_col = [
-                    light.color_rgb[0],
-                    light.color_rgb[1],
-                    light.color_rgb[2],
-                    (0.26 * power).min(0.65),
-                ];
-                push_beam_cone(
-                    &mut out,
-                    origin,
-                    fwd,
-                    side,
-                    up,
-                    len,
-                    spread,
-                    outer_col,
-                    [1.0, 0.0, wrp, factor],
-                );
-
-                // Inner bright core cone.
-                let inner_col = [
-                    light.color_rgb[0],
-                    light.color_rgb[1],
-                    light.color_rgb[2],
-                    (0.44 * power).min(0.95),
-                ];
-                push_beam_cone(
-                    &mut out,
-                    origin,
-                    fwd,
-                    side,
-                    up,
-                    len * 0.78,
-                    spread * 0.48,
-                    inner_col,
-                    [1.0, 1.0, wrp, factor],
-                );
-
-                // Two orthogonal tapered axial ray blades.
-                let blade_col = [
-                    light.color_rgb[0],
-                    light.color_rgb[1],
-                    light.color_rgb[2],
-                    (0.48 * power).min(1.0),
-                ];
-                let blade_params = [2.0, 0.0, wrp, factor];
-                let apex_w = spread * 0.07;
-                for axis in [side, up] {
-                    let b00 = (origin - axis * apex_w).to_array();
-                    let b10 = (origin + axis * apex_w).to_array();
-                    let tip = origin + fwd * len;
-                    let b11 = (tip + axis * spread).to_array();
-                    let b01 = (tip - axis * spread).to_array();
-                    push_fx_quad(&mut out, b00, b10, b11, b01, blade_col, blade_params);
-                }
-            }
-        }
-        out
+        build_fx_geometry_from_lights(
+            &self.effects.lights,
+            pose,
+            self.effects.light_boost,
+            self.effects.ray_speed,
+            self.anim_time_s,
+            self.effects.loop_duration_s,
+        )
     }
 
-    /// Live ray-AABB broad-phase + Möller–Trumbore triangle picking returning the closest hit item ID.
-    pub fn pick_object(
-        &self,
-        pose: &CameraPose,
-        size: (u32, u32),
-        norm_xy: [f32; 2],
-    ) -> Option<String> {
-        if !matches!(
-            self.view_mode,
-            HybridViewMode::Hybrid | HybridViewMode::Meshes
-        ) {
-            return None;
-        }
+    fn screen_ray(&self, pose: &CameraPose, size: (u32, u32), norm_xy: [f32; 2]) -> (Vec3, Vec3) {
         let vp = Self::view_proj_matrix(pose, size.0, size.1);
         let inv_vp = vp.inverse();
         let ndc_x = norm_xy[0] * 2.0 - 1.0;
@@ -2252,6 +2181,22 @@ impl HybridRenderer {
         let orig = near4.truncate() / near4.w.max(1e-6);
         let far = far4.truncate() / far4.w.max(1e-6);
         let dir = (far - orig).normalize_or(Vec3::Z);
+        (orig, dir)
+    }
+
+    fn pick_object_hit(
+        &self,
+        pose: &CameraPose,
+        size: (u32, u32),
+        norm_xy: [f32; 2],
+    ) -> Option<(f32, String)> {
+        if !matches!(
+            self.view_mode,
+            HybridViewMode::Hybrid | HybridViewMode::Meshes
+        ) {
+            return None;
+        }
+        let (orig, dir) = self.screen_ray(pose, size, norm_xy);
         let phase_rad = self.current_phase_rad();
 
         let mut best: Option<(f32, &str)> = None;
@@ -2304,7 +2249,45 @@ impl HybridRenderer {
                 }
             }
         }
-        best.map(|(_, id)| id.to_string())
+        best.map(|(t, id)| (t, id.to_string()))
+    }
+
+    /// Live ray-AABB broad-phase + Möller–Trumbore triangle picking returning the closest hit item ID.
+    pub fn pick_object(
+        &self,
+        pose: &CameraPose,
+        size: (u32, u32),
+        norm_xy: [f32; 2],
+    ) -> Option<String> {
+        self.pick_object_hit(pose, size, norm_xy).map(|(_, id)| id)
+    }
+
+    /// Raycast meshes via Möller–Trumbore picking, else intersect the `z = pivot_depth_m` OpenCV plane.
+    pub fn pick_world_point(
+        &self,
+        pose: &CameraPose,
+        size: (u32, u32),
+        cursor_px: (f32, f32),
+    ) -> Option<[f32; 3]> {
+        if size.0 == 0 || size.1 == 0 || !cursor_px.0.is_finite() || !cursor_px.1.is_finite() {
+            return None;
+        }
+        let norm_xy = [cursor_px.0 / size.0 as f32, cursor_px.1 / size.1 as f32];
+        let (orig, dir) = self.screen_ray(pose, size, norm_xy);
+        if let Some((hit_t, _)) = self.pick_object_hit(pose, size, norm_xy) {
+            if hit_t.is_finite() && hit_t > 0.0 {
+                return Some((orig + dir * hit_t).to_array());
+            }
+        }
+        let plane_z = self.pivot_depth_m.max(0.5);
+        if dir.z.abs() > 1e-5 {
+            let t = (plane_z - orig.z) / dir.z;
+            if t.is_finite() && t > 0.0 {
+                return Some((orig + dir * t).to_array());
+            }
+        }
+        let fallback_dist = plane_z.clamp(4.0, 180.0);
+        Some((orig + dir * fallback_dist).to_array())
     }
 
     /// Project the active selected or hovered object's label anchor into viewport pixel coordinates.
@@ -2460,6 +2443,199 @@ fn compute_beam_dir_cv(light: &LightEmitter) -> Vec3 {
     Vec3::new(dx, dy, dz).normalize_or(Vec3::new(0.0, 0.17, -0.98))
 }
 
+/// Return `(cone_vertex_count, blade_vertex_count)` emitted for `lights` at `pose`.
+pub fn build_fx_geometry_for_test(
+    lights: &[LightEmitter],
+    pose: &CameraPose,
+    light_boost: f32,
+    ray_speed: f32,
+    anim_time_s: f32,
+    loop_duration_s: f32,
+) -> (usize, usize) {
+    let verts = build_fx_geometry_from_lights(
+        lights,
+        pose,
+        light_boost,
+        ray_speed,
+        anim_time_s,
+        loop_duration_s,
+    );
+    let cones = verts
+        .iter()
+        .filter(|v| (v.params[0] - 1.0).abs() < 0.25)
+        .count();
+    let blades = verts
+        .iter()
+        .filter(|v| (v.params[0] - 2.0).abs() < 0.25)
+        .count();
+    (cones, blades)
+}
+
+/// Return the unit beam direction in OpenCV space for `light` (unclamped `±180°` yaw for headlights).
+pub fn beam_direction_cv(light: &LightEmitter) -> [f32; 3] {
+    compute_beam_dir_cv(light).to_array()
+}
+
+fn build_fx_geometry_from_lights(
+    lights: &[LightEmitter],
+    pose: &CameraPose,
+    light_boost: f32,
+    global_ray_speed: f32,
+    anim_time_s: f32,
+    loop_duration_s: f32,
+) -> Vec<FxVertex> {
+    if lights.is_empty() {
+        return Vec::new();
+    }
+    let rot = crate::renderer::opencv_look_at_rot(pose.position, pose.target);
+    let cam_right = rot.row(0);
+    let cam_up = -rot.row(1);
+    let cam_pos = Vec3::from_array(pose.position);
+    let loop_dur = loop_duration_s.max(0.5);
+    let boost = light_boost.clamp(0.1, 3.0);
+    let global_ray_spd = global_ray_speed.clamp(0.0, 4.0);
+    let mut out = Vec::with_capacity(lights.len() * 64);
+
+    for light in lights {
+        if !light.enabled {
+            continue;
+        }
+        let phase = eval_light_phase(light, anim_time_s, loop_dur);
+        let ray_phase = eval_ray_phase(light, anim_time_s, loop_dur, global_ray_spd);
+        let factor = eval_light_factor(light, phase);
+        if factor <= 0.001 {
+            continue;
+        }
+        let is_headlight = light.kind == "headlight" || light.preset == "headlight_flare";
+        let is_taillight = light.kind == "taillight" || light.preset == "taillight_glow";
+        let is_lantern = light.kind == "lantern" || light.preset == "lantern_flicker";
+        let kind_mode = if is_headlight {
+            1.0
+        } else if is_lantern {
+            2.0
+        } else if is_taillight {
+            3.0
+        } else {
+            0.0
+        };
+
+        let base_pos = Vec3::from_array(light.position_cv);
+        let to_cam = cam_pos - base_pos;
+        let dist = to_cam.length().max(0.1);
+        let cam_dir = to_cam / dist;
+        let radius_m = light.radius_m.max(0.25);
+        let halo_size = light.halo_size.max(0.5);
+
+        // 1. Camera-facing additive halo / starburst billboard pulled slightly toward camera.
+        let halo_bias = (dist * 0.1).min((radius_m * 0.6).max(0.35));
+        let h_center = base_pos + cam_dir * halo_bias;
+        let base_scale = (radius_m * halo_size).max(0.55);
+        let dist_floor = dist * 0.048 * halo_size.sqrt();
+        let pulse_scale = 0.9 + 0.22 * factor.min(2.0);
+        let boost_scale = 0.75 + 0.25 * boost.sqrt();
+        let s = base_scale.max(dist_floor) * pulse_scale * boost_scale;
+        let aspect_x = if is_headlight {
+            1.55
+        } else if is_taillight {
+            1.25
+        } else {
+            1.0
+        };
+        let hw = 0.5 * s * aspect_x;
+        let hh = 0.5 * s;
+        let h_opacity = ((0.62 + 0.52 * factor) * boost).min(1.85);
+        let h_phase = if is_headlight { ray_phase } else { phase }.rem_euclid(TAU);
+        let h_col = [
+            light.color_rgb[0],
+            light.color_rgb[1],
+            light.color_rgb[2],
+            h_opacity,
+        ];
+        let h_params = [0.0, kind_mode, h_phase, factor];
+        let p00 = (h_center - cam_right * hw - cam_up * hh).to_array();
+        let p10 = (h_center + cam_right * hw - cam_up * hh).to_array();
+        let p11 = (h_center + cam_right * hw + cam_up * hh).to_array();
+        let p01 = (h_center - cam_right * hw + cam_up * hh).to_array();
+        push_fx_quad(&mut out, p00, p10, p11, p01, h_col, h_params);
+
+        // 2. Volumetric beam cones & headlight-only crossed axial ray blades.
+        if light.cone && light.ray_intensity > 0.01 {
+            let beam_bias = (dist * 0.06).min(0.35);
+            let origin = base_pos + cam_dir * beam_bias;
+            let fwd = compute_beam_dir_cv(light);
+            let ref_up = if fwd.y.abs() > 0.9 { Vec3::X } else { Vec3::Y };
+            let side = fwd.cross(ref_up).normalize_or(Vec3::X);
+            let up = side.cross(fwd).normalize_or(Vec3::Y);
+            let len = light.cone_length_m.max(1.0);
+            let spread = len * light.cone_angle_rad.clamp(0.05, 1.2).tan();
+            let kind_scale = if is_headlight { 1.0 } else { 0.62 };
+            let power = factor * light.ray_intensity.max(0.0) * boost * kind_scale;
+            let wrp = ray_phase.rem_euclid(TAU);
+
+            // Outer volumetric cone (16 segments).
+            let outer_col = [
+                light.color_rgb[0],
+                light.color_rgb[1],
+                light.color_rgb[2],
+                (0.26 * power).min(0.65),
+            ];
+            push_beam_cone(
+                &mut out,
+                origin,
+                fwd,
+                side,
+                up,
+                len,
+                spread,
+                outer_col,
+                [1.0, 0.0, wrp, factor],
+            );
+
+            // Inner bright core cone matching lightFx.js (rad * 0.52, len * 0.92).
+            let inner_col = [
+                light.color_rgb[0],
+                light.color_rgb[1],
+                light.color_rgb[2],
+                (0.44 * power).min(0.95),
+            ];
+            push_beam_cone(
+                &mut out,
+                origin,
+                fwd,
+                side,
+                up,
+                len * 0.92,
+                spread * 0.52,
+                inner_col,
+                [1.0, 1.0, wrp, factor],
+            );
+
+            // Crossed tapered axial ray blades only for headlights (rad * 0.92, len * 0.98).
+            if is_headlight {
+                let blade_len = len * 0.98;
+                let blade_spread = spread * 0.92;
+                let blade_col = [
+                    light.color_rgb[0],
+                    light.color_rgb[1],
+                    light.color_rgb[2],
+                    (0.48 * power).min(1.0),
+                ];
+                let blade_params = [2.0, 0.0, wrp, factor];
+                let apex_w = blade_spread * 0.07;
+                for axis in [side, up] {
+                    let b00 = (origin - axis * apex_w).to_array();
+                    let b10 = (origin + axis * apex_w).to_array();
+                    let tip = origin + fwd * blade_len;
+                    let b11 = (tip + axis * blade_spread).to_array();
+                    let b01 = (tip - axis * blade_spread).to_array();
+                    push_fx_quad(&mut out, b00, b10, b11, b01, blade_col, blade_params);
+                }
+            }
+        }
+    }
+    out
+}
+
 fn push_fx_quad(
     out: &mut Vec<FxVertex>,
     p00: [f32; 3],
@@ -2469,41 +2645,50 @@ fn push_fx_quad(
     color_opacity: [f32; 4],
     params: [f32; 4],
 ) {
+    let e1 = Vec3::from_array(p10) - Vec3::from_array(p00);
+    let e2 = Vec3::from_array(p01) - Vec3::from_array(p00);
+    let normal = e1.cross(e2).normalize_or(Vec3::NEG_Z).to_array();
     out.push(FxVertex {
         pos: p00,
         uv: [0.0, 0.0],
         color_opacity,
         params,
+        normal,
     });
     out.push(FxVertex {
         pos: p10,
         uv: [1.0, 0.0],
         color_opacity,
         params,
+        normal,
     });
     out.push(FxVertex {
         pos: p11,
         uv: [1.0, 1.0],
         color_opacity,
         params,
+        normal,
     });
     out.push(FxVertex {
         pos: p00,
         uv: [0.0, 0.0],
         color_opacity,
         params,
+        normal,
     });
     out.push(FxVertex {
         pos: p11,
         uv: [1.0, 1.0],
         color_opacity,
         params,
+        normal,
     });
     out.push(FxVertex {
         pos: p01,
         uv: [0.0, 1.0],
         color_opacity,
         params,
+        normal,
     });
 }
 
@@ -2522,6 +2707,7 @@ fn push_beam_cone(
     const SEGS: usize = 16;
     let tip = origin + fwd * len;
     let apex_r = spread * 0.05;
+    let slope = spread - apex_r;
     for i in 0..SEGS {
         let u0 = i as f32 / SEGS as f32;
         let u1 = (i + 1) as f32 / SEGS as f32;
@@ -2529,6 +2715,8 @@ fn push_beam_cone(
         let a1 = u1 * TAU;
         let d0 = side * a0.cos() + up * a0.sin();
         let d1 = side * a1.cos() + up * a1.sin();
+        let n0 = (d0 * len - fwd * slope).normalize_or(d0).to_array();
+        let n1 = (d1 * len - fwd * slope).normalize_or(d1).to_array();
         let p00 = (origin + d0 * apex_r).to_array();
         let p10 = (origin + d1 * apex_r).to_array();
         let p11 = (tip + d1 * spread).to_array();
@@ -2538,37 +2726,62 @@ fn push_beam_cone(
             uv: [u0, 0.0],
             color_opacity,
             params,
+            normal: n0,
         });
         out.push(FxVertex {
             pos: p10,
             uv: [u1, 0.0],
             color_opacity,
             params,
+            normal: n1,
         });
         out.push(FxVertex {
             pos: p11,
             uv: [u1, 1.0],
             color_opacity,
             params,
+            normal: n1,
         });
         out.push(FxVertex {
             pos: p00,
             uv: [u0, 0.0],
             color_opacity,
             params,
+            normal: n0,
         });
         out.push(FxVertex {
             pos: p11,
             uv: [u1, 1.0],
             color_opacity,
             params,
+            normal: n1,
         });
         out.push(FxVertex {
             pos: p01,
             uv: [u0, 1.0],
             color_opacity,
             params,
+            normal: n0,
         });
+    }
+}
+
+fn push_ring_lines(
+    out: &mut Vec<LineVertex>,
+    center: Vec3,
+    right: Vec3,
+    up: Vec3,
+    radius: f32,
+    color: [f32; 4],
+) {
+    const RING_SEGS: usize = 28;
+    for i in 0..RING_SEGS {
+        let a0 = (i as f32 / RING_SEGS as f32) * TAU;
+        let a1 = ((i + 1) as f32 / RING_SEGS as f32) * TAU;
+        let p0 = (center + (right * a0.cos() + up * a0.sin()) * radius).to_array();
+        let p1 = (center + (right * a1.cos() + up * a1.sin()) * radius).to_array();
+        out.push(LineVertex { pos: p0, color });
+        out.push(LineVertex { pos: p1, color });
     }
 }
 

@@ -15,7 +15,10 @@ pub use camera::{
     CameraMode, CameraPose, CameraState, FreeCameraState, BG_CLEAR_COLOR, BG_CLEAR_RGBA, MAX_DPR,
     MAX_FREE_PITCH, MAX_TILT, MAX_ZOOM, MIN_ZOOM, TILT_COVERAGE,
 };
-pub use hybrid::{HybridItemState, HybridRenderer, ProjectedTag};
+pub use hybrid::{
+    beam_direction_cv, build_fx_geometry_for_test, is_light_prop_type, HybridItemState,
+    HybridRenderer, ProjectedTag, LIGHT_PROP_KEYWORDS,
+};
 pub use hybrid_types::{
     cv_to_gltf_pos, gltf_to_cv_pos, resolve_initial_display, CameraKeyframeData, CameraMotionData,
     HybridInstanceMeta, HybridObjectMeta, HybridSceneManifest, HybridShading, HybridViewMode,

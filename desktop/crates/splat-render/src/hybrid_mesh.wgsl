@@ -7,7 +7,7 @@ struct MeshUniforms {
     normal_mat_c1: vec4<f32>,     // inverse-transpose 3x3 column 1
     normal_mat_c2: vec4<f32>,     // inverse-transpose 3x3 column 2
     base_color_factor: vec4<f32>, // glTF pbrMetallicRoughness.baseColorFactor (linear RGBA)
-    shading_flags: vec4<f32>,     // x=alpha_cutoff (<0 disables discard), y=target_is_srgb, z=is_blend, w=0.0
+    shading_flags: vec4<f32>,     // x=alpha_cutoff (<0 disables discard), y=target_is_srgb, z=is_blend, w=emissive_glow
     point_lights_pos: array<vec4<f32>, 4>, // xyz=position_cv, w=radius_m
     point_lights_col: array<vec4<f32>, 4>, // rgb=color_rgb (linear), w=energy
 };
@@ -97,6 +97,9 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) is_front: bool) -> @location(0) v
             lighting += lc.rgb * (lc.w * atten * ndl);
         }
         rgb_lin *= lighting;
+        if m.shading_flags.w > 0.0 {
+            rgb_lin += m.tint.rgb * m.shading_flags.w;
+        }
     }
     let clamped = clamp(rgb_lin, vec3<f32>(0.0), vec3<f32>(1.0));
     let out_rgb = select(linear_to_srgb(clamped), clamped, m.shading_flags.y > 0.5);
@@ -138,6 +141,7 @@ struct LineOut {
 
 struct LineUniforms {
     view_proj: mat4x4<f32>,
+    camera_pos: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> lu: LineUniforms;
@@ -160,6 +164,7 @@ struct FxInput {
     @location(1) uv: vec2<f32>,
     @location(2) color_opacity: vec4<f32>,
     @location(3) params: vec4<f32>, // x=effect_type (0=halo,1=cone,2=blade), y=kind_mode/core, z=phase, w=factor
+    @location(4) normal: vec3<f32>,
 };
 
 struct FxOut {
@@ -167,6 +172,8 @@ struct FxOut {
     @location(0) uv: vec2<f32>,
     @location(1) color_opacity: vec4<f32>,
     @location(2) params: vec4<f32>,
+    @location(3) world_pos: vec3<f32>,
+    @location(4) normal: vec3<f32>,
 };
 
 @vertex
@@ -176,6 +183,8 @@ fn vs_fx(in: FxInput) -> FxOut {
     out.uv = in.uv;
     out.color_opacity = in.color_opacity;
     out.params = in.params;
+    out.world_pos = in.pos;
+    out.normal = in.normal;
     return out;
 }
 
@@ -256,7 +265,16 @@ fn fs_fx(in: FxOut) -> @location(0) vec4<f32> {
         let shaft_mask = mix(0.38, 1.0, shafts);
         let flow = 0.72 + 0.28 * sin(along * 12.56637 - u_phase * 2.0);
         let dust = 0.85 + 0.15 * cos(along * 25.13274 - u_phase * 3.0 + ang * 4.0);
-        let alpha = apex_ramp * len_fade * shaft_mask * flow * dust * u_opacity;
+        let to_cam = lu.camera_pos.xyz - in.world_pos;
+        let to_cam_len2 = dot(to_cam, to_cam);
+        let n_len2 = dot(in.normal, in.normal);
+        let ndotv = select(
+            1.0,
+            abs(dot(in.normal * inverseSqrt(n_len2), to_cam * inverseSqrt(to_cam_len2))),
+            n_len2 > 1e-10 && to_cam_len2 > 1e-10,
+        );
+        let edge = mix(0.32, 1.0, pow(clamp(ndotv, 0.0, 1.0), 1.15));
+        let alpha = apex_ramp * len_fade * shaft_mask * flow * dust * edge * u_opacity;
         let col = mix(u_color, vec3<f32>(1.0, 0.99, 0.95), mode_or_core * 0.45 * (1.0 - along * 0.6));
         return vec4<f32>(col * alpha, clamp(alpha, 0.0, 1.0));
     }
