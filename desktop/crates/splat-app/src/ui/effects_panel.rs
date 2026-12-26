@@ -202,6 +202,10 @@ pub fn render_effects_panel(
                     ui.label(RichText::new("Int").size(10.5).color(pal.muted));
                     ui.add(egui::Slider::new(&mut light.intensity, 0.0..=4.0));
                 });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Halo").size(10.5).color(pal.muted));
+                    ui.add(egui::Slider::new(&mut light.halo_size, 0.5..=6.0));
+                });
                 ui.checkbox(&mut light.cone, "Volumetric Cone");
                 if light.cone {
                     ui.horizontal(|ui| {
@@ -213,6 +217,22 @@ pub fn render_effects_panel(
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Ray").size(10.5).color(pal.muted));
                         ui.add(egui::Slider::new(&mut light.ray_intensity, 0.0..=3.0));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Speed").size(10.5).color(pal.muted));
+                        ui.add(egui::Slider::new(&mut light.ray_speed, 0.0..=4.0).suffix("×"));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Yaw").size(10.5).color(pal.muted));
+                        ui.add(
+                            egui::Slider::new(&mut light.cone_yaw_deg, -75.0..=75.0).suffix("°"),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Pitch").size(10.5).color(pal.muted));
+                        ui.add(
+                            egui::Slider::new(&mut light.cone_pitch_deg, -70.0..=70.0).suffix("°"),
+                        );
                     });
                 }
             }

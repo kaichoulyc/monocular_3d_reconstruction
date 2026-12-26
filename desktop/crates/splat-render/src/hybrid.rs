@@ -41,6 +41,15 @@ struct LineVertex {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
+struct FxVertex {
+    pos: [f32; 3],
+    uv: [f32; 2],
+    color_opacity: [f32; 4],
+    params: [f32; 4], // x=effect_type (0=halo,1=cone,2=blade), y=kind_mode/core, z=phase, w=factor
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 struct MeshUniforms {
     view_proj: [[f32; 4]; 4],
     model: [[f32; 4]; 4],
@@ -124,6 +133,7 @@ pub struct HybridRenderer {
     target_format: wgpu::TextureFormat,
     mesh_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
+    fx_pipeline: wgpu::RenderPipeline,
     mesh_bgl: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     line_uniform_buf: wgpu::Buffer,
@@ -352,6 +362,78 @@ impl HybridRenderer {
             cache: None,
         });
 
+        let fx_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("hybrid-fx-pipeline"),
+            layout: Some(&line_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_fx"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<FxVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[
+                        wgpu::VertexAttribute {
+                            offset: 0,
+                            shader_location: 0,
+                            format: wgpu::VertexFormat::Float32x3,
+                        },
+                        wgpu::VertexAttribute {
+                            offset: 12,
+                            shader_location: 1,
+                            format: wgpu::VertexFormat::Float32x2,
+                        },
+                        wgpu::VertexAttribute {
+                            offset: 20,
+                            shader_location: 2,
+                            format: wgpu::VertexFormat::Float32x4,
+                        },
+                        wgpu::VertexAttribute {
+                            offset: 36,
+                            shader_location: 3,
+                            format: wgpu::VertexFormat::Float32x4,
+                        },
+                    ],
+                })],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_fx"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("hybrid-albedo-sampler"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -365,6 +447,7 @@ impl HybridRenderer {
             target_format,
             mesh_pipeline,
             line_pipeline,
+            fx_pipeline,
             mesh_bgl,
             sampler,
             line_uniform_buf,
@@ -559,6 +642,16 @@ impl HybridRenderer {
         Ok(())
     }
 
+    /// Return the number of unique `.glb` meshes currently uploaded to the GPU.
+    pub fn loaded_mesh_count(&self) -> usize {
+        self.mesh_cache.len()
+    }
+
+    /// Return the number of per-object fallback splat layers currently uploaded to the GPU.
+    pub fn loaded_object_splat_count(&self) -> usize {
+        self.object_splats.len()
+    }
+
     fn ensure_glb_loaded(
         &mut self,
         device: &wgpu::Device,
@@ -569,7 +662,7 @@ impl HybridRenderer {
         if !self.mesh_cache.contains_key(rel) {
             let path = resolve_safe_rel(base_dir, rel)?;
             let loaded = load_glb_asset(&path)?;
-            let gpu = upload_glb_mesh(device, queue, &loaded);
+            let gpu = upload_glb_mesh(device, queue, self.target_format, &loaded);
             self.mesh_cache.insert(rel.to_string(), gpu);
         }
         self.mesh_cache.get(rel)
@@ -763,8 +856,8 @@ impl HybridRenderer {
         let loop_dur = self.effects.loop_duration_s.max(0.5);
         let phase_rad = TAU * (self.anim_time_s / loop_dur);
 
-        // Prepare splat FX lights and uniforms.
-        let fx_lights = build_fx_lights(&self.effects.lights, phase_rad);
+        // Prepare splat FX lights and uniforms (matching lightFx.js + splatEffectsDyno.js).
+        let fx_lights = build_fx_lights(&self.effects.lights, phase_rad, self.effects.light_boost);
         let fx_params = [
             if self.effects.water.enabled {
                 self.effects.water.amplitude
@@ -783,12 +876,14 @@ impl HybridRenderer {
             fused.prepare_pose_uniforms(queue, pose, size, true, phase_rad, fx_params);
         }
         for splat in self.object_splats.values() {
+            splat.upload_fx_lights(queue, &fx_lights);
             splat.prepare_pose_uniforms(queue, pose, size, true, phase_rad, fx_params);
         }
 
-        // Prepare line overlays (selection/hover boxes, camera path, light halos & rays).
-        let line_verts = self.build_overlay_lines(phase_rad);
-        let line_buf = if !line_verts.is_empty() {
+        // Prepare line overlays (selection/hover boxes, camera path) and additive FX geometry.
+        let line_verts = self.build_overlay_lines();
+        let fx_verts = self.build_fx_geometry(pose);
+        if !line_verts.is_empty() || !fx_verts.is_empty() {
             queue.write_buffer(
                 &self.line_uniform_buf,
                 0,
@@ -796,10 +891,23 @@ impl HybridRenderer {
                     view_proj: vp.to_cols_array_2d(),
                 }),
             );
+        }
+        let line_buf = if !line_verts.is_empty() {
             Some(
                 device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("hybrid-line-verts"),
                     contents: bytemuck::cast_slice(&line_verts),
+                    usage: wgpu::BufferUsages::VERTEX,
+                }),
+            )
+        } else {
+            None
+        };
+        let fx_buf = if !fx_verts.is_empty() {
+            Some(
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("hybrid-fx-verts"),
+                    contents: bytemuck::cast_slice(&fx_verts),
                     usage: wgpu::BufferUsages::VERTEX,
                 }),
             )
@@ -971,6 +1079,14 @@ impl HybridRenderer {
                     }
                 }
             }
+
+            // 4. Additive volumetric light halos, starbursts, ray cones & blades
+            if let Some(buf) = &fx_buf {
+                pass.set_pipeline(&self.fx_pipeline);
+                pass.set_bind_group(0, &self.line_bind_group, &[]);
+                pass.set_vertex_buffer(0, buf.slice(..));
+                pass.draw(0..fx_verts.len() as u32, 0..1);
+            }
         }
         queue.submit(Some(encoder.finish()));
         Ok(self.color_view.as_ref().expect("color view ensured"))
@@ -1103,7 +1219,7 @@ impl HybridRenderer {
             || label.contains("hanging")
     }
 
-    fn build_overlay_lines(&self, phase_rad: f32) -> Vec<LineVertex> {
+    fn build_overlay_lines(&self) -> Vec<LineVertex> {
         let mut out = Vec::new();
         let acc = [
             self.accent_rgb[0],
@@ -1140,63 +1256,152 @@ impl HybridRenderer {
                 out.push(LineVertex { pos: b, color: acc });
             }
         }
+        out
+    }
 
-        // Volumetric light cone rays & pulsing emitter crosshairs.
+    fn build_fx_geometry(&self, pose: &CameraPose) -> Vec<FxVertex> {
+        if self.effects.lights.is_empty() {
+            return Vec::new();
+        }
+        let rot = crate::renderer::opencv_look_at_rot(pose.position, pose.target);
+        let cam_right = rot.row(0);
+        let cam_up = -rot.row(1);
+        let cam_pos = Vec3::from_array(pose.position);
+        let loop_dur = self.effects.loop_duration_s.max(0.5);
+        let boost = self.effects.light_boost.clamp(0.1, 3.0);
+        let global_ray_spd = self.effects.ray_speed.clamp(0.0, 4.0);
+        let mut out = Vec::with_capacity(self.effects.lights.len() * 64);
+
         for light in &self.effects.lights {
             if !light.enabled {
                 continue;
             }
-            let energy = light_energy(light, phase_rad) * self.effects.light_boost;
-            let c = [
+            let phase = eval_light_phase(light, self.anim_time_s, loop_dur);
+            let ray_phase = eval_ray_phase(light, self.anim_time_s, loop_dur, global_ray_spd);
+            let factor = eval_light_factor(light, phase);
+            if factor <= 0.001 {
+                continue;
+            }
+            let is_headlight = light.kind == "headlight" || light.preset == "headlight_flare";
+            let is_taillight = light.kind == "taillight" || light.preset == "taillight_glow";
+            let is_lantern = light.kind == "lantern" || light.preset == "lantern_flicker";
+            let kind_mode = if is_headlight {
+                1.0
+            } else if is_lantern {
+                2.0
+            } else if is_taillight {
+                3.0
+            } else {
+                0.0
+            };
+
+            let base_pos = Vec3::from_array(light.position_cv);
+            let to_cam = cam_pos - base_pos;
+            let dist = to_cam.length().max(0.1);
+            let cam_dir = to_cam / dist;
+            let radius_m = light.radius_m.max(0.25);
+            let halo_size = light.halo_size.max(0.5);
+
+            // 1. Camera-facing additive halo / starburst billboard pulled slightly toward camera.
+            let halo_bias = (dist * 0.1).min((radius_m * 0.6).max(0.35));
+            let h_center = base_pos + cam_dir * halo_bias;
+            let base_scale = (radius_m * halo_size).max(0.55);
+            let dist_floor = dist * 0.048 * halo_size.sqrt();
+            let pulse_scale = 0.9 + 0.22 * factor.min(2.0);
+            let boost_scale = 0.75 + 0.25 * boost.sqrt();
+            let s = base_scale.max(dist_floor) * pulse_scale * boost_scale;
+            let aspect_x = if is_headlight {
+                1.55
+            } else if is_taillight {
+                1.25
+            } else {
+                1.0
+            };
+            let hw = 0.5 * s * aspect_x;
+            let hh = 0.5 * s;
+            let h_opacity = ((0.62 + 0.52 * factor) * boost).min(1.85);
+            let h_phase = if is_headlight { ray_phase } else { phase }.rem_euclid(TAU);
+            let h_col = [
                 light.color_rgb[0],
                 light.color_rgb[1],
                 light.color_rgb[2],
-                (0.55 * energy).clamp(0.15, 0.95),
+                h_opacity,
             ];
-            let p = light.position_cv;
-            let r = 0.25 * light.halo_size.max(0.5);
-            for d in [[r, 0.0, 0.0], [0.0, r, 0.0], [0.0, 0.0, r]] {
-                out.push(LineVertex {
-                    pos: [p[0] - d[0], p[1] - d[1], p[2] - d[2]],
-                    color: c,
-                });
-                out.push(LineVertex {
-                    pos: [p[0] + d[0], p[1] + d[1], p[2] + d[2]],
-                    color: c,
-                });
-            }
+            let h_params = [0.0, kind_mode, h_phase, factor];
+            let p00 = (h_center - cam_right * hw - cam_up * hh).to_array();
+            let p10 = (h_center + cam_right * hw - cam_up * hh).to_array();
+            let p11 = (h_center + cam_right * hw + cam_up * hh).to_array();
+            let p01 = (h_center - cam_right * hw + cam_up * hh).to_array();
+            push_fx_quad(&mut out, p00, p10, p11, p01, h_col, h_params);
+
+            // 2. Volumetric beam cones & crossed axial ray blades.
             if light.cone && light.ray_intensity > 0.01 {
-                let yaw = light.cone_yaw_deg.to_radians();
-                let pitch = light.cone_pitch_deg.to_radians();
-                let fwd = Vec3::new(
-                    yaw.sin() * pitch.cos(),
-                    -pitch.sin(),
-                    yaw.cos() * pitch.cos(),
-                )
-                .normalize_or(Vec3::Z);
-                let side = fwd.cross(Vec3::Y).normalize_or(Vec3::X);
+                let beam_bias = (dist * 0.06).min(0.35);
+                let origin = base_pos + cam_dir * beam_bias;
+                let fwd = compute_beam_dir_cv(light);
+                let ref_up = if fwd.y.abs() > 0.9 { Vec3::X } else { Vec3::Y };
+                let side = fwd.cross(ref_up).normalize_or(Vec3::X);
                 let up = side.cross(fwd).normalize_or(Vec3::Y);
                 let len = light.cone_length_m.max(1.0);
-                let spread = len * light.cone_angle_rad.tan().max(0.05);
-                let tip = Vec3::from_array(p) + fwd * len;
-                let ray_pulse = 0.65
-                    + 0.35
-                        * (phase_rad * light.ray_speed.max(1.0) * self.effects.ray_speed.max(1.0))
-                            .sin();
-                let rc = [
+                let spread = len * light.cone_angle_rad.clamp(0.05, 1.2).tan();
+                let kind_scale = if is_headlight { 1.0 } else { 0.62 };
+                let power = factor * light.ray_intensity.max(0.0) * boost * kind_scale;
+                let wrp = ray_phase.rem_euclid(TAU);
+
+                // Outer volumetric cone (16 segments).
+                let outer_col = [
                     light.color_rgb[0],
                     light.color_rgb[1],
                     light.color_rgb[2],
-                    (0.35 * light.ray_intensity * ray_pulse).clamp(0.08, 0.75),
+                    (0.26 * power).min(0.65),
                 ];
-                for k in 0..8 {
-                    let ang = (k as f32 / 8.0) * TAU;
-                    let rim = tip + side * (ang.cos() * spread) + up * (ang.sin() * spread);
-                    out.push(LineVertex { pos: p, color: rc });
-                    out.push(LineVertex {
-                        pos: rim.to_array(),
-                        color: rc,
-                    });
+                push_beam_cone(
+                    &mut out,
+                    origin,
+                    fwd,
+                    side,
+                    up,
+                    len,
+                    spread,
+                    outer_col,
+                    [1.0, 0.0, wrp, factor],
+                );
+
+                // Inner bright core cone.
+                let inner_col = [
+                    light.color_rgb[0],
+                    light.color_rgb[1],
+                    light.color_rgb[2],
+                    (0.44 * power).min(0.95),
+                ];
+                push_beam_cone(
+                    &mut out,
+                    origin,
+                    fwd,
+                    side,
+                    up,
+                    len * 0.78,
+                    spread * 0.48,
+                    inner_col,
+                    [1.0, 1.0, wrp, factor],
+                );
+
+                // Two orthogonal tapered axial ray blades.
+                let blade_col = [
+                    light.color_rgb[0],
+                    light.color_rgb[1],
+                    light.color_rgb[2],
+                    (0.48 * power).min(1.0),
+                ];
+                let blade_params = [2.0, 0.0, wrp, factor];
+                let apex_w = spread * 0.07;
+                for axis in [side, up] {
+                    let b00 = (origin - axis * apex_w).to_array();
+                    let b10 = (origin + axis * apex_w).to_array();
+                    let tip = origin + fwd * len;
+                    let b11 = (tip + axis * spread).to_array();
+                    let b01 = (tip - axis * spread).to_array();
+                    push_fx_quad(&mut out, b00, b10, b11, b01, blade_col, blade_params);
                 }
             }
         }
@@ -1268,10 +1473,16 @@ impl HybridRenderer {
     }
 }
 
-fn build_fx_lights(lights: &[LightEmitter], phase_rad: f32) -> Vec<SplatFxLight> {
+fn build_fx_lights(lights: &[LightEmitter], phase_rad: f32, light_boost: f32) -> Vec<SplatFxLight> {
+    let boost = light_boost.clamp(0.1, 3.0);
     let mut out = Vec::new();
     for l in lights {
         if !l.enabled {
+            continue;
+        }
+        let speed = l.speed.max(1.0).round().max(1.0);
+        let factor = eval_light_factor(l, phase_rad * speed + l.phase);
+        if factor <= 0.001 {
             continue;
         }
         out.push(SplatFxLight {
@@ -1279,40 +1490,212 @@ fn build_fx_lights(lights: &[LightEmitter], phase_rad: f32) -> Vec<SplatFxLight>
                 l.position_cv[0],
                 l.position_cv[1],
                 l.position_cv[2],
-                l.radius_m.max(0.15),
+                (l.radius_m.max(0.25) * 1.45).max(0.5),
             ],
             color_and_energy: [
                 l.color_rgb[0],
                 l.color_rgb[1],
                 l.color_rgb[2],
-                light_energy(l, phase_rad),
+                (factor * 0.62 * boost).max(0.05),
             ],
         });
-        if out.len() >= 32 {
+        if out.len() >= 64 {
             break;
         }
     }
     out
 }
 
-fn light_energy(light: &LightEmitter, phase_rad: f32) -> f32 {
-    let speed = light.speed.max(1.0).round().max(1.0);
-    let p = phase_rad * speed + light.phase;
-    let mod_val = match light.preset.as_str() {
-        "lantern_flicker" => 1.0 + light.amplitude * (0.65 * p.sin() + 0.35 * (p * 3.0).sin()),
-        "headlight_flare" => 1.0 + light.amplitude * (0.5 + 0.5 * p.cos()),
-        "taillight_glow" => 1.0 + light.amplitude * p.sin(),
-        "streetlight_shimmer" => 1.0 + light.amplitude * (p * 2.0).sin(),
-        "traffic_blink" => {
-            if p.sin() >= 0.0 {
-                1.0 + light.amplitude
-            } else {
-                0.25
-            }
-        }
-        _ => 1.0,
+fn eval_light_phase(light: &LightEmitter, time_s: f32, loop_dur_s: f32) -> f32 {
+    let dur = loop_dur_s.max(0.5);
+    let cycles = light.speed.max(1.0).round().max(1.0);
+    TAU * cycles * time_s / dur + light.phase
+}
+
+fn eval_ray_phase(
+    light: &LightEmitter,
+    time_s: f32,
+    loop_dur_s: f32,
+    global_ray_speed: f32,
+) -> f32 {
+    let dur = loop_dur_s.max(0.5);
+    let base_cycles = light.speed.max(1.0).round().max(1.0);
+    let local_ray = if light.ray_speed.is_finite() {
+        light.ray_speed.max(0.0)
+    } else {
+        1.0
     };
-    (light.intensity * mod_val).max(0.0)
+    TAU * base_cycles * local_ray * global_ray_speed.max(0.0) * time_s / dur + light.phase
+}
+
+fn eval_light_factor(light: &LightEmitter, phase: f32) -> f32 {
+    if !light.enabled {
+        return 0.0;
+    }
+    let p = light.phase;
+    let amp = light.amplitude.max(0.0);
+    let base = light.intensity.max(0.0);
+    match light.preset.as_str() {
+        "lantern_flicker" => {
+            let wave = 0.5 * phase.sin()
+                + 0.3 * (2.0 * phase + 0.7 * p).sin()
+                + 0.2 * (3.0 * phase + 1.9 * p).sin();
+            (base * (1.0 + amp * wave)).max(0.0)
+        }
+        "headlight_flare" => {
+            let shimmer = 0.65 * phase.sin()
+                + 0.25 * (2.0 * phase - p).cos()
+                + 0.1 * (3.0 * phase + 0.5 * p).sin();
+            (base * (1.0 + amp * shimmer)).max(0.0)
+        }
+        "taillight_glow" => {
+            let pulse = 0.75 * phase.sin() + 0.25 * (2.0 * phase).sin();
+            (base * (1.0 + amp * pulse)).max(0.0)
+        }
+        "streetlight_shimmer" => {
+            let twinkle = 0.65 * phase.sin() + 0.35 * (3.0 * phase).sin();
+            (base * (1.0 + amp * twinkle)).max(0.0)
+        }
+        "traffic_blink" => {
+            let s = 0.5 + 0.5 * phase.sin();
+            let pulse = s * s * (3.0 - 2.0 * s);
+            (base * (1.0 - amp + amp * 1.45 * pulse)).max(0.0)
+        }
+        _ => base,
+    }
+}
+
+/// Exact OpenCV conversion of `lightFx.js::computeBeamDirectionGltf`.
+fn compute_beam_dir_cv(light: &LightEmitter) -> Vec3 {
+    let is_headlight = light.kind == "headlight" || light.preset == "headlight_flare";
+    let (dx, dy, dz) = if is_headlight {
+        let yaw = light.cone_yaw_deg.to_radians();
+        let pitch = (-10.0 + light.cone_pitch_deg)
+            .clamp(-70.0, 70.0)
+            .to_radians();
+        let cp = pitch.cos();
+        // glTF (sin(yaw)*cp, sin(p), cos(yaw)*cp) -> OpenCV (x, -y, -z)
+        (yaw.sin() * cp, -pitch.sin(), -yaw.cos() * cp)
+    } else {
+        let yaw = light.cone_yaw_deg.clamp(-75.0, 75.0).to_radians();
+        let pitch = light.cone_pitch_deg.clamp(-75.0, 75.0).to_radians();
+        let cp = pitch.cos();
+        // glTF (sin(yaw)*cp, -cp*cos(yaw), sin(p)) -> OpenCV (x, -y, -z)
+        (yaw.sin() * cp, cp * yaw.cos(), -pitch.sin())
+    };
+    Vec3::new(dx, dy, dz).normalize_or(Vec3::new(0.0, 0.17, -0.98))
+}
+
+fn push_fx_quad(
+    out: &mut Vec<FxVertex>,
+    p00: [f32; 3],
+    p10: [f32; 3],
+    p11: [f32; 3],
+    p01: [f32; 3],
+    color_opacity: [f32; 4],
+    params: [f32; 4],
+) {
+    out.push(FxVertex {
+        pos: p00,
+        uv: [0.0, 0.0],
+        color_opacity,
+        params,
+    });
+    out.push(FxVertex {
+        pos: p10,
+        uv: [1.0, 0.0],
+        color_opacity,
+        params,
+    });
+    out.push(FxVertex {
+        pos: p11,
+        uv: [1.0, 1.0],
+        color_opacity,
+        params,
+    });
+    out.push(FxVertex {
+        pos: p00,
+        uv: [0.0, 0.0],
+        color_opacity,
+        params,
+    });
+    out.push(FxVertex {
+        pos: p11,
+        uv: [1.0, 1.0],
+        color_opacity,
+        params,
+    });
+    out.push(FxVertex {
+        pos: p01,
+        uv: [0.0, 1.0],
+        color_opacity,
+        params,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_beam_cone(
+    out: &mut Vec<FxVertex>,
+    origin: Vec3,
+    fwd: Vec3,
+    side: Vec3,
+    up: Vec3,
+    len: f32,
+    spread: f32,
+    color_opacity: [f32; 4],
+    params: [f32; 4],
+) {
+    const SEGS: usize = 16;
+    let tip = origin + fwd * len;
+    let apex_r = spread * 0.05;
+    for i in 0..SEGS {
+        let u0 = i as f32 / SEGS as f32;
+        let u1 = (i + 1) as f32 / SEGS as f32;
+        let a0 = u0 * TAU;
+        let a1 = u1 * TAU;
+        let d0 = side * a0.cos() + up * a0.sin();
+        let d1 = side * a1.cos() + up * a1.sin();
+        let p00 = (origin + d0 * apex_r).to_array();
+        let p10 = (origin + d1 * apex_r).to_array();
+        let p11 = (tip + d1 * spread).to_array();
+        let p01 = (tip + d0 * spread).to_array();
+        out.push(FxVertex {
+            pos: p00,
+            uv: [u0, 0.0],
+            color_opacity,
+            params,
+        });
+        out.push(FxVertex {
+            pos: p10,
+            uv: [u1, 0.0],
+            color_opacity,
+            params,
+        });
+        out.push(FxVertex {
+            pos: p11,
+            uv: [u1, 1.0],
+            color_opacity,
+            params,
+        });
+        out.push(FxVertex {
+            pos: p00,
+            uv: [u0, 0.0],
+            color_opacity,
+            params,
+        });
+        out.push(FxVertex {
+            pos: p11,
+            uv: [u1, 1.0],
+            color_opacity,
+            params,
+        });
+        out.push(FxVertex {
+            pos: p01,
+            uv: [u0, 1.0],
+            color_opacity,
+            params,
+        });
+    }
 }
 
 fn push_aabb_lines(out: &mut Vec<LineVertex>, lo: [f32; 3], hi: [f32; 3], color: [f32; 4]) {
@@ -1540,11 +1923,44 @@ fn gltf_image_to_rgba(img: &gltf::image::Data) -> Vec<u8> {
             }
             out
         }
+        gltf::image::Format::R8 => {
+            let mut out = Vec::with_capacity(img.pixels.len() * 4);
+            for &g in &img.pixels {
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+            out
+        }
+        gltf::image::Format::R8G8 => {
+            let mut out = Vec::with_capacity((img.pixels.len() / 2) * 4);
+            for ga in img.pixels.as_chunks::<2>().0 {
+                out.extend_from_slice(&[ga[0], ga[0], ga[0], ga[1]]);
+            }
+            out
+        }
+        gltf::image::Format::R16G16B16 => {
+            let mut out = Vec::with_capacity((img.pixels.len() / 6) * 4);
+            for px in img.pixels.as_chunks::<6>().0 {
+                out.extend_from_slice(&[px[1], px[3], px[5], 255]);
+            }
+            out
+        }
+        gltf::image::Format::R16G16B16A16 => {
+            let mut out = Vec::with_capacity((img.pixels.len() / 8) * 4);
+            for px in img.pixels.as_chunks::<8>().0 {
+                out.extend_from_slice(&[px[1], px[3], px[5], px[7]]);
+            }
+            out
+        }
         _ => Vec::new(),
     }
 }
 
-fn upload_glb_mesh(device: &wgpu::Device, queue: &wgpu::Queue, asset: &LoadedGlbAsset) -> GpuMesh {
+fn upload_glb_mesh(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    target_format: wgpu::TextureFormat,
+    asset: &LoadedGlbAsset,
+) -> GpuMesh {
     let vertex_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("hybrid-mesh-vb"),
         contents: bytemuck::cast_slice(&asset.vertices),
@@ -1582,6 +1998,12 @@ fn upload_glb_mesh(device: &wgpu::Device, queue: &wgpu::Queue, asset: &LoadedGlb
         usage: wgpu::BufferUsages::VERTEX,
     });
 
+    // Match target sRGB-ness so unlit `.glb` textures render at full photo brightness on Bgra8Unorm.
+    let albedo_format = if target_format.is_srgb() {
+        wgpu::TextureFormat::Rgba8UnormSrgb
+    } else {
+        wgpu::TextureFormat::Rgba8Unorm
+    };
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("hybrid-albedo"),
         size: wgpu::Extent3d {
@@ -1592,7 +2014,7 @@ fn upload_glb_mesh(device: &wgpu::Device, queue: &wgpu::Queue, asset: &LoadedGlb
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        format: albedo_format,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });

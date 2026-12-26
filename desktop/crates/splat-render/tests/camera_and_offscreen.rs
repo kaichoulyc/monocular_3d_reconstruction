@@ -387,3 +387,185 @@ fn test_hybrid_manifest_parses_nested_camera_and_aliases() {
     assert_eq!(hybrid.items[1].base_pos, [1.5, -2.5, 15.0]);
     assert!((hybrid.items[1].base_scale - 1.2).abs() < 1e-4);
 }
+
+fn build_minimal_glb_bytes(positions_gltf: &[[f32; 3]]) -> Vec<u8> {
+    let mut bin = Vec::new();
+    for p in positions_gltf {
+        for v in p {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let idx_offset = bin.len();
+    for i in 0u32..3 {
+        bin.extend_from_slice(&i.to_le_bytes());
+    }
+    let json = format!(
+        r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":{}}},{{"buffer":0,"byteOffset":{},"byteLength":12}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[-2,-2,-10],"max":[2,2,-10]}},{{"bufferView":1,"componentType":5125,"count":3,"type":"SCALAR"}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"indices":1}}]}}],"nodes":[{{"mesh":0}}],"scenes":[{{"nodes":[0]}}],"scene":0}}"#,
+        bin.len(),
+        idx_offset,
+        idx_offset
+    );
+    let mut json_bytes = json.into_bytes();
+    while json_bytes.len() % 4 != 0 {
+        json_bytes.push(b' ');
+    }
+    while bin.len() % 4 != 0 {
+        bin.push(0);
+    }
+    let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(b"glTF");
+    out.extend_from_slice(&2u32.to_le_bytes());
+    out.extend_from_slice(&(total_len as u32).to_le_bytes());
+    out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"JSON");
+    out.extend_from_slice(&json_bytes);
+    out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"BIN\0");
+    out.extend_from_slice(&bin);
+    out
+}
+
+#[test]
+fn test_hybrid_lighting_renders_additive_halo_and_cone() {
+    use splat_render::{CameraPose, HybridRenderer, LightEmitter};
+
+    let (device, queue) = headless_device_queue();
+    let mut hybrid = HybridRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    hybrid.clear_color = wgpu::Color::BLACK;
+    hybrid.effects.light_boost = 1.5;
+    hybrid.effects.lights.push(LightEmitter {
+        id: "hl_0".to_string(),
+        kind: "headlight".to_string(),
+        preset: "headlight_flare".to_string(),
+        position_cv: [0.0, 0.0, 20.0],
+        color_rgb: [1.0, 0.9, 0.7],
+        radius_m: 1.0,
+        intensity: 1.6,
+        amplitude: 0.15,
+        speed: 1.0,
+        phase: 0.0,
+        halo_size: 2.5,
+        cone: true,
+        cone_length_m: 8.0,
+        cone_angle_rad: 0.35,
+        cone_yaw_deg: 0.0,
+        cone_pitch_deg: 0.0,
+        ray_intensity: 1.2,
+        ray_speed: 1.0,
+        enabled: true,
+        source_label: "test".to_string(),
+    });
+
+    let pose = CameraPose {
+        position: [0.0, 0.0, 0.0],
+        target: [0.0, 0.0, 20.0],
+        fov_deg: 45.0,
+    };
+    let rgba = hybrid
+        .render_offscreen_rgba(&device, &queue, &pose, (128, 128))
+        .expect("render lit hybrid scene");
+    let bright_pixels = rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[0] > 80 || px[1] > 80 || px[2] > 80)
+        .count();
+    assert!(
+        bright_pixels > 40,
+        "expected bright additive halo/cone pixels, got {bright_pixels}"
+    );
+}
+
+#[test]
+fn test_hybrid_mesh_and_splat_toggle_renders_both() {
+    use splat_core::{export_metric_ply, Gaussians3D};
+    use splat_render::{HybridRenderer, ObjectDisplayMode};
+
+    let tmp_dir = std::env::temp_dir().join("splat_render_mesh_splat_toggle_test");
+    let obj_dir = tmp_dir.join("objects");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&obj_dir).unwrap();
+
+    // Minimal triangle in glTF Y-up at z = -10.0 -> OpenCV z = +10.0.
+    let glb_bytes =
+        build_minimal_glb_bytes(&[[-2.0, -2.0, -10.0], [2.0, -2.0, -10.0], [0.0, 2.0, -10.0]]);
+    std::fs::write(obj_dir.join("obj_0.glb"), glb_bytes).unwrap();
+
+    // Minimal splat PLY at OpenCV z = +10.0 (metric radius ~1.5m via sx = 128 / (2 * 128) = 0.5).
+    let g = Gaussians3D {
+        means: vec![[0.0, 0.0, 10.0]],
+        scales: vec![[3.0, 3.0, 0.5]],
+        quats: vec![[1.0, 0.0, 0.0, 0.0]],
+        colors_lin: vec![[0.95, 0.2, 0.2]],
+        opacities: vec![0.99],
+    };
+    export_metric_ply(&g, 128.0, 128, 128, &obj_dir.join("obj_0_splat.ply")).unwrap();
+
+    let manifest_path = tmp_dir.join("scene.json");
+    std::fs::write(
+        &manifest_path,
+        r#"{
+            "schema_version": 1,
+            "camera": { "fov_y_deg": 45.0, "focal_px": 800.0, "image_hw": [128, 128], "pivot_depth_m": 10.0 },
+            "objects": [{
+                "id": "obj_0",
+                "label": "car",
+                "glb_file": "objects/obj_0.glb",
+                "splat_file": "objects/obj_0_splat.ply",
+                "depth_m": 10.0,
+                "display": "mesh"
+            }]
+        }"#,
+    )
+    .unwrap();
+
+    let (device, queue) = headless_device_queue();
+    let mut hybrid = HybridRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    hybrid.clear_color = wgpu::Color::BLACK;
+    hybrid
+        .load_scene_json(&device, &queue, &manifest_path)
+        .expect("load mesh+splat scene.json");
+    assert_eq!(hybrid.loaded_mesh_count(), 1);
+    assert_eq!(hybrid.loaded_object_splat_count(), 0);
+
+    let pose = hybrid.home_camera_pose();
+    let count_lit = |buf: &[u8]| {
+        buf.as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[0] > 30 || px[1] > 30 || px[2] > 30)
+            .count()
+    };
+
+    let mesh_rgba = hybrid
+        .render_offscreen_rgba(&device, &queue, &pose, (128, 128))
+        .expect("mesh render");
+    assert!(
+        count_lit(&mesh_rgba) > 100,
+        "expected visible GLB mesh pixels, got {}",
+        count_lit(&mesh_rgba)
+    );
+
+    // Switch item from Mesh -> Splat and load per-object splat layer.
+    hybrid.items[0].display = ObjectDisplayMode::Splat;
+    hybrid.ensure_object_splat_loaded(&device, &queue, "obj_0");
+    assert_eq!(hybrid.loaded_object_splat_count(), 1);
+    let splat_rgba = hybrid
+        .render_offscreen_rgba(&device, &queue, &pose, (128, 128))
+        .expect("splat render");
+    assert!(
+        count_lit(&splat_rgba) > 10,
+        "expected visible object splat pixels, got {}",
+        count_lit(&splat_rgba)
+    );
+
+    // Switch item Off -> cleared to black.
+    hybrid.items[0].display = ObjectDisplayMode::Off;
+    let off_rgba = hybrid
+        .render_offscreen_rgba(&device, &queue, &pose, (128, 128))
+        .expect("off render");
+    assert_eq!(count_lit(&off_rgba), 0);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

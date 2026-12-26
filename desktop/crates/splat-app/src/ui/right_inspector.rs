@@ -715,8 +715,15 @@ fn render_hybrid_inspector(
     let mut patch_updates: HashMap<String, String> = HashMap::new();
     if let Some(bm) = batch_mode {
         for item in &mut state.hybrid_ui.items {
-            item.display = bm;
-            patch_updates.insert(item.id.clone(), bm.as_str().to_string());
+            let allowed = match bm {
+                ObjectDisplayMode::Mesh => item.has_mesh,
+                ObjectDisplayMode::Splat => item.has_splat,
+                ObjectDisplayMode::Off => true,
+            };
+            if allowed {
+                item.display = bm;
+                patch_updates.insert(item.id.clone(), bm.as_str().to_string());
+            }
         }
         actions.sync_hybrid_modes = true;
     }

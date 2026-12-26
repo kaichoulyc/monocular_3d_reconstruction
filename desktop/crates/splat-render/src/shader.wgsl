@@ -250,20 +250,25 @@ fn vs_main(in: SplatInstance) -> VertexOutput {
         rgb += eval_sh_rest(idx, sh_deg, dir);
     }
 
-    // Dynamic light emissive glow modulation from Hybrid 3D LightEmitters.
+    // Dynamic light emissive glow modulation matching splatEffectsDyno.js (dual-lobe highlight-preserving bounce).
     let light_count = u32(u.fx_params.w + 0.5);
     if light_count > 0u {
-        let n_lights = min(light_count, 32u);
+        let n_lights = min(light_count, 64u);
+        var fx_add = vec3<f32>(0.0, 0.0, 0.0);
         for (var li = 0u; li < n_lights; li = li + 1u) {
             let l = lights_buf[li];
+            let r = max(l.pos_and_radius.w, 0.01);
+            let r2 = r * r;
             let dvec = world_pos - l.pos_and_radius.xyz;
-            let dist2 = dot(dvec, dvec);
-            let r2 = max(l.pos_and_radius.w * l.pos_and_radius.w, 0.01);
-            if dist2 < r2 * 4.0 {
-                let falloff = exp(-dist2 / r2);
-                rgb += l.color_and_energy.rgb * (l.color_and_energy.w * u.fx_params.z * falloff);
+            let d2 = dot(dvec, dvec);
+            if d2 < r2 * 12.25 && l.color_and_energy.w > 0.001 {
+                let inv_r2 = 1.0 / r2;
+                let att_core = exp(-1.1 * d2 * inv_r2);
+                let att_bounce = 0.42 * exp(-0.22 * d2 * inv_r2);
+                fx_add += l.color_and_energy.rgb * (l.color_and_energy.w * (att_core + att_bounce));
             }
         }
+        rgb += fx_add * (0.45 + 0.55 * (vec3<f32>(1.0) - clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0))));
     }
 
     let z_ndc = select(
