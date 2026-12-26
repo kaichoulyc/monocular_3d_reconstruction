@@ -8,12 +8,12 @@ Every major change should be commited.
 
 ## Documentation Sync Policy
 
-- Any commit that modifies code, UI, launchers, dependencies, or tests
-  (`splat_studio/`, `web/`, `frontend/`, `desktop/`, `tools/`, `run.ps1`,
-  `run.bat`, `pyproject.toml`, `Makefile`, `tests/`) MUST update the relevant
-  files in `docs/kb/` (`tools.md`, `decisions.md`, `run-history.md`,
-  `features/*.md`, `README.md`), `README.md` (when user-facing), and
-  `THIRD_PARTY_NOTICES.md` (when models/licenses change) in the same commit.
+- Any commit that modifies code, UI, dependencies, or tests
+  (`splat_studio/`, `desktop/`, `tools/`, `pyproject.toml`, `Makefile`,
+  `tests/`) MUST update the relevant files in `docs/kb/` (`tools.md`,
+  `decisions.md`, `run-history.md`, `features/*.md`, `README.md`),
+  `README.md` (when user-facing), and `THIRD_PARTY_NOTICES.md` (when
+  models/licenses change) in the same commit.
 - **README & Model Licenses:**
   - Whenever a main or user-facing feature, workflow, mode, viewer capability,
     or CLI capability is added or meaningfully changed, update `README.md`

@@ -1,4 +1,4 @@
-"""Bridge invoking isolated ``tools/gs_refine`` for Full Scene Web UI jobs."""
+"""Bridge invoking isolated ``tools/gs_refine`` for Full Scene jobs."""
 
 from __future__ import annotations
 
@@ -357,7 +357,7 @@ def pack_full_sh_ply_to_splat(
     """Convert a metric Full-SH ``gs-refine`` ``.ply`` to viewer ``.splat``.
 
     Applies the exact ``diag(2*f/W, 2*f/H, 1)`` NDC scaling expected by
-    ``web/viewer.js`` and preserves sRGB directly without double gamma.
+    the viewer and preserves sRGB directly without double gamma.
 
     Args:
         ply_path: Path to the metric binary Full-SH ``.ply`` file.

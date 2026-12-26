@@ -1,6 +1,6 @@
 # Subject Focus (`Focus` / Layered Mode)
 
-Verified against: `ce4a872` (+ `Edge softness` `0..30px` & `Refine Edges (BiRefNet)` rerun)
+Verified against: `54443f8`
 
 ## Purpose
 
@@ -12,12 +12,12 @@ Verified against: `ce4a872` (+ `Edge softness` `0..30px` & `Refine Edges (BiRefN
    - Validates and loads the image via `read_image` (EXIF transpose, focal length extraction from EXIF tags `41989`/`37386` with 30 mm fallback).
    - `SubjectMattingModel` (`splat_studio/layered/matting.py`) runs **BiRefNet** (`ZhengPeng7/BiRefNet`) to generate an 8-bit grayscale subject alpha mask and computes `coverage` / `is_no_subject`.
    - The job pauses at `phase="awaiting_mask"`, exposing `GET /api/jobs/{id}/mask`.
-2. **Interactive Mask Refinement, SAM 3 & Background Defocus (`web/mask_editor.js`, `splat_studio/layered/sam3_refine.py`, `splat_studio/layered/defocus.py`):**
-   - Users inspect the mask in `Overlay`, `Cutout`, or `Defocus` mode, paint with `Add` / `Erase` brushes (with `Undo` / `Reset`), tune morphological `Edge grow` (`-10..+10px`) and Gaussian `Edge softness` (`0..30px`, rendered via a 2-pass `O(1)` sliding-window box blur in `web/mask_editor.js`), click **Refine Edges (BiRefNet)** (`POST /api/jobs/{id}/refine-birefnet`) to rerun BiRefNet tightly around their fixed subject mask, and choose `Inpaint` vs. `No inpaint`.
+2. **Interactive Mask Refinement, SAM 3 & Background Defocus (`splat-app/src/mask_canvas.rs`, `splat-core/src/defocus.rs`, `splat_studio/layered/sam3_refine.py`, `splat_studio/layered/defocus.py`):**
+   - Users inspect the mask in `Overlay`, `Cutout`, or `Defocus` mode, paint with `Add` / `Erase` brushes (single-click dabs, 20-step `Undo` / `Reset`), tune morphological `Edge grow` (`-10..+10px`) and Gaussian `Edge softness` (`0..30px`), click **Refine Edges (BiRefNet)** (`POST /api/jobs/{id}/refine-birefnet`) to rerun BiRefNet tightly around their fixed subject mask, and choose `Inpaint` vs. `No inpaint`.
    - **SAM 3 refinement (`Tool Mode: SAM 3`, requires `transformers>=5.0` and gated `facebook/sam3` access):** Uses a two-step **Select, then Act** workflow so users never juggle nested `+ Add`/`− Remove` and `+ Include`/`− Exclude` toggles:
      - **1. Select object** — either via **multi-point prompts (`Sam3TrackerModel`)** (left-click cyan **Pick** / right-click amber **Trim** pins; click an existing pin to remove it; cached image embeddings) or **concept / instance prompts (`Sam3Model`)** (`POST /api/jobs/{id}/sam-text`, clickable `#1 · 94%` chips, `All` / `None`). Active selections render as a bright **cyan highlight + contour outline** over the current mask view.
      - **2. Apply to subject** — click **`Add to Subject`**, **`Remove from Subject`**, or **`Replace Subject`** (hovering any button live-previews the exact resulting mask before committing). Committing pushes a single snapshot onto the 20-step `Undo` stack; `Escape` clears an active selection. `Sam3Refiner.unload()` always releases GPU VRAM before Phase 2 3D reconstruction starts.
-   - Users can adjust **Background defocus** strength (`0%–100%`, default `50%`) to preview out-of-focus non-subject regions in real time (downsampled `O(1)` sliding-window normalized-convolution blur in `web/mask_editor.js`, auto-switching to `Defocus` view on slider drag) and click **Export Focus PNG** (`POST /api/jobs/{id}/focus-image`) to download a full-resolution lossless PNG (`<name>-focus.png`) with the sharp subject composited over a halo-free defocused background. Exporting keeps the job paused in `awaiting_mask` (refreshing `_paused_at`) without modifying the stored mask or affecting 3D reconstruction (which remains sharp).
+   - Users can adjust **Background defocus** strength (`0%–100%`, default `50%`) to preview out-of-focus non-subject regions in real time (single-pass normalized-convolution bilinear preview in `splat-core/src/defocus.rs` / `mask_canvas.rs`) and click **Export Focus PNG** (`POST /api/jobs/{id}/focus-image`) to download a full-resolution lossless PNG (`<name>-focus.png`) with the sharp subject composited over a halo-free defocused background. Exporting keeps the job paused in `awaiting_mask` (refreshing `_paused_at`) without modifying the stored mask or affecting 3D reconstruction (which remains sharp).
    - Users can also switch the paused job to `Full Scene` before resuming.
 3. **Phase 2 — Sequential Reconstruction (`POST /api/jobs/{id}/reconstruct`):**
    - `LayeredRunner.reconstruct` (`splat_studio/layered/pipeline.py`) runs each heavy stage sequentially with explicit unloading and `torch.cuda.empty_cache()` between stages:
@@ -55,6 +55,6 @@ Verified against: `ce4a872` (+ `Edge softness` `0..30px` & `Refine Edges (BiRefN
 
 ## Fallbacks & Failure Modes
 
-- Setting `SPLAT_MOGE_VERSION=2` falls back cleanly to `microsoft/moge-2-vitl-normal` (also used as the parity oracle for Desktop ONNX export).
+- Setting `SPLAT_MOGE_VERSION=2` falls back cleanly to `microsoft/moge-2-vitl-normal`.
 - If BiRefNet detects almost no foreground (`is_no_subject`), the Mask Preview shows a warning banner letting the user paint manually or switch to `Full Scene`.
-- In the standalone native Rust Desktop app (`desktop/`), `Subject Focus` mirrors this architecture using ONNX Runtime (`birefnet.onnx`, `lama.onnx`, `moge2.onnx`).
+- All inference runs in the headless Python/CUDA backend (`splat_studio/`); standalone desktop ONNX inference (`splat-infer`) was retired in `0d7a65d`.

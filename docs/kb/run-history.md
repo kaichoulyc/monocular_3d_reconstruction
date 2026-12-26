@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `462039c (+ telemetry stage grid fix)`
+Verified against: `54443f8`
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -853,3 +853,16 @@ Verified against: `462039c (+ telemetry stage grid fix)`
   - `cargo fmt --manifest-path desktop/Cargo.toml --all --check`: **passed**.
   - `cargo clippy --workspace --all-targets --manifest-path desktop/Cargo.toml -- -D warnings`: **passed (0 warnings)**.
   - `cargo test --workspace --manifest-path desktop/Cargo.toml`: **`253 passed, 0 failed, 1 ignored`** (including `stage_card_grid_layout_fits_within_available_width` and `expanded_telemetry_bar_keeps_all_stage_cards_inside_viewport`).
+
+## 2026-12-26 (`7ae5e9c`..`54443f8`) — Retire Web UI, Shell Launchers, Standalone ONNX Stack & Installers
+- **Commits**: `7ae5e9c` (relocate `assets/example.webp`), `4851276` (`splat-core` ONNX removal + `config.rs`/`math.rs`), `560f9cf` (retire `web/`, `frontend/`, `run.ps1`, `run.bat`, `export_desktop_onnx.py`, `serve.py`, `/api/video/*`), `92687a8` (`splat-render`/`splat-video` on `Spv1Scene` + trimmed `BridgeStatus`), `0d7a65d` (retire `splat-infer`, `splat-models`, `ModelSetup`, `desktop/installer/`, `docs/desktop-build-and-ship.md`), `54443f8` (reset device badge to `Offline` when bridge disabled).
+- **Stale doc comment cleanup**: Removed `and web/viewer.js` from `desktop/crates/splat-core/src/spv1.rs:3` and `Web UI` / `web/viewer.js` from `splat_studio/layered/gs_refine_bridge.py:1,360` (strictly comment-only).
+- **Docs sync**: Updated `AGENTS.md`, `README.md`, `THIRD_PARTY_NOTICES.md`, `docs/kb/{README,tools,decisions,run-history}.md`, and all 6 guides under `docs/kb/features/` (`Verified against: 54443f8`).
+- **Quality gates (Windows x64, main repo venvs with `PYTHONPATH=.`)**:
+  - **Root Python (`splat_studio`, `tests`):** `ruff format --check` **passed** (`67` files), `ruff check` **passed**, `mypy` **passed** (`67` source files), `pytest -v` **`185 passed, 1 skipped`** (`13.55s`).
+  - **`tools/gs_refine` (Python `3.10.21`):** `ruff check` **passed**, `mypy` **passed** (`29` source files), `pytest -v` **`123 passed, 2 skipped, 2 warnings`** (`9.90s`). `ruff format --check` flagged 1 preexisting line (`tools/gs_refine/gs_refine/objects.py:529`, from `3e4a1e4`, under `ruff 0.17.7`); left untouched in this docs commit.
+  - **Rust workspace (5 crates: `splat-app`, `splat-bridge`, `splat-core`, `splat-render`, `splat-video`):** `cargo fmt --all --check` **passed**, `cargo clippy --workspace --all-targets -- -D warnings` **passed** (`0` warnings), `cargo test --workspace` **`204 passed, 0 failed, 0 ignored`** (`splat-app`: `31` unit + `52` `mask_canvas`, `splat-bridge`: `11`, `splat-core`: `45`, `splat-render`: `7` unit + `45` `camera_and_offscreen`, `splat-video`: `2` unit + `11` `orbit_and_encode`). (Note: on Windows, parallel `wgpu`/DX12 tests in `splat-render` can occasionally hit a transient `0xc0000005` access violation; re-run with `-- --test-threads=1` if encountered.)
+- **End-to-end smoke check (`desktop/target/release/splat-studio.exe`, `26,469,376` bytes)**:
+  - **Auto-start & clean shutdown (`SPLAT_STUDIO_ROOT=C:\Users\Ruste\projects\gausian_splatting`):** Port `8765` free before launch; app launched (`PID 21844`, `MainWindowTitle: 'Splat Studio'`, no `ModelSetup` screen), auto-started the Python backend in `2s` (`PID 25736` listening on `127.0.0.1:8765`). `CloseMainWindow()` returned `True`, `WaitForExit(5000)` returned `True`, port `8765` listeners after: `0`, uvicorn processes after: `0`. (Note: that run pointed at the main repo checkout on `f47d2eb`, so its `GET /` returned legacy HTML and `/api/status` included `ffmpeg_available`/`example`.)
+  - **Worktree headless backend check (`splat_studio.server:app` from worktree via main venv Python, `PYTHONPATH=<worktree>`):** Ready after `1s`; `GET /` returned `{"service":"splat-studio","status":"ok"}`; `GET /api/status` returned `ready: true`, `device: "cuda"`, `sam3d_available: true`, `sam3_available: true`, `ffmpeg_available` absent (`False`), `example` absent (`False`). Launched `splat-studio.exe` against the live worktree backend (`Title='Splat Studio'`, alive after `3s`), closed cleanly via `CloseMainWindow()` (`WaitForExit(5000): True`), stopped test server, port `8765` listeners after: `0`, uvicorn processes after: `0`.
+  - **Manual GUI click-checks left for user:** Interactive photo upload → Focus/Mask Editor/SAM 3/Defocus → Reconstruct 3D → Hybrid 3D object picking/Flow Brush/MP4 export inside the desktop window.

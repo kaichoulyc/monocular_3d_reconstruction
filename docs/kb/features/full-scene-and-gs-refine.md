@@ -1,21 +1,21 @@
 # Full Scene & Standalone `gs-refine` CLI
 
-Verified against: `b06eb85`
+Verified against: `54443f8`
 
 ## Purpose
 
-**Full Scene** (`mode="full"`) reconstructs an entire photograph into a photorealistic, anti-aliased, degree-3 Spherical Harmonics (SH-3) 3D Gaussian scene. In the Python Web UI on CUDA (when `tools/gs_refine/.venv` is synced), it delegates to the isolated **`gs-refine`** optimization pipeline (`tools/gs_refine/`), supporting high-resolution tiled fitting, parallax-matched **Difix3D+** novel-view refinement, and optional multi-object **SAM 3D** / **FlexiCubes** reconstruction. On CPU-only systems (or with `SPLAT_FULL_BACKEND=legacy`), it falls back to single-pass **MoGe-3** + tilt-aware **LaMa** border outpainting.
+**Full Scene** (`mode="full"`) reconstructs an entire photograph into a photorealistic, anti-aliased, degree-3 Spherical Harmonics (SH-3) 3D Gaussian scene. On CUDA (when `tools/gs_refine/.venv` is synced), the Python backend delegates to the isolated **`gs-refine`** optimization pipeline (`tools/gs_refine/`), supporting high-resolution tiled fitting, parallax-matched **Difix3D+** novel-view refinement, and optional multi-object **SAM 3D** / **FlexiCubes** reconstruction. On CPU-only systems (or with `SPLAT_FULL_BACKEND=legacy`), it falls back to single-pass **MoGe-3** + tilt-aware **LaMa** border outpainting.
 
 ## End-to-End Pipeline & Data Flow
 
-### Web UI Subprocess Bridge (`splat_studio/layered/gs_refine_bridge.py`)
+### Subprocess Bridge (`splat_studio/layered/gs_refine_bridge.py`)
 
 - Checks CUDA availability and `tools/gs_refine/.venv`; strips `VIRTUAL_ENV` from the child process so root Python `3.12` (`torch 2.8.0+cu128`) and `tools/gs_refine/` Python `3.10` (`torch 2.4.1+cu124`, prebuilt `gsplat==1.5.3`) stay strictly isolated.
 - Quality presets:
   - **`fast` (`1024px`):** Single-pass full-frame optimization without tiling.
   - **`high` (`2560px`, default):** `--tiled` with `1.5M` max splats (`2.0M` when `--auto-objects` is enabled).
   - **`full` (Full Frame):** `--tiled` up to native camera resolution with `2.0M` max splats.
-- Streams stderr progress stages (`objects`, `geometry`, `warm_fit`, `refine`, `pack`, `preview`) back into `GET /api/jobs/{id}` (`fullStages` in `web/workflow.js`).
+- Streams stderr progress stages (`objects`, `geometry`, `warm_fit`, `refine`, `pack`, `preview`) back into `GET /api/jobs/{id}` (rendered by `splat-app/src/ui/telemetry_bar.rs`).
 - Converts the retained lossless SH-3 `.ply` into:
   - `SPV1` (`ewa_filter=0.3`, default cap `2,500,000` so `high`/`full` scenes render 100% of their splats with view-dependent SH-3 lighting),
   - Legacy 32-byte `.splat` via `pack_full_sh_ply_to_splat` (applying exact `diag(2*f/W, 2*f/H, 1)` NDC scaling and direct sRGB without double gamma),
@@ -62,6 +62,6 @@ All stages operate in metric OpenCV camera space (`+X` right, `+Y` down, `+Z` fo
 
 ## Fallbacks & Failure Modes
 
-- If CUDA or `tools/gs_refine/.venv` is absent (or `SPLAT_FULL_BACKEND=legacy`), Web UI `Full Scene` automatically falls back to `LayeredRunner.reconstruct_full` (single-pass MoGe-3 + tilt-aware LaMa borders).
+- If CUDA or `tools/gs_refine/.venv` is absent (or `SPLAT_FULL_BACKEND=legacy`), backend `Full Scene` automatically falls back to `LayeredRunner.reconstruct_full` (single-pass MoGe-3 + tilt-aware LaMa borders).
 - Missing `models/big-lama.pt` in CLI mode falls back cleanly to bounded-frustum `pad=0`.
 - Non-commercial upstream licenses apply to **MoGe-3 / MoGe-2** (`CC BY-NC-SA 4.0`), **Difix3D+** (`NVIDIA License`), and **Mask2Former** (`CC BY-NC 4.0`).

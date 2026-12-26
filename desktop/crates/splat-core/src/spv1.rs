@@ -1,6 +1,6 @@
 //! Compact GPU-ready `SPV1` binary packer, parser, and serializer.
 //!
-//! Binary-compatible with `splat_studio/viewer_pack.py` and `web/viewer.js`.
+//! Binary-compatible with `splat_studio/viewer_pack.py`.
 
 use std::f64::consts::PI;
 use std::fs::{self, File};

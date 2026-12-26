@@ -1,6 +1,6 @@
 # Standing Decisions
 
-Verified against: `6d2e4d3 (+ bridge auto-start)`
+Verified against: `54443f8`
 
 1. **Pure MoGe-2 + Self-Contained Gaussian Math (`Splat Studio`)**:
    - All Apple ML-SHARP checkpoints/sources (`third_party/ml-sharp/`), RK3588/RKNN NPU tooling (`tools/`, `rknn*.py`, `Dockerfile.compiler`, `run.sh`), and `push_bg_behind` ("move background to back") options were removed.
@@ -130,3 +130,13 @@ Verified against: `6d2e4d3 (+ bridge auto-start)`
   - glTF Y-up (`objects/*.glb` auto-converted by Blender's importer, `instances[*].position_gltf`, `camera_motion.keyframes`) → Blender Z-up via `Rx(+90°)` `(x, -z, y)`, instance scale `(sx, sz, sy)`, and `rotation_euler = (0, 0, rotation_y)`.
 - **Why `.tmpl` + native Geometry Nodes point-splat fallback**: Keeping `bpy`/`mathutils` inside a `.tmpl` file keeps root `mypy --strict` clean without stubs while allowing `pytest` to compile and unit-test all pure-Python coordinate, camera, light, and binary 3DGS PLY parsing helpers. The native `Mesh to Points` + `Emission` Geometry Nodes fallback guarantees every hybrid scene opens visually even without third-party 3DGS add-ons, while still auto-delegating to KIRI 3DGS if installed.
 - **Security invariant**: Explicit `blender_path` / `--blender-bin` overrides must exist on disk and have a filename stem starting with `blender` (`_is_valid_blender_binary`); arbitrary paths return HTTP `400` / `ValueError`.
+
+## Retirement of Web UI, Standalone ONNX Stack & Installers
+
+25. **Single Unified Native Rust Desktop Studio + Headless Python/CUDA Backend (`7ae5e9c`..`54443f8`)**:
+    - **Decision:** Consolidate Splat Studio onto the 5-crate native Rust desktop app (`desktop/`: `splat-core`, `splat-render`, `splat-video`, `splat-bridge`, `splat-app`) backed by the auto-started headless Python/CUDA `splat_studio` server (`http://127.0.0.1:8765`), retiring all duplicate frontends, launchers, standalone ONNX inference, and consumer installer pipelines.
+    - **Retired:** `frontend/`, `web/` (WebGL 2 viewer, `sort_worker.js`, `mask_editor.js`, `video_export.js`, `workflow.js`, `hybrid.html`), `run.ps1`, `run.bat`, `tools/export_desktop_onnx.py`, `tests/test_export_desktop_onnx.py`, `tests/*.test.mjs`, `splat_studio/layered/video.py` (`/api/video/*` transcode routes), `splat_studio/scene_objects/serve.py`, `desktop/crates/splat-infer/`, `desktop/crates/splat-models/`, `splat-app/src/ui/model_setup.rs`, `desktop/installer/` (NSIS & `.dmg`), `docs/desktop-build-and-ship.md`, and legacy `splat-core` ONNX reconstruction modules (`bg_align.rs`, `lifting.rs`, `moge_post.rs`, `pack.rs`, `ply.rs`, `golden_parity.rs`).
+    - **Relocated / Added:** Shared sample image moved to `assets/example.webp` (`7ae5e9c`). Pure-Rust `config.rs` (`UserConfig` without ONNX fields) and `math.rs` (`percentile_f64`, `quat_from_rot_f64`, `rot_from_quat_f64`, `svd_3x3`) extracted into `splat-core` (`4851276`). `splat-app/src/pipeline_types.rs` holds UI-facing pipeline DTOs (`0d7a65d`).
+    - **Preserved:** `bridge_launcher.rs` auto-start + Win32 Job Object (`KILL_ON_JOB_CLOSE`) / Unix process-group shutdown, `splat_studio/scene_objects/blender_export.py`, `tools/gs_refine/`, `tools/water_flow/`, all `/api/*` endpoints used by `splat-bridge`, and mutually exclusive `cu128`/`cpu` extras in `pyproject.toml`.
+    - **Protocol & rendering cleanup:** `splat-render` and `splat-video` operate purely on `Spv1Scene` (`92687a8`); `GET /` serves `{"service": "splat-studio", "status": "ok"}`; `GET /api/status` and `BridgeStatus` drop `example` and `ffmpeg_available` (`560f9cf`, `92687a8`); disabling the Python bridge resets the top-bar device badge to `Offline` (`54443f8`).
+    - **Supersedes:** Earlier decisions governing `run.ps1`/`run.bat`, Web UI (`#5`, `#17`), `splat-models`/`splat-infer`/ONNX/NSIS/`.dmg` (`#8`), and `mp4-muxer`/WebCodecs (`#23` web transport — C2 smoothing/holds/fade math remains in `splat-video/src/camera_path.rs`).
