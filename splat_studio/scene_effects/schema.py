@@ -120,6 +120,23 @@ class OverlayTransition:
     point_cloud_preset: str = DEFAULT_POINT_CLOUD_PRESET
     point_cloud_continuous_leak: bool = False
 
+    def __post_init__(self) -> None:
+        """Normalize unset or invalid intro/outro modes from legacy flags."""
+        object.__setattr__(
+            self,
+            "intro_mode",
+            _resolve_transition_mode(
+                self.intro_mode, INTRO_MODES, self.enabled
+            ),
+        )
+        object.__setattr__(
+            self,
+            "outro_mode",
+            _resolve_transition_mode(
+                self.outro_mode, OUTRO_MODES, self.outro_enabled
+            ),
+        )
+
 
 @dataclass(frozen=True)
 class CameraMotion:

@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `462039c (+ telemetry stage grid fix)`
+Verified against: `5e02e51 (+ docs sync)`
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -853,3 +853,16 @@ Verified against: `462039c (+ telemetry stage grid fix)`
   - `cargo fmt --manifest-path desktop/Cargo.toml --all --check`: **passed**.
   - `cargo clippy --workspace --all-targets --manifest-path desktop/Cargo.toml -- -D warnings`: **passed (0 warnings)**.
   - `cargo test --workspace --manifest-path desktop/Cargo.toml`: **`253 passed, 0 failed, 1 ignored`** (including `stage_card_grid_layout_fits_within_available_width` and `expanded_telemetry_bar_keeps_all_stage_cards_inside_viewport`).
+
+## 2026-12-26 — MoGe-3 Point-Cloud Presentation & Transitions (`desktop/`, `splat_studio/`)
+- **Commits**: `dbbb6e1`..`5e02e51`, plus Task 10 docs sync & `OverlayTransition.__post_init__` round-trip fix (`splat_studio/scene_effects/schema.py`).
+- **Summary**:
+  - **Bridge & Schema (`dbbb6e1`, `2da648a`, `a641d2e`)**: Added Path 1 point-cloud bookend fields to `OverlayTransition` (`intro_mode`, `outro_mode`, `photo_to_cloud_s`, `point_cloud_preset`, `point_cloud_continuous_leak`), `splat_studio/point_cloud.py` (`MGP1` codec + warm `PointCloudExtractor` with 60s idle TTL and heavy-job unload), and `POST /api/pointcloud/moge3`.
+  - **Core, Bridge Client & Offline Fallback (`0806c66`, `3416029`)**: Added `splat-core/src/point_cloud.rs` (`MGP1` codec, SHA-256 `m3`-first disk cache, `k = 3.0m / center_depth_m` normalization, 5 pairing strategies, `MorphTarget::{Cloud, SinglePoint}` hook), `BridgeClient::extract_moge3_point_cloud`, and `InferenceEngine::extract_moge2_point_cloud` (offline ONNX fallback with EXIF `fov_x`-invariant resize).
+  - **Renderer & Modifier Stack (`c7909bb`, `1c432e5`, `e0be7e0`, `ecf31b2`)**: Added `PointCloudRenderer`, `point_cloud.wgsl`, and `point_cloud_types.rs` (split `<= 16 MB` storage buffers at `1M` points, WBOIT `SoftSolid` with `Rgba16Float`-safe weights, linear HDR `AdditiveGlow` resolve matching sRGB preview and `Rgba8Unorm` export, `1080px`-normalized sizing, 8-slot modifier stack, 4 built-in presets, `PointCloudPresetStore`).
+  - **Video, App Worker & UI (`c3ade4e`, `31b4de8`, `1218e3b`, `1794cdc`, `5e02e51`)**: Added `splat-video/src/point_cloud_video.rs` (`export_point_cloud_mp4`, exact Home endpoints + bell arc), Path 1 Hybrid 3D bookends (`evaluate_bookend_weights`, Home return legs, `composite_bookend_layers_rgba`, `source.*` → `preview_photo` fallback), `PointCloudUiState`, `Point Cloud` tab (`5`, `MoGe-3 CUDA` / `MoGe-2 Local` badges, Single Cloud Mode, wrapping timeline HUD), and Hybrid bookend controls in `video_panel.rs`.
+  - **Task 10 Verification Catch (`splat_studio/scene_effects/schema.py`)**: Added `OverlayTransition.__post_init__` normalizing empty/invalid `intro_mode`/`outro_mode` from `enabled`/`outro_enabled` via `_resolve_transition_mode`, fixing `tests/test_light_fx.py::test_camera_motion_schema_roundtrip` while preserving `tests/test_scene_effects.py` and `tests/test_point_cloud_schema.py`.
+- **Quality gates (Windows x64)**:
+  - Python (shared `.venv`): `ruff format --check` (**75 files already formatted**), `ruff check` (**All checks passed!**), `mypy` (**75 source files, no issues**), `pytest -v` (**212 passed, 0 failed, 1 skipped** in `22.25s`).
+  - Rust: `cargo fmt --all --check` (**EXIT=0**), `cargo clippy --workspace --all-targets -- -D warnings` (**0 warnings**), `cargo test --workspace` (**`293 passed, 0 failed, 1 ignored`**: `splat-app` 42 + 52 `mask_canvas`, `splat-bridge` 12, `splat-core` 65 + 7 `golden_parity`, `splat-infer` 3 + 16 `fallback_and_cancel` + 1 ignored, `splat-models` 3 + 11 `downloader`, `splat-render` 18 + 45 `camera_and_offscreen`, `splat-video` 8 + 11 `orbit_and_encode`).
+  - Frontend isolation: `git diff --name-only 409d7d6..HEAD -- frontend/ web/` returned empty (zero changes).
