@@ -107,6 +107,14 @@ fn jump_free_camera_to(state: &mut AppState, pos: [f32; 3], target: [f32; 3], fo
     state.free_camera.fov_deg = fov_deg.clamp(5.0, 140.0);
 }
 
+/// Return whether `state.hybrid_ui.effects` is safe to persist to the active scene directory.
+///
+/// Guards against overwriting a newly selected scene's `effects.json` with stale effects
+/// from the previous scene while `state.hybrid_ui.needs_reload` is still `true`.
+pub fn can_save_local_effects(state: &AppState) -> bool {
+    state.hybrid_ui.scene_json_path.is_some() && !state.hybrid_ui.needs_reload
+}
+
 /// Render the embedded Camera Motion & MP4 Export controls.
 pub fn render_video_panel(
     ui: &mut egui::Ui,
@@ -118,11 +126,15 @@ pub fn render_video_panel(
     let mut fx_dirty = false;
     let mut discrete_fx_dirty = false;
     let has_photo = state.has_photo();
-    let local_scene_dir = state
-        .hybrid_ui
-        .scene_json_path
-        .as_ref()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    let local_scene_dir = can_save_local_effects(state)
+        .then(|| {
+            state
+                .hybrid_ui
+                .scene_json_path
+                .as_ref()
+                .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        })
+        .flatten();
     let motion_dur = state.video_options.duration_sec.max(1) as f32;
     let cur_pose_gltf = pose_cv_to_gltf(current_camera_pose_for_view(state, is_hybrid));
     let home_gltf = pose_cv_to_gltf(home_camera_pose_cv(state, is_hybrid));
@@ -361,6 +373,7 @@ pub fn render_video_panel(
         ui.checkbox(&mut state.show_path_overlay, "Show path overlay");
 
         if let Some((p, t, f)) = jump_to {
+            state.stop_camera_preview(false);
             if !is_hybrid {
                 state.camera_mode = CameraMode::Free3D;
             }

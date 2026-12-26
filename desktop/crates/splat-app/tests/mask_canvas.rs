@@ -1872,3 +1872,21 @@ fn test_stop_camera_preview_on_tab_switch_resets_compare_opacity() {
     assert_eq!(state.compare_opacity, 0.0);
     assert_eq!(state.free_camera.target, [5.0, 1.0, -3.0]);
 }
+
+#[test]
+fn test_can_save_local_effects_guards_needs_reload() {
+    use splat_app::ui::video_panel::can_save_local_effects;
+
+    let mut state = AppState::new();
+    assert!(!can_save_local_effects(&state));
+
+    state.hybrid_ui.scene_json_path = Some(PathBuf::from("hybrid/scene.json"));
+    state.hybrid_ui.needs_reload = true;
+    assert!(
+        !can_save_local_effects(&state),
+        "must not overwrite new scene effects.json while needs_reload is true"
+    );
+
+    state.hybrid_ui.needs_reload = false;
+    assert!(can_save_local_effects(&state));
+}
