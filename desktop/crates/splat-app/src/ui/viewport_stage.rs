@@ -395,6 +395,7 @@ impl ViewportResources {
             hyb.selected_id = state.hybrid_ui.selected_id.clone();
             hyb.hovered_id = state.hybrid_ui.hovered_id.clone();
             hyb.effects = state.hybrid_ui.effects.clone();
+            hyb.flow_map_rev = state.hybrid_ui.flow_map_rev;
             let mut need_splat_load = Vec::new();
             for st_item in &state.hybrid_ui.items {
                 if let Some(h_item) = hyb.items.iter_mut().find(|i| i.id == st_item.id) {

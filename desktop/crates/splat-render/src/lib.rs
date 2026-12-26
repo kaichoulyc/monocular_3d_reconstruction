@@ -24,6 +24,7 @@ pub use hybrid_types::{
 };
 pub use renderer::{
     create_headless_device, opencv_look_at_rot, RenderError, SplatFxLight, SplatRenderer,
+    SplatWaterUniforms,
 };
 pub use sort::{
     camera_pos_changed, sort_splats_depth, view_dir_changed, AsyncSplatSorter, SortScratch,

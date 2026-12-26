@@ -2174,3 +2174,516 @@ fn test_pick_object_triangle_precision_and_mode_gating() {
         );
     }
 }
+
+fn make_water_test_spv1(
+    means: Vec<[f32; 3]>,
+    colors_lin: Vec<[f32; 3]>,
+    opacities: Vec<f32>,
+    layer_flags: Vec<u32>,
+) -> splat_core::Spv1Scene {
+    let n = means.len();
+    let packed = pack_scene(
+        &Gaussians3D {
+            means,
+            scales: vec![[0.25, 0.25, 0.05]; n],
+            quats: vec![[1.0, 0.0, 0.0, 0.0]; n],
+            colors_lin,
+            opacities,
+        },
+        10,
+        (1.0, 1.0),
+        (128, 128, 128.0),
+    );
+    let mut spv = splat_core::convert_packed_splat_to_spv1(&packed).expect("convert to spv1");
+    spv.layer_flags = layer_flags;
+    spv
+}
+
+#[test]
+fn test_water_shader_isolates_masked_pixels_below_horizon() {
+    use splat_render::{CameraPose, SplatWaterUniforms};
+
+    let (device, queue) = headless_device_queue();
+    let mut renderer = SplatRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    renderer.set_clear_color(wgpu::Color::BLACK);
+
+    // Both splats sit strictly below horizon (world_pos.y > 0 in OpenCV +Y down).
+    // With focal=128, img=128x128, z=4.0:
+    //   x=-1.0, y=0.5 -> fx_uv = (0.25, 0.625) (left half, unmasked flow_map.a = 0)
+    //   x=+1.0, y=0.5 -> fx_uv = (0.75, 0.625) (right half, masked flow_map.a = 255)
+    let spv = make_water_test_spv1(
+        vec![[-1.0, 0.5, 4.0], [1.0, 0.5, 4.0]],
+        vec![[0.85, 0.85, 0.9], [0.85, 0.85, 0.9]],
+        vec![0.99, 0.99],
+        vec![0, 0],
+    );
+    renderer.upload_spv1(&device, &queue, &spv);
+
+    // 4x2 RGBA flow map: left half transparent [128,128,0,0], right half masked [255,128,200,255].
+    let mut flow_rgba = vec![0u8; 4 * 2 * 4];
+    for y in 0..2 {
+        for x in 0..4 {
+            let off = (y * 4 + x) * 4;
+            if x < 2 {
+                flow_rgba[off..off + 4].copy_from_slice(&[128, 128, 0, 0]);
+            } else {
+                flow_rgba[off..off + 4].copy_from_slice(&[255, 128, 200, 255]);
+            }
+        }
+    }
+    renderer.upload_flow_map_rgba(&device, &queue, &flow_rgba, 4, 2);
+
+    let pose = CameraPose {
+        position: [0.0, 0.0, 0.0],
+        target: [0.0, 0.0, 4.0],
+        fov_deg: (2.0 * (64.0_f32 / 128.0).atan()).to_degrees(),
+    };
+    let size = (128u32, 128u32);
+
+    renderer.set_water_uniforms(SplatWaterUniforms {
+        enabled: false,
+        mode: 1,
+        speed: 2.0,
+        amplitude: 1.5,
+        advection_blend: 0.75,
+        shimmer: 0.5,
+        loop_duration_s: 4.0,
+        time_s: 0.0,
+        focal_px: 128.0,
+        img_w: 128.0,
+        img_h: 128.0,
+    });
+    let img_off = renderer
+        .render_offscreen_pose_rgba(&device, &queue, &pose, size)
+        .expect("render water off");
+
+    renderer.set_water_uniforms(SplatWaterUniforms {
+        enabled: true,
+        mode: 1,
+        speed: 2.0,
+        amplitude: 1.5,
+        advection_blend: 0.75,
+        shimmer: 0.5,
+        loop_duration_s: 4.0,
+        time_s: 0.0,
+        focal_px: 128.0,
+        img_w: 128.0,
+        img_h: 128.0,
+    });
+    let img_t0 = renderer
+        .render_offscreen_pose_rgba(&device, &queue, &pose, size)
+        .expect("render water t=0");
+
+    renderer.set_water_uniforms(SplatWaterUniforms {
+        enabled: true,
+        mode: 1,
+        speed: 2.0,
+        amplitude: 1.5,
+        advection_blend: 0.75,
+        shimmer: 0.5,
+        loop_duration_s: 4.0,
+        time_s: 1.0,
+        focal_px: 128.0,
+        img_w: 128.0,
+        img_h: 128.0,
+    });
+    let img_t1 = renderer
+        .render_offscreen_pose_rgba(&device, &queue, &pose, size)
+        .expect("render water t=1");
+
+    // Left half (non-water, below horizon) must be pixel-identical across off, t=0, t=1.
+    let mut right_diff_off_t0 = 0usize;
+    let mut right_diff_t0_t1 = 0usize;
+    for y in 0..size.1 as usize {
+        for x in 0..size.0 as usize {
+            let off = (y * size.0 as usize + x) * 4;
+            let p_off = &img_off[off..off + 4];
+            let p_t0 = &img_t0[off..off + 4];
+            let p_t1 = &img_t1[off..off + 4];
+            if x < 64 {
+                assert_eq!(
+                    p_off, p_t0,
+                    "unmasked left pixel ({x},{y}) changed when water enabled"
+                );
+                assert_eq!(
+                    p_off, p_t1,
+                    "unmasked left pixel ({x},{y}) changed between t=0 and t=1"
+                );
+            } else {
+                if p_off != p_t0 {
+                    right_diff_off_t0 += 1;
+                }
+                if p_t0 != p_t1 {
+                    right_diff_t0_t1 += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        right_diff_off_t0 > 20,
+        "masked right half must visibly change when rippling_river enabled (diff={right_diff_off_t0})"
+    );
+    assert!(
+        right_diff_t0_t1 > 20,
+        "masked right half must visibly animate from t=0 to t=1 (diff={right_diff_t0_t1})"
+    );
+
+    // Also verify calm_lake preset (mode=0) animates masked right half without touching left half.
+    renderer.set_water_uniforms(SplatWaterUniforms {
+        enabled: true,
+        mode: 0,
+        speed: 2.0,
+        amplitude: 1.5,
+        advection_blend: 0.75,
+        shimmer: 0.8,
+        loop_duration_s: 4.0,
+        time_s: 0.5,
+        focal_px: 128.0,
+        img_w: 128.0,
+        img_h: 128.0,
+    });
+    let img_lake = renderer
+        .render_offscreen_pose_rgba(&device, &queue, &pose, size)
+        .expect("render calm_lake");
+    let mut lake_right_diff = 0usize;
+    for y in 0..size.1 as usize {
+        for x in 0..size.0 as usize {
+            let off = (y * size.0 as usize + x) * 4;
+            if x < 64 {
+                assert_eq!(
+                    &img_off[off..off + 4],
+                    &img_lake[off..off + 4],
+                    "calm_lake must not modify unmasked left pixel ({x},{y})"
+                );
+            } else if img_off[off..off + 4] != img_lake[off..off + 4] {
+                lake_right_diff += 1;
+            }
+        }
+    }
+    assert!(
+        lake_right_diff > 20,
+        "calm_lake must visibly animate masked right half (diff={lake_right_diff})"
+    );
+}
+
+#[test]
+fn test_waterfall_phase_b_splat_hidden_outside_mask_and_fades_in_mask() {
+    use splat_render::{CameraPose, SplatWaterUniforms};
+
+    let (device, queue) = headless_device_queue();
+    let mut renderer = SplatRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    renderer.set_clear_color(wgpu::Color::BLACK);
+
+    // Single layer_flag == 2u (waterfall phase-B) splat centered at (0, 0, 4).
+    let spv = make_water_test_spv1(
+        vec![[0.0, 0.0, 4.0]],
+        vec![[0.9, 0.9, 1.0]],
+        vec![0.99],
+        vec![2],
+    );
+    renderer.upload_spv1(&device, &queue, &spv);
+
+    let pose = CameraPose {
+        position: [0.0, 0.0, 0.0],
+        target: [0.0, 0.0, 4.0],
+        fov_deg: (2.0 * (32.0_f32 / 64.0).atan()).to_degrees(),
+    };
+    let size = (64u32, 64u32);
+    let max_luma = |buf: &[u8]| -> u8 {
+        buf.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|px| px[0].max(px[1]).max(px[2]))
+            .max()
+            .unwrap_or(0)
+    };
+
+    // Masked flow map [128, 128, 0, 255] (zero velocity so splat stays centered during fade check).
+    renderer.upload_flow_map_rgba(&device, &queue, &[128, 128, 0, 255], 1, 1);
+
+    // 1. Water disabled -> phase-B splat must be completely hidden.
+    renderer.set_water_uniforms(SplatWaterUniforms {
+        enabled: false,
+        mode: 2,
+        speed: 1.0,
+        amplitude: 0.5,
+        advection_blend: 1.0,
+        shimmer: 0.0,
+        loop_duration_s: 4.0,
+        time_s: 0.0,
+        focal_px: 64.0,
+        img_w: 64.0,
+        img_h: 64.0,
+    });
+    let off = renderer
+        .render_offscreen_pose_rgba(&device, &queue, &pose, size)
+        .expect("phase-b disabled");
+    assert_eq!(
+        max_luma(&off),
+        0,
+        "phase-B splat must be hidden when water disabled"
+    );
+
+    // 2. Water enabled with waterfall_cascade, t=0.0 -> phi=0.5 -> fade=1.0 (peak visible).
+    renderer.set_water_uniforms(SplatWaterUniforms {
+        enabled: true,
+        mode: 2,
+        speed: 1.0,
+        amplitude: 0.5,
+        advection_blend: 1.0,
+        shimmer: 0.0,
+        loop_duration_s: 4.0,
+        time_s: 0.0,
+        focal_px: 64.0,
+        img_w: 64.0,
+        img_h: 64.0,
+    });
+    let peak = renderer
+        .render_offscreen_pose_rgba(&device, &queue, &pose, size)
+        .expect("phase-b peak");
+    let peak_luma = max_luma(&peak);
+    assert!(
+        peak_luma > 180,
+        "phase-B splat must be brightly visible at phi=0.5 (t=0.0), got luma={peak_luma}"
+    );
+
+    // 3. t=1.0 -> phi=0.75 -> fade=0.5 (half faded).
+    renderer.set_water_uniforms(SplatWaterUniforms {
+        enabled: true,
+        mode: 2,
+        speed: 1.0,
+        amplitude: 0.5,
+        advection_blend: 1.0,
+        shimmer: 0.0,
+        loop_duration_s: 4.0,
+        time_s: 1.0,
+        focal_px: 64.0,
+        img_w: 64.0,
+        img_h: 64.0,
+    });
+    let mid = renderer
+        .render_offscreen_pose_rgba(&device, &queue, &pose, size)
+        .expect("phase-b mid");
+    let mid_luma = max_luma(&mid);
+    assert!(
+        mid_luma > 60 && mid_luma < peak_luma - 40,
+        "phase-B splat must fade at phi=0.75 (t=1.0): peak={peak_luma}, mid={mid_luma}"
+    );
+
+    // 4. t=2.0 -> phi=0.0 -> fade=0.0 (hidden).
+    renderer.set_water_uniforms(SplatWaterUniforms {
+        enabled: true,
+        mode: 2,
+        speed: 1.0,
+        amplitude: 0.5,
+        advection_blend: 1.0,
+        shimmer: 0.0,
+        loop_duration_s: 4.0,
+        time_s: 2.0,
+        focal_px: 64.0,
+        img_w: 64.0,
+        img_h: 64.0,
+    });
+    let zero = renderer
+        .render_offscreen_pose_rgba(&device, &queue, &pose, size)
+        .expect("phase-b zero");
+    assert_eq!(
+        max_luma(&zero),
+        0,
+        "phase-B splat must fade to 0 at phi=0.0 (t=2.0)"
+    );
+
+    // 5. Clear flow map (alpha = 0) at peak t=0.0 -> hidden outside mask.
+    renderer.clear_flow_map(&device, &queue);
+    renderer.set_water_uniforms(SplatWaterUniforms {
+        enabled: true,
+        mode: 2,
+        speed: 1.0,
+        amplitude: 0.5,
+        advection_blend: 1.0,
+        shimmer: 0.0,
+        loop_duration_s: 4.0,
+        time_s: 0.0,
+        focal_px: 64.0,
+        img_w: 64.0,
+        img_h: 64.0,
+    });
+    let unmasked = renderer
+        .render_offscreen_pose_rgba(&device, &queue, &pose, size)
+        .expect("phase-b unmasked");
+    assert_eq!(
+        max_luma(&unmasked),
+        0,
+        "phase-B splat must be hidden when flow_map.a == 0"
+    );
+}
+
+#[test]
+fn test_water_skips_object_splat_and_hybrid_lazy_loads_flow_and_phase_b() {
+    use splat_core::export_metric_ply;
+    use splat_render::{CameraPose, HybridRenderer, SplatWaterUniforms};
+
+    let (device, queue) = headless_device_queue();
+
+    // 1. layer_flag == 1u (object splat) must NOT be displaced/tinted by water even inside mask.
+    let mut renderer = SplatRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    renderer.set_clear_color(wgpu::Color::BLACK);
+    let spv = make_water_test_spv1(
+        vec![[0.0, 0.5, 4.0]],
+        vec![[0.9, 0.9, 0.9]],
+        vec![0.99],
+        vec![1],
+    );
+    renderer.upload_spv1(&device, &queue, &spv);
+    renderer.upload_flow_map_rgba(&device, &queue, &[255, 128, 220, 255], 1, 1);
+    let pose = CameraPose {
+        position: [0.0, 0.0, 0.0],
+        target: [0.0, 0.0, 4.0],
+        fov_deg: (2.0 * (32.0_f32 / 64.0).atan()).to_degrees(),
+    };
+    renderer.set_water_uniforms(SplatWaterUniforms {
+        enabled: false,
+        mode: 1,
+        speed: 2.0,
+        amplitude: 2.0,
+        advection_blend: 1.0,
+        shimmer: 0.9,
+        loop_duration_s: 4.0,
+        time_s: 0.0,
+        focal_px: 64.0,
+        img_w: 64.0,
+        img_h: 64.0,
+    });
+    let obj_off = renderer
+        .render_offscreen_pose_rgba(&device, &queue, &pose, (64, 64))
+        .expect("object water off");
+    renderer.set_water_uniforms(SplatWaterUniforms {
+        enabled: true,
+        mode: 1,
+        speed: 2.0,
+        amplitude: 2.0,
+        advection_blend: 1.0,
+        shimmer: 0.9,
+        loop_duration_s: 4.0,
+        time_s: 1.0,
+        focal_px: 64.0,
+        img_w: 64.0,
+        img_h: 64.0,
+    });
+    let obj_on = renderer
+        .render_offscreen_pose_rgba(&device, &queue, &pose, (64, 64))
+        .expect("object water on");
+    assert_eq!(
+        obj_off, obj_on,
+        "object splat (layer_flag == 1) must be untouched by water FX"
+    );
+
+    // 2. HybridRenderer lazily loads phase_b_ply ONLY when water enabled && waterfall_cascade,
+    //    and lazily loads/reloads flow_map.png keyed by (path, flow_map_rev).
+    let tmp_dir = std::env::temp_dir().join("splat_render_hybrid_lazy_water_test");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let street = Gaussians3D {
+        means: vec![[0.0, 0.5, 4.0]],
+        scales: vec![[1.5, 1.5, 0.1]],
+        quats: vec![[1.0, 0.0, 0.0, 0.0]],
+        colors_lin: vec![[0.2, 0.5, 0.9]],
+        opacities: vec![0.99],
+    };
+    export_metric_ply(&street, 64.0, 64, 64, &tmp_dir.join("street.ply")).unwrap();
+    let phase_b = Gaussians3D {
+        means: vec![[0.0, 0.0, 4.0]],
+        scales: vec![[1.5, 1.5, 0.1]],
+        quats: vec![[1.0, 0.0, 0.0, 0.0]],
+        colors_lin: vec![[0.95, 0.95, 1.0]],
+        opacities: vec![0.99],
+    };
+    export_metric_ply(&phase_b, 64.0, 64, 64, &tmp_dir.join("phase_b.ply")).unwrap();
+
+    // Write transparent flow_map.png initially (mask=0)
+    let mut flow_img = image::RgbaImage::from_pixel(4, 4, image::Rgba([128, 128, 0, 0]));
+    flow_img.save(tmp_dir.join("flow_map.png")).unwrap();
+
+    std::fs::write(
+        tmp_dir.join("scene.json"),
+        r#"{
+            "schema_version": 1,
+            "street_ply": "street.ply",
+            "camera": { "fov_y_deg": 45.0, "focal_px": 64.0, "image_hw": [64, 64], "pivot_depth_m": 4.0 }
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        tmp_dir.join("effects.json"),
+        r#"{
+            "schema_version": 1,
+            "water": {
+                "enabled": true,
+                "preset": "rippling_river",
+                "flow_map_file": "flow_map.png",
+                "phase_b_ply": "phase_b.ply",
+                "speed": 1.0,
+                "amplitude": 1.2,
+                "advection_blend": 1.0,
+                "shimmer": 0.4
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let mut hybrid = HybridRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    hybrid.clear_color = wgpu::Color::BLACK;
+    hybrid
+        .load_scene_json(&device, &queue, &tmp_dir.join("scene.json"))
+        .expect("load lazy water scene");
+    assert!(
+        !hybrid.has_phase_b_loaded(),
+        "load_scene_json must NOT eagerly load phase_b_ply"
+    );
+
+    // Still rippling_river -> phase_b stays unloaded after render.
+    let river_rgba = hybrid
+        .render_offscreen_rgba(&device, &queue, &pose, (64, 64))
+        .expect("render river");
+    assert!(
+        !hybrid.has_phase_b_loaded(),
+        "phase_b_ply must not load while preset is rippling_river"
+    );
+
+    // Overwrite flow_map.png with mask=255 and bump flow_map_rev -> reload picks it up.
+    flow_img = image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 128, 220, 255]));
+    flow_img.save(tmp_dir.join("flow_map.png")).unwrap();
+    hybrid.flow_map_rev = 1;
+    let river_masked = hybrid
+        .render_offscreen_rgba(&device, &queue, &pose, (64, 64))
+        .expect("render river masked");
+    assert_ne!(
+        river_rgba, river_masked,
+        "bumping flow_map_rev must reload flow_map.png and animate river"
+    );
+
+    // Switch preset to waterfall_cascade -> phase_b lazily loads and activates composed splats.
+    hybrid.effects.water.preset = "waterfall_cascade".to_string();
+    hybrid.anim_time_s = 0.0;
+    let wf_peak = hybrid
+        .render_offscreen_rgba(&device, &queue, &pose, (64, 64))
+        .expect("render waterfall peak");
+    assert!(
+        hybrid.has_phase_b_loaded(),
+        "phase_b_ply must lazily load when enabled && waterfall_cascade"
+    );
+    let wf_luma: u8 = wf_peak
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|px| px[0].max(px[1]).max(px[2]))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        wf_luma > 180,
+        "waterfall peak should show bright phase-B splat, got luma={wf_luma}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

@@ -21,7 +21,7 @@ use crate::hybrid_types::{
     HybridSceneManifest, HybridShading, HybridViewMode, LightEmitter, ObjectDisplayMode,
     SceneEffects,
 };
-use crate::renderer::{RenderError, SplatFxLight, SplatRenderer};
+use crate::renderer::{RenderError, SplatFxLight, SplatRenderer, SplatWaterUniforms};
 
 const HYBRID_NEAR: f32 = 0.1;
 const HYBRID_FAR: f32 = 5000.0;
@@ -252,6 +252,9 @@ pub struct HybridRenderer {
     street_spv1: Option<Arc<Spv1Scene>>,
     object_spv1_cache: HashMap<String, Arc<Spv1Scene>>,
     phase_b_spv1: Option<Arc<Spv1Scene>>,
+    loaded_phase_b_rel: Option<String>,
+    loaded_flow_key: Option<(PathBuf, u64)>,
+    failed_flow_key: Option<(PathBuf, u64)>,
     failed_splat_paths: HashSet<String>,
     street_splat_count_cached: u32,
     street_rev: Option<u64>,
@@ -269,6 +272,7 @@ pub struct HybridRenderer {
     pub hovered_id: Option<String>,
     pub effects: SceneEffects,
     pub anim_time_s: f32,
+    pub flow_map_rev: u64,
     pub scene_dir: Option<PathBuf>,
     pub focal_px: f32,
     pub image_hw: [u32; 2],
@@ -662,6 +666,9 @@ impl HybridRenderer {
             street_spv1: None,
             object_spv1_cache: HashMap::new(),
             phase_b_spv1: None,
+            loaded_phase_b_rel: None,
+            loaded_flow_key: None,
+            failed_flow_key: None,
             failed_splat_paths: HashSet::new(),
             street_splat_count_cached: 0,
             street_rev: None,
@@ -679,6 +686,7 @@ impl HybridRenderer {
             hovered_id: None,
             effects: SceneEffects::default(),
             anim_time_s: 0.0,
+            flow_map_rev: 0,
             scene_dir: None,
             focal_px: 1000.0,
             image_hw: [720, 1280],
@@ -764,33 +772,29 @@ impl HybridRenderer {
         self.fused_splats = None;
         self.street_spv1 = None;
         self.phase_b_spv1 = None;
+        self.loaded_phase_b_rel = None;
+        self.loaded_flow_key = None;
+        self.failed_flow_key = None;
         self.object_spv1_cache.clear();
         self.failed_splat_paths.clear();
         self.use_composed_splats = false;
         self.composed_signature.clear();
         self.street_splat_count_cached = 0;
         self.street_splats.clear_scene();
+        self.street_splats.clear_flow_map(device, queue);
         self.composed_splats.clear_scene();
+        self.composed_splats.clear_flow_map(device, queue);
         self.mesh_cache.clear();
         self.item_uniforms.clear();
         self.items.clear();
         self.selected_id = None;
         self.hovered_id = None;
 
-        // Load optional effects.json (and waterfall phase-B splats when referenced).
+        // Load optional effects.json (phase_b_ply is loaded lazily only for waterfall_cascade).
         let fx_path = base_dir.join("effects.json");
         if fx_path.is_file() {
             if let Ok(fx_text) = fs::read_to_string(&fx_path) {
                 if let Ok(fx) = serde_json::from_str::<SceneEffects>(&fx_text) {
-                    if let Some(pb_rel) = fx.water.phase_b_ply.as_deref() {
-                        if let Some(spv) = load_splat_with_neg_cache(
-                            &mut self.failed_splat_paths,
-                            &base_dir,
-                            pb_rel,
-                        ) {
-                            self.phase_b_spv1 = Some(Arc::new(spv));
-                        }
-                    }
                     self.effects = fx;
                 }
             }
@@ -928,6 +932,75 @@ impl HybridRenderer {
         self.failed_splat_paths.contains(rel)
     }
 
+    /// Return `true` if waterfall phase-B splats are currently loaded in memory.
+    pub fn has_phase_b_loaded(&self) -> bool {
+        self.phase_b_spv1.is_some()
+    }
+
+    fn sync_flow_map(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let desired = if self.effects.water.enabled {
+            self.scene_dir.as_deref().and_then(|base_dir| {
+                self.effects
+                    .water
+                    .flow_map_file
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .and_then(|rel| resolve_safe_rel(base_dir, rel))
+            })
+        } else {
+            None
+        };
+        let Some(flow_path) = desired else {
+            if self.loaded_flow_key.is_some() {
+                self.street_splats.clear_flow_map(device, queue);
+                self.composed_splats.clear_flow_map(device, queue);
+            }
+            self.loaded_flow_key = None;
+            self.failed_flow_key = None;
+            return;
+        };
+
+        let key = (flow_path.clone(), self.flow_map_rev);
+        if self.loaded_flow_key.as_ref() == Some(&key)
+            || self.failed_flow_key.as_ref() == Some(&key)
+        {
+            return;
+        }
+        match image::open(&flow_path).map(|img| img.to_rgba8()) {
+            Ok(rgba) if rgba.width() > 0 && rgba.height() > 0 => {
+                let (w, h) = (rgba.width(), rgba.height());
+                let raw = rgba.as_raw();
+                self.street_splats
+                    .upload_flow_map_rgba(device, queue, raw, w, h);
+                self.composed_splats
+                    .upload_flow_map_rgba(device, queue, raw, w, h);
+                self.loaded_flow_key = Some(key);
+                self.failed_flow_key = None;
+            }
+            Ok(_) => {
+                if self.loaded_flow_key.is_some() {
+                    self.street_splats.clear_flow_map(device, queue);
+                    self.composed_splats.clear_flow_map(device, queue);
+                }
+                self.loaded_flow_key = None;
+                self.failed_flow_key = Some(key);
+            }
+            Err(e) => {
+                eprintln!(
+                    "[hybrid] failed to load flow_map {}: {e}",
+                    flow_path.display()
+                );
+                if self.loaded_flow_key.is_some() {
+                    self.street_splats.clear_flow_map(device, queue);
+                    self.composed_splats.clear_flow_map(device, queue);
+                }
+                self.loaded_flow_key = None;
+                self.failed_flow_key = Some(key);
+            }
+        }
+    }
+
     /// Rebuild the unified depth-sorted `composed_splats` buffer when the active layer set changes.
     pub fn rebuild_composed_splats(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         let mut splat_ids: Vec<&str> = self
@@ -941,9 +1014,35 @@ impl HybridRenderer {
             .collect();
         splat_ids.sort_unstable();
 
-        let include_phase_b = self.effects.water.enabled && self.phase_b_spv1.is_some();
+        let want_phase_b =
+            self.effects.water.enabled && self.effects.water.preset == "waterfall_cascade";
+        let desired_pb_rel = want_phase_b
+            .then(|| {
+                self.effects
+                    .water
+                    .phase_b_ply
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .flatten();
+        if desired_pb_rel != self.loaded_phase_b_rel {
+            self.phase_b_spv1 = None;
+            self.loaded_phase_b_rel = None;
+            if let (Some(base_dir), Some(pb_rel)) = (self.scene_dir.as_deref(), &desired_pb_rel) {
+                if let Some(spv) =
+                    load_splat_with_neg_cache(&mut self.failed_splat_paths, base_dir, pb_rel)
+                {
+                    self.phase_b_spv1 = Some(Arc::new(spv));
+                    self.loaded_phase_b_rel = Some(pb_rel.clone());
+                }
+            }
+        }
+
+        let include_phase_b = want_phase_b && self.phase_b_spv1.is_some();
         let need_composed = !splat_ids.is_empty() || include_phase_b;
-        let mut sig = Vec::with_capacity(splat_ids.len() + 2);
+        let mut sig = Vec::with_capacity(splat_ids.len() + 3);
         sig.push(format!(
             "street_rev:{}:present:{}",
             self.street_rev
@@ -953,7 +1052,11 @@ impl HybridRenderer {
         for &id in &splat_ids {
             sig.push(format!("obj:{id}"));
         }
-        sig.push(format!("phase_b:{}", u8::from(include_phase_b)));
+        sig.push(format!(
+            "phase_b:{}:{}",
+            u8::from(include_phase_b),
+            self.loaded_phase_b_rel.as_deref().unwrap_or("")
+        ));
 
         if sig == self.composed_signature {
             return;
@@ -1176,22 +1279,32 @@ impl HybridRenderer {
         if self.view_mode == HybridViewMode::Hybrid {
             self.rebuild_composed_splats(device, queue);
         }
+        self.sync_flow_map(device, queue);
 
         let vp = Self::view_proj_matrix(pose, width, height);
         let phase_rad = self.current_phase_rad();
 
         // Prepare splat FX lights and uniforms (matching lightFx.js + splatEffectsDyno.js).
         let fx_lights = build_fx_lights(&self.effects.lights, phase_rad, self.effects.light_boost);
-        let fx_params = [
-            if self.effects.water.enabled {
-                self.effects.water.amplitude
-            } else {
-                0.0
-            },
-            self.effects.water.speed.max(0.1).round().max(1.0),
-            self.effects.light_boost,
-            fx_lights.len() as f32,
-        ];
+        let fx_params = [0.0, 0.0, self.effects.light_boost, fx_lights.len() as f32];
+        let water_mode = match self.effects.water.preset.as_str() {
+            "calm_lake" => 0,
+            "waterfall_cascade" => 2,
+            _ => 1,
+        };
+        let water_uniforms = SplatWaterUniforms {
+            enabled: self.effects.water.enabled,
+            mode: water_mode,
+            speed: self.effects.water.speed,
+            amplitude: self.effects.water.amplitude,
+            advection_blend: self.effects.water.advection_blend,
+            shimmer: self.effects.water.shimmer,
+            loop_duration_s: self.effects.loop_duration_s.max(0.5),
+            time_s: self.anim_time_s,
+            focal_px: self.focal_px,
+            img_w: self.image_hw[1].max(1) as f32,
+            img_h: self.image_hw[0].max(1) as f32,
+        };
         let active_splats = match self.view_mode {
             HybridViewMode::Hybrid => Some(if self.use_composed_splats {
                 &mut self.composed_splats
@@ -1213,6 +1326,7 @@ impl HybridRenderer {
                 splats.update_sort_async(device, queue, view_dir, pose.position, orbit_dist);
             }
             splats.upload_fx_lights(queue, &fx_lights);
+            splats.set_water_uniforms(water_uniforms);
             splats.prepare_pose_uniforms(queue, pose, size, true, phase_rad, fx_params);
         }
 

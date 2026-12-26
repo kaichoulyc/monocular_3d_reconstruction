@@ -20,6 +20,67 @@ const NEAR_PLANE: f32 = 0.01;
 const HYBRID_NEAR: f32 = 0.1;
 const HYBRID_FAR: f32 = 5000.0;
 const MAX_DYN_LIGHTS: usize = 64;
+const DEFAULT_FLOW_RGBA: [u8; 4] = [128, 128, 0, 0];
+
+/// Image-UV water shader parameters matching `splatEffectsDyno.js`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SplatWaterUniforms {
+    pub enabled: bool,
+    /// `0 = calm_lake`, `1 = rippling_river`, `2 = waterfall_cascade`.
+    pub mode: u32,
+    pub speed: f32,
+    pub amplitude: f32,
+    pub advection_blend: f32,
+    pub shimmer: f32,
+    pub loop_duration_s: f32,
+    pub time_s: f32,
+    pub focal_px: f32,
+    pub img_w: f32,
+    pub img_h: f32,
+}
+
+impl Default for SplatWaterUniforms {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: 1,
+            speed: 1.0,
+            amplitude: 0.5,
+            advection_blend: 0.75,
+            shimmer: 0.35,
+            loop_duration_s: 4.0,
+            time_s: 0.0,
+            focal_px: 1000.0,
+            img_w: 1024.0,
+            img_h: 1024.0,
+        }
+    }
+}
+
+impl SplatWaterUniforms {
+    fn to_gpu_arrays(self) -> ([f32; 4], [f32; 4], [f32; 4]) {
+        (
+            [
+                if self.enabled { 1.0 } else { 0.0 },
+                self.mode as f32,
+                self.speed,
+                self.amplitude,
+            ],
+            [
+                self.advection_blend,
+                self.shimmer,
+                self.loop_duration_s.max(0.5),
+                self.time_s,
+            ],
+            [
+                self.focal_px.max(1.0),
+                self.img_w.max(1.0),
+                self.img_h.max(1.0),
+                0.0,
+            ],
+        )
+    }
+}
 
 /// Errors produced during headless adapter creation or offscreen rendering.
 #[derive(Debug, Error)]
@@ -51,9 +112,15 @@ struct SplatUniforms {
     frame_and_pan: [f32; 4],
     params: [f32; 4],     // x=ewa_filter, y=use_mip_comp, z=near_plane, w=sh_degree
     sh_scales: [f32; 4],  // xyz=sh_scales, w=time_rad
-    fx_params: [f32; 4],  // x=water_amp, y=water_speed, z=light_boost, w=light_count
+    fx_params: [f32; 4],  // x=unused, y=unused, z=light_boost, w=light_count
     depth_proj: [f32; 4], // x=far/(far-near), y=-(far*near)/(far-near), z=use_proj_z, w=target_is_srgb
+    water_params: [f32; 4], // x=enabled, y=mode, z=speed, w=amp
+    water_extra: [f32; 4], // x=advection_blend, y=shimmer, z=loop_duration_s, w=time_s
+    water_cam: [f32; 4],  // x=focal_px, y=img_w, z=img_h, w=0
 }
+
+// Keep Rust `SplatUniforms` byte layout identical to WGSL `Uniforms` (12 * vec4<f32>).
+const _: () = assert!(std::mem::size_of::<SplatUniforms>() == 192);
 
 #[derive(Debug, Clone, Copy)]
 struct SceneMeta {
@@ -118,6 +185,60 @@ fn storage_buf<T: Pod>(device: &wgpu::Device, label: &str, data: &[T]) -> wgpu::
     buffer
 }
 
+fn create_flow_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("splat-flow-map-texture"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    write_flow_texture(queue, &tex, rgba, width, height);
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    (tex, view)
+}
+
+fn write_flow_texture(
+    queue: &wgpu::Queue,
+    tex: &wgpu::Texture,
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+) {
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(width * 4),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn create_bind_group(
     device: &wgpu::Device,
@@ -130,6 +251,8 @@ fn create_bind_group(
     sh2_buf: &wgpu::Buffer,
     lights_buf: &wgpu::Buffer,
     layer_flags_buf: &wgpu::Buffer,
+    flow_view: &wgpu::TextureView,
+    flow_sampler: &wgpu::Sampler,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("splat-bind-group"),
@@ -166,6 +289,14 @@ fn create_bind_group(
             wgpu::BindGroupEntry {
                 binding: 7,
                 resource: layer_flags_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 8,
+                resource: wgpu::BindingResource::TextureView(flow_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 9,
+                resource: wgpu::BindingResource::Sampler(flow_sampler),
             },
         ],
     })
@@ -262,6 +393,12 @@ pub struct SplatRenderer {
     sh1_buffer: wgpu::Buffer,
     sh2_buffer: wgpu::Buffer,
     layer_flags_buffer: wgpu::Buffer,
+    flow_texture: wgpu::Texture,
+    flow_view: wgpu::TextureView,
+    flow_sampler: wgpu::Sampler,
+    flow_tex_size: (u32, u32),
+    has_custom_flow_map: bool,
+    water_uniforms: SplatWaterUniforms,
     sort_index_buffer: Option<wgpu::Buffer>,
     sort_index_capacity: u64,
     positions_cpu: Arc<Vec<[f32; 3]>>,
@@ -308,6 +445,22 @@ impl SplatRenderer {
                 storage_entry(5),
                 storage_entry(6),
                 storage_entry(7),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 9,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
 
@@ -334,6 +487,32 @@ impl SplatRenderer {
             mapped_at_creation: false,
         });
 
+        let flow_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("splat-flow-map-default"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let flow_view = flow_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let flow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("splat-flow-map-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+
         let bind_group = create_bind_group(
             device,
             &bind_group_layout,
@@ -345,6 +524,8 @@ impl SplatRenderer {
             &sh2_buffer,
             &lights_buffer,
             &layer_flags_buffer,
+            &flow_view,
+            &flow_sampler,
         );
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -372,6 +553,12 @@ impl SplatRenderer {
             sh1_buffer,
             sh2_buffer,
             layer_flags_buffer,
+            flow_texture,
+            flow_view,
+            flow_sampler,
+            flow_tex_size: (1, 1),
+            has_custom_flow_map: false,
+            water_uniforms: SplatWaterUniforms::default(),
             sort_index_buffer: None,
             sort_index_capacity: 0,
             positions_cpu: Arc::new(Vec::new()),
@@ -499,6 +686,8 @@ impl SplatRenderer {
             &self.sh2_buffer,
             &self.lights_buffer,
             &self.layer_flags_buffer,
+            &self.flow_view,
+            &self.flow_sampler,
         );
 
         let positions: Vec<[f32; 3]> = scene.pos_alpha[..count]
@@ -658,6 +847,84 @@ impl SplatRenderer {
         }
     }
 
+    /// Configure image-UV water animation uniforms used during Hybrid / pose rendering.
+    pub fn set_water_uniforms(&mut self, water: SplatWaterUniforms) {
+        self.water_uniforms = water;
+    }
+
+    /// Upload an RGBA8 `flow_map.png` (`R=vx, G=vy, B=turbulence, A=water_mask`) to `@binding(8)`.
+    pub fn upload_flow_map_rgba(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+    ) {
+        let Some(expected) = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+        else {
+            return;
+        };
+        if width == 0 || height == 0 || rgba.len() != expected {
+            return;
+        }
+        if self.flow_tex_size == (width, height) {
+            write_flow_texture(queue, &self.flow_texture, rgba, width, height);
+        } else {
+            let (tex, view) = create_flow_texture(device, queue, rgba, width, height);
+            self.flow_texture = tex;
+            self.flow_view = view;
+            self.flow_tex_size = (width, height);
+            self.bind_group = create_bind_group(
+                device,
+                &self.bind_group_layout,
+                &self.uniform_buffer,
+                &self.pos_buffer,
+                &self.geom_buffer,
+                &self.sh0_buffer,
+                &self.sh1_buffer,
+                &self.sh2_buffer,
+                &self.lights_buffer,
+                &self.layer_flags_buffer,
+                &self.flow_view,
+                &self.flow_sampler,
+            );
+        }
+        self.has_custom_flow_map = true;
+    }
+
+    /// Reset the flow map texture to the default 1×1 transparent `[128, 128, 0, 0]` texel.
+    pub fn clear_flow_map(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if !self.has_custom_flow_map && self.flow_tex_size == (1, 1) {
+            return;
+        }
+        if self.flow_tex_size == (1, 1) {
+            write_flow_texture(queue, &self.flow_texture, &DEFAULT_FLOW_RGBA, 1, 1);
+        } else {
+            let (tex, view) = create_flow_texture(device, queue, &DEFAULT_FLOW_RGBA, 1, 1);
+            self.flow_texture = tex;
+            self.flow_view = view;
+            self.flow_tex_size = (1, 1);
+            self.bind_group = create_bind_group(
+                device,
+                &self.bind_group_layout,
+                &self.uniform_buffer,
+                &self.pos_buffer,
+                &self.geom_buffer,
+                &self.sh0_buffer,
+                &self.sh1_buffer,
+                &self.sh2_buffer,
+                &self.lights_buffer,
+                &self.layer_flags_buffer,
+                &self.flow_view,
+                &self.flow_sampler,
+            );
+        }
+        self.has_custom_flow_map = false;
+    }
+
     /// Update uniforms for `Framed` [`CameraState`].
     pub fn prepare_uniforms(
         &self,
@@ -784,6 +1051,7 @@ impl SplatRenderer {
         let half_fov = (pose.fov_deg.clamp(5.0, 140.0) * 0.5).to_radians();
         let focal = (0.5 * vh) / half_fov.tan().max(0.05);
         let srgb_flag = if target_is_srgb { 1.0 } else { 0.0 };
+        let (water_params, water_extra, water_cam) = self.water_uniforms.to_gpu_arrays();
         let uniforms = SplatUniforms {
             world_to_camera_c0: [rot.x_axis.x, rot.x_axis.y, rot.x_axis.z, 0.0],
             world_to_camera_c1: [rot.y_axis.x, rot.y_axis.y, rot.y_axis.z, 0.0],
@@ -817,6 +1085,9 @@ impl SplatRenderer {
             } else {
                 [0.0, 0.0, 0.0, srgb_flag]
             },
+            water_params,
+            water_extra,
+            water_cam,
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
     }
@@ -855,6 +1126,9 @@ impl SplatRenderer {
             sh_scales: [meta.sh_scales[0], meta.sh_scales[1], meta.sh_scales[2], 0.0],
             fx_params,
             depth_proj: [0.0, 0.0, 0.0, srgb_flag],
+            water_params: [0.0; 4],
+            water_extra: [0.0; 4],
+            water_cam: [0.0; 4],
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
     }
