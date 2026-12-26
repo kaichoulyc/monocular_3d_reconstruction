@@ -92,6 +92,8 @@ pub struct HybridObjectMeta {
     #[serde(default, alias = "splat_file")]
     pub splat_ply: Option<String>,
     #[serde(default)]
+    pub mask_file: Option<String>,
+    #[serde(default)]
     pub depth_m: f32,
     #[serde(default)]
     pub visible: Option<bool>,
@@ -126,6 +128,8 @@ pub struct HybridInstanceMeta {
     pub glb: Option<String>,
     #[serde(default, alias = "splat_file")]
     pub splat_ply: Option<String>,
+    #[serde(default)]
+    pub mask_file: Option<String>,
     #[serde(default)]
     pub position_cv: [f32; 3],
     #[serde(default)]

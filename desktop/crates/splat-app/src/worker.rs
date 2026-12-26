@@ -508,7 +508,7 @@ fn worker_loop(
                 prompt_slug,
             } => {
                 if let Ok(c) = BridgeClient::new(&url) {
-                    match c.remove_props(&scene_ref, &prompt_slug) {
+                    match c.remove_props(&scene_ref, Some(&prompt_slug), &[]) {
                         Ok(_) => emit(WorkerEvent::BridgeHybridReloadNeeded),
                         Err(e) => emit(WorkerEvent::ConfigSaveFailed(e.to_string())),
                     }
