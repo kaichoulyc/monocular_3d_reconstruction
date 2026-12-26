@@ -1,7 +1,7 @@
 # Interactive 3D Point-Cloud Globe Web App & Video Finale Design
 
 Date: 2026-12-26
-Status: Draft — Pending User Approval
+Status: Approved
 Scope: Standalone Static Web App (`globe/`) + Offline Python Packer CLI (`splat_studio/globe_export/`)
 Out of Scope: Native Rust Desktop App (`desktop/`), Retired Web UI (`frontend/`, `web/`), Hybrid 3D Mesh/Splat Viewing (deferred to a future phase; manifest & UI hooks reserved)
 
@@ -103,7 +103,7 @@ This project serves two connected goals that share one unified 3D visual languag
 To keep downloads tiny for public visitors while preserving 3D depth precision, surface edge weights, and deterministic animation seeds:
 
 1. **`GLP1` Binary Container (little-endian):**
-   - **48-byte Header (`<4sIIIIff3f3fI`):**
+   - **56-byte Header (`<4sIIIIff3f3fI`):**
      - `magic`: `b"GLP1"` (4 bytes)
      - `version`: `u32 = 1`
      - `point_count`: `u32`
