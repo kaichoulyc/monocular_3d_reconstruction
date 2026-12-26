@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import json
 import logging
@@ -52,6 +53,7 @@ async def lifespan(app: FastAPI):
 
     from splat_studio.layered.pipeline import LayeredRunner
     from splat_studio.layered.sam3_refine import Sam3Refiner
+    from splat_studio.point_cloud import PointCloudExtractor
 
     cpu_threads = os.environ.get("SPLAT_CPU_THREADS")
     if cpu_threads:
@@ -64,15 +66,43 @@ async def lifespan(app: FastAPI):
         app.state.pool = ThreadPoolExecutor(max_workers=1)
         app.state.layered_runner = LayeredRunner()
         app.state.sam3_refiner = Sam3Refiner()
+        app.state.point_cloud_extractor = PointCloudExtractor()
         app.state.jobs = {}
         app.state.tasks = set()
+        idle_task = asyncio.create_task(_point_cloud_idle_loop(app))
         try:
             yield
         finally:
+            idle_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await idle_task
             if app.state.tasks:
                 await asyncio.gather(*app.state.tasks, return_exceptions=True)
             app.state.sam3_refiner.unload()
+            app.state.point_cloud_extractor.unload()
             app.state.pool.shutdown()
+
+
+def _unload_point_cloud(state) -> None:
+    """Release any warm MoGe-3 point-cloud extractor before heavy GPU work."""
+    extractor = getattr(state, "point_cloud_extractor", None)
+    if extractor is not None:
+        extractor.unload()
+
+
+async def _point_cloud_idle_loop(app: FastAPI) -> None:
+    """Periodically unload the point-cloud extractor after its idle TTL."""
+    loop = asyncio.get_running_loop()
+    while True:
+        await asyncio.sleep(15.0)
+        extractor = getattr(app.state, "point_cloud_extractor", None)
+        if extractor is None:
+            continue
+        now = time.monotonic()
+        if extractor.is_idle(now):
+            await loop.run_in_executor(
+                app.state.pool, extractor.maybe_unload_idle, now
+            )
 
 
 app = FastAPI(
@@ -230,6 +260,7 @@ def _run_full_scene(state, source: Path, target: Path, publish, step, opts):
 
     if hasattr(state, "sam3_refiner"):
         state.sam3_refiner.unload()
+    _unload_point_cloud(state)
 
     quality, auto_objects, export_meshes, object_preset = opts
     hybrid_dir = target.parent / f"{target.stem}_hybrid"
@@ -348,6 +379,7 @@ def _run_segment(state, source: Path, mask_path: Path):
     """Execute Phase 1 BiRefNet segmentation in the worker thread."""
     from splat_studio.model import device_for
 
+    _unload_point_cloud(state)
     return state.layered_runner.segment(source, mask_path, device_for())
 
 
@@ -400,6 +432,7 @@ def _run_reconstruct(task: _ReconstructTask, publish, step):
 
     if hasattr(task.state, "sam3_refiner"):
         task.state.sam3_refiner.unload()
+    _unload_point_cloud(task.state)
 
     target = task.state.storage / f"{task.job['id']}.splat"
     req = ReconstructRequest(
@@ -878,6 +911,78 @@ def _require_awaiting_mask_job(state, identifier: str) -> tuple[dict, Path]:
     return job, source
 
 
+def _run_sam_call(state: object, fn, *args):
+    """Unload warm point-cloud weights on the pool thread before SAM 3."""
+    _unload_point_cloud(state)
+    return fn(*args)
+
+
+async def _read_point_cloud_upload(request: Request) -> bytes:
+    """Read raw body or multipart ``file`` upload within upload limits."""
+    content_type = request.headers.get("content-type", "")
+    if "multipart/form-data" in content_type:
+        form = await request.form()
+        upload = form.get("file")
+        if upload is None or not hasattr(upload, "read"):
+            raise HTTPException(400, "Choose an image file field named 'file'.")
+        data = await upload.read(MAX_UPLOAD + 1)
+        if len(data) > MAX_UPLOAD:
+            raise HTTPException(413, "Choose an image under 20 MB.")
+        if not data:
+            raise HTTPException(400, "Choose an image to upload.")
+        return bytes(data)
+
+    buf = bytearray()
+    async with asyncio.timeout(90):
+        async for chunk in request.stream():
+            buf.extend(chunk)
+            if len(buf) > MAX_UPLOAD:
+                raise HTTPException(413, "Choose an image under 20 MB.")
+    if not buf:
+        raise HTTPException(400, "Choose an image to upload.")
+    return bytes(buf)
+
+
+@app.post("/api/pointcloud/moge3")
+async def pointcloud_moge3_endpoint(
+    request: Request,
+    max_edge: int = 1024,
+    moge_version: int = 3,
+    filename: str | None = None,
+):
+    """Extract a single-pass MoGe-3/MoGe-2 ``MGP1`` point cloud."""
+    from splat_studio.point_cloud import clamp_max_edge
+
+    del filename
+    if moge_version not in (2, 3):
+        raise HTTPException(400, "moge_version must be 2 or 3.")
+    image_bytes = await _read_point_cloud_upload(request)
+    clamped_edge = clamp_max_edge(max_edge)
+    state = request.app.state
+    extractor = getattr(state, "point_cloud_extractor", None)
+    if extractor is None:
+        raise HTTPException(503, "Point-cloud extractor is unavailable.")
+
+    loop = asyncio.get_running_loop()
+    try:
+        blob = await loop.run_in_executor(
+            state.pool,
+            functools.partial(
+                extractor.extract,
+                image_bytes,
+                max_edge=clamped_edge,
+                moge_version=moge_version,
+            ),
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return Response(
+        content=blob,
+        media_type="application/octet-stream",
+        headers={"Cache-Control": "private, no-store"},
+    )
+
+
 @app.post("/api/jobs/{identifier}/sam-points")
 async def sam_points_endpoint(identifier: str, request: Request):
     """Run SAM 3 multi-point mask refinement with cached image embeddings."""
@@ -917,6 +1022,8 @@ async def sam_points_endpoint(identifier: str, request: Request):
         result = await loop.run_in_executor(
             state.pool,
             functools.partial(
+                _run_sam_call,
+                state,
                 state.sam3_refiner.predict_points,
                 identifier,
                 source,
@@ -977,6 +1084,8 @@ async def sam_text_endpoint(identifier: str, request: Request):
         instances = await loop.run_in_executor(
             state.pool,
             functools.partial(
+                _run_sam_call,
+                state,
                 state.sam3_refiner.predict_text,
                 source,
                 trimmed_text,
@@ -1048,6 +1157,7 @@ def _run_birefnet_refine(
     sam3_refiner = getattr(state, "sam3_refiner", None)
     if sam3_refiner is not None:
         sam3_refiner.unload()
+    _unload_point_cloud(state)
 
     rgb, _ = read_image(source)
     height, width = rgb.shape[:2]
