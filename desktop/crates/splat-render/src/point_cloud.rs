@@ -58,6 +58,18 @@ fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
     return select(high, low, l <= vec3<f32>(0.0031308));
 }
 
+fn safe_accum_channel(x: f32) -> f32 {
+    return select(select(0.0, 65000.0, x > 65000.0), x, (x >= 0.0) && (x <= 65000.0));
+}
+
+fn safe_accum_rgb(rgb: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        safe_accum_channel(rgb.r),
+        safe_accum_channel(rgb.g),
+        safe_accum_channel(rgb.b),
+    );
+}
+
 @vertex
 fn vs_resolve(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
     let x = f32((vid & 1u) << 2u) - 1.0;
@@ -71,10 +83,27 @@ fn fs_resolve(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let accum = textureLoad(accum_tex, coord, 0);
     let reveal = clamp(textureLoad(reveal_tex, coord, 0).r, 0.0, 1.0);
     let bg_lin = srgb_to_linear(resolve_u.style_1.xyz);
-    let safe_w = max(accum.a, 1e-5);
-    let avg_lin = clamp(accum.rgb / safe_w, vec3<f32>(0.0), vec3<f32>(4.0));
-    let coverage = select(0.0, clamp(1.0 - reveal, 0.0, 1.0), accum.a > 1e-5);
+    let a_finite = (accum.a >= 0.0) && (accum.a <= 65000.0);
+    let a_overflow = accum.a > 65000.0;
+    let safe_a = select(65000.0, max(accum.a, 1e-5), a_finite);
+    let avg_lin = clamp(safe_accum_rgb(accum.rgb) / safe_a, vec3<f32>(0.0), vec3<f32>(1.0));
+    let has_sample = (a_finite && (accum.a > 1e-5)) || a_overflow;
+    let coverage = select(0.0, clamp(1.0 - reveal, 0.0, 1.0), has_sample);
     let out_lin = clamp(mix(bg_lin, avg_lin, coverage), vec3<f32>(0.0), vec3<f32>(1.0));
+    let out_rgb = select(
+        linear_to_srgb(out_lin),
+        out_lin,
+        resolve_u.frame_and_flags.z > 0.5,
+    );
+    return vec4<f32>(out_rgb, 1.0);
+}
+
+@fragment
+fn fs_resolve_additive(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let coord = vec2<i32>(pos.xy);
+    let accum = textureLoad(accum_tex, coord, 0);
+    let bg_lin = srgb_to_linear(resolve_u.style_1.xyz);
+    let out_lin = clamp(bg_lin + safe_accum_rgb(accum.rgb), vec3<f32>(0.0), vec3<f32>(1.0));
     let out_rgb = select(
         linear_to_srgb(out_lin),
         out_lin,
@@ -473,11 +502,10 @@ fn create_wboit_accum_pipeline(
     })
 }
 
-fn create_additive_pipeline(
+fn create_additive_accum_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
-    target_format: wgpu::TextureFormat,
 ) -> wgpu::RenderPipeline {
     let additive = wgpu::BlendState {
         color: wgpu::BlendComponent {
@@ -492,7 +520,7 @@ fn create_additive_pipeline(
         },
     };
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("point-cloud-additive-pipeline"),
+        label: Some("point-cloud-additive-accum-pipeline"),
         layout: Some(layout),
         vertex: wgpu::VertexState {
             module: shader,
@@ -508,7 +536,7 @@ fn create_additive_pipeline(
             entry_point: Some("fs_additive"),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             targets: &[Some(wgpu::ColorTargetState {
-                format: target_format,
+                format: WBOIT_ACCUM_FORMAT,
                 blend: Some(additive),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
@@ -523,9 +551,11 @@ fn create_resolve_pipeline(
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
     target_format: wgpu::TextureFormat,
+    entry_point: &str,
+    label: &str,
 ) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("point-cloud-wboit-resolve-pipeline"),
+        label: Some(label),
         layout: Some(layout),
         vertex: wgpu::VertexState {
             module: shader,
@@ -538,7 +568,7 @@ fn create_resolve_pipeline(
         multisample: wgpu::MultisampleState::default(),
         fragment: Some(wgpu::FragmentState {
             module: shader,
-            entry_point: Some("fs_resolve"),
+            entry_point: Some(entry_point),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format: target_format,
@@ -624,17 +654,16 @@ fn create_wboit_targets(
 /// Dedicated `wgpu` point-cloud renderer shared by Path 1 bookends and Path 2 transitions.
 pub struct PointCloudRenderer {
     target_format: wgpu::TextureFormat,
-    shader: wgpu::ShaderModule,
     resolve_shader: wgpu::ShaderModule,
     point_bg_layout: wgpu::BindGroupLayout,
-    point_pipeline_layout: wgpu::PipelineLayout,
     resolve_bg_layout: wgpu::BindGroupLayout,
     resolve_pipeline_layout: wgpu::PipelineLayout,
     wboit_accum_pipeline: wgpu::RenderPipeline,
-    additive_pipeline: wgpu::RenderPipeline,
+    additive_accum_pipeline: wgpu::RenderPipeline,
     resolve_pipeline: wgpu::RenderPipeline,
-    offscreen_additive_pipeline: Option<wgpu::RenderPipeline>,
+    additive_resolve_pipeline: wgpu::RenderPipeline,
     offscreen_resolve_pipeline: Option<wgpu::RenderPipeline>,
+    offscreen_additive_resolve_pipeline: Option<wgpu::RenderPipeline>,
     uniform_buffer: wgpu::Buffer,
     cloud_buffers: Option<[wgpu::Buffer; 4]>,
     point_bind_group: Option<wgpu::BindGroup>,
@@ -728,28 +757,37 @@ impl PointCloudRenderer {
         });
         let wboit_accum_pipeline =
             create_wboit_accum_pipeline(device, &point_pipeline_layout, &shader);
-        let additive_pipeline =
-            create_additive_pipeline(device, &point_pipeline_layout, &shader, target_format);
+        let additive_accum_pipeline =
+            create_additive_accum_pipeline(device, &point_pipeline_layout, &shader);
         let resolve_pipeline = create_resolve_pipeline(
             device,
             &resolve_pipeline_layout,
             &resolve_shader,
             target_format,
+            "fs_resolve",
+            "point-cloud-wboit-resolve-pipeline",
+        );
+        let additive_resolve_pipeline = create_resolve_pipeline(
+            device,
+            &resolve_pipeline_layout,
+            &resolve_shader,
+            target_format,
+            "fs_resolve_additive",
+            "point-cloud-additive-resolve-pipeline",
         );
 
         Self {
             target_format,
-            shader,
             resolve_shader,
             point_bg_layout,
-            point_pipeline_layout,
             resolve_bg_layout,
             resolve_pipeline_layout,
             wboit_accum_pipeline,
-            additive_pipeline,
+            additive_accum_pipeline,
             resolve_pipeline,
-            offscreen_additive_pipeline: None,
+            additive_resolve_pipeline,
             offscreen_resolve_pipeline: None,
+            offscreen_additive_resolve_pipeline: None,
             uniform_buffer,
             cloud_buffers: None,
             point_bind_group: None,
@@ -819,20 +857,24 @@ impl PointCloudRenderer {
         if self.target_format == OFFSCREEN_FORMAT {
             return;
         }
-        if self.offscreen_additive_pipeline.is_none() {
-            self.offscreen_additive_pipeline = Some(create_additive_pipeline(
-                device,
-                &self.point_pipeline_layout,
-                &self.shader,
-                OFFSCREEN_FORMAT,
-            ));
-        }
         if self.offscreen_resolve_pipeline.is_none() {
             self.offscreen_resolve_pipeline = Some(create_resolve_pipeline(
                 device,
                 &self.resolve_pipeline_layout,
                 &self.resolve_shader,
                 OFFSCREEN_FORMAT,
+                "fs_resolve",
+                "point-cloud-offscreen-wboit-resolve-pipeline",
+            ));
+        }
+        if self.offscreen_additive_resolve_pipeline.is_none() {
+            self.offscreen_additive_resolve_pipeline = Some(create_resolve_pipeline(
+                device,
+                &self.resolve_pipeline_layout,
+                &self.resolve_shader,
+                OFFSCREEN_FORMAT,
+                "fs_resolve_additive",
+                "point-cloud-offscreen-additive-resolve-pipeline",
             ));
         }
     }
@@ -887,51 +929,73 @@ impl PointCloudRenderer {
         if use_offscreen_format {
             self.ensure_offscreen_pipelines(device);
         }
-        if preset.style.blend_mode == PointCloudBlendMode::SoftSolid {
-            self.ensure_wboit_targets(device, size);
-        }
+        self.ensure_wboit_targets(device, size);
 
-        let additive_pipe = if use_offscreen_format && self.target_format != OFFSCREEN_FORMAT {
-            self.offscreen_additive_pipeline
-                .as_ref()
-                .expect("offscreen additive pipeline initialized")
-        } else {
-            &self.additive_pipeline
-        };
-        let resolve_pipe = if use_offscreen_format && self.target_format != OFFSCREEN_FORMAT {
+        let use_alt_offscreen = use_offscreen_format && self.target_format != OFFSCREEN_FORMAT;
+        let resolve_pipe = if use_alt_offscreen {
             self.offscreen_resolve_pipeline
                 .as_ref()
                 .expect("offscreen resolve pipeline initialized")
         } else {
             &self.resolve_pipeline
         };
+        let additive_resolve_pipe = if use_alt_offscreen {
+            self.offscreen_additive_resolve_pipeline
+                .as_ref()
+                .expect("offscreen additive resolve pipeline initialized")
+        } else {
+            &self.additive_resolve_pipeline
+        };
+
+        let point_bg = self.point_bind_group.as_ref().expect("point bind group");
+        let wboit = self.wboit_targets.as_ref().expect("wboit targets");
 
         match preset.style.blend_mode {
             PointCloudBlendMode::AdditiveGlow => {
-                let point_bg = self.point_bind_group.as_ref().expect("point bind group");
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("point-cloud-additive-pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: target_view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(clear),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                pass.set_pipeline(additive_pipe);
-                pass.set_bind_group(0, point_bg, &[]);
-                pass.draw(0..6, 0..self.point_count);
+                {
+                    let mut accum_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("point-cloud-additive-accum-pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &wboit.accum_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    accum_pass.set_pipeline(&self.additive_accum_pipeline);
+                    accum_pass.set_bind_group(0, point_bg, &[]);
+                    accum_pass.draw(0..6, 0..self.point_count);
+                }
+                {
+                    let mut resolve_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("point-cloud-additive-resolve-pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: target_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(clear),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    resolve_pass.set_pipeline(additive_resolve_pipe);
+                    resolve_pass.set_bind_group(0, &wboit.resolve_bind_group, &[]);
+                    resolve_pass.draw(0..3, 0..1);
+                }
             }
             PointCloudBlendMode::SoftSolid => {
-                let point_bg = self.point_bind_group.as_ref().expect("point bind group");
-                let wboit = self.wboit_targets.as_ref().expect("wboit targets");
                 {
                     let mut accum_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("point-cloud-wboit-accum-pass"),
@@ -1372,6 +1436,15 @@ mod tests {
                         motion_envelope: MotionEnvelope::MidTransitionBell,
                     }),
                 },
+                ModifierSlot {
+                    enabled: true,
+                    kind: PointCloudModifierKind::Wind(WindParams {
+                        direction_cv: [1.0, -0.3, 0.2],
+                        strength: 0.9,
+                        turbulence: 0.6,
+                        motion_envelope: MotionEnvelope::MidTransitionBell,
+                    }),
+                },
             ],
             ..PointCloudPreset::default()
         };
@@ -1386,6 +1459,10 @@ mod tests {
                 ModifierSlot {
                     enabled: false,
                     kind: PointCloudModifierKind::Noise(NoiseParams::default()),
+                },
+                ModifierSlot {
+                    enabled: false,
+                    kind: PointCloudModifierKind::Wind(WindParams::default()),
                 },
             ],
             ..PointCloudPreset::default()
@@ -1416,62 +1493,358 @@ mod tests {
                         motion_envelope: MotionEnvelope::Always,
                     }),
                 },
+                ModifierSlot {
+                    enabled: true,
+                    kind: PointCloudModifierKind::Wind(WindParams {
+                        direction_cv: [1.0, -0.3, 0.2],
+                        strength: 0.9,
+                        turbulence: 0.6,
+                        motion_envelope: MotionEnvelope::Always,
+                    }),
+                },
             ],
             ..PointCloudPreset::default()
         };
 
-        let frame_t0 = PointCloudFrameParams {
-            progress: 0.0,
-            time_s: 1.37,
-            loop_duration_s: 4.0,
-            endpoint_lock_override: None,
-        };
-        let locked_rgba = renderer
-            .render_offscreen_rgba(
-                &device,
-                &queue,
-                &pose,
-                (256, 256),
-                &locked_preset,
-                &frame_t0,
-            )
-            .expect("locked t=0 render");
-        let disabled_rgba = renderer
-            .render_offscreen_rgba(
-                &device,
-                &queue,
-                &pose,
-                (256, 256),
-                &disabled_preset,
-                &frame_t0,
-            )
-            .expect("disabled t=0 render");
-        let unlocked_rgba = renderer
-            .render_offscreen_rgba(
-                &device,
-                &queue,
-                &pose,
-                (256, 256),
-                &unlocked_preset,
-                &frame_t0,
-            )
-            .expect("unlocked t=0 render");
-        let overridden_rgba = renderer
-            .render_offscreen_rgba(
-                &device,
-                &queue,
-                &pose,
-                (256, 256),
-                &unlocked_preset,
-                &PointCloudFrameParams {
-                    endpoint_lock_override: Some(true),
-                    ..frame_t0
-                },
-            )
-            .expect("override-locked t=0 render");
+        for progress in [0.0_f32, 1.0_f32] {
+            let frame_boundary = PointCloudFrameParams {
+                progress,
+                time_s: 1.37 + progress * 2.0,
+                loop_duration_s: 4.0,
+                endpoint_lock_override: None,
+            };
+            let locked_rgba = renderer
+                .render_offscreen_rgba(
+                    &device,
+                    &queue,
+                    &pose,
+                    (256, 256),
+                    &locked_preset,
+                    &frame_boundary,
+                )
+                .expect("locked boundary render");
+            let disabled_rgba = renderer
+                .render_offscreen_rgba(
+                    &device,
+                    &queue,
+                    &pose,
+                    (256, 256),
+                    &disabled_preset,
+                    &frame_boundary,
+                )
+                .expect("disabled boundary render");
+            let unlocked_rgba = renderer
+                .render_offscreen_rgba(
+                    &device,
+                    &queue,
+                    &pose,
+                    (256, 256),
+                    &unlocked_preset,
+                    &frame_boundary,
+                )
+                .expect("unlocked boundary render");
+            let overridden_rgba = renderer
+                .render_offscreen_rgba(
+                    &device,
+                    &queue,
+                    &pose,
+                    (256, 256),
+                    &unlocked_preset,
+                    &PointCloudFrameParams {
+                        endpoint_lock_override: Some(true),
+                        ..frame_boundary
+                    },
+                )
+                .expect("override-locked boundary render");
 
-        assert_eq!(locked_rgba, disabled_rgba);
-        assert_eq!(overridden_rgba, disabled_rgba);
-        assert_ne!(unlocked_rgba, disabled_rgba);
+            assert_eq!(locked_rgba, disabled_rgba, "progress={progress}");
+            assert_eq!(overridden_rgba, disabled_rgba, "progress={progress}");
+            assert_ne!(unlocked_rgba, disabled_rgba, "progress={progress}");
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_back_color_view_rgba(
+        renderer: &mut PointCloudRenderer,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        size: (u32, u32),
+        pose: &CameraPose,
+        preset: &PointCloudPreset,
+        frame: &PointCloudFrameParams,
+    ) -> Vec<u8> {
+        let (width, height) = size;
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("point-cloud-test-color-target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        renderer
+            .render_to_color_view(device, queue, &view, size, pose, preset, frame)
+            .expect("render_to_color_view");
+
+        let unpadded = width * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded = unpadded.div_ceil(align) * align;
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("point-cloud-test-staging"),
+            size: u64::from(padded) * u64::from(height),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("point-cloud-test-copy"),
+        });
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(Some(enc.finish()));
+        let slice = staging.slice(..);
+        let (tx, rx) = mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("poll");
+        rx.recv().expect("recv").expect("map");
+        let mapped = slice.get_mapped_range().expect("mapped range");
+        let mut out = Vec::with_capacity((unpadded * height) as usize);
+        let is_bgra = matches!(
+            format,
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+        );
+        for row in 0..height as usize {
+            let start = row * padded as usize;
+            let row_bytes = &mapped[start..start + unpadded as usize];
+            if is_bgra {
+                for px in row_bytes.as_chunks::<4>().0 {
+                    out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+                }
+            } else {
+                out.extend_from_slice(row_bytes);
+            }
+        }
+        drop(mapped);
+        staging.unmap();
+        out
+    }
+
+    #[test]
+    fn test_bgra_srgb_render_to_color_view_offscreen_and_clear() {
+        let (device, queue) = create_headless_device().expect("headless wgpu device");
+        let mut renderer = PointCloudRenderer::new(&device, wgpu::TextureFormat::Bgra8UnormSrgb);
+        renderer.upload_pair(&device, &queue, &synthetic_paired_cloud(40));
+
+        let pose = CameraPose {
+            position: [0.0, 0.0, 0.0],
+            target: [0.0, 0.0, 3.0],
+            fov_deg: 50.0,
+        };
+        let frame = PointCloudFrameParams::default();
+
+        for mode in [
+            PointCloudBlendMode::SoftSolid,
+            PointCloudBlendMode::AdditiveGlow,
+        ] {
+            let preset = PointCloudPreset {
+                name: "SrgbCheck".to_string(),
+                style: PointStyleConfig {
+                    size_px: 4.0,
+                    blend_mode: mode,
+                    ..PointStyleConfig::default()
+                },
+                modifiers: vec![],
+                ..PointCloudPreset::default()
+            };
+            let srgb_rgba = read_back_color_view_rgba(
+                &mut renderer,
+                &device,
+                &queue,
+                wgpu::TextureFormat::Bgra8UnormSrgb,
+                (160, 160),
+                &pose,
+                &preset,
+                &frame,
+            );
+            let offscreen_rgba = renderer
+                .render_offscreen_rgba(&device, &queue, &pose, (160, 160), &preset, &frame)
+                .expect("offscreen render from Bgra8UnormSrgb renderer");
+
+            assert!(count_lit_rgb_pixels(&srgb_rgba) > 50, "mode={mode:?}");
+            assert!(count_lit_rgb_pixels(&offscreen_rgba) > 50, "mode={mode:?}");
+        }
+
+        renderer.clear();
+        assert_eq!(renderer.point_count(), 0);
+        let cleared_preset = PointCloudPreset {
+            name: "Cleared".to_string(),
+            style: PointStyleConfig {
+                bg_rgb: [0.0, 0.0, 0.0],
+                ..PointStyleConfig::default()
+            },
+            modifiers: vec![],
+            ..PointCloudPreset::default()
+        };
+        let cleared = read_back_color_view_rgba(
+            &mut renderer,
+            &device,
+            &queue,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            (64, 64),
+            &pose,
+            &cleared_preset,
+            &frame,
+        );
+        assert!(
+            cleared
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| *px == [0, 0, 0, 255]),
+            "cleared target must be opaque black"
+        );
+    }
+
+    #[test]
+    fn test_additive_glow_srgb_and_unorm_parity() {
+        let (device, queue) = create_headless_device().expect("headless wgpu device");
+        let mut srgb_renderer =
+            PointCloudRenderer::new(&device, wgpu::TextureFormat::Bgra8UnormSrgb);
+        let pair = synthetic_paired_cloud(48);
+        srgb_renderer.upload_pair(&device, &queue, &pair);
+
+        let pose = CameraPose {
+            position: [0.0, 0.0, 0.0],
+            target: [0.0, 0.0, 3.0],
+            fov_deg: 50.0,
+        };
+        let preset = PointCloudPreset {
+            name: "AdditiveParity".to_string(),
+            style: PointStyleConfig {
+                size_px: 5.5,
+                glow_boost: 1.5,
+                softness: 0.65,
+                blend_mode: PointCloudBlendMode::AdditiveGlow,
+                bg_rgb: [0.04, 0.03, 0.05],
+                ..PointStyleConfig::default()
+            },
+            modifiers: vec![],
+            ..PointCloudPreset::default()
+        };
+        let frame = PointCloudFrameParams::default();
+
+        let srgb_rgba = read_back_color_view_rgba(
+            &mut srgb_renderer,
+            &device,
+            &queue,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            (192, 192),
+            &pose,
+            &preset,
+            &frame,
+        );
+        let unorm_rgba = srgb_renderer
+            .render_offscreen_rgba(&device, &queue, &pose, (192, 192), &preset, &frame)
+            .expect("offscreen unorm render");
+
+        assert!(count_lit_rgb_pixels(&srgb_rgba) > 100);
+        let max_diff = srgb_rgba
+            .iter()
+            .zip(unorm_rgba.iter())
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_diff <= 1,
+            "AdditiveGlow Bgra8UnormSrgb vs Rgba8Unorm max channel diff={max_diff} (expected <= 1)"
+        );
+    }
+
+    #[test]
+    fn test_wboit_dense_overlap_no_black_or_nan_dropouts() {
+        let (device, queue) = create_headless_device().expect("headless wgpu device");
+        let mut renderer = PointCloudRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+
+        // Stack 25,000 near-camera points on the center pixel (old weight=10.0 overflowed f16).
+        let count = 25_000usize;
+        let pair = PairedPointClouds {
+            count,
+            width_a: 64,
+            height_a: 64,
+            focal_a: 64.0,
+            width_b: 64,
+            height_b: 64,
+            focal_b: 64.0,
+            a_pos_edge: vec![[0.0, 0.0, 0.55, 1.0]; count],
+            a_col_seed: vec![[0.95, 0.6, 0.3, 0.5]; count],
+            b_pos_edge: vec![[0.0, 0.0, 0.55, 1.0]; count],
+            b_col_seed: vec![[0.95, 0.6, 0.3, 0.5]; count],
+        };
+        renderer.upload_pair(&device, &queue, &pair);
+
+        let pose = CameraPose {
+            position: [0.0, 0.0, 0.0],
+            target: [0.0, 0.0, 1.0],
+            fov_deg: 50.0,
+        };
+        let preset = PointCloudPreset {
+            name: "DenseWboit".to_string(),
+            style: PointStyleConfig {
+                size_px: 120.0,
+                softness: 0.4,
+                glow_boost: 2.0,
+                blend_mode: PointCloudBlendMode::SoftSolid,
+                bg_rgb: [0.0, 0.0, 0.0],
+                ..PointStyleConfig::default()
+            },
+            modifiers: vec![],
+            ..PointCloudPreset::default()
+        };
+        let rgba = renderer
+            .render_offscreen_rgba(
+                &device,
+                &queue,
+                &pose,
+                (64, 64),
+                &preset,
+                &PointCloudFrameParams::default(),
+            )
+            .expect("dense overlap WBOIT render");
+        let center_idx = (32 * 64 + 32) * 4;
+        let center = &rgba[center_idx..center_idx + 4];
+        assert!(
+            center[0] > 180 && center[1] > 100 && center[3] == 255,
+            "dense WBOIT center pixel dropped out or went dark: {center:?}"
+        );
     }
 }

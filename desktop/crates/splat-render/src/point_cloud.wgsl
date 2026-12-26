@@ -310,9 +310,15 @@ fn fs_wboit_accum(in: PointVertexOut) -> WboitOut {
     if alpha < (1.0 / 255.0) {
         discard;
     }
-    let rgb_lin = srgb_to_linear_hdr(in.color.rgb) * max(u.style_1.w, 0.0);
+    let rgb_lin = min(
+        srgb_to_linear_hdr(in.color.rgb) * max(u.style_1.w, 0.0),
+        vec3<f32>(4.0),
+    );
     let z_norm = max(in.cam_z, 0.1) / 3.0;
-    let weight = alpha * clamp(1.0 / (0.05 + pow(max(z_norm, 1e-4), 2.5)), 0.001, 10.0);
+    // Scale weights down so dense overlaps stay well inside Rgba16Float (max 65504)
+    // while keeping far-depth weights safely above f16 min normal (~6.1e-5).
+    let depth_w = clamp(0.02 / (0.05 + pow(max(z_norm, 1e-4), 2.2)), 0.001, 0.4);
+    let weight = alpha * depth_w;
     var out: WboitOut;
     out.accum = vec4<f32>(rgb_lin * weight, weight);
     out.reveal = vec4<f32>(alpha, alpha, alpha, alpha);
@@ -325,12 +331,8 @@ fn fs_additive(in: PointVertexOut) -> @location(0) vec4<f32> {
     if alpha < (1.0 / 255.0) {
         discard;
     }
-    let rgb_raw = max(in.color.rgb, vec3<f32>(0.0));
-    let rgb_target = select(
-        clamp(rgb_raw, vec3<f32>(0.0), vec3<f32>(2.0)),
-        srgb_to_linear_hdr(rgb_raw),
-        u.frame_and_flags.z > 0.5,
-    );
     let boost = max(u.style_1.w, 0.0);
-    return vec4<f32>(rgb_target * (alpha * boost), alpha);
+    // Always accumulate in linear HDR into Rgba16Float so sRGB preview and Unorm export match.
+    let rgb_lin = min(srgb_to_linear_hdr(in.color.rgb) * (alpha * boost), vec3<f32>(16.0));
+    return vec4<f32>(rgb_lin, alpha);
 }
