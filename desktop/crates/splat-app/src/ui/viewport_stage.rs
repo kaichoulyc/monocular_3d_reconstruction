@@ -358,6 +358,12 @@ impl ViewportResources {
                     state.hybrid_ui.items = hyb.items.clone();
                     state.hybrid_ui.effects = hyb.effects.clone();
                     state.hybrid_ui.street_has_backup = hyb.street_has_backup;
+                    state.hybrid_ui.has_fused_ply = hyb.fused_ply_rel.is_some();
+                    if !state.hybrid_ui.has_fused_ply
+                        && state.hybrid_ui.view_mode == splat_render::HybridViewMode::Fused
+                    {
+                        state.hybrid_ui.view_mode = splat_render::HybridViewMode::Hybrid;
+                    }
                     state.hybrid_ui.home_fov_deg = hyb.default_fov_deg;
                     state.hybrid_ui.home_pivot_depth_m = hyb.pivot_depth_m;
                     state.free_camera = hyb.home_free_camera();

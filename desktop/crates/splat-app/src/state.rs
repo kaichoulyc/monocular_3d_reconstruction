@@ -20,7 +20,7 @@ use splat_models::{
 };
 use splat_render::{
     CameraMode, CameraState, FreeCameraState, HybridItemState, HybridShading, HybridViewMode,
-    SceneEffects,
+    ObjectDisplayMode, SceneEffects,
 };
 use splat_video::{ExportVideoOptions, VideoConfig};
 
@@ -108,6 +108,7 @@ pub struct HybridUiState {
     pub scene_json_path: Option<PathBuf>,
     pub bridge_scene_ref: Option<String>,
     pub street_has_backup: bool,
+    pub has_fused_ply: bool,
     pub home_fov_deg: f32,
     pub home_pivot_depth_m: f32,
     pub fps: f32,
@@ -141,6 +142,7 @@ impl Default for HybridUiState {
             scene_json_path: None,
             bridge_scene_ref: None,
             street_has_backup: false,
+            has_fused_ply: false,
             home_fov_deg: 45.0,
             home_pivot_depth_m: 20.0,
             fps: 0.0,
@@ -1721,6 +1723,42 @@ impl AppState {
             }
         }
     }
+}
+
+/// Apply a guarded Hybrid display shortcut (`M`/`S`/`H`) to the currently selected item.
+///
+/// Enforces `item.has_mesh` for [`ObjectDisplayMode::Mesh`] and `item.has_splat` for
+/// [`ObjectDisplayMode::Splat`]; [`ObjectDisplayMode::Off`] is always allowed. When the
+/// display mode changes on a bridge-backed scene (`bridge_scene_ref.is_some()`), returns
+/// a [`WorkerCommand::BridgePatchPropsVisibility`] command for synchronization.
+pub fn apply_hybrid_display_shortcut(
+    state: &mut AppState,
+    mode: ObjectDisplayMode,
+) -> Option<WorkerCommand> {
+    let sel_id = state.hybrid_ui.selected_id.clone()?;
+    let item = state
+        .hybrid_ui
+        .items
+        .iter_mut()
+        .find(|it| it.id == sel_id)?;
+    let allowed = match mode {
+        ObjectDisplayMode::Mesh => item.has_mesh,
+        ObjectDisplayMode::Splat => item.has_splat,
+        ObjectDisplayMode::Off => true,
+    };
+    if !allowed || item.display == mode {
+        return None;
+    }
+    item.display = mode;
+    let mut updates = HashMap::new();
+    updates.insert(sel_id, mode.as_str().to_string());
+    state.hybrid_ui.bridge_scene_ref.as_ref().map(|sref| {
+        WorkerCommand::BridgePatchPropsVisibility {
+            url: state.bridge_url.clone(),
+            scene_ref: sref.clone(),
+            updates,
+        }
+    })
 }
 
 fn initial_execution_device(device: ComputeDevice) -> ExecutionDevice {

@@ -3,9 +3,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use egui::{Align, Button, CornerRadius, Frame as EguiFrame, Layout, Margin, RichText, Stroke};
+use egui::{
+    Align, Button, Color32, CornerRadius, Frame as EguiFrame, Layout, Margin, RichText, Stroke,
+};
 use splat_core::{DefocusSettings, MAX_EDGE_FEATHER};
-use splat_render::{CameraMode, HybridShading, HybridViewMode, ObjectDisplayMode};
+use splat_render::{CameraMode, HybridItemState, HybridShading, HybridViewMode, ObjectDisplayMode};
 
 use crate::mask_canvas::{MaskInteractionMode, MaskTool, MaskView, SamApplyAction};
 use crate::state::{ActiveTask, AppState, ViewTab, WorkerCommand};
@@ -20,6 +22,52 @@ pub struct InspectorActions {
     pub sync_hybrid_modes: bool,
     pub fly_to_item: Option<String>,
     pub load_splat_for_item: Option<String>,
+}
+
+fn normalized_item_label(item: &HybridItemState) -> String {
+    let trimmed = item.label.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        "object".to_string()
+    } else {
+        trimmed
+    }
+}
+
+/// Summarize normalized object class labels with counts sorted descending, then alphabetically.
+pub fn summarize_object_classes(items: &[HybridItemState]) -> Vec<(String, usize)> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for item in items {
+        *counts.entry(normalized_item_label(item)).or_insert(0) += 1;
+    }
+    let mut entries: Vec<(String, usize)> = counts.into_iter().collect();
+    entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    entries
+}
+
+/// Return `true` when `item` matches the outliner search query and class filter chip.
+pub fn matches_outliner_filter(item: &HybridItemState, query: &str, class_filter: &str) -> bool {
+    let label = normalized_item_label(item);
+    let norm_class = class_filter.trim().to_ascii_lowercase();
+    if !norm_class.is_empty() && norm_class != "all" && label != norm_class {
+        return false;
+    }
+    let norm_query = query.trim().to_ascii_lowercase();
+    norm_query.is_empty()
+        || item.id.to_ascii_lowercase().contains(&norm_query)
+        || label.contains(&norm_query)
+}
+
+fn outliner_badge(ui: &mut egui::Ui, text: &str, fill: Color32, fg: Color32) {
+    EguiFrame::new()
+        .fill(fill)
+        .corner_radius(CornerRadius::same(3))
+        .inner_margin(Margin::symmetric(4, 1))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(8.5).strong().color(fg));
+        });
 }
 
 pub fn render_right_inspector(
@@ -637,9 +685,14 @@ fn render_hybrid_inspector(
             .enumerate()
             {
                 let mut cur = state.hybrid_ui.view_mode;
-                if segmented_option(ui, pal, &mut cur, vm, lbl, true).clicked() {
+                let enabled = vm != HybridViewMode::Fused || state.hybrid_ui.has_fused_ply;
+                let resp = segmented_option(ui, pal, &mut cur, vm, lbl, enabled);
+                if resp.clicked() {
                     state.hybrid_ui.view_mode = vm;
                     actions.sync_hybrid_modes = true;
+                }
+                if vm == HybridViewMode::Fused && !enabled {
+                    resp.on_disabled_hover_text("No fused_ply in scene.json");
                 }
                 if i == 1 {
                     ui.end_row();
@@ -672,16 +725,79 @@ fn render_hybrid_inspector(
         ui.label(RichText::new("Bright").size(10.5).color(pal.muted));
         ui.add(egui::Slider::new(
             &mut state.hybrid_ui.brightness,
-            0.3..=2.2,
+            0.2..=2.5,
         ));
     });
 
     ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        dock_label(
+            ui,
+            pal,
+            &format!("Scene Outliner ({})", state.hybrid_ui.items.len()),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let has_non_instance = state.hybrid_ui.items.iter().any(|it| !it.is_instance);
+            if has_non_instance
+                && ui
+                    .small_button("Reset len")
+                    .on_hover_text("Reset all non-instanced object lengths to 1.00×")
+                    .clicked()
+            {
+                for item in &mut state.hybrid_ui.items {
+                    if !item.is_instance && (item.length_factor - 1.0).abs() > 1e-4 {
+                        item.length_factor = 1.0;
+                        actions.sync_hybrid_modes = true;
+                    }
+                }
+            }
+        });
+    });
     ui.add(
         egui::TextEdit::singleline(&mut state.hybrid_ui.outliner_query)
             .desired_width(ui.available_width())
-            .hint_text("Search objects…"),
+            .hint_text("Filter by id or class…"),
     );
+
+    let classes = summarize_object_classes(&state.hybrid_ui.items);
+    if !classes.is_empty() {
+        ui.add_space(3.0);
+        ui.horizontal_wrapped(|ui| {
+            let mut draw_chip = |key: &str, text: String| {
+                let active = state
+                    .hybrid_ui
+                    .class_filter
+                    .trim()
+                    .eq_ignore_ascii_case(key);
+                let fill = if active { pal.accent_soft } else { pal.bg };
+                let stroke = Stroke::new(
+                    1.0,
+                    if active {
+                        pal.accent_border
+                    } else {
+                        pal.border
+                    },
+                );
+                let fg = if active { pal.accent } else { pal.muted };
+                if ui
+                    .add(
+                        Button::new(RichText::new(text).size(10.0).color(fg))
+                            .fill(fill)
+                            .stroke(stroke)
+                            .corner_radius(CornerRadius::same(10))
+                            .small(),
+                    )
+                    .clicked()
+                {
+                    state.hybrid_ui.class_filter = key.to_string();
+                }
+            };
+            draw_chip("all", "All".to_string());
+            for (label, count) in &classes {
+                draw_chip(label, format!("{label} ({count})"));
+            }
+        });
+    }
 
     // Batch visibility buttons
     ui.add_space(4.0);
@@ -698,7 +814,6 @@ fn render_hybrid_inspector(
         }
     });
 
-    let q = state.hybrid_ui.outliner_query.to_ascii_lowercase();
     let mut patch_updates: HashMap<String, String> = HashMap::new();
     if let Some(bm) = batch_mode {
         for item in &mut state.hybrid_ui.items {
@@ -716,24 +831,40 @@ fn render_hybrid_inspector(
     }
 
     ui.add_space(4.0);
+    let query = state.hybrid_ui.outliner_query.clone();
+    let class_filter = state.hybrid_ui.class_filter.clone();
+    let mut visible_count = 0usize;
     for item in &mut state.hybrid_ui.items {
-        if !q.is_empty()
-            && !item.id.to_ascii_lowercase().contains(&q)
-            && !item.label.to_ascii_lowercase().contains(&q)
-        {
+        if !matches_outliner_filter(item, &query, &class_filter) {
             continue;
         }
+        visible_count += 1;
         let selected = state.hybrid_ui.selected_id.as_deref() == Some(item.id.as_str());
         card_frame(pal, selected).show(ui, |ui| {
             ui.horizontal(|ui| {
-                if ui
-                    .selectable_label(selected, RichText::new(&item.label).strong().size(11.0))
-                    .clicked()
-                {
+                let lbl_resp =
+                    ui.selectable_label(selected, RichText::new(&item.label).strong().size(11.0));
+                if lbl_resp.double_clicked() {
                     state.hybrid_ui.selected_id = Some(item.id.clone());
                     actions.fly_to_item = Some(item.id.clone());
+                } else if lbl_resp.clicked() {
+                    state.hybrid_ui.selected_id = Some(item.id.clone());
+                }
+                if item.is_instance {
+                    outliner_badge(ui, "Inst", pal.bg, pal.muted);
+                }
+                if item.cutout_applied {
+                    outliner_badge(ui, "Cut", pal.accent_soft, pal.accent);
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .small_button("Focus")
+                        .on_hover_text("Fly to object (F)")
+                        .clicked()
+                    {
+                        state.hybrid_ui.selected_id = Some(item.id.clone());
+                        actions.fly_to_item = Some(item.id.clone());
+                    }
                     ui.label(
                         RichText::new(format!("{:.1}m", item.depth_m))
                             .monospace()
@@ -742,6 +873,12 @@ fn render_hybrid_inspector(
                     );
                 });
             });
+            ui.label(
+                RichText::new(&item.id)
+                    .monospace()
+                    .size(9.5)
+                    .color(pal.muted),
+            );
             ui.horizontal(|ui| {
                 for (m, lbl, avail) in [
                     (ObjectDisplayMode::Mesh, "M", item.has_mesh),
@@ -762,6 +899,7 @@ fn render_hybrid_inspector(
                         )
                         .clicked()
                     {
+                        state.hybrid_ui.selected_id = Some(item.id.clone());
                         item.display = m;
                         patch_updates.insert(item.id.clone(), m.as_str().to_string());
                         if m == ObjectDisplayMode::Splat {
@@ -770,20 +908,96 @@ fn render_hybrid_inspector(
                         actions.sync_hybrid_modes = true;
                     }
                 }
-                ui.label(RichText::new("Len").size(9.5).color(pal.muted));
-                if ui
-                    .add(egui::Slider::new(&mut item.length_factor, 0.5..=2.2).show_value(false))
-                    .changed()
-                {
-                    actions.sync_hybrid_modes = true;
+                if !item.is_instance {
+                    ui.label(RichText::new("Len").size(9.5).color(pal.muted));
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut item.length_factor, 0.5..=2.5).show_value(false),
+                        )
+                        .changed()
+                    {
+                        actions.sync_hybrid_modes = true;
+                    }
+                    ui.label(
+                        RichText::new(format!("{:.2}×", item.length_factor))
+                            .monospace()
+                            .size(9.5)
+                            .color(pal.accent),
+                    );
+                    if (item.length_factor - 1.0).abs() > 0.005
+                        && ui
+                            .small_button("1×")
+                            .on_hover_text("Reset object length to 1.00×")
+                            .clicked()
+                    {
+                        item.length_factor = 1.0;
+                        actions.sync_hybrid_modes = true;
+                    }
                 }
             });
         });
         ui.add_space(2.0);
     }
 
-    if !patch_updates.is_empty() && state.bridge_ready() {
-        if let Some(sref) = &state.hybrid_ui.bridge_scene_ref {
+    if visible_count == 0 {
+        ui.add_space(6.0);
+        ui.vertical_centered(|ui| {
+            ui.label(
+                RichText::new("No matching objects.")
+                    .size(11.0)
+                    .color(pal.muted),
+            );
+        });
+    }
+
+    let bridge_ok = state.bridge_ready();
+    let scene_ref = state.hybrid_ui.bridge_scene_ref.clone();
+    let has_prompt_items = state
+        .hybrid_ui
+        .items
+        .iter()
+        .any(|it| it.prompt.is_some() || it.prompt_slug.is_some() || it.is_instance);
+    if has_prompt_items || state.hybrid_ui.street_has_backup {
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(4.0);
+        if has_prompt_items
+            && ui
+                .add_enabled(
+                    bridge_ok && scene_ref.is_some(),
+                    Button::new("Cut out & Inpaint Active")
+                        .min_size(egui::vec2(ui.available_width(), 24.0)),
+                )
+                .on_disabled_hover_text("Requires local Python/CUDA bridge")
+                .clicked()
+        {
+            if let Some(sref) = &scene_ref {
+                worker.send(WorkerCommand::BridgeCutoutInpaint {
+                    url: state.bridge_url.clone(),
+                    scene_ref: sref.clone(),
+                });
+            }
+        }
+        if state.hybrid_ui.street_has_backup
+            && ui
+                .add_enabled(
+                    bridge_ok && scene_ref.is_some(),
+                    Button::new("Restore Street").min_size(egui::vec2(ui.available_width(), 24.0)),
+                )
+                .on_disabled_hover_text("Requires local Python/CUDA bridge")
+                .clicked()
+        {
+            if let Some(sref) = &scene_ref {
+                worker.send(WorkerCommand::BridgeRestoreStreet {
+                    url: state.bridge_url.clone(),
+                    scene_ref: sref.clone(),
+                });
+            }
+        }
+    }
+
+    if !patch_updates.is_empty() && bridge_ok {
+        if let Some(sref) = &scene_ref {
             worker.send(WorkerCommand::BridgePatchPropsVisibility {
                 url: state.bridge_url.clone(),
                 scene_ref: sref.clone(),

@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `b10d065` (+ Phase 1 final review fixes)
+Verified against: `574fa40` (+ Phase 2 Task 5: Outliner parity, guarded `M`/`S`/`H` shortcuts & docs sync)
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -701,3 +701,16 @@ Verified against: `b10d065` (+ Phase 1 final review fixes)
   - `cargo fmt --manifest-path desktop/Cargo.toml --all --check`: **passed**.
   - `cargo clippy --workspace --all-targets --manifest-path desktop/Cargo.toml -- -D warnings`: **passed (0 warnings)**.
   - `cargo test --workspace --manifest-path desktop/Cargo.toml`: **`154 passed, 0 failed, 1 ignored`** (`splat-app`: 11 unit + 23 `mask_canvas`, `splat-bridge`: 2, `splat-core`: 49 unit + 7 `golden_parity`, `splat-infer`: 16 + 1 ignored, `splat-models`: 2 unit + 11 `downloader`, `splat-render`: 2 unit + 22 `camera_and_offscreen`, `splat-video`: 2 unit + 7 `orbit_and_encode`).
+
+## 2026-12-26 — Phase 2: Hybrid 3D Scene, GLB Meshes, Unified Splat Compositing & Outliner Parity (`desktop/`)
+- **Commits**: `b610e9c`, `11cbbcc`, `899faea`, `574fa40`, plus Task 5.
+- **Changes**:
+  - **Schema & standalone hybrid folders (`b610e9c`)**: Added `street_rev`, `visible`, optional `display`, anisotropic `scale: [f32; 3]`, `tint_rgb`, `sway_amp`, `sway_phase`, `cutout` alias, and `resolve_initial_display` in `hybrid_types.rs`; updated `autosave.rs` to discover and open standalone `scene.json` folders alongside `hybrid/scene.json`.
+  - **Unified splat compositor & negative load cache (`11cbbcc`)**: Added `Spv1Scene::layer_flags`, `MAX_COMPOSED_SPLATS`, and SH-harmonizing `merge_spv1_layers` (`spv1.rs`); bound optional `layer_flags_buf` at `@group(0) @binding(7)` (`renderer.rs`, `shader.wgsl`); merged `street` + visible `Splat` objects + optional `phase_b_ply` into `composed_splats` for global depth sorting and added `failed_splat_paths` negative caching until reload or `street_rev` bump (`hybrid.rs`).
+  - **GLTF node graph, multi-primitive PBR & transformed wireframes (`899faea`)**: Traversed full GLTF node TRS graphs into per-primitive GPU draws with inverse-transpose normals, linear-space Lit PBR + up to 4 dynamic `effects.lights` point lights, separate depth-read/no-write alpha-blended pass, and per-item transformed `LineList` wireframes (`hybrid.rs`, `hybrid_mesh.wgsl`).
+  - **Front-anchored stretch, live triangle picking & overlay gating (`574fa40`)**: Anchored length stretch at real mesh `bounds_min[2]` (`z_front`), added live `item_world_bounds` and Möller–Trumbore triangle ray picking across transformed primitives, gated picking/overlays/tags in `Street`/`Fused` modes and for `Splat`/`Off` items, and cleared hover on pointer leave (`hybrid.rs`, `viewport_stage.rs`).
+  - **Outliner parity, guarded `M`/`S`/`H` shortcuts & docs sync (Task 5)**: Added `HybridUiState::has_fused_ply` (synced from `hyb.fused_ply_rel.is_some()` in `viewport_stage.rs`, resetting `Fused` to `Hybrid` on reload when absent) and `apply_hybrid_display_shortcut` (`state.rs`, routed from `Key::M`/`S`/`H` in `ui/mod.rs`, enforcing `has_mesh`/`has_splat`, skipping same-mode no-ops, returning `BridgePatchPropsVisibility` on bridge-backed scenes, and sending when `bridge_ready()`); updated `right_inspector.rs` with `Fused` disabling, `0.2..=2.5` Brightness and `0.5..=2.5` Len sliders, `summarize_object_classes`/`matches_outliner_filter` class chips, `Inst`/`Cut` badges, `item.id` subtitle, single-click select vs double-click/`Focus` fly-to, batch `Reset len` and per-item `1×` skipping instances, and Objects tab `Cut out & Inpaint Active` / `Restore Street` buttons; added `test_hybrid_display_shortcut_guards_capability_and_emits_bridge_patch` and `test_hybrid_outliner_class_filter_and_summary` (`tests/mask_canvas.rs`).
+- **Quality gates (Windows x64)**:
+  - `cargo fmt --manifest-path desktop/Cargo.toml --all --check`: **passed**.
+  - `cargo clippy --workspace --all-targets --manifest-path desktop/Cargo.toml -- -D warnings`: **passed (0 warnings)**.
+  - `cargo test --workspace --manifest-path desktop/Cargo.toml`: **`169 passed, 0 failed, 1 ignored`** (`splat-app`: 11 unit + 25 `mask_canvas`, `splat-bridge`: 2, `splat-core`: 52 unit + 7 `golden_parity`, `splat-infer`: 16 + 1 ignored, `splat-models`: 2 unit + 11 `downloader`, `splat-render`: 2 unit + 32 `camera_and_offscreen`, `splat-video`: 2 unit + 7 `orbit_and_encode`).

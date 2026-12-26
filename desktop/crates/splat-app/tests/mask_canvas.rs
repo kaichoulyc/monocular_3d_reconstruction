@@ -1237,3 +1237,158 @@ fn test_hybrid_telemetry_parts_formats_focal_splats_objects_and_fps() {
     let idle_parts = hybrid_telemetry_parts(45.0, 0, 0, 0.0);
     assert_eq!(idle_parts, vec!["f≈29mm", "0 obj"]);
 }
+
+fn make_hybrid_item(
+    id: &str,
+    label: &str,
+    has_mesh: bool,
+    has_splat: bool,
+) -> splat_render::HybridItemState {
+    splat_render::HybridItemState {
+        id: id.to_string(),
+        label: label.to_string(),
+        prompt: None,
+        prompt_slug: None,
+        is_instance: false,
+        depth_m: 10.0,
+        display: splat_render::ObjectDisplayMode::Mesh,
+        has_mesh,
+        has_splat,
+        cutout_applied: false,
+        length_factor: 1.0,
+        pivot: "front".to_string(),
+        axis_long: [0.0, 0.0, 1.0],
+        z_front: 1.0,
+        bounds_min: [-0.5, -0.5, -1.0],
+        bounds_max: [0.5, 0.5, 1.0],
+        base_pos: [0.0, 0.0, 10.0],
+        base_scale: [1.0, 1.0, 1.0],
+        yaw_deg: 0.0,
+        tint_rgb: None,
+        sway_amp: None,
+        sway_phase: None,
+        glb_rel: has_mesh.then(|| format!("{id}.glb")),
+        splat_rel: has_splat.then(|| format!("{id}.ply")),
+    }
+}
+
+fn make_state_with_hybrid_item(
+    id: &str,
+    has_mesh: bool,
+    has_splat: bool,
+    bridge_scene_ref: Option<&str>,
+) -> AppState {
+    let mut state = AppState::new();
+    let mut item = make_hybrid_item(id, "car", has_mesh, has_splat);
+    item.display = if has_mesh {
+        splat_render::ObjectDisplayMode::Mesh
+    } else if has_splat {
+        splat_render::ObjectDisplayMode::Splat
+    } else {
+        splat_render::ObjectDisplayMode::Off
+    };
+    state.hybrid_ui.items.push(item);
+    state.hybrid_ui.bridge_scene_ref = bridge_scene_ref.map(str::to_string);
+    state
+}
+
+#[test]
+fn test_hybrid_display_shortcut_guards_capability_and_emits_bridge_patch() {
+    use splat_app::state::apply_hybrid_display_shortcut;
+    use splat_render::ObjectDisplayMode;
+
+    let mut state = make_state_with_hybrid_item("car_0", true, false, Some("job_1"));
+    state.hybrid_ui.selected_id = Some("car_0".into());
+
+    // Mesh-only item ignores Splat shortcut.
+    assert!(apply_hybrid_display_shortcut(&mut state, ObjectDisplayMode::Splat).is_none());
+    assert_eq!(state.hybrid_ui.items[0].display, ObjectDisplayMode::Mesh);
+
+    // Repeating active mode is a no-op.
+    assert!(apply_hybrid_display_shortcut(&mut state, ObjectDisplayMode::Mesh).is_none());
+
+    // Hide succeeds and emits BridgePatchPropsVisibility for bridge-backed scene.
+    let cmd = apply_hybrid_display_shortcut(&mut state, ObjectDisplayMode::Off);
+    assert_eq!(state.hybrid_ui.items[0].display, ObjectDisplayMode::Off);
+    match cmd {
+        Some(WorkerCommand::BridgePatchPropsVisibility {
+            url,
+            scene_ref,
+            updates,
+        }) => {
+            assert_eq!(url, state.bridge_url);
+            assert_eq!(scene_ref, "job_1");
+            assert_eq!(updates.get("car_0").map(String::as_str), Some("off"));
+            assert_eq!(updates.len(), 1);
+        }
+        other => panic!("expected BridgePatchPropsVisibility, got {other:?}"),
+    }
+
+    // Restoring to Mesh works and emits "mesh".
+    let mesh_cmd = apply_hybrid_display_shortcut(&mut state, ObjectDisplayMode::Mesh);
+    assert_eq!(state.hybrid_ui.items[0].display, ObjectDisplayMode::Mesh);
+    match mesh_cmd {
+        Some(WorkerCommand::BridgePatchPropsVisibility { updates, .. }) => {
+            assert_eq!(updates.get("car_0").map(String::as_str), Some("mesh"));
+        }
+        other => panic!("expected BridgePatchPropsVisibility, got {other:?}"),
+    }
+
+    // Splat-only item ignores Mesh shortcut and allows Splat/Off without bridge_scene_ref.
+    let mut splat_state = make_state_with_hybrid_item("lamp_1", false, true, None);
+    splat_state.hybrid_ui.selected_id = Some("lamp_1".into());
+    assert!(apply_hybrid_display_shortcut(&mut splat_state, ObjectDisplayMode::Mesh).is_none());
+    assert_eq!(
+        splat_state.hybrid_ui.items[0].display,
+        ObjectDisplayMode::Splat
+    );
+    assert!(apply_hybrid_display_shortcut(&mut splat_state, ObjectDisplayMode::Off).is_none());
+    assert_eq!(
+        splat_state.hybrid_ui.items[0].display,
+        ObjectDisplayMode::Off
+    );
+    assert!(apply_hybrid_display_shortcut(&mut splat_state, ObjectDisplayMode::Splat).is_none());
+    assert_eq!(
+        splat_state.hybrid_ui.items[0].display,
+        ObjectDisplayMode::Splat
+    );
+
+    // No selection returns None without mutating items.
+    splat_state.hybrid_ui.selected_id = None;
+    assert!(apply_hybrid_display_shortcut(&mut splat_state, ObjectDisplayMode::Off).is_none());
+    assert_eq!(
+        splat_state.hybrid_ui.items[0].display,
+        ObjectDisplayMode::Splat
+    );
+}
+
+#[test]
+fn test_hybrid_outliner_class_filter_and_summary() {
+    use splat_app::ui::right_inspector::{matches_outliner_filter, summarize_object_classes};
+
+    let items = vec![
+        make_hybrid_item("car_0", "Car", true, true),
+        make_hybrid_item("lantern_2", " lantern ", true, false),
+        make_hybrid_item("car_1", "car", true, false),
+        make_hybrid_item("misc_0", "", true, false),
+    ];
+
+    let summary = summarize_object_classes(&items);
+    assert_eq!(
+        summary,
+        vec![
+            ("car".to_string(), 2),
+            ("lantern".to_string(), 1),
+            ("object".to_string(), 1),
+        ]
+    );
+
+    assert!(matches_outliner_filter(&items[0], "", "all"));
+    assert!(matches_outliner_filter(&items[0], "", "car"));
+    assert!(matches_outliner_filter(&items[0], "", "CAR"));
+    assert!(!matches_outliner_filter(&items[1], "", "car"));
+    assert!(matches_outliner_filter(&items[1], "tern", "lantern"));
+    assert!(matches_outliner_filter(&items[2], "car_1", "car"));
+    assert!(!matches_outliner_filter(&items[2], "car_0", "car"));
+    assert!(matches_outliner_filter(&items[3], "misc", "object"));
+}

@@ -20,8 +20,8 @@ use splat_render::{CameraState, ObjectDisplayMode, SplatRenderer};
 use crate::flow_brush::{show_flow_brush_modal, FlowBrushState};
 use crate::mask_canvas::MAX_PREVIEW_EDGE;
 use crate::state::{
-    ActiveTask, AppState, StageView, ViewTab, WorkerCommand, EXAMPLE_DISPLAY_NAME,
-    EXAMPLE_WEBP_BYTES,
+    apply_hybrid_display_shortcut, ActiveTask, AppState, StageView, ViewTab, WorkerCommand,
+    EXAMPLE_DISPLAY_NAME, EXAMPLE_WEBP_BYTES,
 };
 use crate::theme::{apply_optical_darkroom_theme, StudioPalette};
 use crate::worker::{ensure_sample_photo_path, validate_image_header, WorkerHandle};
@@ -233,23 +233,27 @@ impl SplatStudioApp {
                 } else {
                     None
                 };
-                if let (Some(mode), Some(sel_id)) =
-                    (set_mode, self.state.hybrid_ui.selected_id.clone())
-                {
-                    if let Some(item) = self
-                        .state
-                        .hybrid_ui
-                        .items
-                        .iter_mut()
-                        .find(|it| it.id == sel_id)
-                    {
-                        item.display = mode;
-                        if mode == ObjectDisplayMode::Splat {
-                            if let (Some(hyb), Some(rs)) =
-                                (&mut self.viewport_res.hybrid, &self.wgpu_rs)
-                            {
-                                hyb.ensure_object_splat_loaded(&rs.device, &rs.queue, &sel_id);
+                if let Some(mode) = set_mode {
+                    let cmd = apply_hybrid_display_shortcut(&mut self.state, mode);
+                    if mode == ObjectDisplayMode::Splat {
+                        if let Some(sel_id) = self.state.hybrid_ui.selected_id.clone() {
+                            let should_load = self.state.hybrid_ui.items.iter().any(|it| {
+                                it.id == sel_id
+                                    && it.display == ObjectDisplayMode::Splat
+                                    && it.has_splat
+                            });
+                            if should_load {
+                                if let (Some(hyb), Some(rs)) =
+                                    (&mut self.viewport_res.hybrid, &self.wgpu_rs)
+                                {
+                                    hyb.ensure_object_splat_loaded(&rs.device, &rs.queue, &sel_id);
+                                }
                             }
+                        }
+                    }
+                    if let Some(cmd) = cmd {
+                        if self.state.bridge_ready() {
+                            self.worker.send(cmd);
                         }
                     }
                 }
