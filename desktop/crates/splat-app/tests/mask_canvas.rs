@@ -1478,3 +1478,45 @@ fn test_flow_brush_rgba_roundtrip_and_stationary_drag_guard() {
         "bad downscaled load: {mid:?}"
     );
 }
+
+#[test]
+fn test_flow_brush_slow_drag_accumulates_past_threshold() {
+    use splat_app::flow_brush::{FlowBrushState, FlowBrushTool};
+
+    let mut fb = FlowBrushState::default();
+    fb.resize_for_photo(768, 384);
+    fb.tool = FlowBrushTool::Flow;
+
+    // Direct step guard returns false when <= 0.5px and true when > 0.5px.
+    assert!(!fb.paint_stroke_step(100.0, 100.0, None));
+    assert!(!fb.paint_stroke_step(100.3, 100.0, Some((100.0, 100.0))));
+
+    // Slow drag starting at x=100.0 stepping by +0.3px per frame across 3.0px.
+    fb.begin_stroke(100.0, 100.0);
+    assert!(!fb.can_undo());
+    fb.continue_stroke(100.3, 100.0);
+    assert!(!fb.can_undo());
+    let before = fb.grid[100 * fb.width as usize + 100];
+    assert_eq!(before, [0.0, 0.0, 0.0, 0.0]);
+
+    for step in 2..=10 {
+        fb.continue_stroke(100.0 + step as f32 * 0.3, 100.0);
+    }
+    fb.end_stroke();
+
+    let painted = fb.grid[100 * fb.width as usize + 103];
+    assert!(
+        painted[0] > 0.9 && painted[1].abs() < 1e-4 && painted[3] > 0.5,
+        "slow 0.3px drag failed to paint flow: {painted:?}"
+    );
+    // Entire slow stroke produced exactly one lazy undo snapshot.
+    assert!(fb.undo());
+    assert!(!fb.can_undo());
+    assert_eq!(fb.grid[100 * fb.width as usize + 103], [0.0, 0.0, 0.0, 0.0]);
+
+    // Stationary click + tiny sub-threshold drag pushes no undo snapshot.
+    fb.begin_stroke(120.0, 120.0);
+    fb.continue_stroke(120.3, 120.0);
+    fb.end_stroke();
+    assert!(!fb.can_undo());
+}

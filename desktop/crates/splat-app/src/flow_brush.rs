@@ -49,6 +49,7 @@ pub struct FlowBrushState {
     pub grid: Vec<[f32; 4]>,
     pub tool: FlowBrushTool,
     undo_stack: Vec<Vec<[f32; 4]>>,
+    pending_undo: bool,
     last_pt: Option<(f32, f32)>,
     texture: Option<TextureHandle>,
     dirty_tex: bool,
@@ -72,6 +73,7 @@ impl FlowBrushState {
             grid: vec![[0.0, 0.0, 0.0, 0.0]; (w * h) as usize],
             tool: FlowBrushTool::Flow,
             undo_stack: Vec::new(),
+            pending_undo: false,
             last_pt: None,
             texture: None,
             dirty_tex: true,
@@ -86,6 +88,7 @@ impl FlowBrushState {
             self.height = h;
             self.grid = vec![[0.0, 0.0, 0.0, 0.0]; (w * h) as usize];
             self.undo_stack.clear();
+            self.pending_undo = false;
             self.last_pt = None;
             self.dirty_tex = true;
         }
@@ -96,11 +99,16 @@ impl FlowBrushState {
         !self.undo_stack.is_empty()
     }
 
-    fn push_undo(&mut self) {
-        self.undo_stack.push(self.grid.clone());
+    fn push_undo_snapshot(&mut self, snapshot: Vec<[f32; 4]>) {
+        self.undo_stack.push(snapshot);
         if self.undo_stack.len() > MAX_UNDO_STEPS {
             self.undo_stack.remove(0);
         }
+    }
+
+    fn push_undo(&mut self) {
+        let snapshot = self.grid.clone();
+        self.push_undo_snapshot(snapshot);
     }
 
     /// Restore the most recent undo snapshot, returning `false` if history is empty.
@@ -109,6 +117,7 @@ impl FlowBrushState {
             return false;
         };
         self.grid = prev;
+        self.pending_undo = false;
         self.last_pt = None;
         self.dirty_tex = true;
         true
@@ -118,6 +127,7 @@ impl FlowBrushState {
     pub fn reset(&mut self) {
         self.push_undo();
         self.grid.fill([0.0, 0.0, 0.0, 0.0]);
+        self.pending_undo = false;
         self.last_pt = None;
         self.dirty_tex = true;
     }
@@ -126,6 +136,7 @@ impl FlowBrushState {
     pub(crate) fn clear_for_new_scene(&mut self) {
         self.grid.fill([0.0, 0.0, 0.0, 0.0]);
         self.undo_stack.clear();
+        self.pending_undo = false;
         self.last_pt = None;
         self.dirty_tex = true;
     }
@@ -180,31 +191,65 @@ impl FlowBrushState {
         self.height = dst_h;
         self.grid = grid;
         self.undo_stack.clear();
+        self.pending_undo = false;
         self.last_pt = None;
         self.dirty_tex = true;
         Ok(())
     }
 
-    /// Apply one brush dab using the active tool.
+    /// Anchor a new interactive stroke and lazily defer the undo snapshot until a dab applies.
+    pub fn begin_stroke(&mut self, x: f32, y: f32) {
+        self.pending_undo = true;
+        self.last_pt = Some((x, y));
+        self.apply_with_pending_undo(x, y, None);
+    }
+
+    /// Continue an active interactive stroke, keeping `last_pt` anchored until a dab applies.
+    pub fn continue_stroke(&mut self, x: f32, y: f32) {
+        if self.last_pt.is_none() {
+            self.pending_undo = true;
+            self.last_pt = Some((x, y));
+            self.apply_with_pending_undo(x, y, None);
+            return;
+        }
+        let prev = self.last_pt;
+        if self.apply_with_pending_undo(x, y, prev) {
+            self.last_pt = Some((x, y));
+        }
+    }
+
+    /// Clear stroke anchor and any unused pending undo marker.
+    pub fn end_stroke(&mut self) {
+        self.last_pt = None;
+        self.pending_undo = false;
+    }
+
+    fn apply_with_pending_undo(&mut self, x: f32, y: f32, prev: Option<(f32, f32)>) -> bool {
+        if self.pending_undo
+            && self.tool == FlowBrushTool::Flow
+            && flow_dir_from_prev(x, y, prev).is_none()
+        {
+            return false;
+        }
+        let snapshot = self.pending_undo.then(|| self.grid.clone());
+        let applied = self.paint_stroke_step(x, y, prev);
+        if applied {
+            if let Some(snap) = snapshot {
+                self.push_undo_snapshot(snap);
+                self.pending_undo = false;
+            }
+        }
+        applied
+    }
+
+    /// Apply one brush dab using the active tool, returning `true` if the dab was applied.
     ///
     /// For [`FlowBrushTool::Flow`], velocity is updated only when `prev` is present
     /// and the drag delta exceeds `0.5` grid pixels so stationary clicks never inject flow.
-    pub fn paint_stroke_step(&mut self, x: f32, y: f32, prev: Option<(f32, f32)>) {
-        let flow_dir = match prev {
-            Some((lx, ly)) => {
-                let dx = x - lx;
-                let dy = y - ly;
-                let len = dx.hypot(dy);
-                if len > 0.5 {
-                    Some((dx / len, dy / len))
-                } else {
-                    None
-                }
-            }
-            None => None,
-        };
+    pub fn paint_stroke_step(&mut self, x: f32, y: f32, prev: Option<(f32, f32)>) -> bool {
+        let flow_dir = flow_dir_from_prev(x, y, prev);
         if self.tool == FlowBrushTool::Flow && flow_dir.is_none() {
-            return;
+            return false;
         }
 
         let w = self.width as usize;
@@ -254,6 +299,7 @@ impl FlowBrushState {
             }
         }
         self.dirty_tex = true;
+        true
     }
 
     fn refresh_texture(&mut self, ctx: &egui::Context, bg_photo: Option<&RgbImage>) {
@@ -303,6 +349,14 @@ impl FlowBrushState {
         }
         self.dirty_tex = false;
     }
+}
+
+fn flow_dir_from_prev(x: f32, y: f32, prev: Option<(f32, f32)>) -> Option<(f32, f32)> {
+    let (lx, ly) = prev?;
+    let dx = x - lx;
+    let dy = y - ly;
+    let len = dx.hypot(dy);
+    (len > 0.5).then_some((dx / len, dy / len))
 }
 
 fn clamped_flow_dims(width: u32, height: u32) -> (u32, u32) {
@@ -454,25 +508,21 @@ pub fn show_flow_brush_modal(
             if resp.drag_started_by(PointerButton::Primary) {
                 if let Some(pos) = resp.interact_pointer_pos() {
                     let (gx, gy) = pointer_to_grid(pos);
-                    state.push_undo();
-                    state.paint_stroke_step(gx, gy, None);
-                    state.last_pt = Some((gx, gy));
+                    state.begin_stroke(gx, gy);
                 }
             } else if resp.dragged_by(PointerButton::Primary) {
                 if let Some(pos) = resp.interact_pointer_pos() {
                     let (gx, gy) = pointer_to_grid(pos);
-                    state.paint_stroke_step(gx, gy, state.last_pt);
-                    state.last_pt = Some((gx, gy));
+                    state.continue_stroke(gx, gy);
                 }
             } else if resp.clicked_by(PointerButton::Primary) && state.tool != FlowBrushTool::Flow {
                 if let Some(pos) = resp.interact_pointer_pos() {
                     let (gx, gy) = pointer_to_grid(pos);
-                    state.push_undo();
-                    state.paint_stroke_step(gx, gy, None);
+                    state.begin_stroke(gx, gy);
+                    state.end_stroke();
                 }
-                state.last_pt = None;
             } else {
-                state.last_pt = None;
+                state.end_stroke();
             }
 
             ui.add_space(8.0);
