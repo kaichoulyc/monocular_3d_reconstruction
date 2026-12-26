@@ -301,7 +301,8 @@ fn now_iso8601_utc() -> String {
     format_unix_iso8601_utc(secs)
 }
 
-fn saved_at_sort_key(s: &str) -> (&str, &str) {
+/// Return a sortable `(YYYY-MM-DDTHH:MM:SS, trimmed_fractional)` key for ISO-8601 UTC timestamps.
+pub fn saved_at_sort_key(s: &str) -> (&str, &str) {
     let bytes = s.as_bytes();
     if s.is_ascii()
         && bytes.len() >= 20

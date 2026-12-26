@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `8442a4d (+ Phase 5 Task 5)`
+Verified against: `66f5b3c (+ Phase 5 final review fixes)`
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -776,7 +776,7 @@ Verified against: `8442a4d (+ Phase 5 Task 5)`
 ## 2026-12-26 — Phase 5: Bridge-First Focus, Mask Parity, Server Autosaves, UI Hygiene, Telemetry & Docs (`desktop/`)
 - **Commits**: `d9cc0d9`, `04ec447`, `0924b2e`, `f91ba22`, `8442a4d`, plus Task 5.
 - **Changes**:
-  - **Bridge protocol fixes (`d9cc0d9`)**: Fixed autosave ref normalization, split connect/op/upload timeouts, added missing job/effects/props endpoints, and added sidecar downloads in `splat-bridge`.
+  - **Bridge protocol fixes (`d9cc0d9`)**: Fixed autosave ref normalization, 3-tier probe (1.5s) / op (30s) / long GPU (600s) timeouts, added missing job/effects/props endpoints, and added sidecar downloads in `splat-bridge`.
   - **Mask Editor & Defocus parity (`04ec447`)**: Added single-click brush dabs, single-pass normalized-convolution bilinear `Defocus` preview (`defocus.rs`, `mask_canvas.rs`), and SAM 3 two-step point/text/instance parity.
   - **ISO-8601 autosaves & server listing (`0924b2e`)**: Added ISO-8601 timestamps, `SPLAT_AUTOSAVE_DIR` support, Focus metadata persistence (`autosave.rs`, `spv1.rs`), and unified Local + Server entries in LeftDock Saved Scenes.
   - **Bridge-first Focus & cache sync (`f91ba22`, `8442a4d`)**: Enabled bridge-first **Focus** mode with hardened job polling, remote cache sync, effects preservation on auto-import, shared meta helper, and stale hybrid/job state cleanup on `BridgeJobFinished` / `TaskCancelled` / `select_source_by_id`.
@@ -791,3 +791,6 @@ Verified against: `8442a4d (+ Phase 5 Task 5)`
   - `cargo fmt --manifest-path desktop/Cargo.toml --all --check`: **passed**.
   - `cargo clippy --workspace --all-targets --manifest-path desktop/Cargo.toml -- -D warnings`: **passed (0 warnings)**.
   - `cargo test --workspace --manifest-path desktop/Cargo.toml` (note: `splat-render/camera_and_offscreen` hit a transient DX12 multi-thread `0xc0000005` under parallel threads and passed cleanly with `--test-threads=1`): **`240 passed, 0 failed, 1 ignored`** (`splat-app`: 23 unit + 48 `mask_canvas`, `splat-bridge`: 10, `splat-core`: 58 unit + 7 `golden_parity`, `splat-infer`: 16 + 1 ignored, `splat-models`: 2 unit + 11 `downloader`, `splat-render`: 7 unit + 45 `camera_and_offscreen`, `splat-video`: 2 unit + 11 `orbit_and_encode`).
+- **Final-review fix wave (2 Critical + 5 Important + 7 Minor)**:
+  - Fixed Focus Mask Editor recovery (`focal`/`coverage` `segment_result` retained for local ONNX fallback on mid-session failure/cancel + `Back to Photo` for bridge-only users), startup bridge-first `CheckOrDownloadModels` skipping auto-download when connected + `can_run_pipeline()` `ModelSetup` exits, `SourceItem` `bridge_scene_ref`/`local_autosave_dir` persistence across source switches, error-propagating server autosave loading with `.splat`-only fallback, `SavedScenesListed { include_server }` merge preserving server entries on local refresh, `AI Flow` auto-import enablement + `BridgeFetchEffectsMeta` on `BridgeSceneRefBound`, Bridge Full Scene telemetry during `Switch to Full Scene`, `sam_pending_fetches`, `"bin"` hybrid extension, URL-encoded `hybrid_scene_json_url_for_ref`, `Escape` clearing SAM chip selection, shared `splat_core::saved_at_sort_key`, stale timing/error cleanup on `SceneImported`/`AutosaveLoaded`, and 3-tier timeout docs wording.
+  - Verification (Windows x64): `cargo fmt --all --check` passed; `cargo clippy --workspace --all-targets -- -D warnings` passed (0 warnings); `cargo test --workspace` passed **`244 passed, 0 failed, 1 ignored`** (`splat-app`: 24 unit + 51 `mask_canvas`, `splat-bridge`: 10, `splat-core`: 58 unit + 7 `golden_parity`, `splat-infer`: 16 + 1 ignored, `splat-models`: 2 unit + 11 `downloader`, `splat-render`: 7 unit + 45 `camera_and_offscreen`, `splat-video`: 2 unit + 11 `orbit_and_encode`).

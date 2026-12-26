@@ -570,6 +570,7 @@ fn render_mask_inspector(
                     }
                     if !uncached.is_empty() {
                         if let Some(job_id) = state.bridge_job_id.clone() {
+                            state.sam_pending_fetches += uncached.len();
                             state.sam_busy = true;
                             for idx in uncached {
                                 worker.send(WorkerCommand::BridgeFetchSamInstance {
@@ -834,6 +835,27 @@ fn render_mask_inspector(
             worker.send(cmd);
         }
     }
+    if !bridge_mask_active && !state.models_ready {
+        ui.add_space(6.0);
+        let note = if state.show_no_subject_banner && bridge_ok && gs_ok {
+            "Server job is no longer active — return to Photo to run Generate again, or click Switch to Full Scene."
+        } else if bridge_ok {
+            "Server job is no longer active — return to Photo to run Generate again (or Export Focus PNG)."
+        } else {
+            "Server job is no longer active and bridge is disconnected — reconnect the bridge, download local ONNX models, or return to Photo."
+        };
+        ui.label(RichText::new(note).size(10.5).color(pal.signal_warn));
+        ui.add_space(4.0);
+        if ui
+            .add_enabled(
+                idle,
+                Button::new("Back to Photo").min_size(egui::vec2(ui.available_width(), 26.0)),
+            )
+            .clicked()
+        {
+            state.switch_view_tab(ViewTab::Photo);
+        }
+    }
     if state.show_no_subject_banner {
         ui.add_space(4.0);
         if ui
@@ -849,6 +871,9 @@ fn render_mask_inspector(
                     state.info_banner = None;
                     state.busy_task = Some(ActiveTask::BridgeJob);
                     state.cancelling = false;
+                    state.last_pipeline_mode = Some(AppMode::FullScene);
+                    state.last_pipeline_was_bridge_full = true;
+                    state.current_stage = None;
                     state.stage_started_at = Some(Instant::now());
                     state.progress_pct = Some(5);
                     state.status_message =
@@ -874,6 +899,9 @@ fn render_mask_inspector(
                     state.info_banner = None;
                     state.busy_task = Some(ActiveTask::BridgeJob);
                     state.cancelling = false;
+                    state.last_pipeline_mode = Some(AppMode::FullScene);
+                    state.last_pipeline_was_bridge_full = true;
+                    state.current_stage = None;
                     state.stage_started_at = Some(Instant::now());
                     state.progress_pct = Some(5);
                     state.status_message =

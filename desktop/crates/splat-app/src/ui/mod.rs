@@ -15,13 +15,14 @@ use std::sync::Arc;
 
 use egui::{Color32, Key};
 use splat_infer::ExecutionDevice;
+use splat_models::UserConfig;
 use splat_render::{CameraState, ObjectDisplayMode, SplatRenderer};
 
 use crate::flow_brush::{show_flow_brush_modal, FlowBrushState};
 use crate::mask_canvas::MAX_PREVIEW_EDGE;
 use crate::state::{
     apply_hybrid_display_shortcut, is_autosave_or_hybrid_dir, ActiveTask, AppState, StageView,
-    ViewTab, WorkerCommand, EXAMPLE_DISPLAY_NAME, EXAMPLE_WEBP_BYTES,
+    ViewTab, WorkerCommand, WorkerEvent, EXAMPLE_DISPLAY_NAME, EXAMPLE_WEBP_BYTES,
 };
 use crate::theme::{apply_optical_darkroom_theme, StudioPalette};
 use crate::worker::{ensure_sample_photo_path, validate_image_header, WorkerHandle};
@@ -84,11 +85,13 @@ impl SplatStudioApp {
 
         let mut worker = WorkerHandle::spawn(Some(cc.egui_ctx.clone()), gpu);
         let mut state = initial_state;
+        if let Ok(cfg) = UserConfig::load(worker.data_dir()) {
+            state.apply_user_config(&cfg);
+            apply_optical_darkroom_theme(&cc.egui_ctx, state.theme, state.accent);
+        }
         state.busy_task = Some(ActiveTask::CheckingModels);
-        worker.send(WorkerCommand::CheckOrDownloadModels);
-        worker.send(WorkerCommand::RefreshAutosaves { bridge_url: None });
-        worker.send(WorkerCommand::ProbePythonBridge {
-            url: state.bridge_url.clone(),
+        worker.send(WorkerCommand::CheckOrDownloadModels {
+            skip_auto_download_if_bridge_ready: true,
         });
 
         Self {
@@ -150,7 +153,11 @@ impl SplatStudioApp {
 
     fn drain_worker_events(&mut self) {
         let was_bridge_ready = self.state.bridge_ready();
+        let mut newly_bound_scene_refs = Vec::new();
         while let Some(ev) = self.worker.try_recv() {
+            if let WorkerEvent::BridgeSceneRefBound(ref sref) = ev {
+                newly_bound_scene_refs.push(sref.clone());
+            }
             self.state.handle_worker_event(ev);
         }
         if !was_bridge_ready && self.state.bridge_ready() {
@@ -158,6 +165,13 @@ impl SplatStudioApp {
                 bridge_url: Some(self.state.bridge_url.clone()),
             });
             if let Some(sref) = self.state.hybrid_ui.bridge_scene_ref.clone() {
+                if !newly_bound_scene_refs.contains(&sref) {
+                    newly_bound_scene_refs.push(sref);
+                }
+            }
+        }
+        if self.state.bridge_ready() {
+            for sref in newly_bound_scene_refs {
                 self.worker.send(WorkerCommand::BridgeFetchEffectsMeta {
                     url: self.state.bridge_url.clone(),
                     scene_ref: sref,
@@ -268,11 +282,12 @@ impl SplatStudioApp {
             }
             if i.key_pressed(Key::Escape) {
                 if self.state.view_tab == ViewTab::Mask
-                    && self
+                    && (self
                         .state
                         .mask_editor
                         .as_ref()
                         .is_some_and(|ed| ed.has_sam_preview() || !ed.sam_points().is_empty())
+                        || !self.state.selected_instance_ids.is_empty())
                 {
                     self.state.clear_sam_state();
                     return;

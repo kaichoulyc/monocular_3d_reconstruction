@@ -10,8 +10,8 @@ use std::time::Instant;
 
 use splat_bridge::{BridgeJobOptions, BridgeStatus, ExtractPropsRequest, SamTextInstance};
 use splat_core::{
-    is_no_subject, DefocusSettings, Gaussians3D, GrayImage, LoadedAutosave, MaskSettings,
-    PackedScene, RgbImage, Spv1Scene,
+    compute_coverage, is_no_subject, saved_at_sort_key, DefocusSettings, Gaussians3D, GrayImage,
+    LoadedAutosave, MaskSettings, PackedScene, RgbImage, Spv1Scene,
 };
 use splat_infer::{ExecutionDevice, PipelineEvent, SceneResult, SegmentResult, StageTiming};
 use splat_models::{
@@ -87,6 +87,8 @@ pub struct SourceItem {
     pub spv1: Option<Arc<Spv1Scene>>,
     pub hybrid_scene_json: Option<PathBuf>,
     pub bridge_job_id: Option<String>,
+    pub bridge_scene_ref: Option<String>,
+    pub local_autosave_dir: Option<PathBuf>,
     pub removable: bool,
 }
 
@@ -217,7 +219,9 @@ pub enum ExportKind {
 /// Commands dispatched from the UI thread to the background worker thread.
 #[derive(Debug, Clone)]
 pub enum WorkerCommand {
-    CheckOrDownloadModels,
+    CheckOrDownloadModels {
+        skip_auto_download_if_bridge_ready: bool,
+    },
     SetComputeDevice(ComputeDevice),
     SaveUserConfig(UserConfig),
     ImportModelsFolder(PathBuf),
@@ -467,7 +471,10 @@ pub enum WorkerEvent {
         path: PathBuf,
         spv1: Spv1Scene,
     },
-    SavedScenesListed(Vec<SavedSceneEntry>),
+    SavedScenesListed {
+        entries: Vec<SavedSceneEntry>,
+        include_server: bool,
+    },
     AutosaveLoaded {
         loaded: Box<LoadedAutosave>,
         preview_rgb: Option<RgbImage>,
@@ -493,6 +500,7 @@ pub enum WorkerEvent {
         job_id: String,
         photo_path: PathBuf,
         source_rgb: RgbImage,
+        focal: f32,
         mask: GrayImage,
         no_subject_detected: bool,
         elapsed_s: f32,
@@ -572,6 +580,7 @@ pub struct AppState {
     pub selected_instance_ids: Vec<usize>,
     pub sam_instance_masks: HashMap<usize, GrayImage>,
     pub sam_busy: bool,
+    pub sam_pending_fetches: usize,
     pub biref_busy: bool,
     pub scene_result: Option<Arc<SceneResult>>,
     pub imported_spv1: Option<Arc<Spv1Scene>>,
@@ -665,6 +674,7 @@ impl AppState {
             selected_instance_ids: Vec::new(),
             sam_instance_masks: HashMap::new(),
             sam_busy: false,
+            sam_pending_fetches: 0,
             biref_busy: false,
             scene_result: None,
             imported_spv1: None,
@@ -918,12 +928,19 @@ impl AppState {
     }
 
     pub fn ai_water_flow_available(&self) -> bool {
-        self.bridge_ready()
-            && self.hybrid_ui.ai_water_flow_available.unwrap_or_else(|| {
-                self.bridge_status
-                    .as_ref()
-                    .is_some_and(|s| s.ai_water_flow_available)
-            })
+        if !self.bridge_ready() {
+            return false;
+        }
+        if let Some(avail) = self.hybrid_ui.ai_water_flow_available {
+            return avail;
+        }
+        if self.hybrid_ui.bridge_scene_ref.is_none() && self.hybrid_ui.local_autosave_dir.is_some()
+        {
+            return true;
+        }
+        self.bridge_status
+            .as_ref()
+            .is_some_and(|s| s.ai_water_flow_available)
     }
 
     /// Clear per-scene reconstruction, mask, SAM, bridge, and Hybrid UI state while preserving
@@ -1063,6 +1080,12 @@ impl AppState {
         self.imported_spv1 = item.spv1.clone();
         self.hybrid_ui.scene_json_path = item.hybrid_scene_json.clone();
         self.bridge_job_id = item.bridge_job_id.clone();
+        self.hybrid_ui.bridge_scene_ref = item.bridge_scene_ref.clone().or_else(|| {
+            item.hybrid_scene_json
+                .as_ref()
+                .and_then(|_| item.bridge_job_id.clone())
+        });
+        self.hybrid_ui.local_autosave_dir = item.local_autosave_dir.clone();
         if item.hybrid_scene_json.is_some() {
             self.hybrid_ui.needs_reload = true;
             self.video_source_hybrid = true;
@@ -1186,6 +1209,8 @@ impl AppState {
             spv1: None,
             hybrid_scene_json: None,
             bridge_job_id: None,
+            bridge_scene_ref: None,
+            local_autosave_dir: None,
             removable: !is_sample,
         });
         self.status_message = "Ready to generate scene.".to_string();
@@ -1365,6 +1390,7 @@ impl AppState {
         self.sam_instances.clear();
         self.selected_instance_ids.clear();
         self.sam_instance_masks.clear();
+        self.sam_pending_fetches = 0;
         self.sam_busy = false;
         if let Some(editor) = &mut self.mask_editor {
             editor.clear_sam();
@@ -1392,7 +1418,9 @@ impl AppState {
         self.info_banner = None;
         self.progress_pct = None;
         self.status_message = "Checking local ONNX models…".to_string();
-        Some(WorkerCommand::CheckOrDownloadModels)
+        Some(WorkerCommand::CheckOrDownloadModels {
+            skip_auto_download_if_bridge_ready: false,
+        })
     }
 
     /// Undo the most recent mask brush stroke when idle.
@@ -1516,6 +1544,11 @@ impl AppState {
                         };
                     }
                     self.status_message = "All ONNX models verified and ready.".to_string();
+                } else if self.bridge_ready() {
+                    self.busy_task = None;
+                    self.cancelling = false;
+                    self.status_message =
+                        "Connected to Python/CUDA bridge (local ONNX models optional).".to_string();
                 } else {
                     self.stage = StageView::ModelSetup;
                     if has_unconfigured_urls {
@@ -1729,6 +1762,11 @@ impl AppState {
                 self.stage = StageView::Viewport3D;
                 self.busy_task = None;
                 self.progress_pct = None;
+                self.stage_timings.clear();
+                self.segment_elapsed_s = None;
+                self.current_stage = None;
+                self.stage_started_at = None;
+                self.error_banner = None;
                 self.register_source(SourceItem {
                     id: 0,
                     kind: SourceKind::ImportedSplat,
@@ -1741,12 +1779,33 @@ impl AppState {
                     spv1: Some(spv_arc),
                     hybrid_scene_json: None,
                     bridge_job_id: None,
+                    bridge_scene_ref: None,
+                    local_autosave_dir: None,
                     removable: true,
                 });
                 self.status_message = format!("Imported {count} splats.");
             }
-            WorkerEvent::SavedScenesListed(list) => {
-                self.autosaves = list;
+            WorkerEvent::SavedScenesListed {
+                entries,
+                include_server,
+            } => {
+                if include_server {
+                    self.autosaves = entries;
+                } else {
+                    let mut merged: Vec<SavedSceneEntry> = self
+                        .autosaves
+                        .iter()
+                        .filter(|e| matches!(e.origin, SavedSceneOrigin::Server { .. }))
+                        .cloned()
+                        .collect();
+                    merged.extend(entries);
+                    merged.sort_by(|a, b| {
+                        saved_at_sort_key(&b.saved_at)
+                            .cmp(&saved_at_sort_key(&a.saved_at))
+                            .then_with(|| b.folder.cmp(&a.folder))
+                    });
+                    self.autosaves = merged;
+                }
             }
             WorkerEvent::AutosaveLoaded {
                 loaded,
@@ -1770,8 +1829,8 @@ impl AppState {
                 self.preview_revision = self.preview_revision.wrapping_add(1);
                 self.imported_spv1 = spv_arc.clone();
                 self.hybrid_ui.scene_json_path = loaded.hybrid_scene_json.clone();
-                self.hybrid_ui.bridge_scene_ref = bridge_scene_ref;
-                self.hybrid_ui.local_autosave_dir = local_autosave_dir;
+                self.hybrid_ui.bridge_scene_ref = bridge_scene_ref.clone();
+                self.hybrid_ui.local_autosave_dir = local_autosave_dir.clone();
                 self.hybrid_ui.ai_water_flow_available = ai_water_flow_available;
                 if has_hyb {
                     self.hybrid_ui.needs_reload = true;
@@ -1780,6 +1839,11 @@ impl AppState {
                 self.scene_id = self.scene_id.wrapping_add(1);
                 self.busy_task = None;
                 self.progress_pct = None;
+                self.stage_timings.clear();
+                self.segment_elapsed_s = None;
+                self.current_stage = None;
+                self.stage_started_at = None;
+                self.error_banner = None;
                 self.stage = StageView::Viewport3D;
                 self.view_tab = if has_hyb {
                     ViewTab::Hybrid
@@ -1804,12 +1868,19 @@ impl AppState {
                     spv1: spv_arc,
                     hybrid_scene_json: loaded.hybrid_scene_json,
                     bridge_job_id: None,
+                    bridge_scene_ref,
+                    local_autosave_dir,
                     removable: true,
                 });
                 self.status_message = "Loaded saved scene.".to_string();
             }
             WorkerEvent::BridgeSceneRefBound(scene_ref) => {
-                self.hybrid_ui.bridge_scene_ref = Some(scene_ref);
+                self.hybrid_ui.bridge_scene_ref = Some(scene_ref.clone());
+                if let Some(sel) = self.selected_source_id {
+                    if let Some(src) = self.sources.iter_mut().find(|s| s.id == sel) {
+                        src.bridge_scene_ref = Some(scene_ref);
+                    }
+                }
             }
             WorkerEvent::VideoProgress {
                 done_frames,
@@ -1862,6 +1933,7 @@ impl AppState {
                 job_id,
                 photo_path,
                 source_rgb,
+                focal,
                 mask,
                 no_subject_detected,
                 elapsed_s,
@@ -1873,7 +1945,15 @@ impl AppState {
                     no_subject_detected,
                     elapsed_s,
                 );
-                self.segment_result = None;
+                let coverage = compute_coverage(&mask);
+                self.segment_result = Some(Arc::new(SegmentResult {
+                    source_rgb,
+                    focal,
+                    mask,
+                    coverage,
+                    no_subject_detected,
+                    elapsed_s,
+                }));
                 self.bridge_job_id = Some(job_id);
             }
             WorkerEvent::BridgeJobFinished {
@@ -1943,6 +2023,8 @@ impl AppState {
                     if let Some(src) = self.sources.iter_mut().find(|s| s.id == sel) {
                         src.scene = None;
                         src.spv1 = spv_arc;
+                        src.bridge_scene_ref = hybrid_scene_json.as_ref().map(|_| job_id.clone());
+                        src.local_autosave_dir = None;
                         src.hybrid_scene_json = hybrid_scene_json;
                         src.bridge_job_id = Some(job_id);
                         src.status = status;
@@ -1974,7 +2056,10 @@ impl AppState {
             }
             WorkerEvent::SamInstanceMaskReady { index, mask } => {
                 self.sam_instance_masks.insert(index, mask);
-                self.sam_busy = false;
+                self.sam_pending_fetches = self.sam_pending_fetches.saturating_sub(1);
+                if self.sam_pending_fetches == 0 {
+                    self.sam_busy = false;
+                }
                 if self.selected_instance_ids.contains(&index) {
                     if let Some(editor) = &mut self.mask_editor {
                         let masks: Vec<&GrayImage> = self
@@ -2000,8 +2085,10 @@ impl AppState {
                 if let Some(first) = self.sam_instances.first() {
                     self.selected_instance_ids.push(first.index);
                     // Keep sam_busy true while the worker eagerly fetches the first instance mask.
+                    self.sam_pending_fetches = 1;
                     self.sam_busy = true;
                 } else {
+                    self.sam_pending_fetches = 0;
                     self.sam_busy = false;
                 }
                 if let Some(editor) = &mut self.mask_editor {
@@ -2034,6 +2121,7 @@ impl AppState {
             WorkerEvent::TaskCancelled(task) => {
                 self.busy_task = None;
                 self.biref_busy = false;
+                self.sam_pending_fetches = 0;
                 self.sam_busy = false;
                 self.cancelling = false;
                 self.progress_pct = None;
@@ -2070,6 +2158,7 @@ impl AppState {
             } => {
                 self.busy_task = None;
                 self.biref_busy = false;
+                self.sam_pending_fetches = 0;
                 self.sam_busy = false;
                 self.cancelling = false;
                 self.progress_pct = None;
@@ -2150,6 +2239,10 @@ impl AppState {
                 if self.mask_editor.is_some() {
                     self.stage = StageView::MaskEditor;
                     self.view_tab = ViewTab::Mask;
+                    if self.mode == AppMode::SubjectFocus {
+                        self.last_pipeline_mode = Some(AppMode::SubjectFocus);
+                        self.last_pipeline_was_bridge_full = false;
+                    }
                 } else if matches!(task, ActiveTask::BridgeJob | ActiveTask::Reconstructing) {
                     if self.has_scene() {
                         self.stage = StageView::Viewport3D;

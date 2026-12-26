@@ -264,7 +264,7 @@ pub fn render_top_bar(
                         )
                         .clicked()
                     {
-                        if state.stage == StageView::ModelSetup && state.models_ready {
+                        if state.stage == StageView::ModelSetup && state.can_run_pipeline() {
                             state.stage = if state.has_scene() {
                                 StageView::Viewport3D
                             } else if state.has_mask() {

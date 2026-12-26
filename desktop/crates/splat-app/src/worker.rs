@@ -18,7 +18,7 @@ use splat_bridge::{
 use splat_core::{
     autosave_scene, convert_splat_bytes_to_spv1, export_metric_ply, import_scene_file,
     list_autosaves, load_autosave_folder, read_image, read_image_bytes, render_focus_png_bytes,
-    resolve_autosave_dir, validate_autosave_folder_name,
+    resolve_autosave_dir, saved_at_sort_key, validate_autosave_folder_name,
     validate_image_header as core_validate_image_header, AutosaveWriteRequest, DefocusSettings,
     GrayImage, LoadedAutosave, MaskSettings, RgbImage, Spv1Scene, DEFAULT_SPV1_LIMIT,
 };
@@ -320,9 +320,12 @@ fn worker_loop(
 
     while let Ok((cmd, cancel)) = cmd_rx.recv() {
         match cmd {
-            WorkerCommand::CheckOrDownloadModels => {
-                handle_check_or_download(&emit, &cancel);
-                handle_refresh_autosaves(&data_dir, None, &emit);
+            WorkerCommand::CheckOrDownloadModels {
+                skip_auto_download_if_bridge_ready,
+            } => {
+                let bridge_url =
+                    handle_check_or_download(skip_auto_download_if_bridge_ready, &emit, &cancel);
+                handle_refresh_autosaves(&data_dir, bridge_url.as_deref(), &emit);
             }
             WorkerCommand::SetComputeDevice(device) => handle_set_compute_device(device, &emit),
             WorkerCommand::SaveUserConfig(cfg) => handle_save_user_config(cfg, &data_dir, &emit),
@@ -681,7 +684,11 @@ fn open_store() -> Result<ModelStore, String> {
     ModelStore::new(install_dir, data_dir).map_err(|e| e.to_string())
 }
 
-fn handle_check_or_download(emit: &(dyn Fn(WorkerEvent) + Sync), cancel: &AtomicBool) {
+fn handle_check_or_download(
+    skip_auto_download_if_bridge_ready: bool,
+    emit: &(dyn Fn(WorkerEvent) + Sync),
+    cancel: &AtomicBool,
+) -> Option<String> {
     let store = match open_store() {
         Ok(s) => s,
         Err(error) => {
@@ -690,7 +697,7 @@ fn handle_check_or_download(emit: &(dyn Fn(WorkerEvent) + Sync), cancel: &Atomic
                 error,
                 media_feature_pack_missing: false,
             });
-            return;
+            return None;
         }
     };
 
@@ -707,7 +714,23 @@ fn handle_check_or_download(emit: &(dyn Fn(WorkerEvent) + Sync), cancel: &Atomic
     let config_path = store.data_dir().join("config.json");
     let cfg = store.load_user_config().unwrap_or_default();
     let compute_device = cfg.compute_device;
+    let bridge_url = cfg.python_bridge_url.clone();
+    let bridge_enabled = cfg.python_bridge_enabled;
     emit(WorkerEvent::ConfigLoaded(cfg));
+
+    let bridge_ready_url = if skip_auto_download_if_bridge_ready && bridge_enabled {
+        let status = BridgeClient::new(&bridge_url)
+            .ok()
+            .and_then(|c| c.check_status().ok());
+        let is_ready = status.as_ref().is_some_and(|s| s.ready);
+        emit(WorkerEvent::BridgeStatusChecked {
+            url: bridge_url.clone(),
+            status,
+        });
+        is_ready.then_some(bridge_url)
+    } else {
+        None
+    };
 
     emit(WorkerEvent::ModelsChecked {
         statuses,
@@ -719,8 +742,8 @@ fn handle_check_or_download(emit: &(dyn Fn(WorkerEvent) + Sync), cancel: &Atomic
         compute_device,
     });
 
-    if all_ready || has_unconfigured_urls {
-        return;
+    if all_ready || has_unconfigured_urls || bridge_ready_url.is_some() {
+        return bridge_ready_url;
     }
 
     let last_emit = Mutex::new((None::<ModelId>, Instant::now() - Duration::from_secs(1)));
@@ -763,6 +786,7 @@ fn handle_check_or_download(emit: &(dyn Fn(WorkerEvent) + Sync), cancel: &Atomic
             cancelled: false,
         }),
     }
+    None
 }
 
 fn handle_set_compute_device(device: ComputeDevice, emit: &(dyn Fn(WorkerEvent) + Sync)) {
@@ -1099,32 +1123,6 @@ fn handle_import_scene(path: &Path, emit: &(dyn Fn(WorkerEvent) + Sync)) {
     }
 }
 
-fn saved_at_sort_key(s: &str) -> (&str, &str) {
-    let bytes = s.as_bytes();
-    if s.is_ascii()
-        && bytes.len() >= 20
-        && bytes[4] == b'-'
-        && bytes[7] == b'-'
-        && bytes[10] == b'T'
-        && bytes[13] == b':'
-        && bytes[16] == b':'
-        && (s.ends_with('Z') || s.ends_with("+00:00") || s.ends_with("-00:00"))
-    {
-        let date_sec = &s[..19];
-        let rest = &s[19..];
-        let frac = if let Some(after_dot) = rest.strip_prefix('.') {
-            let digits_end = after_dot
-                .find(|c: char| !c.is_ascii_digit())
-                .unwrap_or(after_dot.len());
-            after_dot[..digits_end].trim_end_matches('0')
-        } else {
-            ""
-        };
-        return (date_sec, frac);
-    }
-    (s, "")
-}
-
 fn handle_refresh_autosaves(
     data_dir: &Path,
     bridge_url: Option<&str>,
@@ -1176,7 +1174,10 @@ fn handle_refresh_autosaves(
             .cmp(&saved_at_sort_key(&a.saved_at))
             .then_with(|| b.folder.cmp(&a.folder))
     });
-    emit(WorkerEvent::SavedScenesListed(entries));
+    emit(WorkerEvent::SavedScenesListed {
+        entries,
+        include_server: bridge_url.is_some(),
+    });
 }
 
 fn json_f32_array3(val: Option<&serde_json::Value>) -> Option<[f32; 3]> {
@@ -1308,11 +1309,60 @@ fn handle_load_server_autosave(
             .map(str::to_string),
     };
 
-    let mut spv1 = scene
-        .get("viewer_url")
-        .and_then(|v| v.as_str())
-        .and_then(|u| client.download_bytes(u).ok())
-        .and_then(|b| splat_core::parse_spv1_bytes(&b).ok());
+    let mut spv1 = if let Some(u) = scene.get("viewer_url").and_then(|v| v.as_str()) {
+        let bytes = match client.download_bytes(u) {
+            Ok(b) => b,
+            Err(e) => {
+                emit(WorkerEvent::TaskFailed {
+                    task: ActiveTask::LoadingAutosave,
+                    error: format!("Failed to download server autosave preview: {e}"),
+                    media_feature_pack_missing: false,
+                });
+                return;
+            }
+        };
+        match splat_core::parse_spv1_bytes(&bytes) {
+            Ok(parsed) => Some(parsed),
+            Err(e) => {
+                emit(WorkerEvent::TaskFailed {
+                    task: ActiveTask::LoadingAutosave,
+                    error: format!("Failed to parse server autosave SPV1: {e}"),
+                    media_feature_pack_missing: false,
+                });
+                return;
+            }
+        }
+    } else if let Some(u) = scene.get("url").and_then(|v| v.as_str()) {
+        let bytes = match client.download_bytes(u) {
+            Ok(b) => b,
+            Err(e) => {
+                emit(WorkerEvent::TaskFailed {
+                    task: ActiveTask::LoadingAutosave,
+                    error: format!("Failed to download server autosave .splat: {e}"),
+                    media_feature_pack_missing: false,
+                });
+                return;
+            }
+        };
+        match convert_splat_bytes_to_spv1(
+            &bytes,
+            loaded.width.unwrap_or(1280),
+            loaded.height.unwrap_or(720),
+            loaded.focal.unwrap_or(1280.0),
+        ) {
+            Ok(parsed) => Some(parsed),
+            Err(e) => {
+                emit(WorkerEvent::TaskFailed {
+                    task: ActiveTask::LoadingAutosave,
+                    error: format!("Failed to decode server autosave .splat: {e}"),
+                    media_feature_pack_missing: false,
+                });
+                return;
+            }
+        }
+    } else {
+        None
+    };
     if let Some(ref mut s) = spv1 {
         apply_loaded_autosave_metadata(s, &loaded);
     }
@@ -1325,13 +1375,32 @@ fn handle_load_server_autosave(
         .and_then(|bytes| read_image_bytes(&bytes).ok())
         .map(|(rgb, _)| downscale_rgb_preview(&rgb, PREVIEW_MAX_EDGE));
 
-    let hybrid_scene_json = scene
-        .get("hybrid_scene_url")
-        .and_then(|v| v.as_str())
-        .and_then(|u| {
-            let dest = bundle_root.join("hybrid");
-            client.download_hybrid_bundle(u, &dest).ok()
+    let hybrid_scene_json = if let Some(u) = scene.get("hybrid_scene_url").and_then(|v| v.as_str())
+    {
+        let dest = bundle_root.join("hybrid");
+        match client.download_hybrid_bundle(u, &dest) {
+            Ok(path) => Some(path),
+            Err(e) => {
+                emit(WorkerEvent::TaskFailed {
+                    task: ActiveTask::LoadingAutosave,
+                    error: format!("Failed to download server autosave hybrid bundle: {e}"),
+                    media_feature_pack_missing: false,
+                });
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
+    if spv1.is_none() && hybrid_scene_json.is_none() {
+        emit(WorkerEvent::TaskFailed {
+            task: ActiveTask::LoadingAutosave,
+            error: "Server autosave contains no loadable 3D scene.".to_string(),
+            media_feature_pack_missing: false,
         });
+        return;
+    }
 
     let scene_ref = format!("autosave:{safe_folder}");
     let ai_water_flow_available = hybrid_scene_json
@@ -2071,7 +2140,7 @@ fn handle_bridge_layered_job(
             return;
         }
     };
-    let (source_rgb, _) = match read_image(photo_path) {
+    let (source_rgb, focal) = match read_image(photo_path) {
         Ok(pair) => pair,
         Err(e) => {
             emit(WorkerEvent::TaskFailed {
@@ -2092,6 +2161,7 @@ fn handle_bridge_layered_job(
         job_id: job.id,
         photo_path: photo_path.to_path_buf(),
         source_rgb,
+        focal,
         mask,
         no_subject_detected,
         elapsed_s: started.elapsed().as_secs_f32(),
@@ -2982,12 +3052,15 @@ mod tests {
                 job_id,
                 photo_path: pp,
                 source_rgb,
+                focal,
                 mask,
                 no_subject_detected: false,
                 elapsed_s,
             } if job_id == "lay1"
                 && pp == &photo_path
                 && (source_rgb.width, source_rgb.height) == (8, 6)
+                && focal.is_finite()
+                && *focal > 0.0
                 && (mask.width, mask.height) == (8, 6)
                 && mask.data.iter().all(|&v| v == 255)
                 && *elapsed_s >= 0.0
@@ -3337,5 +3410,149 @@ mod tests {
         assert_eq!(reqs_locked[2].method, "PUT");
         assert_eq!(reqs_locked[2].target, "/api/scenes/imp_flow/effects");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn make_one_splat_bytes() -> Vec<u8> {
+        let mut bytes = vec![0u8; 32];
+        // pos = (0, 0, 2)
+        bytes[8..12].copy_from_slice(&2.0_f32.to_le_bytes());
+        // scale = (0.1, 0.1, 0.1)
+        bytes[12..16].copy_from_slice(&0.1_f32.to_le_bytes());
+        bytes[16..20].copy_from_slice(&0.1_f32.to_le_bytes());
+        bytes[20..24].copy_from_slice(&0.1_f32.to_le_bytes());
+        // rgba = white opaque
+        bytes[24..28].copy_from_slice(&[255, 255, 255, 255]);
+        // quat identity (128 + 127 = 255)
+        bytes[28..32].copy_from_slice(&[255, 128, 128, 128]);
+        bytes
+    }
+
+    #[test]
+    fn handle_load_server_autosave_propagates_errors_and_supports_splat_only() {
+        let cache_dir =
+            std::env::temp_dir().join(format!("splat_app_srv_auto_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&cache_dir);
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        // 1. viewer_url HTTP 500 -> TaskFailed
+        let (base1, _reqs1, srv1) = spawn_mock_bridge(2, |_i, req| {
+            if req.target == "/api/autosaves/bad_spv" {
+                (
+                    "200 OK",
+                    "application/json",
+                    br#"{"name":"BadSpv","scene":{"mode":"full","viewer_url":"/api/autosaves/bad_spv/scene.spv1"}}"#.to_vec(),
+                )
+            } else {
+                ("500 Internal Server Error", "text/plain", b"boom".to_vec())
+            }
+        });
+        let evs1 = Mutex::new(Vec::new());
+        handle_load_server_autosave(&base1, "bad_spv", &cache_dir, &|ev| {
+            evs1.lock().unwrap().push(ev);
+        });
+        srv1.join().unwrap();
+        assert!(evs1.into_inner().unwrap().iter().any(|e| matches!(
+            e,
+            WorkerEvent::TaskFailed {
+                task: ActiveTask::LoadingAutosave,
+                ..
+            }
+        )));
+
+        // 2. viewer_url invalid SPV1 bytes -> TaskFailed
+        let (base2, _reqs2, srv2) = spawn_mock_bridge(2, |_i, req| {
+            if req.target == "/api/autosaves/corrupt_spv" {
+                (
+                    "200 OK",
+                    "application/json",
+                    br#"{"name":"Corrupt","scene":{"mode":"full","viewer_url":"/api/autosaves/corrupt_spv/scene.spv1"}}"#.to_vec(),
+                )
+            } else {
+                ("200 OK", "application/octet-stream", b"NOT_SPV1".to_vec())
+            }
+        });
+        let evs2 = Mutex::new(Vec::new());
+        handle_load_server_autosave(&base2, "corrupt_spv", &cache_dir, &|ev| {
+            evs2.lock().unwrap().push(ev);
+        });
+        srv2.join().unwrap();
+        assert!(evs2.into_inner().unwrap().iter().any(|e| matches!(
+            e,
+            WorkerEvent::TaskFailed {
+                task: ActiveTask::LoadingAutosave,
+                ..
+            }
+        )));
+
+        // 3. hybrid_scene_url failure -> TaskFailed
+        let (base3, _reqs3, srv3) = spawn_mock_bridge(2, |_i, req| {
+            if req.target == "/api/autosaves/bad_hyb" {
+                (
+                    "200 OK",
+                    "application/json",
+                    br#"{"name":"BadHyb","scene":{"mode":"full","hybrid_scene_url":"/api/autosaves/bad_hyb/hybrid/scene.json"}}"#.to_vec(),
+                )
+            } else {
+                ("404 Not Found", "text/plain", b"missing".to_vec())
+            }
+        });
+        let evs3 = Mutex::new(Vec::new());
+        handle_load_server_autosave(&base3, "bad_hyb", &cache_dir, &|ev| {
+            evs3.lock().unwrap().push(ev);
+        });
+        srv3.join().unwrap();
+        assert!(evs3.into_inner().unwrap().iter().any(|e| matches!(
+            e,
+            WorkerEvent::TaskFailed {
+                task: ActiveTask::LoadingAutosave,
+                ..
+            }
+        )));
+
+        // 4. No loadable scene URLs -> TaskFailed
+        let (base4, _reqs4, srv4) = spawn_mock_bridge(1, |_i, _req| {
+            (
+                "200 OK",
+                "application/json",
+                br#"{"name":"Empty","scene":{"mode":"full"}}"#.to_vec(),
+            )
+        });
+        let evs4 = Mutex::new(Vec::new());
+        handle_load_server_autosave(&base4, "empty_scene", &cache_dir, &|ev| {
+            evs4.lock().unwrap().push(ev);
+        });
+        srv4.join().unwrap();
+        assert!(evs4.into_inner().unwrap().iter().any(|e| matches!(
+            e,
+            WorkerEvent::TaskFailed {
+                task: ActiveTask::LoadingAutosave,
+                ..
+            }
+        )));
+
+        // 5. .splat-only scene["url"] -> AutosaveLoaded { spv1: Some(count == 1) }
+        let splat_bytes = make_one_splat_bytes();
+        let (base5, _reqs5, srv5) = spawn_mock_bridge(2, move |_i, req| {
+            if req.target == "/api/autosaves/splat_only" {
+                (
+                    "200 OK",
+                    "application/json",
+                    br#"{"name":"SplatOnly","scene":{"mode":"full","width":320,"height":240,"focal":320.0,"url":"/api/autosaves/splat_only/scene.splat"}}"#.to_vec(),
+                )
+            } else {
+                ("200 OK", "application/octet-stream", splat_bytes.clone())
+            }
+        });
+        let evs5 = Mutex::new(Vec::new());
+        handle_load_server_autosave(&base5, "splat_only", &cache_dir, &|ev| {
+            evs5.lock().unwrap().push(ev);
+        });
+        srv5.join().unwrap();
+        assert!(evs5.into_inner().unwrap().iter().any(|e| matches!(
+            e,
+            WorkerEvent::AutosaveLoaded { spv1: Some(s), .. } if s.count == 1
+        )));
+
+        let _ = fs::remove_dir_all(&cache_dir);
     }
 }

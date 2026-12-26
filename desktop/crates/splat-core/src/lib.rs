@@ -16,7 +16,7 @@ pub mod spv1;
 
 pub use autosave::{
     autosave_scene, build_autosave_folder_name, format_unix_iso8601_utc, list_autosaves,
-    load_autosave_folder, resolve_autosave_dir, sanitize_filename_stem,
+    load_autosave_folder, resolve_autosave_dir, sanitize_filename_stem, saved_at_sort_key,
     validate_autosave_folder_name, AutosaveSummary, AutosaveWriteRequest, LoadedAutosave,
 };
 pub use bg_align::{align_moge_background, extrapolate_border_inv_depth};

@@ -30,8 +30,9 @@ const ALLOWED_TOP_LEVEL_AUTOSAVE_FILES: &[&str] = &[
     "source.webp",
     "source.img",
 ];
-const ALLOWED_HYBRID_EXTENSIONS: &[&str] =
-    &["json", "glb", "gltf", "ply", "png", "jpg", "jpeg", "webp"];
+const ALLOWED_HYBRID_EXTENSIONS: &[&str] = &[
+    "json", "glb", "gltf", "bin", "ply", "png", "jpg", "jpeg", "webp",
+];
 
 /// Errors emitted by [`BridgeClient`].
 #[derive(Debug, Error)]
@@ -787,7 +788,10 @@ pub fn hybrid_scene_json_url_for_ref(scene_ref: &str) -> Result<String, BridgeEr
             urlencode(folder)
         ))
     } else {
-        Ok(format!("/api/jobs/{scene_ref}/hybrid/scene.json"))
+        Ok(format!(
+            "/api/jobs/{}/hybrid/scene.json",
+            urlencode(scene_ref)
+        ))
     }
 }
 
@@ -1173,6 +1177,10 @@ mod tests {
             "/api/autosaves/street-1234abcd/hybrid/scene.json"
         );
         assert_eq!(
+            hybrid_scene_json_url_for_ref("job 1#a").unwrap(),
+            "/api/jobs/job%201%23a/hybrid/scene.json"
+        );
+        assert_eq!(
             hybrid_scene_json_url_for_ref("autosave:my street #1").unwrap(),
             "/api/autosaves/my%20street%20%231/hybrid/scene.json"
         );
@@ -1390,6 +1398,7 @@ mod tests {
         fs::create_dir_all(autosave_dir.join("hybrid/objects")).unwrap();
         fs::write(autosave_dir.join("hybrid/scene.json"), b"{}").unwrap();
         fs::write(autosave_dir.join("hybrid/objects/car.glb"), b"GLB").unwrap();
+        fs::write(autosave_dir.join("hybrid/objects/mesh.bin"), b"BIN").unwrap();
         fs::write(autosave_dir.join("hybrid/objects/notes.txt"), b"NO").unwrap();
 
         let collected = collect_local_autosave_files(&autosave_dir).unwrap();
@@ -1398,6 +1407,7 @@ mod tests {
             rels,
             vec![
                 "hybrid/objects/car.glb",
+                "hybrid/objects/mesh.bin",
                 "hybrid/scene.json",
                 "metadata.json",
                 "source.png",

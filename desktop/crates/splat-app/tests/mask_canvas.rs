@@ -669,7 +669,12 @@ fn test_download_cancel_updates_status_message_and_placeholder_allows_retry() {
     let cmd = state
         .retry_model_check_command()
         .expect("retry_model_check_command must queue CheckOrDownloadModels");
-    assert!(matches!(cmd, WorkerCommand::CheckOrDownloadModels));
+    assert!(matches!(
+        cmd,
+        WorkerCommand::CheckOrDownloadModels {
+            skip_auto_download_if_bridge_ready: false
+        }
+    ));
     assert_eq!(state.busy_task, Some(ActiveTask::CheckingModels));
     assert!(!state.can_toggle_model_setup());
 
@@ -2635,6 +2640,7 @@ fn test_bridge_status_checked_exits_model_setup_and_mid_session_failure_keeps_ma
         job_id: "job_lay_1".to_string(),
         photo_path: photo_path.clone(),
         source_rgb: synthetic_rgb(16, 16),
+        focal: 16.0,
         mask: GrayImage {
             width: 16,
             height: 16,
@@ -2646,7 +2652,12 @@ fn test_bridge_status_checked_exits_model_setup_and_mid_session_failure_keeps_ma
     assert_eq!(state.stage, StageView::MaskEditor);
     assert_eq!(state.view_tab, ViewTab::Mask);
     assert_eq!(state.bridge_job_id.as_deref(), Some("job_lay_1"));
-    assert!(state.segment_result.is_none());
+    let seg = state
+        .segment_result
+        .as_ref()
+        .expect("segment_result must be populated for local ONNX fallback");
+    assert!((seg.focal - 16.0).abs() < 1e-4);
+    assert!((seg.coverage - 0.0).abs() < 1e-4);
     assert!(state.show_no_subject_banner);
     assert_eq!(state.busy_task, None);
     {
@@ -2828,6 +2839,7 @@ fn test_bridge_job_finished_clears_stale_hybrid_guards_empty_and_cancel_clears_j
         job_id: "job_cancel_me".to_string(),
         photo_path: PathBuf::from("two.png"),
         source_rgb: synthetic_rgb(16, 16),
+        focal: 20.0,
         mask: GrayImage {
             width: 16,
             height: 16,
@@ -2840,6 +2852,12 @@ fn test_bridge_job_finished_clears_stale_hybrid_guards_empty_and_cancel_clears_j
     state.busy_task = Some(ActiveTask::Reconstructing);
     state.handle_worker_event(WorkerEvent::TaskCancelled(ActiveTask::Reconstructing));
     assert_eq!(state.bridge_job_id, None);
+    let seg_after_cancel = state
+        .segment_result
+        .as_ref()
+        .expect("segment_result stays populated after TaskCancelled");
+    assert!((seg_after_cancel.focal - 20.0).abs() < 1e-4);
+    assert!((seg_after_cancel.coverage - 1.0).abs() < 1e-4);
     assert!(state
         .info_banner
         .as_deref()
@@ -3206,4 +3224,238 @@ fn test_is_autosave_or_hybrid_dir_detection() {
     assert!(is_autosave_or_hybrid_dir(&nested));
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_phase5_final_review_behavioral_regressions() {
+    use splat_bridge::BridgeStatus;
+    use splat_infer::StageTiming;
+
+    // Critical #2: ModelsChecked { all_ready: false } keeps studio open when bridge_ready() is true.
+    let mut state = AppState::new();
+    state.stage = StageView::Empty;
+    state.busy_task = Some(ActiveTask::CheckingModels);
+    state.handle_worker_event(WorkerEvent::BridgeStatusChecked {
+        url: state.bridge_url.clone(),
+        status: Some(BridgeStatus {
+            ready: true,
+            device: Some("cuda".to_string()),
+            gs_refine_available: true,
+            sam3d_available: true,
+            sam3_available: true,
+            sam3_detail: None,
+            ai_water_flow_available: false,
+            ffmpeg_available: true,
+        }),
+    });
+    state.handle_worker_event(WorkerEvent::ModelsChecked {
+        statuses: Vec::new(),
+        all_ready: false,
+        download_urls: Vec::new(),
+        has_unconfigured_urls: false,
+        models_dir: PathBuf::from("models"),
+        config_path: PathBuf::from("config.json"),
+        compute_device: ComputeDevice::Auto,
+    });
+    assert_eq!(state.stage, StageView::Empty);
+    assert_eq!(state.busy_task, None);
+    assert!(state.can_toggle_model_setup());
+    assert!(state.status_message.contains("local ONNX models optional"));
+
+    // Important #4: ai_water_flow_available() is true for unimported local autosaves when bridge ready.
+    state.hybrid_ui.ai_water_flow_available = None;
+    state.hybrid_ui.bridge_scene_ref = None;
+    state.hybrid_ui.local_autosave_dir = Some(PathBuf::from("/local/autosave"));
+    assert!(state.ai_water_flow_available());
+
+    // Important #5: restore_stage_after_abort restores Focus telemetry when mask editor is active.
+    state.mode = AppMode::SubjectFocus;
+    state.mask_editor = Some(MaskEditorState::from_source(
+        &synthetic_rgb(16, 16),
+        &GrayImage {
+            width: 16,
+            height: 16,
+            data: vec![255u8; 16 * 16],
+        },
+    ));
+    state.last_pipeline_mode = Some(AppMode::FullScene);
+    state.last_pipeline_was_bridge_full = true;
+    state.busy_task = Some(ActiveTask::BridgeJob);
+    state.handle_worker_event(WorkerEvent::TaskFailed {
+        task: ActiveTask::BridgeJob,
+        error: "bridge failed".to_string(),
+        media_feature_pack_missing: false,
+    });
+    assert_eq!(state.stage, StageView::MaskEditor);
+    assert_eq!(state.last_pipeline_mode, Some(AppMode::SubjectFocus));
+    assert!(!state.last_pipeline_was_bridge_full);
+
+    // Minor #6: SceneImported and AutosaveLoaded clear stale stage_timings & error_banner.
+    state.stage_timings = vec![StageTiming {
+        stage: "predict".to_string(),
+        seconds: 1.5,
+    }];
+    state.current_stage = Some("pack".to_string());
+    state.stage_started_at = Some(std::time::Instant::now());
+    state.error_banner = Some("stale error".to_string());
+    state.handle_worker_event(WorkerEvent::SceneImported {
+        path: PathBuf::from("fresh.ply"),
+        spv1: (*make_dummy_scene_result().spv1).clone(),
+    });
+    assert!(state.stage_timings.is_empty());
+    assert!(state.current_stage.is_none());
+    assert!(state.stage_started_at.is_none());
+    assert!(state.error_banner.is_none());
+
+    state.stage_timings = vec![StageTiming {
+        stage: "merge".to_string(),
+        seconds: 2.0,
+    }];
+    state.current_stage = Some("merge".to_string());
+    state.stage_started_at = Some(std::time::Instant::now());
+    state.error_banner = Some("stale autosave error".to_string());
+    state.handle_worker_event(WorkerEvent::AutosaveLoaded {
+        loaded: Box::new(splat_core::LoadedAutosave {
+            folder: "a-12345678".to_string(),
+            dir: PathBuf::from("/local/a-12345678"),
+            name: "Auto".to_string(),
+            mode: "full".to_string(),
+            saved_at: None,
+            source_path: None,
+            mask_path: None,
+            spv1_path: None,
+            splat_path: None,
+            ply_path: None,
+            hybrid_scene_json: None,
+            width: None,
+            height: None,
+            focal: None,
+            depth: None,
+            focus_center: None,
+            orbit_distance: None,
+            max_tilt_deg: None,
+            ewa_filter: None,
+            antialiased: None,
+            is_lifted: None,
+            default_camera_mode: None,
+        }),
+        preview_rgb: None,
+        spv1: Some((*make_dummy_scene_result().spv1).clone()),
+        bridge_scene_ref: Some("autosave:a-12345678".to_string()),
+        local_autosave_dir: Some(PathBuf::from("/local/a-12345678")),
+        ai_water_flow_available: None,
+    });
+    assert!(state.stage_timings.is_empty());
+    assert!(state.current_stage.is_none());
+    assert!(state.stage_started_at.is_none());
+    assert!(state.error_banner.is_none());
+
+    // Important #1: switching away from Hybrid source and back restores bridge_scene_ref & local_autosave_dir.
+    let hyb_id = state.selected_source_id.unwrap();
+    state.handle_worker_event(WorkerEvent::BridgeSceneRefBound("bound_ref_9".to_string()));
+    state.select_photo(PathBuf::from("other.png"), None, Some((16, 16)), None);
+    assert_eq!(state.hybrid_ui.bridge_scene_ref, None);
+    assert_eq!(state.hybrid_ui.local_autosave_dir, None);
+    state.select_source_by_id(hyb_id);
+    assert_eq!(
+        state.hybrid_ui.bridge_scene_ref.as_deref(),
+        Some("bound_ref_9")
+    );
+    assert_eq!(
+        state.hybrid_ui.local_autosave_dir.as_deref(),
+        Some(std::path::Path::new("/local/a-12345678"))
+    );
+}
+
+#[test]
+fn test_saved_scenes_listed_local_refresh_preserves_server_entries() {
+    use splat_app::state::{SavedSceneEntry, SavedSceneOrigin};
+
+    let mut state = AppState::new();
+    let srv_old = SavedSceneEntry {
+        origin: SavedSceneOrigin::Server {
+            folder: "srv-old".to_string(),
+        },
+        folder: "srv-old".to_string(),
+        name: "Server Old".to_string(),
+        mode: "full".to_string(),
+        saved_at: "2026-12-26T10:00:00Z".to_string(),
+        splats: Some(100),
+        has_hybrid: true,
+    };
+    let srv_new = SavedSceneEntry {
+        origin: SavedSceneOrigin::Server {
+            folder: "srv-new".to_string(),
+        },
+        folder: "srv-new".to_string(),
+        name: "Server New".to_string(),
+        mode: "full".to_string(),
+        saved_at: "2026-12-26T12:00:00.500Z".to_string(),
+        splats: Some(200),
+        has_hybrid: false,
+    };
+    state.handle_worker_event(WorkerEvent::SavedScenesListed {
+        entries: vec![srv_new.clone(), srv_old.clone()],
+        include_server: true,
+    });
+    assert_eq!(state.autosaves.len(), 2);
+
+    let loc_mid = SavedSceneEntry {
+        origin: SavedSceneOrigin::Local(PathBuf::from("/local/loc-mid")),
+        folder: "loc-mid".to_string(),
+        name: "Local Mid".to_string(),
+        mode: "layered".to_string(),
+        saved_at: "2026-12-26T11:00:00Z".to_string(),
+        splats: Some(50),
+        has_hybrid: false,
+    };
+    state.handle_worker_event(WorkerEvent::SavedScenesListed {
+        entries: vec![loc_mid],
+        include_server: false,
+    });
+    let folders: Vec<&str> = state.autosaves.iter().map(|e| e.folder.as_str()).collect();
+    assert_eq!(folders, vec!["srv-new", "loc-mid", "srv-old"]);
+
+    // Server-inclusive refresh replaces the full list.
+    state.handle_worker_event(WorkerEvent::SavedScenesListed {
+        entries: vec![srv_old],
+        include_server: true,
+    });
+    let folders_after: Vec<&str> = state.autosaves.iter().map(|e| e.folder.as_str()).collect();
+    assert_eq!(folders_after, vec!["srv-old"]);
+}
+
+#[test]
+fn test_sam_pending_fetches_keeps_busy_until_last_ready() {
+    let mut state = AppState::new();
+    state.mask_editor = Some(MaskEditorState::from_source(
+        &synthetic_rgb(16, 16),
+        &GrayImage {
+            width: 16,
+            height: 16,
+            data: vec![0u8; 16 * 16],
+        },
+    ));
+    state.selected_instance_ids = vec![0, 1];
+    state.sam_pending_fetches = 2;
+    state.sam_busy = true;
+
+    let mask = GrayImage {
+        width: 16,
+        height: 16,
+        data: vec![255u8; 16 * 16],
+    };
+    state.handle_worker_event(WorkerEvent::SamInstanceMaskReady {
+        index: 0,
+        mask: mask.clone(),
+    });
+    assert_eq!(state.sam_pending_fetches, 1);
+    assert!(
+        state.sam_busy,
+        "sam_busy must stay true while another fetch is in flight"
+    );
+
+    state.handle_worker_event(WorkerEvent::SamInstanceMaskReady { index: 1, mask });
+    assert_eq!(state.sam_pending_fetches, 0);
+    assert!(!state.sam_busy);
 }

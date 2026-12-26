@@ -167,10 +167,16 @@ pub fn render_model_setup(
                     state.cancelling = true;
                 }
             }
-            if state.models_ready
+            if state.can_run_pipeline()
                 && accent_button(ui, pal, "Continue to Studio", true, false).clicked()
             {
-                state.stage = StageView::Empty;
+                state.stage = if state.has_scene() {
+                    StageView::Viewport3D
+                } else if state.has_mask() {
+                    StageView::MaskEditor
+                } else {
+                    StageView::Empty
+                };
             }
         });
 
