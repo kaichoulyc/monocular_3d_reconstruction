@@ -320,3 +320,70 @@ fn test_hybrid_renderer_offscreen_and_raycast_pick() {
         .expect("hybrid offscreen render succeeds");
     assert_eq!(rgba.len(), 64 * 64 * 4);
 }
+
+#[test]
+fn test_hybrid_manifest_parses_nested_camera_and_aliases() {
+    use splat_render::{free_orbit_camera_pose, HybridRenderer};
+
+    let tmp_dir = std::env::temp_dir().join("splat_render_hybrid_camera_test");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let manifest_path = tmp_dir.join("scene.json");
+    let json = r#"{
+        "schema_version": 1,
+        "camera": {
+            "fov_y_deg": 18.612,
+            "focal_px": 13962.774,
+            "image_hw": [4576, 3664],
+            "pivot_depth_m": 93.8353
+        },
+        "objects": [
+            {
+                "id": "obj_00_car",
+                "label": "car",
+                "glb_file": "objects/obj_00_car.glb",
+                "splat_file": "objects/obj_00_car_splat.ply",
+                "depth_m": 41.185,
+                "display": "mesh"
+            }
+        ],
+        "instances": [
+            {
+                "id": "inst_00",
+                "label": "lantern",
+                "hero_glb": "objects/hero.glb",
+                "splat_file": "objects/hero_splat.ply",
+                "position_gltf": [1.5, 2.5, -15.0],
+                "scale": [1.2, 1.2, 1.2],
+                "rotation_y": 0.5,
+                "depth_m": 15.0,
+                "display": "mesh"
+            }
+        ]
+    }"#;
+    std::fs::write(&manifest_path, json).unwrap();
+
+    let (device, queue) = headless_device_queue();
+    let mut hybrid = HybridRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    hybrid
+        .load_scene_json(&device, &queue, &manifest_path)
+        .expect("load nested camera scene.json");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    assert!((hybrid.default_fov_deg - 18.612).abs() < 1e-3);
+    assert!((hybrid.pivot_depth_m - 93.8353).abs() < 1e-3);
+    assert_eq!(hybrid.focal_px as i32, 13962);
+    assert_eq!(hybrid.image_hw, [4576, 3664]);
+
+    let home = hybrid.home_free_camera();
+    assert!((home.fov_deg - 18.612).abs() < 1e-3);
+    assert!((home.distance - 93.8353).abs() < 1e-3);
+    let (_, pos, _) = free_orbit_camera_pose(&home);
+    assert!(pos[0].abs() < 1e-4 && pos[1].abs() < 1e-4 && pos[2].abs() < 1e-3);
+
+    assert_eq!(hybrid.items.len(), 2);
+    assert!(hybrid.items[0].has_mesh);
+    assert!(hybrid.items[0].has_splat);
+    assert_eq!(hybrid.items[1].base_pos, [1.5, -2.5, 15.0]);
+    assert!((hybrid.items[1].base_scale - 1.2).abs() < 1e-4);
+}

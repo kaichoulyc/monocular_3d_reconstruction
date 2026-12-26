@@ -13,8 +13,8 @@ const WORKER_DROP_JOIN_TIMEOUT: Duration = Duration::from_millis(500);
 
 use splat_bridge::{BridgeClient, BridgeJobOptions};
 use splat_core::{
-    autosave_scene, export_metric_ply, import_scene_file, list_autosaves, load_autosave_folder,
-    read_image, read_image_bytes, render_focus_png_bytes,
+    autosave_scene, convert_splat_bytes_to_spv1, export_metric_ply, import_scene_file,
+    list_autosaves, load_autosave_folder, read_image, read_image_bytes, render_focus_png_bytes,
     validate_image_header as core_validate_image_header, AutosaveWriteRequest, GrayImage,
     DEFAULT_SPV1_LIMIT,
 };
@@ -968,12 +968,26 @@ fn handle_load_autosave(dir: &Path, emit: &(dyn Fn(WorkerEvent) + Sync)) {
         .as_deref()
         .and_then(|p| read_image(p).ok())
         .map(|(rgb, _)| downscale_rgb_preview(&rgb, PREVIEW_MAX_EDGE));
-    let spv1 = loaded
-        .spv1_path
-        .as_deref()
-        .or(loaded.ply_path.as_deref())
-        .or(loaded.splat_path.as_deref())
-        .and_then(|p| import_scene_file(p, DEFAULT_SPV1_LIMIT).ok());
+    let mut spv1 = if let Some(p) = loaded.spv1_path.as_deref() {
+        import_scene_file(p, DEFAULT_SPV1_LIMIT).ok()
+    } else if let Some(p) = loaded.ply_path.as_deref() {
+        import_scene_file(p, DEFAULT_SPV1_LIMIT).ok()
+    } else if let Some(p) = loaded.splat_path.as_deref() {
+        fs::read(p).ok().and_then(|bytes| {
+            convert_splat_bytes_to_spv1(
+                &bytes,
+                loaded.width.unwrap_or(1280),
+                loaded.height.unwrap_or(720),
+                loaded.focal.unwrap_or(1280.0),
+            )
+            .ok()
+        })
+    } else {
+        None
+    };
+    if let Some(ref mut s) = spv1 {
+        s.apply_camera_metadata(loaded.width, loaded.height, loaded.focal, loaded.depth);
+    }
     emit(WorkerEvent::AutosaveLoaded {
         loaded,
         preview_rgb,
@@ -1154,7 +1168,7 @@ fn handle_export_camera_path_mp4(
     let home = CameraPose {
         position: [0.0, 0.0, 0.0],
         target: [0.0, 0.0, med],
-        fov_deg: 45.0,
+        fov_deg: spv1.vertical_fov_deg(),
     };
     emit_video_result(
         export_camera_path_mp4(
@@ -1215,11 +1229,7 @@ fn handle_export_hybrid_mp4(
         return;
     }
     hybrid.effects = effects.clone();
-    let home = CameraPose {
-        position: [0.0, 0.0, 0.0],
-        target: [0.0, 0.0, 15.0],
-        fov_deg: 45.0,
-    };
+    let home = hybrid.home_camera_pose();
     emit_video_result(
         export_hybrid_mp4(
             device,

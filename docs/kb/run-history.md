@@ -657,3 +657,10 @@ Verified against: `7f397d8` (+ Optical Darkroom native Rust desktop overhaul)
 - **Windows NSIS Installer (`desktop/installer/build_installer.ps1`)**:
   - Release build: `splat-studio.exe` (`47,438,336` bytes / `45.24 MB`), `DirectML.dll` (`18,527,776` bytes / `17.67 MB`).
   - Installer: `SplatStudio-Setup-0.1.0-x64.exe` (**`19.96 MB` / `20,929,053` bytes**, strictly `< 35 MB`, LZMA solid compression).
+
+## 2026-12-26 — Fix Desktop Base Camera Framing & Hybrid `scene.json` Schema Parity
+- **Root causes fixed**:
+  - `HybridSceneManifest` (`splat-render/src/hybrid_types.rs`) missed the nested `camera` object (`fov_y_deg`, `focal_px`, `image_hw`, `pivot_depth_m`) and `glb_file`/`splat_file`/`hero_glb`/`position_gltf`/`rotation_y`/vector-`scale` aliases, leaving telephoto scenes at hardcoded `45°` FOV (~2.5× too far). Fixed parsing, added `home_free_camera()`/`home_camera_pose()`, preloaded initial `display == "splat"` object splats, and converted `.glb` positions/normals from glTF Y-up to OpenCV (`gltf_to_cv_pos`).
+  - `parse_spv1_bytes` (`splat-core/src/spv1.rs`) hardcoded `1280×720, focal=1280.0`, and `handle_load_autosave_folder` ignored saved `width`/`height`/`focal`/`depth` in `metadata.json`. Wired `infer_camera_framing`, `Spv1Scene::vertical_fov_deg()`, `apply_camera_metadata`, and `AutosaveSceneMeta::depth`.
+  - Replaced hardcoded `FreeCameraState::default()` (`distance=2.0, fov=45°`) across `AppState` (`home_free_camera()`), `Reset View (R)`, Axis Gizmo snap (preserving FOV), `Insert Home as #1`, camera path overlay, and MP4 exports (`handle_export_camera_path_mp4`, `handle_export_hybrid_mp4`), and widened dolly clamp to `[0.05, 2000.0]`.
+- **Regression tests added**: `test_spv1_infers_telephoto_fov_and_applies_metadata_override` (`splat-core`), `test_hybrid_manifest_parses_nested_camera_and_aliases` (`splat-render`), and `test_home_free_camera_uses_telephoto_spv1_and_hybrid_metadata` (`splat-app`).

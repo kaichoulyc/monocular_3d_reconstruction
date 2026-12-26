@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use egui::{Color32, Key};
 use splat_infer::ExecutionDevice;
-use splat_render::{CameraState, FreeCameraState, ObjectDisplayMode, SplatRenderer};
+use splat_render::{CameraState, ObjectDisplayMode, SplatRenderer};
 
 use crate::flow_brush::{show_flow_brush_modal, FlowBrushState};
 use crate::mask_canvas::MAX_PREVIEW_EDGE;
@@ -202,7 +202,7 @@ impl SplatStudioApp {
             }
             if i.key_pressed(Key::R) {
                 self.state.camera = CameraState::default();
-                self.state.free_camera = FreeCameraState::default();
+                self.state.free_camera = self.state.home_free_camera();
                 self.viewport_res.fly_anim = None;
             }
             if i.key_pressed(Key::C) {

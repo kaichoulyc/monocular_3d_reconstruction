@@ -62,6 +62,7 @@ pub struct LoadedAutosave {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub focal: Option<f32>,
+    pub depth: Option<f32>,
 }
 
 /// Inputs for persisting a completed generation to the local autosave root.
@@ -109,6 +110,8 @@ struct AutosaveSceneMeta {
     height: Option<u32>,
     #[serde(default)]
     focal: Option<f32>,
+    #[serde(default)]
+    depth: Option<f32>,
     #[serde(default)]
     sh_degree: Option<u8>,
 }
@@ -303,6 +306,7 @@ pub fn autosave_scene(req: &AutosaveWriteRequest<'_>) -> Result<PathBuf, CoreErr
             width: Some(req.packed.width),
             height: Some(req.packed.height),
             focal: Some(req.packed.focal),
+            depth: Some(req.spv1.center_depth),
             sh_degree: Some(req.spv1.sh_degree),
         },
         workflow: Some(AutosaveWorkflowMeta { seconds }),
@@ -438,6 +442,7 @@ pub fn load_autosave_folder(dir: &Path) -> Result<LoadedAutosave, CoreError> {
         width: meta.scene.width,
         height: meta.scene.height,
         focal: meta.scene.focal,
+        depth: meta.scene.depth,
     })
 }
 

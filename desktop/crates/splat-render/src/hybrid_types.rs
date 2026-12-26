@@ -43,7 +43,21 @@ impl ObjectDisplayMode {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HybridCameraMeta {
+    #[serde(default)]
+    pub fov_y_deg: Option<f32>,
+    #[serde(default)]
+    pub focal_px: Option<f32>,
+    #[serde(default)]
+    pub image_hw: Option<[u32; 2]>,
+    #[serde(default)]
+    pub pivot_depth_m: Option<f32>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HybridSceneManifest {
+    #[serde(default)]
+    pub camera: Option<HybridCameraMeta>,
     #[serde(default)]
     pub street_ply: Option<String>,
     #[serde(default)]
@@ -71,9 +85,9 @@ pub struct HybridObjectMeta {
     pub prompt_slug: Option<String>,
     #[serde(default)]
     pub source: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "glb_file")]
     pub glb: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "splat_file")]
     pub splat_ply: Option<String>,
     #[serde(default)]
     pub depth_m: f32,
@@ -96,16 +110,23 @@ pub struct HybridInstanceMeta {
     pub prompt: Option<String>,
     #[serde(default)]
     pub prompt_slug: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "hero_glb")]
     pub glb: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "splat_file")]
     pub splat_ply: Option<String>,
     #[serde(default)]
     pub position_cv: [f32; 3],
-    #[serde(default = "default_scale_one")]
+    #[serde(default)]
+    pub position_gltf: Option<[f32; 3]>,
+    #[serde(
+        default = "default_scale_one",
+        deserialize_with = "deserialize_scale_f32"
+    )]
     pub scale: f32,
     #[serde(default)]
     pub yaw_deg: f32,
+    #[serde(default)]
+    pub rotation_y: Option<f32>,
     #[serde(default)]
     pub depth_m: f32,
     #[serde(default = "default_display_str")]
@@ -114,6 +135,22 @@ pub struct HybridInstanceMeta {
     pub pivot: Option<String>,
     #[serde(default)]
     pub cutout_applied: bool,
+}
+
+fn deserialize_scale_f32<'de, D>(deserializer: D) -> Result<f32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum ScaleVal {
+        Scalar(f32),
+        Vec3([f32; 3]),
+    }
+    match ScaleVal::deserialize(deserializer)? {
+        ScaleVal::Scalar(s) => Ok(s),
+        ScaleVal::Vec3(v) => Ok((v[0].abs() + v[1].abs() + v[2].abs()) / 3.0),
+    }
 }
 
 fn default_display_str() -> String {

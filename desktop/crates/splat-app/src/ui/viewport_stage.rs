@@ -257,11 +257,9 @@ impl ViewportResources {
                     state.hybrid_ui.items = hyb.items.clone();
                     state.hybrid_ui.effects = hyb.effects.clone();
                     state.hybrid_ui.street_has_backup = hyb.street_has_backup;
-                    if let Some(first) = hyb.items.first() {
-                        let z = first.depth_m.max(2.0);
-                        state.free_camera.target = [0.0, 0.0, z];
-                        state.free_camera.distance = z;
-                    }
+                    state.hybrid_ui.home_fov_deg = hyb.default_fov_deg;
+                    state.hybrid_ui.home_pivot_depth_m = hyb.pivot_depth_m;
+                    state.free_camera = hyb.home_free_camera();
                     self.hybrid = Some(hyb);
                     self.hybrid_tex_size = (0, 0);
                 } else {
@@ -732,7 +730,7 @@ fn render_splat_stage(
                 }
                 CameraMode::Free3D => {
                     state.free_camera.distance =
-                        (state.free_camera.distance / factor).clamp(0.15, 500.0);
+                        (state.free_camera.distance / factor).clamp(0.05, 2000.0);
                 }
             }
         }
@@ -888,7 +886,7 @@ fn render_hybrid_stage(
         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
         if scroll.abs() > 0.1 {
             let factor = (scroll * 0.002).exp();
-            state.free_camera.distance = (state.free_camera.distance / factor).clamp(0.2, 500.0);
+            state.free_camera.distance = (state.free_camera.distance / factor).clamp(0.05, 2000.0);
         }
     }
 
@@ -909,11 +907,7 @@ fn render_hybrid_stage(
             ui.ctx().request_repaint();
         }
         if state.show_path_overlay {
-            let home = CameraPose {
-                position: [0.0, 0.0, 0.0],
-                target: [0.0, 0.0, 20.0],
-                fov_deg: 45.0,
-            };
+            let home = hyb.home_camera_pose();
             hyb.camera_path_points = splat_video::sample_camera_path_positions(
                 &state.hybrid_ui.effects.camera_motion,
                 &home,
@@ -1075,11 +1069,14 @@ fn render_axis_gizmo(
                         (AxisPreset::Left, "L"),
                     ] {
                         if ui.small_button(lbl).on_hover_text("Snap view").clicked() {
-                            state.free_camera = apply_axis_preset(
+                            let fov = state.free_camera.fov_deg;
+                            let mut next = apply_axis_preset(
                                 preset,
                                 state.free_camera.target,
                                 state.free_camera.distance,
                             );
+                            next.fov_deg = fov;
+                            state.free_camera = next;
                         }
                     }
                 });
@@ -1102,7 +1099,7 @@ fn render_bottom_hud(
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     if ui.small_button("Reset View (R)").clicked() {
                         state.camera = CameraState::default();
-                        state.free_camera = FreeCameraState::default();
+                        state.free_camera = state.home_free_camera();
                         res.fly_anim = None;
                     }
                     if state.view_tab == ViewTab::Scene && state.preview_photo.is_some() {

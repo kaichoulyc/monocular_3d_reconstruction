@@ -188,7 +188,7 @@ fn rest_count_for_degree(degree: u8) -> usize {
     }
 }
 
-fn infer_camera_framing(
+pub(crate) fn infer_camera_framing(
     xyz: &[[f32; 3]],
     meta_cam: Option<(u32, u32, f32)>,
 ) -> (u32, u32, f32, bool) {

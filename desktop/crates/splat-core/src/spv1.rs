@@ -113,6 +113,35 @@ impl Spv1Scene {
             (lo, hi)
         }
     }
+
+    /// Compute vertical FOV in degrees from `(height, focal)`.
+    pub fn vertical_fov_deg(&self) -> f32 {
+        (2.0 * (0.5 * self.height.max(1) as f32 / self.focal.max(1.0)).atan())
+            .to_degrees()
+            .clamp(5.0, 140.0)
+    }
+
+    /// Override inferred camera framing using saved metadata (`width`, `height`, `focal`, `depth`).
+    pub fn apply_camera_metadata(
+        &mut self,
+        width: Option<u32>,
+        height: Option<u32>,
+        focal: Option<f32>,
+        depth: Option<f32>,
+    ) {
+        if let Some(w) = width.filter(|&v| v > 0) {
+            self.width = w;
+        }
+        if let Some(h) = height.filter(|&v| v > 0) {
+            self.height = h;
+        }
+        if let Some(f) = focal.filter(|v| v.is_finite() && *v > 0.0) {
+            self.focal = f;
+        }
+        if let Some(d) = depth.filter(|v| v.is_finite() && *v > 0.05) {
+            self.center_depth = d;
+        }
+    }
 }
 
 /// Pack a unit `(w, x, y, z)` quaternion into smallest-3 `u32` (matching `viewer_pack.py`).
@@ -713,8 +742,13 @@ pub fn parse_spv1_bytes(bytes: &[u8]) -> Result<Spv1Scene, CoreError> {
         sh_bands.push(band);
     }
 
-    let neg_z_count = pos_alpha.iter().take(count).filter(|p| p[2] <= 0.0).count();
-    let default_free_camera = neg_z_count > count / 20;
+    let positions: Vec<[f32; 3]> = pos_alpha
+        .iter()
+        .take(count)
+        .map(|p| [p[0], p[1], p[2]])
+        .collect();
+    let (inf_w, inf_h, inf_focal, default_free_camera) =
+        crate::ply_import::infer_camera_framing(&positions, None);
 
     let mut scene = Spv1Scene {
         count,
@@ -730,9 +764,9 @@ pub fn parse_spv1_bytes(bytes: &[u8]) -> Result<Spv1Scene, CoreError> {
         sh_scales,
         tex_width,
         tex_height,
-        width: 1280,
-        height: 720,
-        focal: 1280.0,
+        width: inf_w,
+        height: inf_h,
+        focal: inf_focal,
         center_depth: 1.0,
         default_free_camera,
         pos_alpha,
@@ -883,5 +917,27 @@ mod tests {
         let conv = convert_packed_splat_to_spv1(&packed).unwrap();
         assert_eq!(conv.count, 2);
         assert!(!conv.default_free_camera);
+    }
+
+    #[test]
+    fn test_spv1_infers_telephoto_fov_and_applies_metadata_override() {
+        let g = Gaussians3D {
+            means: vec![[-0.1, -0.1, 60.0], [0.1, 0.1, 60.0]],
+            scales: vec![[0.05, 0.05, 0.05], [0.05, 0.05, 0.05]],
+            quats: vec![[1.0, 0.0, 0.0, 0.0]; 2],
+            colors_lin: vec![[0.5, 0.5, 0.5]; 2],
+            opacities: vec![0.9, 0.9],
+        };
+        let spv = pack_gaussians_to_spv1(&g, 3664, 4580, 13962.77, DEFAULT_SPV1_LIMIT).unwrap();
+        let bytes = serialize_spv1_bytes(&spv);
+        let mut parsed = parse_spv1_bytes(&bytes).unwrap();
+        assert!(!parsed.default_free_camera);
+        assert!(parsed.vertical_fov_deg() < 25.0);
+
+        parsed.apply_camera_metadata(Some(3664), Some(4580), Some(13962.77), Some(60.25));
+        assert_eq!((parsed.width, parsed.height), (3664, 4580));
+        assert!((parsed.focal - 13962.77).abs() < 1e-2);
+        assert!((parsed.center_depth - 60.25).abs() < 1e-3);
+        assert!((parsed.vertical_fov_deg() - 18.628).abs() < 0.05);
     }
 }

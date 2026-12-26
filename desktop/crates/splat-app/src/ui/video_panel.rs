@@ -70,10 +70,7 @@ pub fn render_video_panel(
     let mut fx_dirty = false;
     let motion_dur = state.video_options.duration_sec.max(1) as f32;
     let cur_pose = current_camera_pose(state);
-    let home_z = state
-        .active_spv1()
-        .map(|s| s.median_depth().max(1.0))
-        .unwrap_or(2.0);
+    let home_free = state.home_free_camera();
     let motion = &mut state.hybrid_ui.effects.camera_motion;
 
     dock_label(ui, pal, "Camera Motion");
@@ -386,8 +383,8 @@ pub fn render_video_panel(
                 CameraKeyframeData {
                     id: next_keyframe_id(&motion.keyframes),
                     position: [0.0, 0.0, 0.0],
-                    target: [0.0, 0.0, home_z],
-                    fov: 45.0,
+                    target: home_free.target,
+                    fov: home_free.fov_deg,
                 },
             );
             fx_dirty = true;
