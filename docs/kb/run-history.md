@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `d792fed` (+ Phase 2 final review fixes: blend pass order, GLB texture dedup, compositor VRAM & guards)
+Verified against: `5743ce0` (+ Phase 3 Task 5: wind sway parity, water/wind/categories UI, and Flow Brush speed step)
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -727,3 +727,16 @@ Verified against: `d792fed` (+ Phase 2 final review fixes: blend pass order, GLB
   - `cargo fmt --manifest-path desktop/Cargo.toml --all --check`: **passed**.
   - `cargo clippy --workspace --all-targets --manifest-path desktop/Cargo.toml -- -D warnings`: **passed (0 warnings)**.
   - `cargo test --workspace --manifest-path desktop/Cargo.toml`: **`176 passed, 0 failed, 1 ignored`** (`splat-app`: 12 unit + 25 `mask_canvas`, `splat-bridge`: 2, `splat-core`: 52 unit + 7 `golden_parity`, `splat-infer`: 16 + 1 ignored, `splat-models`: 2 unit + 11 `downloader`, `splat-render`: 7 unit + 33 `camera_and_offscreen`, `splat-video`: 2 unit + 7 `orbit_and_encode`).
+
+## 2026-12-26 — Phase 3: Scene Effects, GPU Water/Mist Shaders, Flow Brush & Wind/Prop Categories (`desktop/`)
+- **Commits**: `524a721`, `e478590`, `cd3ddfb`, `d5eed06`, `5743ce0`, plus Task 5.
+- **Changes**:
+  - **Flow Brush RGBA parity & lazy undo (`524a721`, `e478590`)**: Fixed `FlowBrushState` (`flow_brush.rs`) to the `R=vx, G=vy, B=turbulence, A=mask` contract with photo-aspect sizing up to `768px`, `Flow`/`AddMask`/`Foam`/`Erase` tools, directional arrow overlay, `undo`/`reset`, `> 0.5px` drag threshold keeping `last_pt` anchored with deferred undo snapshots, `HybridUiState::flow_map_rev` (`state.rs`), and full open/save lifecycle (`ui/mod.rs`).
+  - **GPU image-UV water shader (`cd3ddfb`)**: Bound `flow_tex`/`flow_samp` at `@group(0) @binding(8..9)` in `renderer.rs`/`shader.wgsl`, added `SplatWaterUniforms`, `upload_flow_map_rgba`/`clear_flow_map`, 3 presets (`calm_lake`, `rippling_river`, `waterfall_cascade` dual-phase cyclic advection) with shimmer glints/foam gated to `layer_flag == 0u | 2u`, and lazy `flow_map.png` + `phase_b_ply` loading keyed by `flow_map_rev` in `hybrid.rs`.
+  - **Drifting FBM atmospheric mist (`d5eed06`)**: Added `mist_pipeline` + `vs_mist`/`fs_mist` (`hybrid.rs`, `hybrid_mesh.wgsl`) rendering 3 periodic FBM mist planes in OpenCV `+Z` between blended meshes and light FX.
+  - **Light FX, 3D click-to-place & lantern glow (`5743ce0`)**: Added Fresnel cone normals (`FxVertex::normal`, `LineUniforms::camera_pos`), headlight-only crossed axial blades and full `±180°` yaw (`beam_direction_cv`), billboarded `selected_light_id` 3D selection ring, `pick_world_point` mesh/plane raycast, `is_light_prop_type` emissive lantern glow pulse, `Place Light` click-to-place toggle, `apply_light_kind_defaults` (`"traffic_light"`, `"steady"`), and aligned per-light sliders (`effects_panel.rs`, `viewport_stage.rs`).
+  - **Wind sway parity, Water/Wind/Extracted Categories UI & docs (Task 5)**: Ported `HANGING_SWAY_KEYWORDS` (11), `GROUND_SWAY_KEYWORDS` (12), `is_hanging_sway_type`, `is_default_wind_type`, `default_sway_params`, `normalize_object_type_key`, and `is_object_wind_enabled` in `hybrid.rs` (re-exported in `splat-render/src/lib.rs`), fixed `pivot` resolution for both `objects[]` and `instances[]`, and implemented dual-axis `Z + X` sway clamped to `±0.35`. Updated `effects_panel.rs` & `right_inspector.rs` with Water Preset selector, integer `1..=4×` water speed slider (also synced in `flow_brush.rs` to match `shader.wgsl`'s `max(1.0, round(spd))`), `AI Flow` gating on `ai_water_flow_available`, `prop_heroes` clamped to `1..=3`, **Wind targets** (`Auto` / `All` / `None` + per-class chips), **Extracted Categories** (`summarize_prompt_groups`, group toggle + `BridgePatchPropsVisibility`, inspect-in-outliner prompt search jump via `matches_outliner_filter`, `Cut` badge, and delete wired to `BridgeRemoveProps`), and added `test_wind_sway_pivots_stagger_dual_axis_and_empty_filter` + `test_prompt_groups_summary_and_wind_targets_filtering`.
+- **Quality gates (Windows x64)**:
+  - `cargo fmt --manifest-path desktop/Cargo.toml --all --check`: **passed**.
+  - `cargo clippy --workspace --all-targets --manifest-path desktop/Cargo.toml -- -D warnings`: **passed (0 warnings)**.
+  - `cargo test --workspace --manifest-path desktop/Cargo.toml`: **`188 passed, 0 failed, 1 ignored`** (`splat-app`: 12 unit + 29 `mask_canvas`, `splat-bridge`: 2, `splat-core`: 52 unit + 7 `golden_parity`, `splat-infer`: 16 + 1 ignored, `splat-models`: 2 unit + 11 `downloader`, `splat-render`: 7 unit + 41 `camera_and_offscreen`, `splat-video`: 2 unit + 7 `orbit_and_encode`).

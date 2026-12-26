@@ -47,6 +47,117 @@ pub fn summarize_object_classes(items: &[HybridItemState]) -> Vec<(String, usize
     entries
 }
 
+/// Summary of a prompt-extracted or instanced prop group matching `hybridHelpers.js::summarizePromptGroups`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptGroupSummary {
+    pub key: String,
+    pub label: String,
+    pub prompt_slug: String,
+    pub total: usize,
+    pub enabled_count: usize,
+    pub cutout_count: usize,
+    pub recon_mode: &'static str,
+}
+
+fn is_prompt_item(item: &HybridItemState) -> bool {
+    item.prompt.as_deref().is_some_and(|s| !s.trim().is_empty())
+        || item
+            .prompt_slug
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        || item.is_instance
+}
+
+fn prompt_group_label(item: &HybridItemState) -> &str {
+    item.prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let trimmed = item.label.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        })
+        .unwrap_or("prop")
+}
+
+pub(crate) fn prompt_group_key(item: &HybridItemState) -> String {
+    prompt_group_label(item).to_ascii_lowercase()
+}
+
+fn slugify_prompt(text: &str) -> String {
+    let mut out = String::new();
+    let mut prev_underscore = false;
+    for ch in text.trim().to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            prev_underscore = false;
+        } else if !prev_underscore && !out.is_empty() {
+            out.push('_');
+            prev_underscore = true;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "prop".to_string()
+    } else {
+        out
+    }
+}
+
+/// Group prompt-extracted and instanced items alphabetically matching `hybridHelpers.js::summarizePromptGroups`.
+pub fn summarize_prompt_groups(items: &[HybridItemState]) -> Vec<PromptGroupSummary> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let mut groups: HashMap<String, PromptGroupSummary> = HashMap::new();
+    for item in items {
+        if !is_prompt_item(item) {
+            continue;
+        }
+        let label = prompt_group_label(item);
+        let key = label.to_ascii_lowercase();
+        let entry = groups.entry(key.clone()).or_insert_with(|| {
+            let slug = item
+                .prompt_slug
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| slugify_prompt(label));
+            PromptGroupSummary {
+                key,
+                label: label.to_string(),
+                prompt_slug: slug,
+                total: 0,
+                enabled_count: 0,
+                cutout_count: 0,
+                recon_mode: if item.is_instance {
+                    "instanced"
+                } else {
+                    "unique"
+                },
+            }
+        });
+        entry.total += 1;
+        if item.display != ObjectDisplayMode::Off {
+            entry.enabled_count += 1;
+        }
+        if item.cutout_applied {
+            entry.cutout_count += 1;
+        }
+    }
+    let mut out: Vec<PromptGroupSummary> = groups.into_values().collect();
+    out.sort_by(|a, b| {
+        a.label
+            .to_ascii_lowercase()
+            .cmp(&b.label.to_ascii_lowercase())
+            .then_with(|| a.label.cmp(&b.label))
+    });
+    out
+}
+
 /// Return `true` when `item` matches the outliner search query and class filter chip.
 pub fn matches_outliner_filter(item: &HybridItemState, query: &str, class_filter: &str) -> bool {
     let label = normalized_item_label(item);
@@ -58,9 +169,13 @@ pub fn matches_outliner_filter(item: &HybridItemState, query: &str, class_filter
     norm_query.is_empty()
         || item.id.to_ascii_lowercase().contains(&norm_query)
         || label.contains(&norm_query)
+        || item
+            .prompt
+            .as_deref()
+            .is_some_and(|p| p.to_ascii_lowercase().contains(&norm_query))
 }
 
-fn outliner_badge(ui: &mut egui::Ui, text: &str, fill: Color32, fg: Color32) {
+pub(crate) fn outliner_badge(ui: &mut egui::Ui, text: &str, fill: Color32, fg: Color32) {
     EguiFrame::new()
         .fill(fill)
         .corner_radius(CornerRadius::same(3))

@@ -1,14 +1,81 @@
 //! Scene Effects & Multi-Item 3D Prop Transform panel matching
 //! `frontend/src/components/studio/EffectsPanel.jsx`.
 
-use egui::{Align, Button, Color32, Layout, RichText};
+use std::collections::{BTreeSet, HashMap};
+
+use egui::{Align, Button, Color32, CornerRadius, Layout, RichText, Stroke};
 use splat_bridge::ExtractPropsRequest;
-use splat_render::LightEmitter;
+use splat_render::{
+    is_object_wind_enabled, normalize_object_type_key, HybridItemState, LightEmitter,
+    ObjectDisplayMode,
+};
 
 use crate::state::{AppState, WorkerCommand};
 use crate::theme::{card_frame, dock_label, StudioPalette};
+use crate::ui::right_inspector::{outliner_badge, prompt_group_key};
 use crate::ui::video_panel::render_video_panel;
 use crate::worker::WorkerHandle;
+
+pub use crate::ui::right_inspector::{summarize_prompt_groups, PromptGroupSummary};
+
+pub const WATER_PRESETS: &[(&str, &str)] = &[
+    ("calm_lake", "Calm Lake"),
+    ("rippling_river", "Rippling River"),
+    ("waterfall_cascade", "Waterfall Cascade"),
+];
+
+/// Summarize normalized wind target class keys with counts sorted descending, then alphabetically.
+pub fn summarize_wind_classes(items: &[HybridItemState]) -> Vec<(String, usize)> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for item in items {
+        *counts.entry(normalize_object_type_key(item)).or_insert(0) += 1;
+    }
+    let mut out: Vec<(String, usize)> = counts.into_iter().collect();
+    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    out
+}
+
+/// Resolve the active sorted lowercase wind target keys matching `hybridHelpers.js::resolveActiveWindTypes`.
+pub fn resolve_active_wind_types(
+    items: &[HybridItemState],
+    wind_object_types: Option<&[String]>,
+) -> Vec<String> {
+    let mut active = BTreeSet::new();
+    if let Some(allowed) = wind_object_types {
+        for raw in allowed {
+            let norm = raw.trim().to_ascii_lowercase();
+            if !norm.is_empty() {
+                active.insert(norm);
+            }
+        }
+        return active.into_iter().collect();
+    }
+    for item in items {
+        if is_object_wind_enabled(item, None) {
+            active.insert(normalize_object_type_key(item));
+        }
+    }
+    active.into_iter().collect()
+}
+
+/// Toggle `class_key` inside the resolved active wind target set, returning the updated explicit list.
+pub fn toggle_wind_target_type(
+    items: &[HybridItemState],
+    current: Option<&[String]>,
+    class_key: &str,
+) -> Vec<String> {
+    let mut next: BTreeSet<String> = resolve_active_wind_types(items, current)
+        .into_iter()
+        .collect();
+    let norm = class_key.trim().to_ascii_lowercase();
+    if !norm.is_empty() && !next.remove(&norm) {
+        next.insert(norm);
+    }
+    next.into_iter().collect()
+}
 
 pub const LIGHT_PRESETS: &[(&str, &str)] = &[
     ("lantern_flicker", "Lantern Flicker"),
@@ -125,6 +192,11 @@ pub fn render_effects_panel(
     flow_brush_open: &mut bool,
 ) {
     let bridge_ok = state.bridge_ready();
+    let ai_flow_ok = bridge_ok
+        && state
+            .bridge_status
+            .as_ref()
+            .is_some_and(|s| s.ai_water_flow_available);
     let scene_ref = state.hybrid_ui.bridge_scene_ref.clone();
     let local_scene_dir = state
         .hybrid_ui
@@ -469,7 +541,7 @@ pub fn render_effects_panel(
         ui.add(egui::DragValue::new(&mut state.hybrid_ui.prop_max_per_prompt).range(1..=24));
         if state.hybrid_ui.prop_mode == "instanced" {
             ui.label(RichText::new("Heroes").size(10.5).color(pal.muted));
-            ui.add(egui::DragValue::new(&mut state.hybrid_ui.prop_heroes).range(1..=6));
+            ui.add(egui::DragValue::new(&mut state.hybrid_ui.prop_heroes).range(1..=3));
         }
     });
     ui.horizontal(|ui| {
@@ -526,6 +598,85 @@ pub fn render_effects_panel(
         }
     });
 
+    // ─── Extracted Categories ───────────────────────────────────────────────
+    let prompt_groups = summarize_prompt_groups(&state.hybrid_ui.items);
+    if !prompt_groups.is_empty() {
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("Extracted categories (group toggle or inspect)")
+                .size(10.0)
+                .color(pal.muted),
+        );
+        ui.add_space(2.0);
+        for group in &prompt_groups {
+            card_frame(pal, false).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let inspect_lbl =
+                        format!("{} {}/{}", group.label, group.enabled_count, group.total);
+                    if ui
+                        .selectable_label(false, RichText::new(inspect_lbl).size(10.5))
+                        .on_hover_text("Inspect items 1-by-1 in Objects tab")
+                        .clicked()
+                    {
+                        state.hybrid_ui.sub_tab_effects = false;
+                        state.hybrid_ui.class_filter = "all".to_string();
+                        state.hybrid_ui.outliner_query = group.label.to_ascii_lowercase();
+                    }
+                    if group.cutout_count > 0 {
+                        outliner_badge(ui, "Cut", pal.accent_soft, pal.accent);
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add_enabled(bridge_ok && scene_ref.is_some(), Button::new("×").small())
+                            .on_hover_text(format!("Remove all \"{}\" items", group.label))
+                            .on_disabled_hover_text("Requires local Python/CUDA bridge")
+                            .clicked()
+                        {
+                            if let Some(sref) = &scene_ref {
+                                worker.send(WorkerCommand::BridgeRemoveProps {
+                                    url: state.bridge_url.clone(),
+                                    scene_ref: sref.clone(),
+                                    prompt_slug: group.prompt_slug.clone(),
+                                });
+                            }
+                        }
+                        let mut group_enabled = group.enabled_count > 0;
+                        if ui.checkbox(&mut group_enabled, "").changed() {
+                            let mut updates = HashMap::new();
+                            for item in &mut state.hybrid_ui.items {
+                                if prompt_group_key(item) == group.key {
+                                    let next_mode = if group_enabled {
+                                        if item.has_mesh {
+                                            ObjectDisplayMode::Mesh
+                                        } else if item.has_splat {
+                                            ObjectDisplayMode::Splat
+                                        } else {
+                                            ObjectDisplayMode::Off
+                                        }
+                                    } else {
+                                        ObjectDisplayMode::Off
+                                    };
+                                    item.display = next_mode;
+                                    updates.insert(item.id.clone(), next_mode.as_str().to_string());
+                                }
+                            }
+                            if !updates.is_empty() && bridge_ok {
+                                if let Some(sref) = &scene_ref {
+                                    worker.send(WorkerCommand::BridgePatchPropsVisibility {
+                                        url: state.bridge_url.clone(),
+                                        scene_ref: sref.clone(),
+                                        updates,
+                                    });
+                                }
+                            }
+                        }
+                    });
+                });
+            });
+            ui.add_space(2.0);
+        }
+    }
+
     // ─── Water FX & Mist & Wind Sway ────────────────────────────────────────
     ui.add_space(8.0);
     ui.separator();
@@ -554,9 +705,10 @@ pub fn render_effects_panel(
         }
         if ui
             .add_enabled(
-                bridge_ok && scene_ref.is_some(),
+                ai_flow_ok && scene_ref.is_some(),
                 Button::new("AI Flow").small(),
             )
+            .on_disabled_hover_text("Requires local Python/CUDA bridge with tools/water_flow")
             .clicked()
         {
             if let Some(sref) = &scene_ref {
@@ -569,11 +721,33 @@ pub fn render_effects_panel(
     });
     if state.hybrid_ui.effects.water.enabled {
         ui.horizontal(|ui| {
+            ui.label(RichText::new("Preset").size(10.5).color(pal.muted));
+            let preset_lbl = WATER_PRESETS
+                .iter()
+                .find(|(id, _)| *id == state.hybrid_ui.effects.water.preset)
+                .map(|(_, l)| *l)
+                .unwrap_or(&state.hybrid_ui.effects.water.preset);
+            egui::ComboBox::from_id_salt("water_preset")
+                .selected_text(preset_lbl)
+                .width(148.0)
+                .show_ui(ui, |ui| {
+                    for &(id, lbl) in WATER_PRESETS {
+                        if ui
+                            .selectable_label(state.hybrid_ui.effects.water.preset == id, lbl)
+                            .clicked()
+                        {
+                            state.hybrid_ui.effects.water.preset = id.to_string();
+                        }
+                    }
+                });
+        });
+        ui.horizontal(|ui| {
             ui.label(RichText::new("Speed").size(10.5).color(pal.muted));
-            ui.add(egui::Slider::new(
-                &mut state.hybrid_ui.effects.water.speed,
-                0.2..=4.0,
-            ));
+            ui.add(
+                egui::Slider::new(&mut state.hybrid_ui.effects.water.speed, 1.0..=4.0)
+                    .step_by(1.0)
+                    .suffix("×"),
+            );
         });
         ui.horizontal(|ui| {
             ui.label(RichText::new("Amp").size(10.5).color(pal.muted));
@@ -613,6 +787,88 @@ pub fn render_effects_panel(
             0.0..=2.5,
         ));
     });
+
+    // Wind targets (Auto / All / None + per-class toggle chips)
+    let wind_classes = summarize_wind_classes(&state.hybrid_ui.items);
+    let active_wind: BTreeSet<String> = resolve_active_wind_types(
+        &state.hybrid_ui.items,
+        state.hybrid_ui.effects.wind_object_types.as_deref(),
+    )
+    .into_iter()
+    .collect();
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Wind targets").size(10.0).color(pal.muted));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let is_none = state
+                .hybrid_ui
+                .effects
+                .wind_object_types
+                .as_ref()
+                .is_some_and(Vec::is_empty);
+            let is_all = state.hybrid_ui.effects.wind_object_types.is_some()
+                && !wind_classes.is_empty()
+                && wind_classes.iter().all(|(k, _)| active_wind.contains(k));
+            let is_auto = state.hybrid_ui.effects.wind_object_types.is_none();
+            if ui.selectable_label(is_none, "None").clicked() {
+                state.hybrid_ui.effects.wind_object_types = Some(Vec::new());
+            }
+            if ui
+                .add_enabled(!wind_classes.is_empty(), Button::selectable(is_all, "All"))
+                .clicked()
+            {
+                state.hybrid_ui.effects.wind_object_types =
+                    Some(wind_classes.iter().map(|(k, _)| k.clone()).collect());
+            }
+            if ui.selectable_label(is_auto, "Auto").clicked() {
+                state.hybrid_ui.effects.wind_object_types = None;
+            }
+        });
+    });
+    if !wind_classes.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            for (label, count) in &wind_classes {
+                let active = active_wind.contains(label);
+                let fill = if active { pal.accent_soft } else { pal.bg };
+                let stroke = Stroke::new(
+                    1.0,
+                    if active {
+                        pal.accent_border
+                    } else {
+                        pal.border
+                    },
+                );
+                let fg = if active { pal.accent } else { pal.muted };
+                if ui
+                    .add(
+                        Button::new(
+                            RichText::new(format!("{label} ({count})"))
+                                .size(10.0)
+                                .color(fg),
+                        )
+                        .fill(fill)
+                        .stroke(stroke)
+                        .corner_radius(CornerRadius::same(10))
+                        .small(),
+                    )
+                    .clicked()
+                {
+                    let next = toggle_wind_target_type(
+                        &state.hybrid_ui.items,
+                        state.hybrid_ui.effects.wind_object_types.as_deref(),
+                        label,
+                    );
+                    state.hybrid_ui.effects.wind_object_types = Some(next);
+                }
+            }
+        });
+    } else {
+        ui.label(
+            RichText::new("No 3D objects in scene yet.")
+                .size(10.0)
+                .color(pal.muted),
+        );
+    }
     if !bridge_ok {
         ui.label(
             RichText::new("Bridge offline — local Flow Brush & effects still save to disk.")

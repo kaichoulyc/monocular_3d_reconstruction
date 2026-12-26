@@ -543,7 +543,11 @@ pub fn show_flow_brush_modal(
             ui.horizontal(|ui| {
                 ui.label("Speed");
                 if ui
-                    .add(egui::Slider::new(&mut water.speed, 0.2..=4.0))
+                    .add(
+                        egui::Slider::new(&mut water.speed, 1.0..=4.0)
+                            .step_by(1.0)
+                            .suffix("×"),
+                    )
                     .changed()
                 {
                     actions.water_changed = true;

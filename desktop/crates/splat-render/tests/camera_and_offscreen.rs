@@ -2996,3 +2996,143 @@ fn test_light_selection_ring_and_pick_world_point_fallback() {
         .pick_world_point(&pose, (0, 128), (0.0, 0.0))
         .is_none());
 }
+
+#[test]
+fn test_wind_sway_pivots_stagger_dual_axis_and_empty_filter() {
+    use splat_render::{
+        default_sway_params, is_default_wind_type, is_hanging_sway_type, is_object_wind_enabled,
+        HybridRenderer, GROUND_SWAY_KEYWORDS, HANGING_SWAY_KEYWORDS,
+    };
+
+    assert_eq!(HANGING_SWAY_KEYWORDS.len(), 11);
+    assert_eq!(GROUND_SWAY_KEYWORDS.len(), 12);
+    for kw in HANGING_SWAY_KEYWORDS {
+        assert!(is_hanging_sway_type(kw), "missing hanging keyword: {kw}");
+        assert!(
+            is_default_wind_type(&format!("Red {} Prop", kw.to_ascii_uppercase())),
+            "hanging keyword not in default wind types: {kw}"
+        );
+    }
+    for kw in GROUND_SWAY_KEYWORDS {
+        assert!(
+            !is_hanging_sway_type(kw),
+            "ground keyword misclassified as hanging: {kw}"
+        );
+        assert!(
+            is_default_wind_type(&format!("Tall {} Prop", kw.to_ascii_uppercase())),
+            "ground keyword not in default wind types: {kw}"
+        );
+    }
+    assert!(!is_default_wind_type("sedan"));
+
+    // Golden-ratio stagger matches hybridHelpers.js defaultSwayParams(0) vs (1).
+    let (a0, p0) = default_sway_params(0);
+    let (a1, p1) = default_sway_params(1);
+    assert!((a0 - 0.035).abs() < 1e-4 && p0.abs() < 1e-4);
+    assert!((a1 - 0.049).abs() < 1e-4 && (p1 - 1.618).abs() < 1e-3);
+
+    let tmp_dir = std::env::temp_dir().join("splat_render_wind_sway_parity_test");
+    let obj_dir = tmp_dir.join("objects");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&obj_dir).unwrap();
+    let glb = build_minimal_glb_bytes(&[[-0.5, -1.0, -5.0], [0.5, -1.0, -5.0], [0.0, 1.0, -5.0]]);
+    std::fs::write(obj_dir.join("prop.glb"), glb).unwrap();
+    std::fs::write(
+        tmp_dir.join("scene.json"),
+        r#"{
+            "schema_version": 1,
+            "objects": [
+                { "id": "obj_lantern_0", "label": "prop", "prompt": "hanging lantern", "glb_file": "objects/prop.glb", "depth_m": 5.0, "display": "mesh" },
+                { "id": "obj_lantern_1", "label": "lantern", "glb_file": "objects/prop.glb", "depth_m": 5.0, "display": "mesh" },
+                { "id": "obj_car_0", "label": "car", "glb_file": "objects/prop.glb", "depth_m": 5.0, "display": "mesh" }
+            ],
+            "instances": [
+                { "id": "inst_tree_0", "label": "pine tree", "hero_glb": "objects/prop.glb", "position_cv": [2.0, 0.0, 8.0], "scale": [1.0, 1.0, 1.0], "depth_m": 8.0, "display": "mesh" }
+            ]
+        }"#,
+    )
+    .unwrap();
+
+    let (device, queue) = headless_device_queue();
+    let mut hybrid = HybridRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    hybrid
+        .load_scene_json(&device, &queue, &tmp_dir.join("scene.json"))
+        .expect("load wind parity scene");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    let l0 = hybrid
+        .items
+        .iter()
+        .find(|i| i.id == "obj_lantern_0")
+        .unwrap();
+    let l1 = hybrid
+        .items
+        .iter()
+        .find(|i| i.id == "obj_lantern_1")
+        .unwrap();
+    let car = hybrid.items.iter().find(|i| i.id == "obj_car_0").unwrap();
+    let tree = hybrid.items.iter().find(|i| i.id == "inst_tree_0").unwrap();
+
+    assert_eq!(
+        l0.pivot, "top",
+        "unique hanging lantern must resolve top pivot"
+    );
+    assert_eq!(
+        tree.pivot, "bottom",
+        "instanced ground tree must resolve bottom pivot"
+    );
+    assert!(is_object_wind_enabled(l0, None));
+    assert!(is_object_wind_enabled(tree, None));
+    assert!(!is_object_wind_enabled(car, None));
+
+    // At same phase_rad, two lanterns stagger with distinct Z+X rotations.
+    hybrid.effects.wind_sway = 1.0;
+    hybrid.effects.wind_object_types = None;
+    let phase = 0.8_f32;
+    let (z0, x0) = hybrid.item_sway_angles_at(&l0.id, phase).unwrap();
+    let (z1, x1) = hybrid.item_sway_angles_at(&l1.id, phase).unwrap();
+    assert!(
+        z0.abs() > 1e-4 && x0.abs() > 1e-4,
+        "expected dual-axis Z+X sway on lantern 0, got ({z0}, {x0})"
+    );
+    assert!(
+        (z0 - z1).abs() > 1e-3 && (x0 - x1).abs() > 1e-3,
+        "expected staggered Z+X rotations: l0=({z0},{x0}) l1=({z1},{x1})"
+    );
+    assert_eq!(
+        hybrid.item_sway_angles_at(&car.id, phase),
+        Some((0.0, 0.0)),
+        "car must not sway in Auto mode"
+    );
+
+    // wind_sway == 0 yields identity rotation.
+    hybrid.effects.wind_sway = 0.0;
+    let m0 = hybrid.item_model_matrix_cols(&l0.id, phase).unwrap();
+    let id = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    for c in 0..4 {
+        for r in 0..4 {
+            assert!(
+                (m0[c][r] - id[c][r]).abs() < 1e-6,
+                "expected identity matrix when wind_sway == 0, got {m0:?}"
+            );
+        }
+    }
+
+    // wind_object_types = Some(vec![]) disables sway on ALL items.
+    hybrid.effects.wind_sway = 1.5;
+    hybrid.effects.wind_object_types = Some(Vec::new());
+    for item in &hybrid.items {
+        assert!(!is_object_wind_enabled(item, Some(&[])));
+        assert_eq!(
+            hybrid.item_sway_angles_at(&item.id, phase),
+            Some((0.0, 0.0)),
+            "empty wind_object_types must disable sway for {}",
+            item.id
+        );
+    }
+}

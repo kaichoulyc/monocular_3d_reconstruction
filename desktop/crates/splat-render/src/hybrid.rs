@@ -82,6 +82,18 @@ struct LineVertex {
     color: [f32; 4],
 }
 
+/// Keywords matching `hybridHelpers.js::HANGING_SWAY_KEYWORDS` for top-pivoted hanging sway.
+pub const HANGING_SWAY_KEYWORDS: &[&str] = &[
+    "lantern", "lamp", "flag", "banner", "curtain", "hanging", "pendant", "chime", "streamer",
+    "tassel", "garland",
+];
+
+/// Keywords matching `hybridHelpers.js::GROUND_SWAY_KEYWORDS` for bottom-pivoted ground sway.
+pub const GROUND_SWAY_KEYWORDS: &[&str] = &[
+    "tree", "plant", "bush", "foliage", "leaf", "leaves", "branch", "flower", "grass", "palm",
+    "shrub", "vine",
+];
+
 /// Keywords matching `hybridHelpers.js::LIGHT_PROP_KEYWORDS` for emissive prop glow.
 pub const LIGHT_PROP_KEYWORDS: &[&str] = &[
     "lantern",
@@ -97,10 +109,109 @@ pub const LIGHT_PROP_KEYWORDS: &[&str] = &[
     "taillight",
 ];
 
+/// Return `true` if `text` matches any hanging sway keyword (case-insensitive).
+pub fn is_hanging_sway_type(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    HANGING_SWAY_KEYWORDS.iter().any(|tok| low.contains(tok))
+}
+
+/// Return `true` if `text` matches any default hanging or ground sway keyword (case-insensitive).
+pub fn is_default_wind_type(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    HANGING_SWAY_KEYWORDS.iter().any(|tok| low.contains(tok))
+        || GROUND_SWAY_KEYWORDS.iter().any(|tok| low.contains(tok))
+}
+
 /// Return `true` if `text` matches any emissive light-prop keyword (case-insensitive).
 pub fn is_light_prop_type(text: &str) -> bool {
     let low = text.to_ascii_lowercase();
     LIGHT_PROP_KEYWORDS.iter().any(|tok| low.contains(tok))
+}
+
+/// Golden-ratio default `(sway_amp, sway_phase)` stagger matching `hybridHelpers.js::defaultSwayParams`.
+pub fn default_sway_params(idx: usize) -> (f32, f32) {
+    let amp_raw = 0.035_f64 + (0.02_f64 * ((idx * 37) % 10) as f64) / 10.0;
+    // Match `hybridHelpers.js` literal exactly for cross-platform parity.
+    #[allow(clippy::approx_constant)]
+    let phase_raw = (idx as f64 * 1.6180339_f64) % std::f64::consts::TAU;
+    let amp = ((amp_raw * 10_000.0).round() / 10_000.0) as f32;
+    let phase = ((phase_raw * 10_000.0).round() / 10_000.0) as f32;
+    (amp, phase)
+}
+
+fn item_sway_text<'a>(prompt: Option<&'a str>, label: &'a str) -> &'a str {
+    prompt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(label)
+}
+
+fn resolve_item_pivot(explicit: Option<&str>, prompt: Option<&str>, label: &str) -> String {
+    if let Some(p) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return p.to_ascii_lowercase();
+    }
+    if is_hanging_sway_type(item_sway_text(prompt, label)) {
+        "top".to_string()
+    } else {
+        "bottom".to_string()
+    }
+}
+
+/// Normalize an item's wind target class key (`label || prompt || "object"`), lowercased.
+pub fn normalize_object_type_key(item: &HybridItemState) -> String {
+    let raw = if !item.label.trim().is_empty() {
+        item.label.trim()
+    } else {
+        item.prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("object")
+    };
+    raw.to_ascii_lowercase()
+}
+
+/// Return whether wind sway applies to `item` given optional `effects.wind_object_types`.
+pub fn is_object_wind_enabled(
+    item: &HybridItemState,
+    wind_object_types: Option<&[String]>,
+) -> bool {
+    if let Some(allowed) = wind_object_types {
+        let key = normalize_object_type_key(item);
+        return allowed.iter().any(|t| {
+            let norm = t.trim().to_ascii_lowercase();
+            !norm.is_empty() && norm == key
+        });
+    }
+    item.sway_amp.is_some_and(|a| a.is_finite() && a > 0.0)
+        || is_default_wind_type(item_sway_text(item.prompt.as_deref(), &item.label))
+}
+
+fn compute_item_sway_angles(
+    item: &HybridItemState,
+    local_idx: usize,
+    phase_rad: f32,
+    wind_sway: f32,
+    wind_object_types: Option<&[String]>,
+) -> Option<(f32, f32)> {
+    if !wind_sway.is_finite() || wind_sway <= 0.001 {
+        return None;
+    }
+    if !is_object_wind_enabled(item, wind_object_types) {
+        return None;
+    }
+    let (def_amp, def_phase) = default_sway_params(local_idx);
+    let amp = item
+        .sway_amp
+        .filter(|a| a.is_finite() && *a > 0.0)
+        .unwrap_or(def_amp);
+    let p = item
+        .sway_phase
+        .filter(|ph| ph.is_finite())
+        .unwrap_or(def_phase);
+    let angle_z = ((phase_rad + p).sin() * amp * wind_sway).clamp(-0.35, 0.35);
+    let angle_x = ((phase_rad * 0.5 + p * 1.3).cos() * amp * 0.45 * wind_sway).clamp(-0.35, 0.35);
+    Some((angle_z, angle_x))
 }
 
 #[repr(C)]
@@ -1000,8 +1111,8 @@ impl HybridRenderer {
             }
         }
 
-        for obj in &manifest.objects {
-            let mut item = item_from_object(obj);
+        for (obj_idx, obj) in manifest.objects.iter().enumerate() {
+            let mut item = item_from_object(obj, obj_idx);
             if let Some(glb_rel) = &obj.glb {
                 if let Some(mesh) = self.ensure_glb_loaded(device, queue, &base_dir, glb_rel) {
                     item.bounds_min = mesh.bounds_min;
@@ -1014,8 +1125,8 @@ impl HybridRenderer {
             self.items.push(item);
         }
 
-        for inst in &manifest.instances {
-            let mut item = item_from_instance(inst);
+        for (inst_idx, inst) in manifest.instances.iter().enumerate() {
+            let mut item = item_from_instance(inst, inst_idx);
             if let Some(glb_rel) = &inst.glb {
                 if let Some(mesh) = self.ensure_glb_loaded(device, queue, &base_dir, glb_rel) {
                     let s = [
@@ -1947,10 +2058,21 @@ impl HybridRenderer {
             mat = Mat4::from_translation(pivot) * m3 * Mat4::from_translation(-pivot);
         }
 
-        // Periodic wind sway (pivot-anchored top for hanging lanterns/flags, bottom otherwise).
-        if self.effects.wind_sway > 0.001 && self.item_wind_enabled(item) {
-            let sway_angle = (phase_rad.sin() * 0.06 * self.effects.wind_sway).clamp(-0.35, 0.35);
-            let pivot_y = if item.pivot == "top" {
+        // Periodic dual-axis Z+X wind sway anchored at OpenCV top (bounds_min.y) for hanging props, bottom otherwise.
+        let local_idx = self
+            .items
+            .iter()
+            .filter(|it| it.is_instance == item.is_instance)
+            .position(|it| it.id == item.id)
+            .unwrap_or(0);
+        if let Some((angle_z, angle_x)) = compute_item_sway_angles(
+            item,
+            local_idx,
+            phase_rad,
+            self.effects.wind_sway,
+            self.effects.wind_object_types.as_deref(),
+        ) {
+            let pivot_y = if item.pivot.eq_ignore_ascii_case("top") {
                 item.bounds_min[1]
             } else {
                 item.bounds_max[1]
@@ -1959,24 +2081,39 @@ impl HybridRenderer {
             let cz = 0.5 * (item.bounds_min[2] + item.bounds_max[2]);
             let pivot = Vec3::new(cx, pivot_y, cz);
             let sway = Mat4::from_translation(pivot)
-                * Mat4::from_rotation_z(sway_angle)
+                * Mat4::from_rotation_z(angle_z)
+                * Mat4::from_rotation_x(angle_x)
                 * Mat4::from_translation(-pivot);
             mat = sway * mat;
         }
         mat
     }
 
-    fn item_wind_enabled(&self, item: &HybridItemState) -> bool {
-        let label = item.label.to_ascii_lowercase();
-        if let Some(allowed) = &self.effects.wind_object_types {
-            return allowed.iter().any(|t| t == &label);
-        }
-        label.contains("lantern")
-            || label.contains("banner")
-            || label.contains("flag")
-            || label.contains("plant")
-            || label.contains("tree")
-            || label.contains("hanging")
+    /// Return `(angle_z, angle_x)` wind sway radians applied to `item_id` at `phase_rad`, or `(0.0, 0.0)` when disabled.
+    pub fn item_sway_angles_at(&self, item_id: &str, phase_rad: f32) -> Option<(f32, f32)> {
+        let item = self.items.iter().find(|it| it.id == item_id)?;
+        let local_idx = self
+            .items
+            .iter()
+            .filter(|it| it.is_instance == item.is_instance)
+            .position(|it| it.id == item.id)
+            .unwrap_or(0);
+        Some(
+            compute_item_sway_angles(
+                item,
+                local_idx,
+                phase_rad,
+                self.effects.wind_sway,
+                self.effects.wind_object_types.as_deref(),
+            )
+            .unwrap_or((0.0, 0.0)),
+        )
+    }
+
+    /// Return the live column-major 4×4 OpenCV model matrix for `item_id` at `phase_rad`.
+    pub fn item_model_matrix_cols(&self, item_id: &str, phase_rad: f32) -> Option<[[f32; 4]; 4]> {
+        let item = self.items.iter().find(|it| it.id == item_id)?;
+        Some(self.item_model_matrix(item, phase_rad).to_cols_array_2d())
     }
 
     fn prepare_mist_uniforms(&self, queue: &wgpu::Queue, vp: &Mat4, target_is_srgb: f32) -> bool {
@@ -2908,7 +3045,8 @@ fn load_splat_with_neg_cache(
     }
 }
 
-fn item_from_object(o: &HybridObjectMeta) -> HybridItemState {
+fn item_from_object(o: &HybridObjectMeta, idx: usize) -> HybridItemState {
+    let (_, def_phase) = default_sway_params(idx);
     HybridItemState {
         id: o.id.clone(),
         label: o.label.clone(),
@@ -2921,7 +3059,7 @@ fn item_from_object(o: &HybridObjectMeta) -> HybridItemState {
         has_splat: o.splat_ply.is_some(),
         cutout_applied: o.cutout_applied,
         length_factor: 1.0,
-        pivot: o.pivot.clone().unwrap_or_else(|| "bottom".to_string()),
+        pivot: resolve_item_pivot(o.pivot.as_deref(), o.prompt.as_deref(), &o.label),
         axis_long: o.axis_long.unwrap_or([0.0, 0.0, 1.0]),
         z_front: o.z_front.unwrap_or(o.depth_m),
         bounds_min: [-0.5, -0.5, o.depth_m - 0.5],
@@ -2931,13 +3069,17 @@ fn item_from_object(o: &HybridObjectMeta) -> HybridItemState {
         yaw_deg: 0.0,
         tint_rgb: o.tint_rgb,
         sway_amp: o.sway_amp,
-        sway_phase: o.sway_phase,
+        sway_phase: o
+            .sway_phase
+            .filter(|p| p.is_finite() && *p != 0.0)
+            .or(Some(def_phase)),
         glb_rel: o.glb.clone(),
         splat_rel: o.splat_ply.clone(),
     }
 }
 
-fn item_from_instance(i: &HybridInstanceMeta) -> HybridItemState {
+fn item_from_instance(i: &HybridInstanceMeta, idx: usize) -> HybridItemState {
+    let (_, def_phase) = default_sway_params(idx);
     let p = i.position_gltf.map(gltf_to_cv_pos).unwrap_or(i.position_cv);
     let yaw_deg = if i.yaw_deg.abs() > 1e-4 {
         i.yaw_deg
@@ -2958,7 +3100,7 @@ fn item_from_instance(i: &HybridInstanceMeta) -> HybridItemState {
         has_splat: i.splat_ply.is_some(),
         cutout_applied: i.cutout_applied,
         length_factor: 1.0,
-        pivot: i.pivot.clone().unwrap_or_else(|| "top".to_string()),
+        pivot: resolve_item_pivot(i.pivot.as_deref(), i.prompt.as_deref(), &i.label),
         axis_long: [0.0, 0.0, 1.0],
         z_front: i.depth_m,
         bounds_min: [p[0] - 0.3, p[1] - 0.3, p[2] - 0.3],
@@ -2968,7 +3110,10 @@ fn item_from_instance(i: &HybridInstanceMeta) -> HybridItemState {
         yaw_deg,
         tint_rgb: i.tint_rgb,
         sway_amp: i.sway_amp,
-        sway_phase: i.sway_phase,
+        sway_phase: i
+            .sway_phase
+            .filter(|ph| ph.is_finite() && *ph != 0.0)
+            .or(Some(def_phase)),
         glb_rel: i.glb.clone(),
         splat_rel: i.splat_ply.clone(),
     }

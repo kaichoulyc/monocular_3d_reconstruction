@@ -1601,3 +1601,101 @@ fn test_apply_light_kind_defaults_covers_traffic_light_and_steady() {
     assert!(!light.cone);
     assert!((light.halo_size - 2.6).abs() < 1e-5);
 }
+
+#[test]
+fn test_prompt_groups_summary_and_wind_targets_filtering() {
+    use splat_app::ui::effects_panel::{
+        resolve_active_wind_types, summarize_prompt_groups, summarize_wind_classes,
+        toggle_wind_target_type, WATER_PRESETS,
+    };
+    use splat_app::ui::right_inspector::matches_outliner_filter;
+    use splat_render::ObjectDisplayMode;
+
+    assert_eq!(
+        WATER_PRESETS.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        vec!["calm_lake", "rippling_river", "waterfall_cascade"]
+    );
+
+    let mut l0 = make_hybrid_item("l_0", "lantern", true, true);
+    l0.prompt = Some("Red Paper Lantern".to_string());
+    l0.prompt_slug = Some("red_paper_lantern".to_string());
+    l0.cutout_applied = true;
+
+    let mut l1 = make_hybrid_item("l_1", "lantern", true, false);
+    l1.prompt = Some("red paper lantern".to_string());
+    l1.prompt_slug = Some("red_paper_lantern".to_string());
+    l1.display = ObjectDisplayMode::Off;
+
+    let mut tree = make_hybrid_item("t_0", "pine tree", true, false);
+    tree.is_instance = true;
+    tree.cutout_applied = false;
+
+    let car = make_hybrid_item("c_0", "car", true, false);
+    let items = vec![l0, l1, tree, car];
+
+    // Prompt groups exclude plain non-prompt auto objects like car_0.
+    let groups = summarize_prompt_groups(&items);
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[0].key, "pine tree");
+    assert_eq!(groups[0].label, "pine tree");
+    assert_eq!(groups[0].prompt_slug, "pine_tree");
+    assert_eq!(groups[0].total, 1);
+    assert_eq!(groups[0].enabled_count, 1);
+    assert_eq!(groups[0].cutout_count, 0);
+    assert_eq!(groups[0].recon_mode, "instanced");
+
+    assert_eq!(groups[1].key, "red paper lantern");
+    assert_eq!(groups[1].prompt_slug, "red_paper_lantern");
+    assert_eq!(groups[1].total, 2);
+    assert_eq!(groups[1].enabled_count, 1);
+    assert_eq!(groups[1].cutout_count, 1);
+    assert_eq!(groups[1].recon_mode, "unique");
+
+    // Inspect-in-outliner jump query on prompt text matches both lantern items.
+    assert!(matches_outliner_filter(
+        &items[0],
+        "red paper lantern",
+        "all"
+    ));
+    assert!(matches_outliner_filter(
+        &items[1],
+        "red paper lantern",
+        "all"
+    ));
+    assert!(!matches_outliner_filter(
+        &items[3],
+        "red paper lantern",
+        "all"
+    ));
+
+    // Wind targets: Auto (None), All, None (Some(vec![])), and chip toggle.
+    let classes = summarize_wind_classes(&items);
+    assert_eq!(
+        classes,
+        vec![
+            ("lantern".to_string(), 2),
+            ("car".to_string(), 1),
+            ("pine tree".to_string(), 1),
+        ]
+    );
+    assert_eq!(
+        resolve_active_wind_types(&items, None),
+        vec!["lantern".to_string(), "pine tree".to_string()]
+    );
+    let all_types: Vec<String> = classes.iter().map(|(k, _)| k.clone()).collect();
+    assert_eq!(
+        resolve_active_wind_types(&items, Some(&all_types)),
+        vec![
+            "car".to_string(),
+            "lantern".to_string(),
+            "pine tree".to_string()
+        ]
+    );
+    assert!(resolve_active_wind_types(&items, Some(&[])).is_empty());
+
+    // Toggling off "lantern" from Auto leaves only "pine tree"; toggling on "car" adds it.
+    let after_off = toggle_wind_target_type(&items, None, "lantern");
+    assert_eq!(after_off, vec!["pine tree".to_string()]);
+    let after_on = toggle_wind_target_type(&items, Some(&after_off), "car");
+    assert_eq!(after_on, vec!["car".to_string(), "pine tree".to_string()]);
+}
