@@ -19,7 +19,7 @@ Verified against: `54443f8`
 - Converts the retained lossless SH-3 `.ply` into:
   - `SPV1` (`ewa_filter=0.3`, default cap `2,500,000` so `high`/`full` scenes render 100% of their splats with view-dependent SH-3 lighting),
   - Legacy 32-byte `.splat` via `pack_full_sh_ply_to_splat` (applying exact `diag(2*f/W, 2*f/H, 1)` NDC scaling and direct sRGB without double gamma),
-  - Retained lossless SH-3 `.ply` served directly for download, and optional `hybrid_url` pointing to `/api/jobs/{id}/hybrid/...` when `export_meshes=True`.
+  - Retained lossless SH-3 `.ply` served directly for download, and optional `hybrid_scene_url` pointing to `/api/jobs/{id}/hybrid/scene.json` when `export_meshes=True`.
 
 ### `gs-refine` 5-Stage Pipeline (`tools/gs_refine/gs_refine/`)
 
