@@ -37,6 +37,22 @@ function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
 }
 
+function clampItemToViewport(
+  item: PositionedBeacon,
+  viewport: ViewportSize,
+): void {
+  item.x = clamp(
+    item.x,
+    VIEWPORT_PAD_PX + item.halfW,
+    viewport.width - VIEWPORT_PAD_PX - item.halfW,
+  );
+  item.y = clamp(
+    item.y,
+    VIEWPORT_PAD_PX + item.halfH,
+    viewport.height - VIEWPORT_PAD_PX - item.halfH,
+  );
+}
+
 /**
  * Applies gentle deterministic screen-space vertical/radial separation to
  * colliding beacon pills (e.g., same-city spots once clustering relaxes near
@@ -58,16 +74,7 @@ export function deoverlapMarkers(
 
   if (placed.length <= 1) {
     for (const item of placed) {
-      item.x = clamp(
-        item.x,
-        VIEWPORT_PAD_PX,
-        Math.max(VIEWPORT_PAD_PX, viewport.width - VIEWPORT_PAD_PX),
-      );
-      item.y = clamp(
-        item.y,
-        VIEWPORT_PAD_PX,
-        Math.max(VIEWPORT_PAD_PX, viewport.height - VIEWPORT_PAD_PX),
-      );
+      clampItemToViewport(item, viewport);
     }
     return placed;
   }
@@ -105,16 +112,7 @@ export function deoverlapMarkers(
         item.x = item.anchorX + dx * scale;
         item.y = item.anchorY + dy * scale;
       }
-      item.x = clamp(
-        item.x,
-        VIEWPORT_PAD_PX,
-        Math.max(VIEWPORT_PAD_PX, viewport.width - VIEWPORT_PAD_PX),
-      );
-      item.y = clamp(
-        item.y,
-        VIEWPORT_PAD_PX,
-        Math.max(VIEWPORT_PAD_PX, viewport.height - VIEWPORT_PAD_PX),
-      );
+      clampItemToViewport(item, viewport);
     }
   }
 

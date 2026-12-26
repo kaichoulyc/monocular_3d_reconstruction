@@ -106,6 +106,10 @@ export class ContainerOverlay {
       return;
     }
 
+    if (state.showTitleOnly || !state.interactive) {
+      this.clearHover();
+    }
+
     this.activePlace = state.place;
     this.root.style.opacity = state.opacity.toFixed(3);
     this.root.classList.toggle("is-noninteractive", !state.interactive);

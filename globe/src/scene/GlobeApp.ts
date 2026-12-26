@@ -1106,13 +1106,17 @@ export class GlobeApp implements DirectorHost {
       0.85,
     );
 
+    const isStillActive = (): boolean => {
+      const currentPhase = this.transitions.getPhase();
+      return (
+        this.transitions.getSnapshot().activePlaceId === place.id &&
+        (currentPhase === "opening_container" || currentPhase === "container")
+      );
+    };
+
     try {
       const clouds = await this.fetchPlaceMiniClouds(place);
-      const currentPhase = this.transitions.getPhase();
-      if (
-        this.transitions.getSnapshot().activePlaceId !== place.id ||
-        (currentPhase !== "opening_container" && currentPhase !== "container")
-      ) {
+      if (!isStillActive()) {
         return;
       }
       this.containerLayer.loadPlaceClouds(
@@ -1122,12 +1126,17 @@ export class GlobeApp implements DirectorHost {
       this.loadedContainerPlaceId = place.id;
       this.containerLayer.setGridLayout(this.activeSlots, this.cameraRig.camera);
     } catch (error) {
+      if (!isStillActive()) {
+        return;
+      }
       this.containerError =
         error instanceof Error
           ? error.message
           : "Failed to load location point clouds.";
     } finally {
-      this.containerLoading = false;
+      if (isStillActive()) {
+        this.containerLoading = false;
+      }
     }
   }
 
@@ -1166,25 +1175,34 @@ export class GlobeApp implements DirectorHost {
     this.cameraRig.setActivePhoto(photo);
     this.cameraRig.resetToHome();
 
+    const isStillActive = (): boolean => {
+      const currentPhase = this.transitions.getPhase();
+      return (
+        this.transitions.getSnapshot().activePhotoId === photo.id &&
+        (currentPhase === "opening_full" || currentPhase === "full")
+      );
+    };
+
     try {
       const cloud = await this.fetchFullCloud(photo);
-      const currentPhase = this.transitions.getPhase();
-      if (
-        this.transitions.getSnapshot().activePhotoId !== photo.id ||
-        (currentPhase !== "opening_full" && currentPhase !== "full")
-      ) {
+      if (!isStillActive()) {
         return;
       }
       this.fullCloudLayer.setCloud(cloud);
       this.loadedFullPhotoId = photo.id;
       this.fullCloudLayer.setCameraBasis(this.cameraRig.camera);
     } catch (error) {
+      if (!isStillActive()) {
+        return;
+      }
       this.fullError =
         error instanceof Error
           ? error.message
           : "Failed to load full 3D point cloud.";
     } finally {
-      this.fullLoading = false;
+      if (isStillActive()) {
+        this.fullLoading = false;
+      }
     }
   }
 

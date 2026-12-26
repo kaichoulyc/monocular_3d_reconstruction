@@ -194,10 +194,33 @@ describe("deoverlapMarkers", () => {
     const dy = Math.abs(placed[0].y - placed[1].y);
     expect(dy >= 28 || dx >= 120).toBe(true);
     for (const item of placed) {
-      expect(item.x).toBeGreaterThanOrEqual(16);
-      expect(item.x).toBeLessThanOrEqual(784);
-      expect(item.y).toBeGreaterThanOrEqual(16);
-      expect(item.y).toBeLessThanOrEqual(584);
+      expect(item.x).toBeGreaterThanOrEqual(16 + item.halfW);
+      expect(item.x).toBeLessThanOrEqual(800 - 16 - item.halfW);
+      expect(item.y).toBeGreaterThanOrEqual(16 + item.halfH);
+      expect(item.y).toBeLessThanOrEqual(600 - 16 - item.halfH);
     }
+  });
+
+  it("clamps edge pills by their half-width and half-height so they never clip", () => {
+    const markers = [
+      makePlaceMarker("left-edge", "Reykjavik — Hallgrimskirkja", 4, 3),
+      makePlaceMarker("right-edge", "Tokyo — Shibuya Crossing", 798, 597),
+    ];
+
+    const placed = deoverlapMarkers(markers, { width: 800, height: 600 });
+    expect(placed).toHaveLength(2);
+    for (const item of placed) {
+      expect(item.x).toBeGreaterThanOrEqual(16 + item.halfW);
+      expect(item.x).toBeLessThanOrEqual(800 - 16 - item.halfW);
+      expect(item.y).toBeGreaterThanOrEqual(16 + item.halfH);
+      expect(item.y).toBeLessThanOrEqual(600 - 16 - item.halfH);
+    }
+
+    const tiny = deoverlapMarkers(
+      [makePlaceMarker("tiny-vp", "San Francisco — Golden Gate", 5, 5)],
+      { width: 80, height: 40 },
+    );
+    expect(tiny[0].x).toBeCloseTo(40, 5);
+    expect(tiny[0].y).toBeCloseTo(20, 5);
   });
 });
