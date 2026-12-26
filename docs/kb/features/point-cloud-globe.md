@@ -1,6 +1,6 @@
 # Interactive 3D Point-Cloud Globe Web App & Packer CLI
 
-Verified against: `247d8d4`
+Verified against: `a0bbfd3`
 
 ## Purpose
 
@@ -18,13 +18,15 @@ The app implements a deterministic 3-level state machine (`TransitionController`
    - Closing triggers the **orbital swirl → pin collapse shader** (`CONTAINER_CLOSE_DURATION_SEC = 2.8s`): particles peel outward into a swirling vortex funnel, converge onto the exact world-space location pin, and fire a mint-emerald impact ripple on the globe once `mergeProgress >= 0.92`.
 3. **Level 3 — Full 3D Point Cloud (`full`):**
    - Selecting a tile fades/pauses the container and opens the high-detail full cloud (`FullCloudLayer.ts`, `250,000` pts default real, `12,000` `--demo`) with Home camera at `(0, 0, 0)` looking down `-Z` and vertical FOV `fov_y = 2 * atan((height / 2) / focal_px)`.
-   - Keeps at most **3** full clouds resident in GPU/CPU memory via `FullCloudLruCache` (`FULL_CLOUD_CACHE_LIMIT = 3`), invoking disposal callbacks on eviction.
+   - Keeps at most **3** parsed full clouds resident in CPU memory via `FullCloudLruCache` (`FULL_CLOUD_CACHE_LIMIT = 3`), keyed by `photo.full_cloud` (unique per place, avoiding `photo.id` collisions across places) alongside `fullCloudInflight` and `loadedFullCloudKey`. GPU `BufferGeometry` disposal happens when `FullCloudLayer.setCloud` replaces the active cloud.
    - Manifest entries include a nullable `hybrid` field (`{ scene_json_url, splat_url } | null`) reserved as a future `photo.hybrid` hook for streaming full Gaussian/mesh scenes without changing the manifest schema.
 
 ### Background-Pause & Shader Invariants
 
 - Lower levels are frozen/hidden while higher levels are active so only one level renders at full interactive cost at a time.
-- GLSL ES vertex/fragment shaders (`ContainerLayer.ts`, `FullCloudLayer.ts`) avoid undefined behavior: inverted `smoothstep(hi, lo, x)` calls are expressed as `1.0 - smoothstep(lo, hi, x)`, and fractional `pow(localT, e)` calls are guarded with `localT > 0.0` and `max(localT, 1e-6)` (`0d68dcf`).
+- GLSL ES vertex/fragment shaders (`EarthLayer.ts`, `ContainerLayer.ts`, `FullCloudLayer.ts`) avoid undefined behavior: inverted `smoothstep(hi, lo, x)` calls are expressed as `1.0 - smoothstep(lo, hi, x)`, fractional `pow(...)` bases are guarded (`max(1.0 - ndotv, 1e-4)` in `EarthLayer.ts` and `localT > 0.0` / `max(localT, 1e-6)` in `ContainerLayer.ts`), and `EarthLayer.ts` caps `gl_PointSize` at `24.0 * uPixelRatio` (`<= 48.0px` at DPR 2) (`0d68dcf`, `a0bbfd3`).
+- `earthDimFactor` direction: `0.0` = full brightness, `1.0` = maximum dim (level-2 container settles at `CONTAINER_EARTH_DIM = 0.35`).
+- Camera transition continuity: `CameraRig.applyDeterministicPose` blends smoothly from Home `(0, 0, 0), photoFovY` to the container globe pose `(0, 0, globeDistance), 42°` across `collapse_to_container` via `smoothstep(0.0, 0.85, collapseProgress)`, and interactive `opening_full`/`closing_full` use `applyBlendedInteractivePose` (`a0bbfd3`).
 - Visual palette: `#04110e` globe background (`#000000` at Director frame 0 blending smoothly to `#04110e`), `#0b1f1a` glass/pills, `#e6fff6` front dots/ink, `#35d6a0` mint-emerald accent & pulse ripples.
 
 ## Coordinate Spaces
@@ -42,7 +44,7 @@ The app implements a deterministic 3-level state machine (`TransitionController`
 
 - **Header (`56` bytes, `<4sIIIIff3f3fI`):** magic `b"GLP1"`, `version=1`, `point_count`, `width`, `height`, `focal_px`, `center_depth_m`, `bounds_min` (3×`f32`), `bounds_scale` (3×`f32`), `flags`.
 - **Point record (`12` bytes, `<3H3BBH`):** quantized `u16` `(x, y, z)`, sRGB `u8` `(r, g, b)`, Sobel edge weight `u8`, deterministic seed `u16`.
-- `parseGlp1` (`globe/src/data/glp1.ts`) validates magic, version, finite header floats, non-negative bounds scale, and exact buffer length, throwing `Glp1ParseError` on corrupt/truncated payloads.
+- `parseGlp1` (`globe/src/data/glp1.ts`) validates magic, version, finite header floats, positive `width`/`height`/`focalPx`/`centerDepthM`, non-negative bounds scale, and exact buffer length, throwing `Glp1ParseError` on corrupt/truncated payloads. `computePhotoFovYDeg` rejects non-positive or non-finite inputs with `RangeError`.
 
 ### `MGP1` v1 (Self-Contained Cache Interop Format)
 
@@ -75,8 +77,9 @@ uv run --no-sync python -m splat_studio.globe_export places.yaml -o globe/public
 - **Hidden Director Mode (`?director=1`):**
   - Dynamically imported only when `?director=1` is present **and** `import.meta.env.VITE_ENABLE_DIRECTOR !== "false"`. Building with `VITE_ENABLE_DIRECTOR=false` removes `DirectorPanel` completely from the output bundle.
   - Drives the deterministic 5-phase finale timeline (`hold_full` → `collapse_to_container` → `container_hold` → `merge_to_pin` → `outro_spin`) from a pure scalar `timeSec` clock (`FinaleTimeline.ts`).
-  - Smoothly interpolates Earth dim factor from `1.0` to `CONTAINER_EARTH_DIM` (`0.35`) to avoid a frame-0 brightness pop, and stops the preview `rAF` retry loop if preloading fails (`247d8d4`).
-  - Exports video via WebCodecs `VideoEncoder` (`avc1.640028` H.264 High Profile) + `mp4-muxer` MP4, falling back to `MediaRecorder` WebM (VP9/VP8) when WebCodecs H.264 is unavailable. Note: `mp4-muxer` is deprecated upstream in favor of Mediabunny.
+  - Frame 0 of `hold_full` enforces `livingShiftEnabled: false` and `cameraArcDeg: 0` (exact `(0, 0, 0)` looking down `-Z` with zero tilt/Z-breath), smoothly ramps `earthDimFactor` from `1.0` (max dim) down to `CONTAINER_EARTH_DIM` (`0.35`) during `collapse_to_container` to avoid a brightness pop, ramps living-shift weight via `smoothstep(0.0, 0.25, collapseProgress)`, and stops the preview `rAF` retry loop if preloading fails (`247d8d4`, `a0bbfd3`).
+  - Exiting Director preview (`Live View`) or finishing export calls `restoreInteractiveViewport()`, which resets cleanly to Level 1 `globe` whenever `preloadPlaceForDirector` mutated scene state (`a0bbfd3`).
+  - Exports video via WebCodecs `VideoEncoder` with dynamic H.264 High Profile level probing ordered by macroblock capacity (`avc1.640028` L4.0, `avc1.64002a` L4.2, `avc1.640033` L5.1, `avc1.640034` L5.2) + `mp4-muxer` MP4 (checking `encoderError` after `encoder.flush()`), falling back to `MediaRecorder` WebM (VP9/VP8) with `try`/`finally` `MediaStream` track cleanup when WebCodecs H.264 is unavailable. Note: `mp4-muxer` is deprecated upstream in favor of Mediabunny.
   - **Canvas-only capture:** Video exports read frames directly from the WebGL `<canvas>`, so DOM overlays (place pills, titles, and HUD buttons) are excluded from rendered MP4/WebM files (`Show place pill (state/preview only)` toggle in `DirectorPanel.ts`).
 
 ## Controls, Scripts & Env Vars

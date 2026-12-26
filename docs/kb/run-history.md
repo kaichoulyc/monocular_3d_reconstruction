@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `247d8d4`
+Verified against: `a0bbfd3`
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -874,4 +874,6 @@ Verified against: `247d8d4`
   - **Root Python (`splat_studio`, `tests`, `UV_PROJECT_ENVIRONMENT` = main repo `.venv`):** `ruff format --check` **passed** (`76` files), `ruff check` **passed**, `mypy` **passed** (`76` source files), `pytest -v` **`198 passed, 1 skipped`** (`23.51s`; skipped `test_layered_e2e.py`).
   - **Web (`globe/`):** `npm --prefix globe run typecheck` **passed**, `npm --prefix globe run test` **passed** (`5` test files, `56 passed`, `642ms`), `npm --prefix globe run build` **passed** (`25` modules, `1.12s`, `DirectorPanel` chunk `47.65 kB`; Vite advisory on `index` chunk > 500 kB due to `three`).
   - **Web without Director (`VITE_ENABLE_DIRECTOR=false npm --prefix globe run build`):** **passed** (`20` modules, `984ms`, `DirectorPanel` chunk omitted).
-  - **Isolation check (`git diff --name-only ebc9bcd..HEAD`):** `165` changed files, **`0` changes inside `desktop/`, `frontend/`, or `web/`**.
+  - **Isolation check (`git diff --name-only ebc9bcd..HEAD`):** `172` changed files (corrected from `165` after docs and final fix wave), **`0` changes inside `desktop/`, `frontend/`, or `web/`**.
+  - **Final-review fix wave (`a0bbfd3`):** Hardened `EarthLayer.ts` GLSL ES (`1.0 - smoothstep`, guarded `pow(max(...))`, `gl_PointSize <= 24.0 * uPixelRatio`), added positive-domain guards in `glp1.ts` (`readHeader` + `computePhotoFovYDeg`), keyed full-cloud LRU/inflight/loaded state by `photo.full_cloud` (`getFullCloudKey`), locked Director frame 0 (`livingShiftEnabled: false`, `cameraArcDeg: 0`, smooth shift ramp during `collapse_to_container`), added smooth camera position/FOV bridging across `collapse_to_container` and interactive `opening_full`/`closing_full`, added dynamic H.264 codec level probing (`avc1.640028..avc1.640034`) + post-flush `encoderError` check + `try`/`finally` `MediaStream` cleanup in `VideoExporter.ts`, fast-canceled unloaded `opening_container` without swirl/ripple, kept `containerOverlay` non-interactive on `containerError`, and reset interactive state cleanly when exiting Director preview/export.
+  - **Post-fix Web gates (`globe/`, Windows x64):** `npm --prefix globe run typecheck` **passed**, `npm --prefix globe run test` **passed** (`5` test files, **`64 passed`**, `658ms`), `npm --prefix globe run build` **passed** (`25` modules, `1.14s`, `DirectorPanel-BBPvG7mg.js` `48.25 kB`, `index-DP65NIs8.js` `552.18 kB`), `VITE_ENABLE_DIRECTOR=false npm --prefix globe run build` **passed** (`20` modules, `1.03s`, `DirectorPanel` chunk omitted, `index-BzpOoDs2.js` `550.72 kB`). Python files were untouched since the `198 passed, 1 skipped` verification run.
