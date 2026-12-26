@@ -36,9 +36,23 @@ async function bootstrap(): Promise<void> {
 
     const app = new GlobeApp(root, manifest, earthDots);
 
-    // Task 7 hooks lazy dynamic import of ./ui/DirectorPanel here when ?director=1
-    // and import.meta.env.VITE_ENABLE_DIRECTOR !== "false".
-    window.addEventListener("beforeunload", () => app.dispose(), { once: true });
+    let disposeDirector: (() => void) | undefined;
+    if (
+      import.meta.env.VITE_ENABLE_DIRECTOR !== "false" &&
+      new URLSearchParams(window.location.search).get("director") === "1"
+    ) {
+      const { mountDirectorPanel } = await import("./ui/DirectorPanel");
+      disposeDirector = mountDirectorPanel(app, manifest);
+    }
+
+    window.addEventListener(
+      "beforeunload",
+      () => {
+        disposeDirector?.();
+        app.dispose();
+      },
+      { once: true },
+    );
   } catch (error) {
     loaderEl.remove();
     const message =
