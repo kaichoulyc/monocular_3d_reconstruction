@@ -394,6 +394,39 @@ pub fn render_left_dock(
                                 !mode_locked,
                                 egui::Checkbox::new(&mut state.full_export_meshes, "UV PNG Meshes"),
                             );
+                            ui.add_space(4.0);
+                            dock_label(ui, pal, "Object Preset");
+                            ui.add_space(3.0);
+                            seg_track_frame(pal).show(ui, |ui| {
+                                ui.columns(3, |cols| {
+                                    for (i, (val, lbl)) in [
+                                        ("vehicles", "Vehicles"),
+                                        ("street", "Street"),
+                                        ("all", "All"),
+                                    ]
+                                    .into_iter()
+                                    .enumerate()
+                                    {
+                                        let active = state.full_object_preset == val;
+                                        if cols[i]
+                                            .add_enabled(
+                                                !mode_locked,
+                                                Button::new(RichText::new(lbl).size(10.5).color(
+                                                    if active { pal.accent } else { pal.muted },
+                                                ))
+                                                .fill(if active {
+                                                    pal.accent_soft
+                                                } else {
+                                                    egui::Color32::TRANSPARENT
+                                                }),
+                                            )
+                                            .clicked()
+                                        {
+                                            state.full_object_preset = val.to_string();
+                                        }
+                                    }
+                                });
+                            });
                         }
                         ui.label(
                             RichText::new(if gs_ok {

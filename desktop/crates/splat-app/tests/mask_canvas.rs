@@ -2846,3 +2846,364 @@ fn test_bridge_job_finished_clears_stale_hybrid_guards_empty_and_cancel_clears_j
         .unwrap_or("")
         .contains("Cancelled server job"));
 }
+
+#[test]
+fn test_reset_scene_state_on_select_photo_and_remove_source_preserves_ui_prefs() {
+    use splat_render::{CameraMode, SceneEffects};
+
+    let mut state = AppState::new();
+    state.models_ready = true;
+    state.select_photo(
+        PathBuf::from("first.png"),
+        Some("First".into()),
+        Some((16, 16)),
+        None,
+    );
+    let first_id = state.selected_source_id.unwrap();
+    state.select_photo(
+        PathBuf::from("second.png"),
+        Some("Second".into()),
+        Some((32, 32)),
+        None,
+    );
+    let second_id = state.selected_source_id.unwrap();
+
+    // Customize general user preferences that must NOT be clobbered by reset_scene_state.
+    state.hybrid_ui.sub_tab_effects = false;
+    state.hybrid_ui.prompt_list = vec!["neon sign".to_string()];
+    state.hybrid_ui.prop_mode = "instanced".to_string();
+    state.hybrid_ui.prop_heroes = 3;
+    state.hybrid_ui.prop_max_per_prompt = 5;
+    state.hybrid_ui.prop_cutout = true;
+    state.hybrid_ui.outliner_query = "lantern".to_string();
+    state.hybrid_ui.playing = false;
+
+    let seed_dirty = |s: &mut AppState| {
+        s.bridge_job_id = Some("job_stale".to_string());
+        s.mask_editor = Some(MaskEditorState::new(
+            synthetic_rgb(16, 16),
+            GrayImage {
+                width: 16,
+                height: 16,
+                data: vec![255u8; 16 * 16],
+            },
+        ));
+        s.sam_instances.push(splat_bridge::SamTextInstance {
+            index: 0,
+            score: 0.9,
+            mask_url: Some("/api/jobs/job_stale/sam-instances/0".to_string()),
+        });
+        s.selected_instance_ids.push(0);
+        s.sam_instance_masks.insert(
+            0,
+            GrayImage {
+                width: 16,
+                height: 16,
+                data: vec![255u8; 16 * 16],
+            },
+        );
+        s.sam_busy = true;
+        s.biref_busy = true;
+        s.show_no_subject_banner = true;
+        s.hybrid_ui.scene_json_path = Some(PathBuf::from("/stale/hybrid/scene.json"));
+        s.hybrid_ui.bridge_scene_ref = Some("job_stale".to_string());
+        s.hybrid_ui.local_autosave_dir = Some(PathBuf::from("/stale/autosave"));
+        s.hybrid_ui.ai_water_flow_available = Some(true);
+        s.hybrid_ui.needs_reload = true;
+        s.hybrid_ui.effects_dirty = true;
+        s.hybrid_ui
+            .items
+            .push(make_hybrid_item("car_1", "car", true, true));
+        s.hybrid_ui.selected_id = Some("car_1".to_string());
+        s.hybrid_ui.hovered_id = Some("car_1".to_string());
+        s.hybrid_ui.selected_light_id = Some("light_1".to_string());
+        s.hybrid_ui.placing_light = true;
+        s.hybrid_ui.class_filter = "car".to_string();
+        s.hybrid_ui.effects = SceneEffects {
+            loop_duration_s: 12.0,
+            ..Default::default()
+        };
+        s.viewing_photo_in_scene = true;
+        s.compare_opacity = 0.7;
+        s.camera_preview_active = true;
+    };
+
+    let assert_clean_and_prefs_kept = |s: &AppState| {
+        assert_eq!(s.bridge_job_id, None);
+        assert!(s.mask_editor.is_none());
+        assert!(s.segment_result.is_none());
+        assert!(s.sam_instances.is_empty());
+        assert!(s.selected_instance_ids.is_empty());
+        assert!(s.sam_instance_masks.is_empty());
+        assert!(!s.sam_busy);
+        assert!(!s.biref_busy);
+        assert!(!s.show_no_subject_banner);
+        assert_eq!(s.hybrid_ui.scene_json_path, None);
+        assert_eq!(s.hybrid_ui.bridge_scene_ref, None);
+        assert_eq!(s.hybrid_ui.local_autosave_dir, None);
+        assert_eq!(s.hybrid_ui.ai_water_flow_available, None);
+        assert!(!s.hybrid_ui.needs_reload);
+        assert!(!s.hybrid_ui.effects_dirty);
+        assert!(s.hybrid_ui.items.is_empty());
+        assert_eq!(s.hybrid_ui.selected_id, None);
+        assert_eq!(s.hybrid_ui.hovered_id, None);
+        assert_eq!(s.hybrid_ui.selected_light_id, None);
+        assert!(!s.hybrid_ui.placing_light);
+        assert_eq!(s.hybrid_ui.class_filter, "all");
+        assert!(!s.viewing_photo_in_scene);
+        assert_eq!(s.compare_opacity, 0.0);
+        assert!(!s.camera_preview_active);
+        // Preserved general preferences:
+        assert!(!s.hybrid_ui.sub_tab_effects);
+        assert_eq!(s.hybrid_ui.prompt_list, vec!["neon sign".to_string()]);
+        assert_eq!(s.hybrid_ui.prop_mode, "instanced");
+        assert_eq!(s.hybrid_ui.prop_heroes, 3);
+        assert_eq!(s.hybrid_ui.prop_max_per_prompt, 5);
+        assert!(s.hybrid_ui.prop_cutout);
+        assert_eq!(s.hybrid_ui.outliner_query, "lantern");
+        assert!(!s.hybrid_ui.playing);
+    };
+
+    // 1. select_photo clears per-scene state and keeps user prefs.
+    seed_dirty(&mut state);
+    state.select_photo(
+        PathBuf::from("second.png"),
+        Some("Second".into()),
+        Some((32, 32)),
+        None,
+    );
+    assert_clean_and_prefs_kept(&state);
+
+    // 2. remove_source of active source selects remaining source and clears stale state.
+    seed_dirty(&mut state);
+    state.remove_source(second_id);
+    assert_eq!(state.selected_source_id, Some(first_id));
+    assert_eq!(state.active_photo_name, "First");
+    assert_clean_and_prefs_kept(&state);
+
+    // 3. remove_source of last source resets photo metadata, stage, tab, and scene state.
+    seed_dirty(&mut state);
+    state.view_tab = ViewTab::Hybrid;
+    state.stage = StageView::Viewport3D;
+    state.remove_source(first_id);
+    assert_eq!(state.selected_source_id, None);
+    assert_eq!(state.active_photo_path, None);
+    assert_eq!(state.active_photo_name, "No photo selected");
+    assert_eq!(state.active_photo_dims, None);
+    assert!(state.preview_photo.is_none());
+    assert_eq!(state.view_tab, ViewTab::Photo);
+    assert_eq!(state.stage, StageView::Empty);
+    assert_clean_and_prefs_kept(&state);
+
+    // 4. SceneFinished respects spv.default_free_camera for camera_mode.
+    let g = Gaussians3D {
+        means: vec![[0.0, 0.0, 2.0]],
+        scales: vec![[0.1, 0.1, 0.1]],
+        quats: vec![[1.0, 0.0, 0.0, 0.0]],
+        colors_lin: vec![[0.5, 0.5, 0.5]],
+        opacities: vec![0.9],
+    };
+    let packed = pack_scene(&g, 100, (1.0, 1.0), (16, 16, 100.0));
+    let mut spv_world = convert_packed_splat_to_spv1(&packed).unwrap();
+    spv_world.default_free_camera = true;
+    let spv_framed = convert_packed_splat_to_spv1(&packed).unwrap();
+    state.handle_worker_event(WorkerEvent::SceneFinished {
+        mode: AppMode::FullScene,
+        result: SceneResult {
+            packed,
+            spv1: Arc::new(spv_world.clone()),
+            merged: g,
+            timings: Vec::new(),
+            device: ExecutionDevice::CpuDefault,
+        },
+    });
+    assert_eq!(state.camera_mode, CameraMode::Free3D);
+
+    // BridgeJobFinished, SceneImported, AutosaveLoaded, and select_source_by_id sync camera_mode.
+    state.handle_worker_event(WorkerEvent::BridgeJobFinished {
+        job_id: "job_framed".to_string(),
+        spv1: Some(spv_framed.clone()),
+        hybrid_scene_json: None,
+        source_name: "framed.png".to_string(),
+        stage_timings: Vec::new(),
+        ai_water_flow_available: None,
+        is_full_scene: false,
+    });
+    assert_eq!(state.camera_mode, CameraMode::Framed);
+
+    state.handle_worker_event(WorkerEvent::SceneImported {
+        path: PathBuf::from("world.ply"),
+        spv1: spv_world.clone(),
+    });
+    assert_eq!(state.camera_mode, CameraMode::Free3D);
+    let world_src_id = state.selected_source_id.unwrap();
+
+    state.handle_worker_event(WorkerEvent::AutosaveLoaded {
+        loaded: Box::new(splat_core::LoadedAutosave {
+            folder: "saved_framed".to_string(),
+            dir: PathBuf::from("/autosaves/saved_framed"),
+            name: "saved_framed".to_string(),
+            mode: "full".to_string(),
+            saved_at: None,
+            source_path: None,
+            mask_path: None,
+            spv1_path: None,
+            splat_path: None,
+            ply_path: None,
+            hybrid_scene_json: None,
+            width: None,
+            height: None,
+            focal: None,
+            depth: None,
+            focus_center: None,
+            orbit_distance: None,
+            max_tilt_deg: None,
+            ewa_filter: None,
+            antialiased: None,
+            is_lifted: None,
+            default_camera_mode: Some("framed".to_string()),
+        }),
+        preview_rgb: None,
+        spv1: Some(spv_framed),
+        bridge_scene_ref: None,
+        local_autosave_dir: None,
+        ai_water_flow_available: None,
+    });
+    assert_eq!(state.camera_mode, CameraMode::Framed);
+
+    state.select_source_by_id(world_src_id);
+    assert_eq!(state.camera_mode, CameraMode::Free3D);
+
+    // 5. Explicit reset_scene_state works directly.
+    seed_dirty(&mut state);
+    state.reset_scene_state();
+    assert_clean_and_prefs_kept(&state);
+}
+
+#[test]
+fn test_imported_splat_has_no_photo_and_blocks_photo_tab() {
+    use splat_app::state::is_supported_image_path;
+
+    for ok in [
+        "a.jpg", "B.JPG", "c.jpeg", "d.webp", "e.HEIC", "f.avif", "g.jp2", "h.png",
+    ] {
+        assert!(
+            is_supported_image_path(std::path::Path::new(ok)),
+            "expected image: {ok}"
+        );
+    }
+    for bad in [
+        "scene.ply",
+        "scene.splat",
+        "scene.spv1",
+        "notes.txt",
+        "noext",
+    ] {
+        assert!(
+            !is_supported_image_path(std::path::Path::new(bad)),
+            "expected non-image: {bad}"
+        );
+    }
+
+    let g = Gaussians3D {
+        means: vec![[0.0, 0.0, 2.0]],
+        scales: vec![[0.1, 0.1, 0.1]],
+        quats: vec![[1.0, 0.0, 0.0, 0.0]],
+        colors_lin: vec![[0.5, 0.5, 0.5]],
+        opacities: vec![0.9],
+    };
+    let packed = pack_scene(&g, 100, (1.0, 1.0), (16, 16, 100.0));
+    let spv = convert_packed_splat_to_spv1(&packed).unwrap();
+
+    for name in ["imported.ply", "imported.splat"] {
+        let mut state = AppState::new();
+        state.handle_worker_event(WorkerEvent::SceneImported {
+            path: PathBuf::from(name),
+            spv1: spv.clone(),
+        });
+        assert!(
+            !state.has_photo(),
+            "{name} must report has_photo() == false"
+        );
+        assert!(
+            !state.switch_view_tab(ViewTab::Photo),
+            "{name} must block Photo tab"
+        );
+        assert_eq!(state.view_tab, ViewTab::Scene);
+    }
+}
+
+#[test]
+fn test_live_total_seconds_and_bridge_full_stage_definitions() {
+    use splat_app::ui::telemetry_bar::compute_live_total_seconds;
+    use splat_infer::StageTiming;
+
+    let done = vec![
+        StageTiming {
+            stage: "objects".to_string(),
+            seconds: 4.5,
+        },
+        StageTiming {
+            stage: "geometry".to_string(),
+            seconds: 2.0,
+        },
+    ];
+    assert!((compute_live_total_seconds(&done, Some("warm_fit"), Some(1.25)) - 7.75).abs() < 1e-4);
+    // Does not double-count a stage already present in completed timings.
+    assert!((compute_live_total_seconds(&done, Some("geometry"), Some(9.0)) - 6.5).abs() < 1e-4);
+    // Ignores non-finite / negative active elapsed values.
+    assert!(
+        (compute_live_total_seconds(&done, Some("warm_fit"), Some(f32::NAN)) - 6.5).abs() < 1e-4
+    );
+    assert!((compute_live_total_seconds(&done, Some("warm_fit"), Some(-3.0)) - 6.5).abs() < 1e-4);
+    assert!((compute_live_total_seconds(&done, None, Some(5.0)) - 6.5).abs() < 1e-4);
+
+    let bridge_full = AppState::stage_definitions_for_run(AppMode::FullScene, true);
+    let ids: Vec<&str> = bridge_full.iter().map(|(id, _)| *id).collect();
+    assert_eq!(
+        ids,
+        vec!["objects", "geometry", "warm_fit", "refine", "preview"]
+    );
+    assert_eq!(
+        AppState::stage_definitions_for_run(AppMode::FullScene, false),
+        AppState::stage_definitions(AppMode::FullScene)
+    );
+    assert_eq!(
+        AppState::stage_definitions_for_run(AppMode::SubjectFocus, true),
+        AppState::stage_definitions(AppMode::SubjectFocus)
+    );
+}
+
+#[test]
+fn test_is_autosave_or_hybrid_dir_detection() {
+    use splat_app::state::is_autosave_or_hybrid_dir;
+
+    let base = std::env::temp_dir().join(format!("splat_app_dir_check_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    let empty = base.join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    assert!(!is_autosave_or_hybrid_dir(&empty));
+
+    let file_path = base.join("scene.spv1");
+    std::fs::write(&file_path, b"x").unwrap();
+    assert!(!is_autosave_or_hybrid_dir(&file_path));
+
+    for marker in ["scene.spv1", "scene.splat", "scene.ply", "scene.json"] {
+        let dir = base.join(format!("case_{marker}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(marker), b"x").unwrap();
+        assert!(
+            is_autosave_or_hybrid_dir(&dir),
+            "expected true for {marker}"
+        );
+    }
+
+    let nested = base.join("case_nested_hybrid");
+    std::fs::create_dir_all(nested.join("hybrid")).unwrap();
+    std::fs::write(nested.join("hybrid").join("scene.json"), b"{}").unwrap();
+    assert!(is_autosave_or_hybrid_dir(&nested));
+
+    let _ = std::fs::remove_dir_all(&base);
+}

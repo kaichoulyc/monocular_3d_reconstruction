@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `8193d43` (+ Phase 4 final review fixes)
+Verified against: `8442a4d (+ Phase 5 Task 5)`
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -772,3 +772,22 @@ Verified against: `8193d43` (+ Phase 4 final review fixes)
   - `cargo fmt --manifest-path desktop/Cargo.toml --all --check`: **passed**.
   - `cargo clippy --workspace --all-targets --manifest-path desktop/Cargo.toml -- -D warnings`: **passed (0 warnings)**.
   - Touched crate tests: **`116 passed, 0 failed`** (`splat-video`: 2 unit + 11 `orbit_and_encode`, `splat-render`: 7 unit + 45 `camera_and_offscreen` with `--test-threads=1`, `splat-app`: 14 unit + 37 `mask_canvas`).
+
+## 2026-12-26 — Phase 5: Bridge-First Focus, Mask Parity, Server Autosaves, UI Hygiene, Telemetry & Docs (`desktop/`)
+- **Commits**: `d9cc0d9`, `04ec447`, `0924b2e`, `f91ba22`, `8442a4d`, plus Task 5.
+- **Changes**:
+  - **Bridge protocol fixes (`d9cc0d9`)**: Fixed autosave ref normalization, split connect/op/upload timeouts, added missing job/effects/props endpoints, and added sidecar downloads in `splat-bridge`.
+  - **Mask Editor & Defocus parity (`04ec447`)**: Added single-click brush dabs, single-pass normalized-convolution bilinear `Defocus` preview (`defocus.rs`, `mask_canvas.rs`), and SAM 3 two-step point/text/instance parity.
+  - **ISO-8601 autosaves & server listing (`0924b2e`)**: Added ISO-8601 timestamps, `SPLAT_AUTOSAVE_DIR` support, Focus metadata persistence (`autosave.rs`, `spv1.rs`), and unified Local + Server entries in LeftDock Saved Scenes.
+  - **Bridge-first Focus & cache sync (`f91ba22`, `8442a4d`)**: Enabled bridge-first **Focus** mode with hardened job polling, remote cache sync, effects preservation on auto-import, shared meta helper, and stale hybrid/job state cleanup on `BridgeJobFinished` / `TaskCancelled` / `select_source_by_id`.
+  - **UI state hygiene, shortcuts, drop handling, telemetry & docs (Task 5)**:
+    - Centralized `AppState::reset_scene_state()` (`state.rs`) clearing per-scene mask/SAM/`bridge_job_id`/Hybrid/camera state (while preserving general UI preferences `sub_tab_effects`, `prompt_list`, `prop_mode`, `prop_heroes`, `prop_max_per_prompt`, `prop_cutout`, `outliner_query`, `playing`) across `select_photo`, `select_source_by_id`, `remove_source` (including resetting to empty `Photo` view when last source is removed), `SceneImported`, `AutosaveLoaded`, `SceneFinished`, and `BridgeJobFinished`; synced `camera_mode` to `spv.default_free_camera` on all 5 load/import/switch paths.
+    - Added `is_supported_image_path` (`state.rs`) gating `has_photo()` and `switch_view_tab(ViewTab::Photo)` so imported `.ply`/`.splat` scenes disable and block the empty `Photo` tab.
+    - Added Full Scene **Object Preset** selector (`Vehicles` / `Street` / `All`) bound to `full_object_preset` when `full_auto_objects && sam3d_ok` (`left_dock.rs`).
+    - Guarded global shortcuts (`1–4`, `Z`, `[`, `]`, `?`, `R`, `C`) with `!ctrl && !command && !alt`, scoped `Ctrl+Z`/`Cmd+Z` to `ViewTab::Mask`, made `Escape` clear active SAM preview/pins in `ViewTab::Mask` first, added `is_autosave_or_hybrid_dir` (`state.rs`), and updated `handle_dropped_files` (`ui/mod.rs`) to ignore drops while busy and load autosave/standalone `hybrid/` directories.
+    - Added `AppState::stage_definitions_for_run` (5 Bridge Full Scene stages: `objects`, `geometry`, `warm_fit`, `refine`, `preview`), extended `friendly_stage_label`, and added `compute_live_total_seconds` + active proportional footer bar segment in `telemetry_bar.rs`.
+    - Added 4 regression tests in `desktop/crates/splat-app/tests/mask_canvas.rs` (`test_reset_scene_state_on_select_photo_and_remove_source_preserves_ui_prefs`, `test_imported_splat_has_no_photo_and_blocks_photo_tab`, `test_live_total_seconds_and_bridge_full_stage_definitions`, `test_is_autosave_or_hybrid_dir_detection`).
+- **Quality gates (Windows x64)**:
+  - `cargo fmt --manifest-path desktop/Cargo.toml --all --check`: **passed**.
+  - `cargo clippy --workspace --all-targets --manifest-path desktop/Cargo.toml -- -D warnings`: **passed (0 warnings)**.
+  - `cargo test --workspace --manifest-path desktop/Cargo.toml` (note: `splat-render/camera_and_offscreen` hit a transient DX12 multi-thread `0xc0000005` under parallel threads and passed cleanly with `--test-threads=1`): **`240 passed, 0 failed, 1 ignored`** (`splat-app`: 23 unit + 48 `mask_canvas`, `splat-bridge`: 10, `splat-core`: 58 unit + 7 `golden_parity`, `splat-infer`: 16 + 1 ignored, `splat-models`: 2 unit + 11 `downloader`, `splat-render`: 7 unit + 45 `camera_and_offscreen`, `splat-video`: 2 unit + 11 `orbit_and_encode`).

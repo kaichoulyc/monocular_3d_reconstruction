@@ -20,8 +20,8 @@ use splat_render::{CameraState, ObjectDisplayMode, SplatRenderer};
 use crate::flow_brush::{show_flow_brush_modal, FlowBrushState};
 use crate::mask_canvas::MAX_PREVIEW_EDGE;
 use crate::state::{
-    apply_hybrid_display_shortcut, ActiveTask, AppState, StageView, ViewTab, WorkerCommand,
-    EXAMPLE_DISPLAY_NAME, EXAMPLE_WEBP_BYTES,
+    apply_hybrid_display_shortcut, is_autosave_or_hybrid_dir, ActiveTask, AppState, StageView,
+    ViewTab, WorkerCommand, EXAMPLE_DISPLAY_NAME, EXAMPLE_WEBP_BYTES,
 };
 use crate::theme::{apply_optical_darkroom_theme, StudioPalette};
 use crate::worker::{ensure_sample_photo_path, validate_image_header, WorkerHandle};
@@ -201,9 +201,22 @@ impl SplatStudioApp {
     }
 
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        if self.state.busy_task.is_some() {
+            return;
+        }
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         for file in dropped {
             let path = file.path().to_path_buf();
+            if path.is_dir() {
+                if is_autosave_or_hybrid_dir(&path) {
+                    self.state.busy_task = Some(ActiveTask::LoadingAutosave);
+                    self.worker.send(WorkerCommand::LoadAutosaveFolder(path));
+                    break;
+                }
+                self.state.error_banner =
+                    Some("Dropped folder is not an autosave or hybrid scene bundle.".to_string());
+                continue;
+            }
             let ext = path
                 .extension()
                 .and_then(|e| e.to_str())
@@ -212,6 +225,7 @@ impl SplatStudioApp {
             if matches!(ext.as_str(), "ply" | "splat" | "spv1") {
                 self.state.busy_task = Some(ActiveTask::ImportingScene);
                 self.worker.send(WorkerCommand::ImportSceneFile(path));
+                break;
             } else {
                 self.open_photo(path);
             }
@@ -223,35 +237,46 @@ impl SplatStudioApp {
             return;
         }
         ctx.input(|i| {
-            if i.key_pressed(Key::Num1) {
+            let no_mod = !i.modifiers.ctrl && !i.modifiers.command && !i.modifiers.alt;
+            if no_mod && i.key_pressed(Key::Num1) {
                 self.state.switch_view_tab(ViewTab::Photo);
             }
-            if i.key_pressed(Key::Num2) {
+            if no_mod && i.key_pressed(Key::Num2) {
                 self.state.switch_view_tab(ViewTab::Mask);
             }
-            if i.key_pressed(Key::Num3) {
+            if no_mod && i.key_pressed(Key::Num3) {
                 self.state.switch_view_tab(ViewTab::Scene);
             }
-            if i.key_pressed(Key::Num4) {
+            if no_mod && i.key_pressed(Key::Num4) {
                 self.state.switch_view_tab(ViewTab::Hybrid);
             }
-            if i.key_pressed(Key::Z) && !i.modifiers.command && !i.modifiers.ctrl {
+            if no_mod && i.key_pressed(Key::Z) {
                 self.state.zen_mode = !self.state.zen_mode;
             }
-            if i.key_pressed(Key::OpenBracket) {
+            if no_mod && i.key_pressed(Key::OpenBracket) {
                 self.state.left_dock_open = !self.state.left_dock_open;
                 self.worker
                     .send(WorkerCommand::SaveUserConfig(self.state.to_user_config()));
             }
-            if i.key_pressed(Key::CloseBracket) {
+            if no_mod && i.key_pressed(Key::CloseBracket) {
                 self.state.right_inspector_open = !self.state.right_inspector_open;
                 self.worker
                     .send(WorkerCommand::SaveUserConfig(self.state.to_user_config()));
             }
-            if i.key_pressed(Key::Questionmark) {
+            if no_mod && i.key_pressed(Key::Questionmark) {
                 self.state.shortcuts_open = !self.state.shortcuts_open;
             }
             if i.key_pressed(Key::Escape) {
+                if self.state.view_tab == ViewTab::Mask
+                    && self
+                        .state
+                        .mask_editor
+                        .as_ref()
+                        .is_some_and(|ed| ed.has_sam_preview() || !ed.sam_points().is_empty())
+                {
+                    self.state.clear_sam_state();
+                    return;
+                }
                 if self.state.zen_mode {
                     self.state.zen_mode = false;
                 } else {
@@ -259,16 +284,19 @@ impl SplatStudioApp {
                     self.state.shortcuts_open = false;
                 }
             }
-            if i.key_pressed(Key::Z) && (i.modifiers.command || i.modifiers.ctrl) {
+            if i.key_pressed(Key::Z)
+                && (i.modifiers.command || i.modifiers.ctrl)
+                && self.state.view_tab == ViewTab::Mask
+            {
                 self.state.undo_mask_edit();
             }
-            if i.key_pressed(Key::R) {
+            if no_mod && i.key_pressed(Key::R) {
                 self.state.stop_camera_preview(false);
                 self.state.camera = CameraState::default();
                 self.state.free_camera = self.state.home_free_camera();
                 self.viewport_res.fly_anim = None;
             }
-            if i.key_pressed(Key::C) {
+            if no_mod && i.key_pressed(Key::C) {
                 self.state.compare_opacity = if self.state.compare_opacity > 0.1 {
                     0.0
                 } else {

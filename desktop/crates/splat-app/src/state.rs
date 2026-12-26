@@ -2,7 +2,7 @@
 //! workflow timings, Hybrid 3D state, and worker message contracts.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -890,7 +890,11 @@ impl AppState {
     }
 
     pub fn has_photo(&self) -> bool {
-        self.preview_photo.is_some() || self.active_photo_path.is_some()
+        self.preview_photo.is_some()
+            || self
+                .active_photo_path
+                .as_deref()
+                .is_some_and(is_supported_image_path)
     }
 
     pub fn has_mask(&self) -> bool {
@@ -922,10 +926,45 @@ impl AppState {
             })
     }
 
+    /// Clear per-scene reconstruction, mask, SAM, bridge, and Hybrid UI state while preserving
+    /// general user preferences (panel tabs, prop presets, outliner query, playing flag).
+    pub fn reset_scene_state(&mut self) {
+        self.segment_result = None;
+        self.clear_sam_state();
+        self.mask_editor = None;
+        self.biref_busy = false;
+        self.show_no_subject_banner = false;
+        self.scene_result = None;
+        self.imported_spv1 = None;
+        self.bridge_job_id = None;
+        self.stop_camera_preview(false);
+        self.hybrid_ui.scene_json_path = None;
+        self.hybrid_ui.bridge_scene_ref = None;
+        self.hybrid_ui.local_autosave_dir = None;
+        self.hybrid_ui.ai_water_flow_available = None;
+        self.hybrid_ui.needs_reload = false;
+        self.hybrid_ui.effects_dirty = false;
+        self.hybrid_ui.items.clear();
+        self.hybrid_ui.selected_id = None;
+        self.hybrid_ui.hovered_id = None;
+        self.hybrid_ui.selected_light_id = None;
+        self.hybrid_ui.placing_light = false;
+        self.hybrid_ui.class_filter = "all".to_string();
+        self.hybrid_ui.effects = SceneEffects::default();
+        self.hybrid_ui.street_has_backup = false;
+        self.hybrid_ui.has_fused_ply = false;
+        self.video_source_hybrid = false;
+        self.viewing_photo_in_scene = false;
+        self.compare_opacity = 0.0;
+        self.camera = CameraState::default();
+    }
+
     /// Switch the Optical Darkroom view tab if its backing content is available.
     pub fn switch_view_tab(&mut self, tab: ViewTab) -> bool {
         let allowed = match tab {
-            ViewTab::Photo => true,
+            ViewTab::Photo => {
+                self.has_photo() || (!self.has_scene() && !self.has_hybrid() && !self.has_mask())
+            }
             ViewTab::Mask => self.has_mask(),
             ViewTab::Scene => self.has_scene(),
             ViewTab::Hybrid => self.has_hybrid(),
@@ -987,7 +1026,23 @@ impl AppState {
         if let Some(pos) = self.sources.iter().position(|s| s.id == id && s.removable) {
             self.sources.remove(pos);
             if self.selected_source_id == Some(id) {
-                self.selected_source_id = self.sources.last().map(|s| s.id);
+                if let Some(next_id) = self.sources.last().map(|s| s.id) {
+                    self.select_source_by_id(next_id);
+                } else {
+                    self.selected_source_id = None;
+                    self.active_photo_path = None;
+                    self.active_photo_name = "No photo selected".to_string();
+                    self.active_photo_dims = None;
+                    self.preview_photo = None;
+                    self.preview_revision = self.preview_revision.wrapping_add(1);
+                    self.reset_scene_state();
+                    self.view_tab = ViewTab::Photo;
+                    self.stage = if self.can_run_pipeline() {
+                        StageView::Empty
+                    } else {
+                        StageView::ModelSetup
+                    };
+                }
             }
         }
     }
@@ -997,6 +1052,7 @@ impl AppState {
         let Some(item) = self.sources.iter().find(|s| s.id == id).cloned() else {
             return;
         };
+        self.reset_scene_state();
         self.selected_source_id = Some(id);
         self.active_photo_name = item.name.clone();
         self.active_photo_path = item.path.clone();
@@ -1006,17 +1062,17 @@ impl AppState {
         self.scene_result = item.scene.clone();
         self.imported_spv1 = item.spv1.clone();
         self.hybrid_ui.scene_json_path = item.hybrid_scene_json.clone();
-        self.hybrid_ui.bridge_scene_ref = None;
-        self.hybrid_ui.local_autosave_dir = None;
         self.bridge_job_id = item.bridge_job_id.clone();
         if item.hybrid_scene_json.is_some() {
             self.hybrid_ui.needs_reload = true;
+            self.video_source_hybrid = true;
         }
+        self.camera_mode = if self.active_spv1().is_some_and(|s| s.default_free_camera) {
+            CameraMode::Free3D
+        } else {
+            CameraMode::Framed
+        };
         self.scene_id = self.scene_id.wrapping_add(1);
-        self.mask_editor = None;
-        self.segment_result = None;
-        self.camera = CameraState::default();
-        self.stop_camera_preview(false);
         if item.hybrid_scene_json.is_some() {
             self.view_tab = ViewTab::Hybrid;
             self.stage = StageView::Viewport3D;
@@ -1054,6 +1110,24 @@ impl AppState {
         }
     }
 
+    /// Stage `(id, label)` list for the given mode and backend (Bridge Full Scene vs local ONNX).
+    pub fn stage_definitions_for_run(
+        mode: AppMode,
+        bridge_full: bool,
+    ) -> &'static [(&'static str, &'static str)] {
+        if mode == AppMode::FullScene && bridge_full {
+            &[
+                ("objects", "Detect objects"),
+                ("geometry", "3D geometry"),
+                ("warm_fit", "Warm 3DGS fit"),
+                ("refine", "Tiled Difix refine"),
+                ("preview", "Pack preview"),
+            ]
+        } else {
+            Self::stage_definitions(mode)
+        }
+    }
+
     /// Select a photo path (after header validation) and reset prior scene/mask state.
     pub fn select_photo(
         &mut self,
@@ -1076,20 +1150,12 @@ impl AppState {
             }
         });
         let is_sample = name == EXAMPLE_DISPLAY_NAME;
+        self.reset_scene_state();
         self.active_photo_name = name.clone();
         self.active_photo_path = Some(photo_path.clone());
         self.active_photo_dims = dims;
         self.preview_photo = bounded.clone();
         self.preview_revision = self.preview_revision.wrapping_add(1);
-        self.segment_result = None;
-        self.mask_editor = None;
-        self.clear_sam_state();
-        self.show_no_subject_banner = false;
-        self.scene_result = None;
-        self.imported_spv1 = None;
-        self.hybrid_ui.scene_json_path = None;
-        self.viewing_photo_in_scene = false;
-        self.camera = CameraState::default();
         self.stage_timings.clear();
         self.segment_elapsed_s = None;
         self.current_stage = None;
@@ -1103,7 +1169,6 @@ impl AppState {
         } else {
             StageView::ModelSetup
         };
-        self.bridge_job_id = None;
         self.last_pipeline_was_bridge_full = false;
         self.register_source(SourceItem {
             id: 0,
@@ -1609,7 +1674,9 @@ impl AppState {
                 combined_timings.extend(result.timings.iter().cloned());
                 self.stage_timings = combined_timings;
                 let count = result.spv1.count.max(result.packed.splat_count);
+                let free_cam = result.spv1.default_free_camera;
                 let arc_res = Arc::new(result);
+                self.reset_scene_state();
                 if let Some(sel) = self.selected_source_id {
                     if let Some(src) = self.sources.iter_mut().find(|s| s.id == sel) {
                         src.scene = Some(Arc::clone(&arc_res));
@@ -1618,15 +1685,13 @@ impl AppState {
                     }
                 }
                 self.scene_result = Some(arc_res);
-                self.imported_spv1 = None;
-                self.mask_editor = None;
-                self.segment_result = None;
                 self.scene_id = self.scene_id.wrapping_add(1);
-                self.camera = CameraState::default();
-                self.camera_mode = CameraMode::Framed;
-                self.stop_camera_preview(false);
+                self.camera_mode = if free_cam {
+                    CameraMode::Free3D
+                } else {
+                    CameraMode::Framed
+                };
                 self.free_camera = self.home_free_camera();
-                self.viewing_photo_in_scene = false;
                 self.stage = StageView::Viewport3D;
                 self.view_tab = ViewTab::Scene;
                 self.busy_task = None;
@@ -1646,23 +1711,20 @@ impl AppState {
                 let count = spv1.count;
                 let free_cam = spv1.default_free_camera;
                 let spv_arc = Arc::new(spv1);
+                self.reset_scene_state();
                 self.imported_spv1 = Some(Arc::clone(&spv_arc));
-                self.scene_result = None;
-                self.hybrid_ui.scene_json_path = None;
-                self.mask_editor = None;
-                self.segment_result = None;
                 self.active_photo_name = name.clone();
                 self.active_photo_path = Some(path.clone());
+                self.active_photo_dims = None;
                 self.preview_photo = None;
+                self.preview_revision = self.preview_revision.wrapping_add(1);
                 self.scene_id = self.scene_id.wrapping_add(1);
-                self.camera = CameraState::default();
-                self.stop_camera_preview(false);
-                self.free_camera = self.home_free_camera();
                 self.camera_mode = if free_cam {
                     CameraMode::Free3D
                 } else {
                     CameraMode::Framed
                 };
+                self.free_camera = self.home_free_camera();
                 self.view_tab = ViewTab::Scene;
                 self.stage = StageView::Viewport3D;
                 self.busy_task = None;
@@ -1695,7 +1757,9 @@ impl AppState {
                 ai_water_flow_available,
             } => {
                 let spv_arc = spv1.map(Arc::new);
+                let free_cam = spv_arc.as_ref().is_some_and(|s| s.default_free_camera);
                 let has_hyb = loaded.hybrid_scene_json.is_some();
+                self.reset_scene_state();
                 self.active_photo_name = loaded.name.clone();
                 self.active_photo_path = loaded.source_path.clone();
                 self.active_photo_dims = match (loaded.width, loaded.height) {
@@ -1704,7 +1768,6 @@ impl AppState {
                 };
                 self.preview_photo = preview_rgb.clone();
                 self.preview_revision = self.preview_revision.wrapping_add(1);
-                self.scene_result = None;
                 self.imported_spv1 = spv_arc.clone();
                 self.hybrid_ui.scene_json_path = loaded.hybrid_scene_json.clone();
                 self.hybrid_ui.bridge_scene_ref = bridge_scene_ref;
@@ -1713,11 +1776,8 @@ impl AppState {
                 if has_hyb {
                     self.hybrid_ui.needs_reload = true;
                     self.video_source_hybrid = true;
-                } else {
-                    self.video_source_hybrid = false;
                 }
                 self.scene_id = self.scene_id.wrapping_add(1);
-                self.camera = CameraState::default();
                 self.busy_task = None;
                 self.progress_pct = None;
                 self.stage = StageView::Viewport3D;
@@ -1726,7 +1786,11 @@ impl AppState {
                 } else {
                     ViewTab::Scene
                 };
-                self.stop_camera_preview(false);
+                self.camera_mode = if free_cam {
+                    CameraMode::Free3D
+                } else {
+                    CameraMode::Framed
+                };
                 self.free_camera = self.home_free_camera();
                 self.register_source(SourceItem {
                     id: 0,
@@ -1834,19 +1898,16 @@ impl AppState {
                     return;
                 }
                 self.error_banner = None;
-                self.bridge_job_id = Some(job_id.clone());
+                let seg_s = self.segment_elapsed_s;
                 let spv_arc = spv1.map(Arc::new);
                 let count = spv_arc.as_ref().map(|s| s.count).unwrap_or(0);
                 let free_cam = spv_arc.as_ref().is_some_and(|s| s.default_free_camera);
-                self.scene_result = None;
+                self.reset_scene_state();
+                self.bridge_job_id = Some(job_id.clone());
                 self.imported_spv1 = spv_arc.clone();
-                self.mask_editor = None;
-                self.segment_result = None;
-                self.clear_sam_state();
-                self.show_no_subject_banner = false;
                 let mut combined_timings = Vec::new();
                 if !is_full_scene {
-                    if let Some(seg_s) = self.segment_elapsed_s {
+                    if let Some(seg_s) = seg_s {
                         if !stage_timings.iter().any(|t| t.stage == "segment") {
                             combined_timings.push(StageTiming {
                                 stage: "segment".to_string(),
@@ -1857,7 +1918,6 @@ impl AppState {
                 }
                 combined_timings.extend(stage_timings);
                 self.stage_timings = combined_timings;
-                self.hybrid_ui.local_autosave_dir = None;
                 if let Some(hyb) = hybrid_scene_json.clone() {
                     self.hybrid_ui.ai_water_flow_available = ai_water_flow_available;
                     self.hybrid_ui.scene_json_path = Some(hyb);
@@ -1866,21 +1926,6 @@ impl AppState {
                     self.video_source_hybrid = true;
                     self.view_tab = ViewTab::Hybrid;
                 } else {
-                    self.hybrid_ui.scene_json_path = None;
-                    self.hybrid_ui.bridge_scene_ref = None;
-                    self.hybrid_ui.ai_water_flow_available = None;
-                    self.hybrid_ui.items.clear();
-                    self.hybrid_ui.selected_id = None;
-                    self.hybrid_ui.hovered_id = None;
-                    self.hybrid_ui.selected_light_id = None;
-                    self.hybrid_ui.placing_light = false;
-                    self.hybrid_ui.effects = SceneEffects::default();
-                    self.hybrid_ui.street_has_backup = false;
-                    self.hybrid_ui.has_fused_ply = false;
-                    self.hybrid_ui.effects_dirty = false;
-                    self.hybrid_ui.class_filter = "all".to_string();
-                    self.hybrid_ui.needs_reload = false;
-                    self.video_source_hybrid = false;
                     self.view_tab = ViewTab::Scene;
                 }
                 self.last_pipeline_mode = Some(if is_full_scene {
@@ -1903,15 +1948,12 @@ impl AppState {
                         src.status = status;
                     }
                 }
-                self.viewing_photo_in_scene = false;
                 self.stage = StageView::Viewport3D;
-                self.camera = CameraState::default();
                 self.camera_mode = if free_cam {
                     CameraMode::Free3D
                 } else {
                     CameraMode::Framed
                 };
-                self.stop_camera_preview(false);
                 self.free_camera = self.home_free_camera();
                 self.scene_id = self.scene_id.wrapping_add(1);
                 self.status_message = format!("CUDA reconstruction ready for {source_name}.");
@@ -2214,6 +2256,48 @@ fn initial_execution_device(device: ComputeDevice) -> ExecutionDevice {
     }
 }
 
+/// Return `true` when `path` carries a supported raster photo extension (case-insensitive).
+pub fn is_supported_image_path(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "jpg"
+            | "jpeg"
+            | "jpe"
+            | "jfif"
+            | "png"
+            | "webp"
+            | "bmp"
+            | "gif"
+            | "tif"
+            | "tiff"
+            | "ico"
+            | "tga"
+            | "qoi"
+            | "pnm"
+            | "ppm"
+            | "pgm"
+            | "pbm"
+            | "heic"
+            | "heif"
+            | "avif"
+            | "jp2"
+    )
+}
+
+/// Return `true` when `path` is a directory containing an autosave or standalone Hybrid bundle.
+pub fn is_autosave_or_hybrid_dir(path: &Path) -> bool {
+    if !path.is_dir() {
+        return false;
+    }
+    ["scene.spv1", "scene.splat", "scene.ply", "scene.json"]
+        .iter()
+        .any(|name| path.join(name).exists())
+        || path.join("hybrid").join("scene.json").exists()
+}
+
 fn friendly_stage_label(stage: &str) -> &'static str {
     match stage {
         "segment" => "Segmenting subject…",
@@ -2225,6 +2309,13 @@ fn friendly_stage_label(stage: &str) -> &'static str {
         "pack" => "Packing 3D splats…",
         "prepare" => "Preparing image…",
         "predict" => "Estimating depth and 3D geometry…",
+        "upload" => "Uploading photo to CUDA bridge…",
+        "queue" => "Waiting in CUDA bridge queue…",
+        "objects" => "Detecting 3D objects…",
+        "geometry" => "Estimating 3D geometry…",
+        "warm_fit" => "Warm-fitting 3DGS…",
+        "refine" => "Refining views with tiled Difix…",
+        "preview" => "Packing preview scene…",
         _ => "Processing…",
     }
 }
