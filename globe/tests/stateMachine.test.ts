@@ -1,0 +1,203 @@
+import * as THREE from "three";
+import { describe, expect, it } from "vitest";
+import { TransitionController } from "../src/scene/GlobeApp";
+import type { ClusterMarker } from "../src/scene/Clustering";
+import { deoverlapMarkers } from "../src/ui/BeaconOverlay";
+
+function makePlaceMarker(
+  id: string,
+  label: string,
+  screenX: number,
+  screenY: number,
+): ClusterMarker {
+  return {
+    id,
+    kind: "place",
+    label,
+    region: "Japan",
+    count: 1,
+    screenX,
+    screenY,
+    opacity: 1,
+    places: [
+      {
+        id,
+        name: label,
+        region: "Japan",
+        lat: 35.0,
+        lon: 135.7,
+        photos: [],
+      },
+    ],
+    anchor: new THREE.Vector3(0, 0, 1),
+  };
+}
+
+describe("TransitionController", () => {
+  it("opens a place container, freezing and dimming the globe once settled", () => {
+    const controller = new TransitionController();
+    const initial = controller.getSnapshot();
+    expect(initial.level).toBe("globe");
+    expect(initial.phase).toBe("globe");
+    expect(initial.earthVisible).toBe(true);
+    expect(initial.earthFrozen).toBe(false);
+    expect(initial.earthDimFactor).toBe(0);
+    expect(initial.showBeacons).toBe(true);
+
+    expect(controller.openPlace("kyoto-gion")).toBe(true);
+    const mid = controller.step(0.45).snapshot;
+    expect(mid.level).toBe("container");
+    expect(mid.phase).toBe("opening_container");
+    expect(mid.containerVisible).toBe(true);
+    expect(mid.earthDimFactor).toBeGreaterThan(0);
+    expect(mid.earthDimFactor).toBeLessThan(0.35);
+
+    const settled = controller.step(0.55).snapshot;
+    expect(settled.phase).toBe("container");
+    expect(settled.activePlaceId).toBe("kyoto-gion");
+    expect(settled.earthVisible).toBe(true);
+    expect(settled.earthFrozen).toBe(true);
+    expect(settled.earthDimFactor).toBeCloseTo(0.35, 5);
+    expect(settled.containerVisible).toBe(true);
+    expect(settled.containerOpacity).toBe(1);
+    expect(settled.showBeacons).toBe(false);
+  });
+
+  it("opens a full photo cloud, hiding and skipping earth and container", () => {
+    const controller = new TransitionController();
+    controller.openPlace("kyoto-gion");
+    controller.step(1.0);
+
+    expect(controller.openPhoto("dsc_01")).toBe(true);
+    const mid = controller.step(0.5).snapshot;
+    expect(mid.phase).toBe("opening_full");
+    expect(mid.fullVisible).toBe(true);
+    expect(mid.collapseProgress).toBeGreaterThan(0);
+    expect(mid.collapseProgress).toBeLessThan(1);
+
+    const settled = controller.step(0.6).snapshot;
+    expect(settled.level).toBe("full");
+    expect(settled.phase).toBe("full");
+    expect(settled.activePhotoId).toBe("dsc_01");
+    expect(settled.earthVisible).toBe(false);
+    expect(settled.earthFrozen).toBe(true);
+    expect(settled.containerVisible).toBe(false);
+    expect(settled.fullVisible).toBe(true);
+    expect(settled.fullOpacity).toBe(1);
+    expect(settled.collapseProgress).toBe(0);
+  });
+
+  it("closes Level 3 cleanly back to container with frozen dimmed globe", () => {
+    const controller = new TransitionController();
+    controller.openPlace("kyoto-gion");
+    controller.step(1.0);
+    controller.openPhoto("dsc_01");
+    controller.step(1.2);
+
+    expect(controller.closeFull()).toBe(true);
+    const mid = controller.step(0.45).snapshot;
+    expect(mid.phase).toBe("closing_full");
+    expect(mid.earthVisible).toBe(true);
+    expect(mid.earthFrozen).toBe(true);
+    expect(mid.containerVisible).toBe(true);
+    expect(mid.fullVisible).toBe(true);
+
+    const settled = controller.step(0.6).snapshot;
+    expect(settled.level).toBe("container");
+    expect(settled.phase).toBe("container");
+    expect(settled.activePlaceId).toBe("kyoto-gion");
+    expect(settled.activePhotoId).toBeNull();
+    expect(settled.earthVisible).toBe(true);
+    expect(settled.earthFrozen).toBe(true);
+    expect(settled.earthDimFactor).toBeCloseTo(0.35, 5);
+    expect(settled.containerVisible).toBe(true);
+    expect(settled.containerOpacity).toBe(1);
+    expect(settled.fullVisible).toBe(false);
+  });
+
+  it("closes Level 2 with orbital merge, unfreezes globe, and fires ripple once", () => {
+    const controller = new TransitionController();
+    controller.openPlace("kyoto-gion");
+    controller.step(1.0);
+
+    expect(controller.closeContainer()).toBe(true);
+    const early = controller.step(0.5);
+    expect(early.snapshot.phase).toBe("closing_container");
+    expect(early.snapshot.earthFrozen).toBe(false);
+    expect(early.snapshot.mergeProgress).toBeGreaterThan(0);
+    expect(early.snapshot.mergeProgress).toBeLessThan(0.92);
+    expect(early.impactRipplePlaceId).toBeNull();
+
+    // Advance just before impact threshold (2.8s * 0.90 = 2.52s total).
+    const preImpact = controller.step(2.0);
+    expect(preImpact.snapshot.mergeProgress).toBeLessThan(0.92);
+    expect(preImpact.impactRipplePlaceId).toBeNull();
+
+    // Cross >= 0.92 threshold: ripple fires once with active place id.
+    const impact = controller.step(0.15);
+    expect(impact.snapshot.mergeProgress).toBeGreaterThanOrEqual(0.92);
+    expect(impact.impactRipplePlaceId).toBe("kyoto-gion");
+
+    // Subsequent step still in closing_container must not double-fire.
+    const postImpact = controller.step(0.05);
+    expect(postImpact.impactRipplePlaceId).toBeNull();
+
+    // Finish closing back to globe.
+    const settled = controller.step(0.3);
+    expect(settled.impactRipplePlaceId).toBeNull();
+    expect(settled.snapshot.level).toBe("globe");
+    expect(settled.snapshot.phase).toBe("globe");
+    expect(settled.snapshot.activePlaceId).toBeNull();
+    expect(settled.snapshot.earthVisible).toBe(true);
+    expect(settled.snapshot.earthFrozen).toBe(false);
+    expect(settled.snapshot.earthDimFactor).toBe(0);
+    expect(settled.snapshot.containerVisible).toBe(false);
+    expect(settled.snapshot.mergeProgress).toBe(0);
+    expect(settled.snapshot.showBeacons).toBe(true);
+  });
+
+  it("fires impact ripple once even if a single large step finishes close", () => {
+    const controller = new TransitionController();
+    controller.openPlace("tokyo-shinjuku");
+    controller.step(2.0);
+    controller.closeContainer();
+
+    const done = controller.step(5.0);
+    expect(done.impactRipplePlaceId).toBe("tokyo-shinjuku");
+    expect(done.snapshot.phase).toBe("globe");
+    expect(controller.step(0.1).impactRipplePlaceId).toBeNull();
+  });
+
+  it("rejects invalid transitions for the current phase", () => {
+    const controller = new TransitionController();
+    expect(controller.openPhoto("dsc_01")).toBe(false);
+    expect(controller.closeFull()).toBe(false);
+    expect(controller.closeContainer()).toBe(false);
+
+    controller.openPlace("kyoto-gion");
+    controller.step(1.0);
+    expect(controller.openPlace("tokyo-shinjuku")).toBe(false);
+    expect(controller.closeFull()).toBe(false);
+  });
+});
+
+describe("deoverlapMarkers", () => {
+  it("separates closely spaced same-city pills while keeping them inside viewport", () => {
+    const markers = [
+      makePlaceMarker("kyoto-gion", "Kyoto — Gion", 400, 300),
+      makePlaceMarker("kyoto-arashiyama", "Kyoto — Arashiyama", 404, 302),
+    ];
+
+    const placed = deoverlapMarkers(markers, { width: 800, height: 600 });
+    expect(placed).toHaveLength(2);
+    const dx = Math.abs(placed[0].x - placed[1].x);
+    const dy = Math.abs(placed[0].y - placed[1].y);
+    expect(dy >= 28 || dx >= 120).toBe(true);
+    for (const item of placed) {
+      expect(item.x).toBeGreaterThanOrEqual(16);
+      expect(item.x).toBeLessThanOrEqual(784);
+      expect(item.y).toBeGreaterThanOrEqual(16);
+      expect(item.y).toBeLessThanOrEqual(584);
+    }
+  });
+});
