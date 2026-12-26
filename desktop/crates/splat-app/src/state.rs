@@ -407,6 +407,7 @@ pub enum WorkerCommand {
         local_import_dir: Option<PathBuf>,
         local_hybrid_dir: Option<PathBuf>,
         png_bytes: Vec<u8>,
+        save_effects: Option<SceneEffects>,
     },
     SaveLocalFlowMap {
         scene_dir: PathBuf,
@@ -1005,6 +1006,9 @@ impl AppState {
         self.scene_result = item.scene.clone();
         self.imported_spv1 = item.spv1.clone();
         self.hybrid_ui.scene_json_path = item.hybrid_scene_json.clone();
+        self.hybrid_ui.bridge_scene_ref = None;
+        self.hybrid_ui.local_autosave_dir = None;
+        self.bridge_job_id = item.bridge_job_id.clone();
         if item.hybrid_scene_json.is_some() {
             self.hybrid_ui.needs_reload = true;
         }
@@ -1822,6 +1826,13 @@ impl AppState {
                 self.progress_pct = None;
                 self.current_stage = None;
                 self.stage_started_at = None;
+                if spv1.is_none() && hybrid_scene_json.is_none() {
+                    self.error_banner = Some(format!(
+                        "CUDA reconstruction for {source_name} returned no scene assets."
+                    ));
+                    self.status_message = "Bridge job returned no scene assets.".to_string();
+                    return;
+                }
                 self.error_banner = None;
                 self.bridge_job_id = Some(job_id.clone());
                 let spv_arc = spv1.map(Arc::new);
@@ -1847,8 +1858,8 @@ impl AppState {
                 combined_timings.extend(stage_timings);
                 self.stage_timings = combined_timings;
                 self.hybrid_ui.local_autosave_dir = None;
-                self.hybrid_ui.ai_water_flow_available = ai_water_flow_available;
                 if let Some(hyb) = hybrid_scene_json.clone() {
+                    self.hybrid_ui.ai_water_flow_available = ai_water_flow_available;
                     self.hybrid_ui.scene_json_path = Some(hyb);
                     self.hybrid_ui.bridge_scene_ref = Some(job_id.clone());
                     self.hybrid_ui.needs_reload = true;
@@ -1857,6 +1868,18 @@ impl AppState {
                 } else {
                     self.hybrid_ui.scene_json_path = None;
                     self.hybrid_ui.bridge_scene_ref = None;
+                    self.hybrid_ui.ai_water_flow_available = None;
+                    self.hybrid_ui.items.clear();
+                    self.hybrid_ui.selected_id = None;
+                    self.hybrid_ui.hovered_id = None;
+                    self.hybrid_ui.selected_light_id = None;
+                    self.hybrid_ui.placing_light = false;
+                    self.hybrid_ui.effects = SceneEffects::default();
+                    self.hybrid_ui.street_has_backup = false;
+                    self.hybrid_ui.has_fused_ply = false;
+                    self.hybrid_ui.effects_dirty = false;
+                    self.hybrid_ui.class_filter = "all".to_string();
+                    self.hybrid_ui.needs_reload = false;
                     self.video_source_hybrid = false;
                     self.view_tab = ViewTab::Scene;
                 }
@@ -1979,7 +2002,22 @@ impl AppState {
                 self.download_speed_bps = None;
                 self.download_eta_s = None;
                 self.download_sample = None;
-                self.info_banner = Some("Operation cancelled.".to_string());
+                let is_job_task = matches!(
+                    task,
+                    ActiveTask::Segmenting | ActiveTask::Reconstructing | ActiveTask::BridgeJob
+                );
+                let had_bridge_job = self.bridge_job_id.is_some();
+                if is_job_task {
+                    self.bridge_job_id = None;
+                }
+                self.info_banner = Some(
+                    if is_job_task && had_bridge_job && self.mask_editor.is_some() {
+                        "Cancelled server job — click Generate or Reconstruct to start a new job."
+                            .to_string()
+                    } else {
+                        "Operation cancelled.".to_string()
+                    },
+                );
                 self.status_message = "Cancelled.".to_string();
                 self.restore_stage_after_abort(task);
             }

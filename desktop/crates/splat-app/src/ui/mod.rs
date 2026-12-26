@@ -439,14 +439,8 @@ impl eframe::App for SplatStudioApp {
                             local_import_dir: local_import_dir.clone(),
                             local_hybrid_dir: local_hybrid_dir.clone(),
                             png_bytes,
+                            save_effects: Some(self.state.hybrid_ui.effects.clone()),
                         });
-                        if let Some(sref) = &scene_ref {
-                            self.worker.send(WorkerCommand::BridgeSaveEffects {
-                                url: self.state.bridge_url.clone(),
-                                scene_ref: sref.clone(),
-                                effects: self.state.hybrid_ui.effects.clone(),
-                            });
-                        }
                     }
                     self.flow_brush.open = false;
                 }

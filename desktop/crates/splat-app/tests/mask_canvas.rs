@@ -2730,3 +2730,119 @@ fn test_bridge_status_checked_exits_model_setup_and_mid_session_failure_keeps_ma
     assert_eq!(state.busy_task, None);
     assert!(state.hybrid_ui.needs_reload);
 }
+
+#[test]
+fn test_bridge_job_finished_clears_stale_hybrid_guards_empty_and_cancel_clears_job_id() {
+    use splat_render::SceneEffects;
+
+    let mut state = AppState::new();
+    let g = Gaussians3D {
+        means: vec![[0.0, 0.0, 2.0]],
+        scales: vec![[0.1, 0.1, 0.1]],
+        quats: vec![[1.0, 0.0, 0.0, 0.0]],
+        colors_lin: vec![[0.5, 0.5, 0.5]],
+        opacities: vec![0.9],
+    };
+    let packed = pack_scene(&g, 100, (1.0, 1.0), (16, 16, 100.0));
+    let spv = convert_packed_splat_to_spv1(&packed).unwrap();
+
+    // Seed stale hybrid_ui fields before receiving a non-hybrid BridgeJobFinished.
+    state.select_photo(PathBuf::from("one.png"), None, Some((16, 16)), None);
+    state
+        .hybrid_ui
+        .items
+        .push(make_hybrid_item("car_01", "car", true, true));
+    state.hybrid_ui.selected_id = Some("car_01".to_string());
+    state.hybrid_ui.hovered_id = Some("car_01".to_string());
+    state.hybrid_ui.selected_light_id = Some("light_1".to_string());
+    state.hybrid_ui.placing_light = true;
+    state.hybrid_ui.effects = SceneEffects {
+        loop_duration_s: 9.0,
+        ..Default::default()
+    };
+    state.hybrid_ui.street_has_backup = true;
+    state.hybrid_ui.has_fused_ply = true;
+    state.hybrid_ui.effects_dirty = true;
+    state.hybrid_ui.class_filter = "car".to_string();
+    state.hybrid_ui.ai_water_flow_available = Some(true);
+    state.hybrid_ui.local_autosave_dir = Some(PathBuf::from("/stale"));
+    state.hybrid_ui.needs_reload = true;
+
+    state.handle_worker_event(WorkerEvent::BridgeJobFinished {
+        job_id: "job_spv_only".to_string(),
+        spv1: Some(spv),
+        hybrid_scene_json: None,
+        source_name: "one.png".to_string(),
+        stage_timings: Vec::new(),
+        ai_water_flow_available: Some(true),
+        is_full_scene: false,
+    });
+    assert_eq!(state.stage, StageView::Viewport3D);
+    assert_eq!(state.view_tab, ViewTab::Scene);
+    assert!(state.hybrid_ui.items.is_empty());
+    assert_eq!(state.hybrid_ui.selected_id, None);
+    assert_eq!(state.hybrid_ui.hovered_id, None);
+    assert_eq!(state.hybrid_ui.selected_light_id, None);
+    assert!(!state.hybrid_ui.placing_light);
+    assert_eq!(state.hybrid_ui.effects, SceneEffects::default());
+    assert!(!state.hybrid_ui.street_has_backup);
+    assert!(!state.hybrid_ui.has_fused_ply);
+    assert!(!state.hybrid_ui.effects_dirty);
+    assert_eq!(state.hybrid_ui.class_filter, "all");
+    assert_eq!(state.hybrid_ui.ai_water_flow_available, None);
+    assert_eq!(state.hybrid_ui.local_autosave_dir, None);
+    assert!(!state.hybrid_ui.needs_reload);
+
+    // When both spv1 and hybrid_scene_json are None, do NOT enter empty Viewport3D.
+    state.stage = StageView::MaskEditor;
+    state.view_tab = ViewTab::Mask;
+    state.busy_task = Some(ActiveTask::BridgeJob);
+    state.handle_worker_event(WorkerEvent::BridgeJobFinished {
+        job_id: "job_empty".to_string(),
+        spv1: None,
+        hybrid_scene_json: None,
+        source_name: "empty.png".to_string(),
+        stage_timings: Vec::new(),
+        ai_water_flow_available: None,
+        is_full_scene: true,
+    });
+    assert_eq!(state.busy_task, None);
+    assert_eq!(state.stage, StageView::MaskEditor);
+    assert_eq!(state.view_tab, ViewTab::Mask);
+    assert!(state.error_banner.is_some());
+
+    // select_source_by_id syncs bridge_job_id and clears bridge_scene_ref / local_autosave_dir.
+    state.select_photo(PathBuf::from("two.png"), None, Some((16, 16)), None);
+    let second_id = state.selected_source_id.unwrap();
+    let first_id = state.sources[0].id;
+    assert_ne!(first_id, second_id);
+    state.hybrid_ui.bridge_scene_ref = Some("autosave:stale".to_string());
+    state.hybrid_ui.local_autosave_dir = Some(PathBuf::from("/stale"));
+    state.select_source_by_id(first_id);
+    assert_eq!(state.bridge_job_id.as_deref(), Some("job_spv_only"));
+    assert_eq!(state.hybrid_ui.bridge_scene_ref, None);
+    assert_eq!(state.hybrid_ui.local_autosave_dir, None);
+
+    // TaskCancelled clears bridge_job_id and surfaces server-job banner when mask_editor is open.
+    state.handle_worker_event(WorkerEvent::BridgeLayeredSegmentFinished {
+        job_id: "job_cancel_me".to_string(),
+        photo_path: PathBuf::from("two.png"),
+        source_rgb: synthetic_rgb(16, 16),
+        mask: GrayImage {
+            width: 16,
+            height: 16,
+            data: vec![255u8; 16 * 16],
+        },
+        no_subject_detected: false,
+        elapsed_s: 0.2,
+    });
+    assert_eq!(state.bridge_job_id.as_deref(), Some("job_cancel_me"));
+    state.busy_task = Some(ActiveTask::Reconstructing);
+    state.handle_worker_event(WorkerEvent::TaskCancelled(ActiveTask::Reconstructing));
+    assert_eq!(state.bridge_job_id, None);
+    assert!(state
+        .info_banner
+        .as_deref()
+        .unwrap_or("")
+        .contains("Cancelled server job"));
+}

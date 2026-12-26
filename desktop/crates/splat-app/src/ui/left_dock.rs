@@ -511,6 +511,13 @@ pub fn render_left_dock(
                                 if let Some(photo_path) = state.active_photo_path.clone() {
                                     state.error_banner = None;
                                     state.info_banner = None;
+                                    state.current_stage = None;
+                                    state.video_progress = None;
+                                    state.mask_editor = None;
+                                    state.segment_result = None;
+                                    state.show_no_subject_banner = false;
+                                    state.viewing_photo_in_scene = false;
+                                    state.segment_elapsed_s = None;
                                     state.busy_task = Some(ActiveTask::BridgeJob);
                                     state.progress_pct = Some(5);
                                     state.last_pipeline_mode = Some(AppMode::FullScene);

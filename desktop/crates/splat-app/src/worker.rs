@@ -512,10 +512,15 @@ fn worker_loop(
                 &url, &job_id, &opts, &cache_dir, &data_dir, &emit, &cancel,
             ),
             WorkerCommand::BridgeFetchEffectsMeta { url, scene_ref } => {
-                if let Ok(env) = BridgeClient::new(&url).and_then(|c| c.get_effects(&scene_ref)) {
-                    emit(WorkerEvent::BridgeEffectsMetaLoaded {
-                        ai_water_flow_available: env.ai_water_flow_available,
-                    });
+                match BridgeClient::new(&url) {
+                    Ok(c) => {
+                        if let Ok(env) = c.get_effects(&scene_ref) {
+                            emit(WorkerEvent::BridgeEffectsMetaLoaded {
+                                ai_water_flow_available: env.ai_water_flow_available,
+                            });
+                        }
+                    }
+                    Err(e) => emit(WorkerEvent::ConfigSaveFailed(e.to_string())),
                 }
             }
             WorkerCommand::BridgeSamPoints {
@@ -535,17 +540,16 @@ fn worker_loop(
                 url,
                 scene_ref,
                 effects,
-            } => {
-                if let Ok(c) = BridgeClient::new(&url) {
-                    match c.save_effects(&scene_ref, &effects) {
-                        Ok(fx) => emit(WorkerEvent::BridgeEffectsUpdated {
-                            effects: fx,
-                            done_busy: false,
-                        }),
-                        Err(e) => emit(WorkerEvent::ConfigSaveFailed(e.to_string())),
-                    }
-                }
-            }
+            } => match BridgeClient::new(&url) {
+                Ok(c) => match c.save_effects(&scene_ref, &effects) {
+                    Ok(fx) => emit(WorkerEvent::BridgeEffectsUpdated {
+                        effects: fx,
+                        done_busy: false,
+                    }),
+                    Err(e) => emit(WorkerEvent::ConfigSaveFailed(e.to_string())),
+                },
+                Err(e) => emit(WorkerEvent::ConfigSaveFailed(e.to_string())),
+            },
             WorkerCommand::BridgeAutoLights {
                 url,
                 scene_ref,
@@ -659,20 +663,15 @@ fn worker_loop(
                 local_import_dir,
                 local_hybrid_dir: _,
                 png_bytes,
-            } => {
-                let res = BridgeClient::new(&url).and_then(|c| {
-                    let sref = ensure_bridge_scene_ref(
-                        &c,
-                        scene_ref.as_deref(),
-                        local_import_dir.as_deref(),
-                        &emit,
-                    )?;
-                    c.upload_flow_map_png(&sref, &png_bytes)
-                });
-                if let Err(e) = res {
-                    emit(WorkerEvent::ConfigSaveFailed(e.to_string()));
-                }
-            }
+                save_effects,
+            } => handle_bridge_upload_flow_map(
+                &url,
+                scene_ref,
+                local_import_dir,
+                png_bytes,
+                save_effects,
+                &emit,
+            ),
         }
     }
 }
@@ -1398,35 +1397,70 @@ fn handle_load_autosave(dir: &Path, emit: &(dyn Fn(WorkerEvent) + Sync)) {
     });
 }
 
-pub(crate) fn apply_loaded_autosave_metadata(spv: &mut Spv1Scene, loaded: &LoadedAutosave) {
-    spv.apply_camera_metadata(loaded.width, loaded.height, loaded.focal, loaded.depth);
-    match loaded.default_camera_mode.as_deref() {
+struct Spv1SceneMeta<'a> {
+    mode: &'a str,
+    width: Option<u32>,
+    height: Option<u32>,
+    focal: Option<f32>,
+    depth: Option<f32>,
+    focus_center: Option<[f32; 3]>,
+    orbit_distance: Option<f32>,
+    max_tilt_deg: Option<f32>,
+    ewa_filter: Option<f32>,
+    antialiased: Option<bool>,
+    is_lifted: Option<bool>,
+    default_camera_mode: Option<&'a str>,
+}
+
+fn apply_spv1_scene_meta(spv: &mut Spv1Scene, meta: &Spv1SceneMeta<'_>) {
+    spv.apply_camera_metadata(meta.width, meta.height, meta.focal, meta.depth);
+    match meta.default_camera_mode {
         Some("free") => spv.default_free_camera = true,
         Some("framed") => spv.default_free_camera = false,
         _ => {}
     }
-    if let Some(fc) = loaded
+    if let Some(fc) = meta
         .focus_center
         .filter(|c| c.iter().all(|v| v.is_finite()))
     {
         spv.focus_center = Some(fc);
     }
-    if let Some(od) = loaded.orbit_distance.filter(|v| v.is_finite() && *v > 0.05) {
+    if let Some(od) = meta.orbit_distance.filter(|v| v.is_finite() && *v > 0.05) {
         spv.orbit_distance = Some(od);
     }
-    if let Some(mt) = loaded.max_tilt_deg.filter(|v| v.is_finite() && *v > 0.0) {
+    if let Some(mt) = meta.max_tilt_deg.filter(|v| v.is_finite() && *v > 0.0) {
         spv.max_tilt_deg = Some(mt);
     }
-    if let Some(ef) = loaded.ewa_filter.filter(|v| v.is_finite() && *v >= 0.0) {
+    if let Some(ef) = meta.ewa_filter.filter(|v| v.is_finite() && *v >= 0.0) {
         spv.ewa_filter = ef;
     }
-    if let Some(aa) = loaded.antialiased {
+    if let Some(aa) = meta.antialiased {
         spv.antialiased = aa;
     }
-    spv.is_lifted = loaded.is_lifted.unwrap_or_else(|| {
-        loaded.mode == "layered"
-            || (loaded.mode == "full" && spv.sh_degree == 0 && spv.ewa_filter <= 0.2)
+    spv.is_lifted = meta.is_lifted.unwrap_or_else(|| {
+        meta.mode == "layered"
+            || (meta.mode == "full" && spv.sh_degree == 0 && spv.ewa_filter <= 0.2)
     });
+}
+
+pub(crate) fn apply_loaded_autosave_metadata(spv: &mut Spv1Scene, loaded: &LoadedAutosave) {
+    apply_spv1_scene_meta(
+        spv,
+        &Spv1SceneMeta {
+            mode: &loaded.mode,
+            width: loaded.width,
+            height: loaded.height,
+            focal: loaded.focal,
+            depth: loaded.depth,
+            focus_center: loaded.focus_center,
+            orbit_distance: loaded.orbit_distance,
+            max_tilt_deg: loaded.max_tilt_deg,
+            ewa_filter: loaded.ewa_filter,
+            antialiased: loaded.antialiased,
+            is_lifted: loaded.is_lifted,
+            default_camera_mode: loaded.default_camera_mode.as_deref(),
+        },
+    );
 }
 
 fn handle_export_splat(
@@ -1768,64 +1802,51 @@ fn poll_bridge_job(
 fn apply_scene_json_camera_meta(
     spv: &mut Spv1Scene,
     scene: &serde_json::Map<String, serde_json::Value>,
+    fallback_mode: &str,
 ) {
-    let width = scene
-        .get("width")
-        .and_then(|v| v.as_u64())
-        .and_then(|v| u32::try_from(v).ok());
-    let height = scene
-        .get("height")
-        .and_then(|v| v.as_u64())
-        .and_then(|v| u32::try_from(v).ok());
-    let focal = scene
-        .get("focal")
-        .and_then(|v| v.as_f64())
-        .map(|v| v as f32);
-    let depth = scene
-        .get("depth")
-        .and_then(|v| v.as_f64())
-        .map(|v| v as f32);
-    spv.apply_camera_metadata(width, height, focal, depth);
-    if let Some(fc) =
-        json_f32_array3(scene.get("focus_center")).filter(|c| c.iter().all(|v| v.is_finite()))
-    {
-        spv.focus_center = Some(fc);
-    }
-    if let Some(od) = scene
-        .get("orbit_distance")
-        .and_then(|v| v.as_f64())
-        .map(|v| v as f32)
-        .filter(|v| v.is_finite() && *v > 0.05)
-    {
-        spv.orbit_distance = Some(od);
-    }
-    if let Some(mt) = scene
-        .get("max_tilt_deg")
-        .and_then(|v| v.as_f64())
-        .map(|v| v as f32)
-        .filter(|v| v.is_finite() && *v > 0.0)
-    {
-        spv.max_tilt_deg = Some(mt);
-    }
-    if let Some(ef) = scene
-        .get("ewa_filter")
-        .and_then(|v| v.as_f64())
-        .map(|v| v as f32)
-        .filter(|v| v.is_finite() && *v >= 0.0)
-    {
-        spv.ewa_filter = ef;
-    }
-    if let Some(aa) = scene.get("antialiased").and_then(|v| v.as_bool()) {
-        spv.antialiased = aa;
-    }
-    match scene.get("default_camera_mode").and_then(|v| v.as_str()) {
-        Some("free") => spv.default_free_camera = true,
-        Some("framed") => spv.default_free_camera = false,
-        _ => {}
-    }
-    if let Some(is_lifted) = scene.get("is_lifted").and_then(|v| v.as_bool()) {
-        spv.is_lifted = is_lifted;
-    }
+    let mode = scene
+        .get("mode")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_mode);
+    apply_spv1_scene_meta(
+        spv,
+        &Spv1SceneMeta {
+            mode,
+            width: scene
+                .get("width")
+                .and_then(|v| v.as_u64())
+                .and_then(|v| u32::try_from(v).ok()),
+            height: scene
+                .get("height")
+                .and_then(|v| v.as_u64())
+                .and_then(|v| u32::try_from(v).ok()),
+            focal: scene
+                .get("focal")
+                .and_then(|v| v.as_f64())
+                .map(|v| v as f32),
+            depth: scene
+                .get("depth")
+                .and_then(|v| v.as_f64())
+                .map(|v| v as f32),
+            focus_center: json_f32_array3(scene.get("focus_center")),
+            orbit_distance: scene
+                .get("orbit_distance")
+                .and_then(|v| v.as_f64())
+                .map(|v| v as f32),
+            max_tilt_deg: scene
+                .get("max_tilt_deg")
+                .and_then(|v| v.as_f64())
+                .map(|v| v as f32),
+            ewa_filter: scene
+                .get("ewa_filter")
+                .and_then(|v| v.as_f64())
+                .map(|v| v as f32),
+            antialiased: scene.get("antialiased").and_then(|v| v.as_bool()),
+            is_lifted: scene.get("is_lifted").and_then(|v| v.as_bool()),
+            default_camera_mode: scene.get("default_camera_mode").and_then(|v| v.as_str()),
+        },
+    );
 }
 
 fn parse_workflow_seconds(workflow: Option<&serde_json::Value>) -> Vec<StageTiming> {
@@ -1885,7 +1906,8 @@ fn finish_bridge_scene_job(
             }
         };
         if let Some(scene_map) = scene_obj {
-            apply_scene_json_camera_meta(&mut parsed, scene_map);
+            let fallback_mode = if is_full_scene { "full" } else { "layered" };
+            apply_scene_json_camera_meta(&mut parsed, scene_map, fallback_mode);
         }
         Some(parsed)
     } else {
@@ -2286,10 +2308,46 @@ fn sync_remote_hybrid_cache(
 }
 
 fn parse_optional_effects(value: &serde_json::Value) -> Option<SceneEffects> {
-    value
-        .get("effects")
-        .cloned()
-        .and_then(|fx| serde_json::from_value::<SceneEffects>(fx).ok())
+    let raw = value.get("effects")?.clone();
+    match serde_json::from_value::<SceneEffects>(raw) {
+        Ok(fx) => Some(fx),
+        Err(e) => {
+            eprintln!("[bridge] failed to parse returned effects JSON: {e}");
+            None
+        }
+    }
+}
+
+fn handle_bridge_upload_flow_map(
+    url: &str,
+    scene_ref: Option<String>,
+    local_import_dir: Option<PathBuf>,
+    png_bytes: Vec<u8>,
+    save_effects: Option<SceneEffects>,
+    emit: &(dyn Fn(WorkerEvent) + Sync),
+) {
+    let res = (|| -> Result<Option<SceneEffects>, BridgeError> {
+        let client = BridgeClient::new(url)?;
+        let sref = ensure_bridge_scene_ref(
+            &client,
+            scene_ref.as_deref(),
+            local_import_dir.as_deref(),
+            emit,
+        )?;
+        client.upload_flow_map_png(&sref, &png_bytes)?;
+        if let Some(fx) = save_effects {
+            return Ok(Some(client.save_effects(&sref, &fx)?));
+        }
+        Ok(None)
+    })();
+    match res {
+        Ok(Some(effects)) => emit(WorkerEvent::BridgeEffectsUpdated {
+            effects,
+            done_busy: false,
+        }),
+        Ok(None) => {}
+        Err(e) => emit(WorkerEvent::ConfigSaveFailed(e.to_string())),
+    }
 }
 
 fn handle_bridge_auto_lights(
@@ -3072,6 +3130,212 @@ mod tests {
             reqs_locked[1].target,
             "/api/scenes/imp99/effects/auto-lights"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finish_bridge_scene_job_propagates_viewer_and_hybrid_download_errors() {
+        let dir =
+            std::env::temp_dir().join(format!("splat_app_bridge_dl_err_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. viewer_url 500 error propagates as TaskFailed (no .ok() swallowing).
+        let (base_v, _reqs_v, srv_v) = spawn_mock_bridge(1, |_i, _req| {
+            (
+                "500 Internal Server Error",
+                "application/json",
+                br#"{"detail":"viewer missing"}"#.to_vec(),
+            )
+        });
+        let client_v = BridgeClient::new(&base_v).unwrap();
+        let job_v = BridgeJob {
+            id: "j_v_err".to_string(),
+            phase: "ready".to_string(),
+            scene: Some(serde_json::json!({
+                "viewer_url": "/api/jobs/j_v_err/scene.spv1",
+            })),
+            ..Default::default()
+        };
+        let evs_v = Mutex::new(Vec::new());
+        finish_bridge_scene_job(
+            &client_v,
+            job_v,
+            &dir,
+            "photo.png",
+            true,
+            &dir,
+            ActiveTask::BridgeJob,
+            &|ev| evs_v.lock().unwrap().push(ev),
+        );
+        srv_v.join().unwrap();
+        let out_v = evs_v.into_inner().unwrap();
+        assert!(out_v.iter().any(|e| matches!(
+            e,
+            WorkerEvent::TaskFailed {
+                task: ActiveTask::BridgeJob,
+                error,
+                media_feature_pack_missing: false,
+            } if error.contains("preview") && error.contains("500")
+        )));
+        assert!(!out_v
+            .iter()
+            .any(|e| matches!(e, WorkerEvent::BridgeJobFinished { .. })));
+
+        // 2. hybrid_scene_url 500 error propagates as TaskFailed (no .ok() swallowing).
+        let (base_h, _reqs_h, srv_h) = spawn_mock_bridge(1, |_i, _req| {
+            (
+                "500 Internal Server Error",
+                "application/json",
+                br#"{"detail":"hybrid boom"}"#.to_vec(),
+            )
+        });
+        let client_h = BridgeClient::new(&base_h).unwrap();
+        let job_h = BridgeJob {
+            id: "j_h_err".to_string(),
+            phase: "ready".to_string(),
+            scene: Some(serde_json::json!({
+                "hybrid_scene_url": "/api/jobs/j_h_err/hybrid/scene.json",
+            })),
+            ..Default::default()
+        };
+        let evs_h = Mutex::new(Vec::new());
+        finish_bridge_scene_job(
+            &client_h,
+            job_h,
+            &dir,
+            "photo.png",
+            false,
+            &dir,
+            ActiveTask::Reconstructing,
+            &|ev| evs_h.lock().unwrap().push(ev),
+        );
+        srv_h.join().unwrap();
+        let out_h = evs_h.into_inner().unwrap();
+        assert!(out_h.iter().any(|e| matches!(
+            e,
+            WorkerEvent::TaskFailed {
+                task: ActiveTask::Reconstructing,
+                error,
+                media_feature_pack_missing: false,
+            } if error.contains("hybrid") && error.contains("500")
+        )));
+        assert!(!out_h
+            .iter()
+            .any(|e| matches!(e, WorkerEvent::BridgeJobFinished { .. })));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_scene_json_camera_meta_derives_legacy_is_lifted() {
+        let mut spv_layered = dummy_spv1(3, 0.3);
+        let scene_layered = serde_json::json!({ "width": 800, "height": 600 })
+            .as_object()
+            .unwrap()
+            .clone();
+        apply_scene_json_camera_meta(&mut spv_layered, &scene_layered, "layered");
+        assert!(spv_layered.is_lifted);
+
+        let mut spv_full_sh0 = dummy_spv1(0, 0.3);
+        let scene_full_sh0 = serde_json::json!({ "mode": "full", "ewa_filter": 0.15 })
+            .as_object()
+            .unwrap()
+            .clone();
+        apply_scene_json_camera_meta(&mut spv_full_sh0, &scene_full_sh0, "layered");
+        assert!(spv_full_sh0.is_lifted);
+
+        let mut spv_explicit_false = dummy_spv1(0, 0.1);
+        let scene_false = serde_json::json!({ "mode": "layered", "is_lifted": false })
+            .as_object()
+            .unwrap()
+            .clone();
+        apply_scene_json_camera_meta(&mut spv_explicit_false, &scene_false, "layered");
+        assert!(!spv_explicit_false.is_lifted);
+    }
+
+    #[test]
+    fn parse_optional_effects_handles_valid_and_invalid_payloads() {
+        let ok = serde_json::json!({
+            "effects": { "schema_version": 1, "loop_duration_s": 6.5, "lights": [] }
+        });
+        let fx = parse_optional_effects(&ok).expect("valid effects should parse");
+        assert!((fx.loop_duration_s - 6.5).abs() < 1e-5);
+
+        let bad = serde_json::json!({ "effects": "not-an-object" });
+        assert!(parse_optional_effects(&bad).is_none());
+
+        let missing = serde_json::json!({ "count": 0 });
+        assert!(parse_optional_effects(&missing).is_none());
+    }
+
+    #[test]
+    fn bridge_upload_flow_map_auto_imports_and_saves_effects() {
+        let dir =
+            std::env::temp_dir().join(format!("splat_app_flow_upload_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("metadata.json"), br#"{"mode":"full"}"#).unwrap();
+
+        let (base, reqs, srv) = spawn_mock_bridge(3, |_i, req| {
+            if req.target.starts_with("/api/autosaves/import") {
+                (
+                    "200 OK",
+                    "application/json",
+                    br#"{"id":"imp_flow","mode":"full"}"#.to_vec(),
+                )
+            } else if req.target == "/api/scenes/imp_flow/effects/flow-map" {
+                ("200 OK", "application/json", br#"{"ok":true}"#.to_vec())
+            } else if req.target == "/api/scenes/imp_flow/effects" && req.method == "PUT" {
+                (
+                    "200 OK",
+                    "application/json",
+                    br#"{"schema_version":1,"loop_duration_s":9.0,"lights":[]}"#.to_vec(),
+                )
+            } else {
+                ("404 Not Found", "application/json", br#"{}"#.to_vec())
+            }
+        });
+
+        let fx = SceneEffects {
+            loop_duration_s: 9.0,
+            ..Default::default()
+        };
+        let order = Mutex::new(Vec::new());
+        handle_bridge_upload_flow_map(
+            &base,
+            None,
+            Some(dir.clone()),
+            b"PNGDATA".to_vec(),
+            Some(fx),
+            &|ev| {
+                let mut entries = order.lock().unwrap();
+                match ev {
+                    WorkerEvent::BridgeSceneRefBound(id) => {
+                        assert_eq!(id, "imp_flow");
+                        entries.push("bound");
+                    }
+                    WorkerEvent::BridgeEffectsUpdated { effects, done_busy } => {
+                        assert!(!done_busy);
+                        assert!((effects.loop_duration_s - 9.0).abs() < 1e-5);
+                        entries.push("effects");
+                    }
+                    other => panic!("unexpected event: {other:?}"),
+                }
+            },
+        );
+        srv.join().unwrap();
+
+        assert_eq!(*order.lock().unwrap(), vec!["bound", "effects"]);
+        let reqs_locked = reqs.lock().unwrap();
+        assert_eq!(reqs_locked.len(), 3);
+        assert!(reqs_locked[0].target.starts_with("/api/autosaves/import"));
+        assert_eq!(
+            reqs_locked[1].target,
+            "/api/scenes/imp_flow/effects/flow-map"
+        );
+        assert_eq!(reqs_locked[2].method, "PUT");
+        assert_eq!(reqs_locked[2].target, "/api/scenes/imp_flow/effects");
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -845,13 +845,8 @@ fn render_mask_inspector(
         {
             if bridge_mask_active && gs_ok {
                 if let Some(job_id) = state.bridge_job_id.clone() {
-                    state.mode = AppMode::FullScene;
-                    state.last_pipeline_mode = Some(AppMode::FullScene);
-                    state.last_pipeline_was_bridge_full = true;
                     state.error_banner = None;
                     state.info_banner = None;
-                    state.stage_timings.clear();
-                    state.segment_elapsed_s = None;
                     state.busy_task = Some(ActiveTask::BridgeJob);
                     state.cancelling = false;
                     state.stage_started_at = Some(Instant::now());
@@ -875,13 +870,8 @@ fn render_mask_inspector(
                 }
             } else if bridge_ok && gs_ok {
                 if let Some(photo_path) = state.active_photo_path.clone() {
-                    state.mode = AppMode::FullScene;
-                    state.last_pipeline_mode = Some(AppMode::FullScene);
-                    state.last_pipeline_was_bridge_full = true;
                     state.error_banner = None;
                     state.info_banner = None;
-                    state.stage_timings.clear();
-                    state.segment_elapsed_s = None;
                     state.busy_task = Some(ActiveTask::BridgeJob);
                     state.cancelling = false;
                     state.stage_started_at = Some(Instant::now());
