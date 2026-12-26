@@ -559,12 +559,14 @@ fn render_point_style_card(ui: &mut egui::Ui, pal: &StudioPalette, preset: &mut 
         });
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Size").size(11.0).color(pal.muted));
+            ui.label(RichText::new("Size (Radius)").size(11.0).color(pal.muted))
+                .on_hover_text("Dot radius (half-extent) in px at 1080p reference height");
             ui.add(
                 egui::Slider::new(&mut preset.style.size_px, 0.5..=12.0)
                     .suffix(" px")
                     .max_decimals(1),
-            );
+            )
+            .on_hover_text("Dot radius (half-extent) in px at 1080p reference height");
         });
         ui.horizontal(|ui| {
             ui.label(RichText::new("Motion Size").size(11.0).color(pal.muted));

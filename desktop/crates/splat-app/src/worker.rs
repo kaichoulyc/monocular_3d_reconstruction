@@ -164,7 +164,7 @@ fn autosaves_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("autosaves")
 }
 
-fn point_cloud_cache_dir(data_dir: &Path) -> PathBuf {
+pub fn point_cloud_cache_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("point_clouds")
 }
 
@@ -2137,7 +2137,7 @@ fn encode_rgb_png_bytes(rgb: &RgbImage) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn resolve_autosave_source_from_scene_json(scene_json_path: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve_autosave_source_from_scene_json(scene_json_path: &Path) -> Option<PathBuf> {
     let scene_dir = scene_json_path.parent()?;
     if let Some(found) = find_autosave_source_photo(scene_dir) {
         return Some(found);

@@ -1,6 +1,6 @@
 # MoGe-3 Point-Cloud Presentation & Transitions (`desktop/`, `splat_studio/`)
 
-Verified against: `5e02e51 (+ docs sync)`
+Verified against: `27eb9ff (+ final review fixes)`
 
 ## Purpose
 
@@ -61,8 +61,8 @@ Implemented identically in Python ([point_cloud.py](../../../splat_studio/point_
 - **Per-point record (20 bytes, `<3f3BB3bB`):**
   - `x, y, z`: `f32` OpenCV camera-space coordinates (finite, `z > 0`)
   - `r, g, b`: `u8` sRGB color
-  - `edge_weight`: `u8` silhouette/discontinuity weight (`0..=255`) combining log-depth gradients and luminance edges (`0.6` weight) so Leak and Decimate modifiers preserve object contours
-  - `nx, ny, nz`: `i8` symmetrically quantized unit surface normal (`[-127, 127]`)
+  - `edge_weight`: `u8` silhouette/discontinuity weight (`0..=255`) combining log-depth gradients and luminance edges (`0.6` weight) so Leak and Decimate modifiers preserve object contours. Note: MoGe-3 Python ([point_cloud.py](../../../splat_studio/point_cloud.py)) computes `3×3` Sobel magnitude on log-depth and BT.709 luminance (`0.2126 R + 0.7152 G + 0.0722 B`) with `1 - exp(-mag * gain)`, whereas offline MoGe-2 Rust (`compute_edge_weight_from_depth_rgb` in [point_cloud.rs](../../../desktop/crates/splat-core/src/point_cloud.rs)) uses central differences on log-depth and BT.601 luminance (`0.299 R + 0.587 G + 0.114 B`) scaled by `DEPTH_EDGE_SCALE` / `LUMA_EDGE_SCALE`.
+  - `nx, ny, nz`: `i8` symmetrically quantized unit surface normal (`[-127, 127]`); invalid, zero, or overflowing vectors fall back to camera-facing `[0, 0, -127]` (`-Z` in OpenCV space) in both Python and Rust.
   - `reserved`: `u8` (`0`)
 - **Content-addressed disk cache (`<data_dir>/point_clouds/`):**
   - Keyed by the first 16 lowercase hex characters of `SHA-256(image_bytes)`: `<hash16>_m<model_tag>_e<max_edge>.mgp1`.
@@ -108,7 +108,7 @@ Implemented in [point_cloud.rs](../../../desktop/crates/splat-render/src/point_c
 - **Split storage buffers (<= 16 MB each at 1M points):**
   - Cloud A and Cloud B upload across four `vec4<f32>` storage buffers (`cloud_a_pos`, `cloud_a_col`, `cloud_b_pos`, `cloud_b_col`: 16 bytes/point per buffer, `<= 16 MB` at `1,000,000` points), storing `xyz + edge_weight` and `rgb + seed_01`.
 - **Canonical `1080px`-normalized sizing:**
-  - `raw_r_px = size_px * (frame.y / 1080.0) * bokeh_mul * motion_mul`, clamped to `[0.75, 128.0]` with `aa_fade` attenuation for sub-pixel points so viewport previews and `1080p`/`1440p`/`4K` exports maintain matching dot density and softness.
+  - `size_px` is a **dot radius (half-extent)** in pixels at the canonical `1080px` vertical reference height: `raw_r_px = size_px * (frame.y / 1080.0) * bokeh_mul * motion_mul`, clamped to `[0.75, 128.0]` with `aa_fade` attenuation for sub-pixel points so viewport previews and `1080p`/`1440p`/`4K` exports maintain matching dot density and softness.
 - **Sort-free blending modes with linear HDR resolve parity:**
   - `SoftSolid` (**Weighted Blended OIT**): renders into `Rgba16Float` `accum` and `R8Unorm` `reveal` targets using depth weights scaled to `clamp(0.02 / (0.05 + z_norm^2.2), 0.001, 0.4)` (avoiding `f16` overflow on dense overlaps and underflow at far depths). `fs_resolve` clamps non-finite/overflowing channels safely at `65000.0`, computes `mix(bg_lin, avg_lin, coverage)`, and honors `target_is_srgb`.
   - `AdditiveGlow`: accumulates linear HDR premultiplied RGB (`srgb_to_linear_hdr(rgb) * alpha * boost`, capped at `16.0`) directly into the `Rgba16Float` buffer and resolves via `fs_resolve_additive` (`clamp(bg_lin + accum.rgb, 0.0, 1.0)`), ensuring identical brightness on sRGB swapchain previews and `Rgba8Unorm` MP4 exports.
@@ -120,13 +120,13 @@ Implemented in [point_cloud.rs](../../../desktop/crates/splat-render/src/point_c
     4. `Noise`: organic 3D trig-potential curl noise (`motion_envelope` defaults to `MidTransitionBell`, including partial JSON deserialization).
     5. `Wind`: directional gust + curl turbulence sweep (`motion_envelope` defaults to `MidTransitionBell`).
 - **Four built-in presets (`builtin_point_cloud_presets`):**
-  - `Depth Desat Morph` (default; `SpatialGrid`, `500k` points, `8°` arc, `SoftSolid`, `mid_desaturation = 0.78`, `endpoint_lock = true`), `Heritage Leak`, `Curl Dissolve`, and `Color Stream`.
+  - `Depth Desat Morph` (default; `SpatialGrid`, `500k` points, `8°` arc, `SoftSolid`, `mid_desaturation = 0.78`, `endpoint_lock = true`, with the `Leak` slot shipping disabled via `enabled: false`), `Heritage Leak`, `Curl Dissolve`, and `Color Stream`.
 
 ## Path 1 ↔ Path 2 Seam Invariants & Shared Preset Store
 
 - **`effects.json` lossless bookend schema:**
   - Both Python ([schema.py](../../../splat_studio/scene_effects/schema.py)) and Rust ([hybrid_types.rs](../../../desktop/crates/splat-render/src/hybrid_types.rs)) parse and serialize `intro_mode` (`none | photo | point_cloud | photo_to_point_cloud`), `outro_mode` (`none | photo | point_cloud`), `photo_to_cloud_s` (`0.2..6.0`, default `1.0`), `point_cloud_preset` (default `"Depth Desat Morph"`), and `point_cloud_continuous_leak` (`bool`, default `false`).
-  - Legacy `enabled` / `outro_enabled` flags stay synchronized so bridge rewrites (`auto_lights`, `auto_water`, `save_effects`) never strip Desktop bookend configuration.
+  - Legacy `enabled` / `outro_enabled` flags are preserved untouched during deserialization (not overwritten from `intro_mode` / `outro_mode` when parsing) and serve as fallback when `intro_mode` / `outro_mode` is unset, empty, or invalid; interactive UI mode changes in `video_panel.rs` keep them synchronized so bridge rewrites (`auto_lights`, `auto_water`, `save_effects`) never strip Desktop bookend configuration.
 - **Exact `endpoint_lock` & continuous-leak override:**
   - When `point_cloud_continuous_leak` is `false` (default), Path 1 passes `endpoint_lock_override: Some(true)` so `Leak` embers vanish cleanly at the exact photo/Hybrid cut frame. Checking **Continuous Leak** overrides to `Some(false)` so embers keep drifting across the seam.
 - **Home return legs (`CameraMotionSampler::evaluate_at_time_with_home_return`):**
@@ -145,12 +145,12 @@ Implemented in [point_cloud.rs](../../../desktop/crates/splat-render/src/point_c
   - **Point Cloud Inputs:** Slot A (required) and Slot B (optional — empty for **Single Cloud Mode**), per-slot model provenance badge (`MoGe-3 CUDA` / `MoGe-2 Local`), aspect-mismatch warning (`> 2%`), and clear Slot B button.
   - **Preset:** Dropdown merging built-in and custom presets, plus **Save Preset** / **Delete** (shared with Hybrid 3D bookends).
   - **Pairing & Camera:** Pairing strategy dropdown, point budget slider (`100k–1M`, `50k` step), and Camera Arc (`0–25°`).
-  - **Point Style:** `Soft Solid | Additive Glow` toggle, Size (`0.5–12.0 px`), Motion Size (`0.5–3.0×`), Softness (`0.0–1.0`), Bokeh Near (`0.0–2.0`), Glow Boost (`0.2–3.0`, shown in `Additive Glow`), and Background sRGB color picker.
+  - **Point Style:** `Soft Solid | Additive Glow` toggle, Size (Radius) (`0.5–12.0 px` half-extent at 1080p reference height), Motion Size (`0.5–3.0×`), Softness (`0.0–1.0`), Bokeh Near (`0.0–2.0`), Glow Boost (`0.2–3.0`, shown in `Additive Glow`), and Background sRGB color picker.
   - **Modifiers (`N/8`):** `+ Add` (`Morph`, `Leak`, `Noise`, `Wind`, `Decimate`), per-slot enable toggle, reorder up/down, delete, `Endpoint Lock`, and `Always | Mid-Bell` envelope toggles.
 - **Path 2 Timeline HUD ([viewport_stage.rs](../../../desktop/crates/splat-app/src/ui/viewport_stage.rs)):**
   - Wraps responsively inside narrow stage widths (`horizontal_wrapped`) with Play/Pause (`Space`), progress scrubber, timestamp readout, **Reset to Home** (`R`), `Dur` (`0.5–20.0 s`), `Hold A` / `Hold B` (`0.0–5.0 s`), FPS (`24 | 30 | 60`), Resolution (`1080p | 1440p | 4K`), Aspect (`Match A | Match B | 16:9 | 9:16 | 4:3 | 1:1`), and **Export Transition MP4**.
 - **Path 1 Hybrid Bookend Controls ([video_panel.rs](../../../desktop/crates/splat-app/src/ui/video_panel.rs)):**
-  - **Intro Mode** (`None | Photo | Point Cloud | Photo → Cloud`), **Photo → Cloud** dissolve duration, **Outro Mode** (`None | Photo | Point Cloud`), **PC Preset** selector (reads shared `PointCloudPresetStore`), and **Continuous Leak** checkbox. `Photo` and `Photo → Cloud` disable cleanly when no source photo is available.
+  - **Intro Mode** (`None | Photo | Point Cloud | Photo → Cloud`), **Photo → Cloud** dissolve duration, **Outro Mode** (`None | Photo | Point Cloud`), **PC Preset** selector (reads shared `PointCloudPresetStore`), and **Continuous Leak** checkbox (unchecked locks all modifiers on Path 1 cut frames via `endpoint_lock_override: Some(true)`; checked honors animated leak/noise at the cut). `Photo` and `Photo → Cloud` disable cleanly when no source photo is available. Live Hybrid preview reads the shared `<data_dir>/point_clouds/` cache (`point_cloud_cache_dir`), falls back to autosave `source.*` when `active_photo_path` is absent or non-image, re-probes non-`m3` caches when an export finishes or a new preview starts, skips point-cloud rendering when occluded by an opaque photo (`has_photo && photo_alpha >= 1.0 - 1e-4`), and applies `point_cloud_alpha` directly when `has_photo == false`.
 
 ## Failure & Fallback Modes
 

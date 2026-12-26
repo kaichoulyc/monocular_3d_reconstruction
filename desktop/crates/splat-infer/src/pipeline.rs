@@ -1722,11 +1722,11 @@ fn is_valid_point_xyz(p: [f32; 3]) -> bool {
 
 fn quantize_normal_i8(n: [f32; 3]) -> [i8; 3] {
     if !n[0].is_finite() || !n[1].is_finite() || !n[2].is_finite() {
-        return [0, 0, 127];
+        return [0, 0, -127];
     }
     let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
-    if len <= 1e-6 {
-        return [0, 0, 127];
+    if !len.is_finite() || len <= 1e-6 {
+        return [0, 0, -127];
     }
     let inv = 1.0 / len;
     [
@@ -1957,5 +1957,12 @@ mod tests {
             assert_eq!(recorded, vec![(EpBackend::Cpu, 300, 150)]);
         }
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_quantize_normal_i8_fallback_for_degenerate_and_overflow_inputs() {
+        assert_eq!(quantize_normal_i8([0.0, 0.0, 0.0]), [0, 0, -127]);
+        assert_eq!(quantize_normal_i8([f32::NAN, 0.0, 0.0]), [0, 0, -127]);
+        assert_eq!(quantize_normal_i8([1e20, 0.0, 0.0]), [0, 0, -127]);
     }
 }

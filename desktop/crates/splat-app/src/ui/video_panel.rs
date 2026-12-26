@@ -187,7 +187,9 @@ fn render_hybrid_bookend_controls(
         });
         if ui
             .checkbox(&mut ov.point_cloud_continuous_leak, "Continuous Leak")
-            .on_hover_text("Allow Leak embers to keep flowing across the Hybrid cut frame")
+            .on_hover_text(
+                "Leaving this unchecked locks all modifiers on Path 1 cut frames (endpoint_lock_override: Some(true)). Checking it honors animated leak and noise at the cut.",
+            )
             .changed()
         {
             fx_dirty = true;

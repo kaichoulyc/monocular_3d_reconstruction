@@ -29,7 +29,8 @@ use splat_video::{
 
 use crate::mask_canvas::{MaskInteractionMode, MaskTool, MaskView};
 use crate::state::{
-    ActiveTask, AppState, StageView, ViewTab, WorkerCommand, DEFAULT_POINT_CLOUD_EXTRACT_EDGE,
+    is_supported_image_path, ActiveTask, AppState, StageView, ViewTab, WorkerCommand,
+    DEFAULT_POINT_CLOUD_EXTRACT_EDGE,
 };
 use crate::theme::{
     accent_button, glass_pill_frame, paint_viewfinder_ticks, stroke_inside, StudioPalette,
@@ -39,7 +40,7 @@ use crate::ui::point_cloud_panel::{
     paired_fovs, point_cloud_model_badge, reset_point_cloud_camera_to_home,
 };
 use crate::ui::telemetry_bar::{format_splat_count, hybrid_telemetry_parts};
-use crate::worker::WorkerHandle;
+use crate::worker::{point_cloud_cache_dir, resolve_autosave_source_from_scene_json, WorkerHandle};
 
 /// Project the 6 OpenCV cardinal axis directions into camera space, sorted by ascending `z`
 /// (`-Z` faces the viewer in OpenCV, so draw in reverse for painter's order).
@@ -479,6 +480,8 @@ pub struct ViewportResources {
     hybrid_bookend_disk_cloud: Option<Arc<PointCloudData>>,
     hybrid_bookend_pair_key: Option<(PathBuf, PairingStrategy, usize, Option<u32>)>,
     hybrid_bookend_pair: Option<Arc<PairedPointClouds>>,
+    hybrid_bookend_was_exporting: bool,
+    hybrid_bookend_was_previewing: bool,
     pub fly_anim: Option<(FreeCameraState, f64)>,
     pub egui_ctx: Option<egui::Context>,
     pub sort_wake_cb: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -502,9 +505,26 @@ impl ViewportResources {
             hybrid_bookend_disk_cloud: None,
             hybrid_bookend_pair_key: None,
             hybrid_bookend_pair: None,
+            hybrid_bookend_was_exporting: false,
+            hybrid_bookend_was_previewing: false,
             fly_anim: None,
             egui_ctx: None,
             sort_wake_cb: None,
+        }
+    }
+
+    pub(crate) fn refresh_hybrid_bookend_probe(&mut self, is_exporting: bool, is_previewing: bool) {
+        let export_just_finished = self.hybrid_bookend_was_exporting && !is_exporting;
+        self.hybrid_bookend_was_exporting = is_exporting;
+        let preview_just_started = is_previewing && !self.hybrid_bookend_was_previewing;
+        self.hybrid_bookend_was_previewing = is_previewing;
+        if (export_just_finished || preview_just_started)
+            && self
+                .hybrid_bookend_disk_cloud
+                .as_ref()
+                .is_none_or(|c| c.model_tag != 3)
+        {
+            self.hybrid_bookend_probe_path = None;
         }
     }
 
@@ -514,7 +534,7 @@ impl ViewportResources {
         state: &AppState,
         preset: &PointCloudPreset,
     ) -> Option<Arc<PairedPointClouds>> {
-        let photo_path = state.active_photo_path.as_ref()?;
+        let photo_path = resolve_hybrid_bookend_source_path(state)?;
         let slot_a_match = state.point_cloud_ui.slot_a.source_path.as_deref()
             == Some(photo_path.as_path())
             && state.point_cloud_ui.slot_a.cloud.is_some();
@@ -524,11 +544,11 @@ impl ViewportResources {
         } else {
             if self.hybrid_bookend_probe_path.as_deref() != Some(photo_path.as_path()) {
                 self.hybrid_bookend_probe_path = Some(photo_path.clone());
-                self.hybrid_bookend_disk_cloud = std::fs::read(photo_path)
+                self.hybrid_bookend_disk_cloud = std::fs::read(&photo_path)
                     .ok()
                     .and_then(|bytes| {
                         let hash16 = point_cloud_cache_hash(&bytes);
-                        let cache_dir = data_dir.join("point_cloud_cache");
+                        let cache_dir = point_cloud_cache_dir(data_dir);
                         lookup_cached_mgp1(&cache_dir, &hash16, DEFAULT_POINT_CLOUD_EXTRACT_EDGE)
                     })
                     .map(Arc::new);
@@ -1821,6 +1841,31 @@ fn render_hybrid_stage(
     }
 }
 
+fn resolve_hybrid_bookend_source_path(state: &AppState) -> Option<PathBuf> {
+    if let Some(path) = state
+        .active_photo_path
+        .as_deref()
+        .filter(|p| p.is_file() && is_supported_image_path(p))
+    {
+        return Some(path.to_path_buf());
+    }
+    let scene_json = state.hybrid_ui.scene_json_path.as_deref()?;
+    resolve_autosave_source_from_scene_json(scene_json)
+}
+
+fn should_skip_hybrid_bookend_pc(has_photo: bool, photo_alpha: f32, pc_alpha: f32) -> bool {
+    pc_alpha <= 1e-4 || (has_photo && photo_alpha >= 1.0 - 1e-4)
+}
+
+fn hybrid_bookend_pc_overlay_alpha(has_photo: bool, photo_alpha: f32, pc_alpha: f32) -> f32 {
+    if has_photo {
+        let denom = (1.0 - photo_alpha).max(1e-4);
+        (pc_alpha / denom).clamp(0.0, 1.0)
+    } else {
+        pc_alpha.clamp(0.0, 1.0)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_hybrid_bookend_overlay(
     ui: &mut egui::Ui,
@@ -1833,14 +1878,15 @@ fn render_hybrid_bookend_overlay(
     px_size: (u32, u32),
     hyb_fov_deg: f32,
 ) {
+    res.refresh_hybrid_bookend_probe(
+        state.busy_task == Some(ActiveTask::ExportingMp4),
+        state.camera_preview_active,
+    );
     let Some(t) = state
         .camera_preview_active
         .then_some(state.camera_preview_time_s)
         .flatten()
     else {
-        if res.hybrid_bookend_disk_cloud.is_none() {
-            res.hybrid_bookend_probe_path = None;
-        }
         return;
     };
     let ov = &state.hybrid_ui.effects.camera_motion.overlay_transition;
@@ -1864,7 +1910,8 @@ fn render_hybrid_bookend_overlay(
     );
     let weights =
         evaluate_bookend_weights(t, &sampler.timeline, &state.hybrid_ui.effects.camera_motion);
-    if weights.point_cloud_alpha <= 1e-4 {
+    let has_photo = state.preview_photo.is_some();
+    if should_skip_hybrid_bookend_pc(has_photo, weights.photo_alpha, weights.point_cloud_alpha) {
         return;
     }
     let preset = state
@@ -1906,8 +1953,11 @@ fn render_hybrid_bookend_overlay(
         endpoint_lock_override: Some(!ov.point_cloud_continuous_leak),
     };
     if let Ok(tex_id) = gpu.render_to_texture_id(rs, px_size, &pc_pose, &preset, &frame) {
-        let denom = (1.0 - weights.photo_alpha).max(1e-4);
-        let alpha_pc = (weights.point_cloud_alpha / denom).clamp(0.0, 1.0);
+        let alpha_pc = hybrid_bookend_pc_overlay_alpha(
+            has_photo,
+            weights.photo_alpha,
+            weights.point_cloud_alpha,
+        );
         let tint = Color32::from_rgba_unmultiplied(255, 255, 255, (alpha_pc * 255.0) as u8);
         ui.painter().with_clip_rect(rect).image(
             tex_id,
@@ -3130,5 +3180,117 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn make_stage_test_cloud(model_tag: u32) -> PointCloudData {
+        PointCloudData {
+            width: 2,
+            height: 2,
+            focal_px: 500.0,
+            center_depth_m: CANONICAL_STAGE_DEPTH_M,
+            model_tag,
+            flags: 0,
+            points: vec![splat_core::PointCloudPoint {
+                pos: [0.0, 0.0, CANONICAL_STAGE_DEPTH_M],
+                rgb: [120, 160, 200],
+                edge_weight: 64,
+                normal: [0, 0, -127],
+            }],
+        }
+    }
+
+    #[test]
+    fn test_point_cloud_cache_dir_matches_worker_and_upgrades_m2_to_m3() {
+        let root = std::env::temp_dir().join(format!(
+            "splat_stage_pc_cache_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let data_dir = root.join("data");
+        let autosave_dir = root.join("autosave");
+        let hybrid_dir = autosave_dir.join("hybrid");
+        std::fs::create_dir_all(&hybrid_dir).unwrap();
+        let cache_dir = point_cloud_cache_dir(&data_dir);
+        assert_eq!(cache_dir, data_dir.join("point_clouds"));
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let source_bytes = b"fake-jpeg-bytes-for-cache-test";
+        let source_path = autosave_dir.join("source.jpg");
+        std::fs::write(&source_path, source_bytes).unwrap();
+        let scene_json = hybrid_dir.join("scene.json");
+        std::fs::write(&scene_json, b"{}").unwrap();
+        let ply_path = root.join("imported.ply");
+        std::fs::write(&ply_path, b"ply\n").unwrap();
+
+        let hash16 = point_cloud_cache_hash(source_bytes);
+        splat_core::write_mgp1_atomic(
+            &cache_dir,
+            &hash16,
+            DEFAULT_POINT_CLOUD_EXTRACT_EDGE,
+            &make_stage_test_cloud(2),
+        )
+        .unwrap();
+
+        let mut state = AppState::new();
+        state.hybrid_ui.scene_json_path = Some(scene_json);
+        // Non-image active_photo_path falls back to autosave source.jpg.
+        state.active_photo_path = Some(ply_path);
+        assert_eq!(
+            resolve_hybrid_bookend_source_path(&state),
+            Some(source_path)
+        );
+
+        let preset = PointCloudPreset::default();
+        let mut res = ViewportResources::new(wgpu::TextureFormat::Bgra8Unorm);
+        assert!(res
+            .resolve_hybrid_bookend_pair(&data_dir, &state, &preset)
+            .is_some());
+        assert_eq!(
+            res.hybrid_bookend_disk_cloud.as_ref().map(|c| c.model_tag),
+            Some(2)
+        );
+
+        // Write m3 and verify steady-state frames do not re-probe, while export finish upgrades.
+        splat_core::write_mgp1_atomic(
+            &cache_dir,
+            &hash16,
+            DEFAULT_POINT_CLOUD_EXTRACT_EDGE,
+            &make_stage_test_cloud(3),
+        )
+        .unwrap();
+        res.refresh_hybrid_bookend_probe(true, false);
+        assert!(res.hybrid_bookend_probe_path.is_some());
+        res.refresh_hybrid_bookend_probe(false, false);
+        assert!(res.hybrid_bookend_probe_path.is_none());
+        assert!(res
+            .resolve_hybrid_bookend_pair(&data_dir, &state, &preset)
+            .is_some());
+        assert_eq!(
+            res.hybrid_bookend_disk_cloud.as_ref().map(|c| c.model_tag),
+            Some(3)
+        );
+
+        // Once m3 is loaded, export finish keeps the probe pinned.
+        res.refresh_hybrid_bookend_probe(true, false);
+        res.refresh_hybrid_bookend_probe(false, false);
+        assert!(res.hybrid_bookend_probe_path.is_some());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_hybrid_bookend_overlay_skip_and_alpha_guards() {
+        assert!(should_skip_hybrid_bookend_pc(true, 0.0, 0.0));
+        assert!(should_skip_hybrid_bookend_pc(true, 1.0, 0.5));
+        assert!(should_skip_hybrid_bookend_pc(true, 1.0 - 5e-5, 0.25));
+        assert!(!should_skip_hybrid_bookend_pc(false, 1.0, 0.6));
+        assert!(!should_skip_hybrid_bookend_pc(true, 0.5, 0.5));
+
+        assert!((hybrid_bookend_pc_overlay_alpha(false, 1.0, 0.6) - 0.6).abs() < 1e-6);
+        assert!((hybrid_bookend_pc_overlay_alpha(false, 0.8, 0.35) - 0.35).abs() < 1e-6);
+        assert!((hybrid_bookend_pc_overlay_alpha(true, 0.5, 0.25) - 0.5).abs() < 1e-6);
+        assert!((hybrid_bookend_pc_overlay_alpha(true, 0.0, 0.7) - 0.7).abs() < 1e-6);
     }
 }
