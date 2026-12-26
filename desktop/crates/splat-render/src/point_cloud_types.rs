@@ -121,6 +121,10 @@ fn default_wind_turbulence() -> f32 {
     0.25
 }
 
+fn default_motion_envelope_mid_bell() -> MotionEnvelope {
+    MotionEnvelope::MidTransitionBell
+}
+
 fn default_style_size_px() -> f32 {
     2.2
 }
@@ -264,7 +268,7 @@ pub struct NoiseParams {
     pub frequency: f32,
     #[serde(default = "default_noise_speed")]
     pub speed: f32,
-    #[serde(default)]
+    #[serde(default = "default_motion_envelope_mid_bell")]
     pub motion_envelope: MotionEnvelope,
 }
 
@@ -274,7 +278,7 @@ impl Default for NoiseParams {
             amplitude: default_noise_amplitude(),
             frequency: default_noise_frequency(),
             speed: default_noise_speed(),
-            motion_envelope: MotionEnvelope::MidTransitionBell,
+            motion_envelope: default_motion_envelope_mid_bell(),
         }
     }
 }
@@ -288,7 +292,7 @@ pub struct WindParams {
     pub strength: f32,
     #[serde(default = "default_wind_turbulence")]
     pub turbulence: f32,
-    #[serde(default)]
+    #[serde(default = "default_motion_envelope_mid_bell")]
     pub motion_envelope: MotionEnvelope,
 }
 
@@ -298,7 +302,7 @@ impl Default for WindParams {
             direction_cv: default_wind_dir_cv(),
             strength: default_wind_strength(),
             turbulence: default_wind_turbulence(),
-            motion_envelope: MotionEnvelope::MidTransitionBell,
+            motion_envelope: default_motion_envelope_mid_bell(),
         }
     }
 }
@@ -899,5 +903,16 @@ mod tests {
         };
         assert!(PointCloudPresetStore::save_preset(&dir, &custom).is_err());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_noise_and_wind_partial_json_default_to_mid_transition_bell() {
+        let noise: NoiseParams = serde_json::from_str("{}").expect("parse empty NoiseParams");
+        assert_eq!(noise.motion_envelope, MotionEnvelope::MidTransitionBell);
+        assert_eq!(noise, NoiseParams::default());
+
+        let wind: WindParams = serde_json::from_str("{}").expect("parse empty WindParams");
+        assert_eq!(wind.motion_envelope, MotionEnvelope::MidTransitionBell);
+        assert_eq!(wind, WindParams::default());
     }
 }
