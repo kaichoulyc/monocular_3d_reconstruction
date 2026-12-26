@@ -25,6 +25,46 @@ use crate::renderer::{RenderError, SplatFxLight, SplatRenderer, SplatWaterUnifor
 
 const HYBRID_NEAR: f32 = 0.1;
 const HYBRID_FAR: f32 = 5000.0;
+const MIST_LAYER_COUNT: usize = 3;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct MistVertex {
+    pos: [f32; 3],
+    uv: [f32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct MistUniforms {
+    view_proj: [[f32; 4]; 4],
+    model: [[f32; 4]; 4],
+    params: [f32; 4], // x=phase, y=density, z=layer_seed, w=target_is_srgb
+    color: [f32; 4],  // rgb=color_rgb (sRGB), a=1.0
+}
+
+const _: () = assert!(std::mem::size_of::<MistUniforms>() == 160);
+
+// Unit quad in OpenCV space (+Y down): bottom is v=0, top is v=1 to match Three.js PlaneGeometry UVs.
+const MIST_QUAD_VERTS: [MistVertex; 4] = [
+    MistVertex {
+        pos: [-0.5, 0.5, 0.0],
+        uv: [0.0, 0.0],
+    },
+    MistVertex {
+        pos: [0.5, 0.5, 0.0],
+        uv: [1.0, 0.0],
+    },
+    MistVertex {
+        pos: [0.5, -0.5, 0.0],
+        uv: [1.0, 1.0],
+    },
+    MistVertex {
+        pos: [-0.5, -0.5, 0.0],
+        uv: [0.0, 1.0],
+    },
+];
+const MIST_QUAD_INDICES: [u32; 6] = [0, 1, 2, 0, 2, 3];
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -234,10 +274,15 @@ pub struct HybridRenderer {
     wire_mesh_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
     fx_pipeline: wgpu::RenderPipeline,
+    mist_pipeline: wgpu::RenderPipeline,
     mesh_bgl: wgpu::BindGroupLayout,
     sampler_cache: HashMap<GlbSamplerKey, wgpu::Sampler>,
     line_uniform_buf: wgpu::Buffer,
     line_bind_group: wgpu::BindGroup,
+    mist_quad_vb: wgpu::Buffer,
+    mist_quad_ib: wgpu::Buffer,
+    mist_uniform_bufs: [wgpu::Buffer; MIST_LAYER_COUNT],
+    mist_bind_groups: [wgpu::BindGroup; MIST_LAYER_COUNT],
     depth_texture: Option<wgpu::Texture>,
     depth_view: Option<wgpu::TextureView>,
     depth_size: (u32, u32),
@@ -636,6 +681,108 @@ impl HybridRenderer {
             cache: None,
         });
 
+        let mist_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("hybrid-mist-bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: std::num::NonZeroU64::new(
+                        std::mem::size_of::<MistUniforms>() as u64,
+                    ),
+                },
+                count: None,
+            }],
+        });
+
+        let mist_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("hybrid-mist-layout"),
+            bind_group_layouts: &[Some(&mist_bgl)],
+            immediate_size: 0,
+        });
+
+        let mist_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("hybrid-mist-pipeline"),
+            layout: Some(&mist_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_mist"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<MistVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[
+                        wgpu::VertexAttribute {
+                            offset: 0,
+                            shader_location: 0,
+                            format: wgpu::VertexFormat::Float32x3,
+                        },
+                        wgpu::VertexAttribute {
+                            offset: 12,
+                            shader_location: 1,
+                            format: wgpu::VertexFormat::Float32x2,
+                        },
+                    ],
+                })],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_mist"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let mist_quad_vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("hybrid-mist-quad-vb"),
+            contents: bytemuck::cast_slice(&MIST_QUAD_VERTS),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let mist_quad_ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("hybrid-mist-quad-ib"),
+            contents: bytemuck::cast_slice(&MIST_QUAD_INDICES),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        let mist_uniform_bufs: [wgpu::Buffer; MIST_LAYER_COUNT] = std::array::from_fn(|i| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&format!("hybrid-mist-uniform-{i}")),
+                size: std::mem::size_of::<MistUniforms>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+        let mist_bind_groups: [wgpu::BindGroup; MIST_LAYER_COUNT] = std::array::from_fn(|i| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(&format!("hybrid-mist-bg-{i}")),
+                layout: &mist_bgl,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: mist_uniform_bufs[i].as_entire_binding(),
+                }],
+            })
+        });
+
         let default_key = GlbSamplerKey::default();
         let default_sampler = create_glb_sampler(device, default_key);
         let mut sampler_cache = HashMap::new();
@@ -648,10 +795,15 @@ impl HybridRenderer {
             wire_mesh_pipeline,
             line_pipeline,
             fx_pipeline,
+            mist_pipeline,
             mesh_bgl,
             sampler_cache,
             line_uniform_buf,
             line_bind_group,
+            mist_quad_vb,
+            mist_quad_ib,
+            mist_uniform_bufs,
+            mist_bind_groups,
             depth_texture: None,
             depth_view: None,
             depth_size: (0, 0),
@@ -1376,6 +1528,7 @@ impl HybridRenderer {
         } else {
             0.0
         };
+        let draw_mist = self.prepare_mist_uniforms(queue, &vp, target_is_srgb);
         let mut draw_list: Vec<(String, String)> = Vec::new();
         if matches!(
             self.view_mode,
@@ -1586,6 +1739,17 @@ impl HybridRenderer {
                 }
             }
 
+            // 2c. Drifting periodic FBM atmospheric mist planes (after splats & blended meshes, before overlays & additive light FX).
+            if draw_mist {
+                pass.set_pipeline(&self.mist_pipeline);
+                pass.set_vertex_buffer(0, self.mist_quad_vb.slice(..));
+                pass.set_index_buffer(self.mist_quad_ib.slice(..), wgpu::IndexFormat::Uint32);
+                for bg in &self.mist_bind_groups {
+                    pass.set_bind_group(0, bg, &[]);
+                    pass.draw_indexed(0..MIST_QUAD_INDICES.len() as u32, 0, 0..1);
+                }
+            }
+
             // 3. Selection boxes, camera path overlays & transformed per-item wireframes
             if let Some(buf) = &line_buf {
                 pass.set_pipeline(&self.line_pipeline);
@@ -1755,6 +1919,72 @@ impl HybridRenderer {
             || label.contains("plant")
             || label.contains("tree")
             || label.contains("hanging")
+    }
+
+    fn prepare_mist_uniforms(&self, queue: &wgpu::Queue, vp: &Mat4, target_is_srgb: f32) -> bool {
+        let mist = &self.effects.mist;
+        let base_density = if mist.density.is_finite() {
+            mist.density.max(0.0)
+        } else {
+            0.35
+        };
+        if !mist.enabled || base_density <= 1e-6 {
+            return false;
+        }
+        let z_near = if mist.depth_near_m.is_finite() && mist.depth_near_m > 0.0 {
+            mist.depth_near_m.max(5.0)
+        } else {
+            15.0
+        };
+        let z_far = if mist.depth_far_m.is_finite() && mist.depth_far_m > 0.0 {
+            mist.depth_far_m.max(z_near + 8.0)
+        } else {
+            (z_near + 8.0).max(90.0)
+        };
+        let y_off = if mist.height_offset_m.is_finite() {
+            mist.height_offset_m
+        } else {
+            0.0
+        };
+        let fov_deg = if self.default_fov_deg.is_finite() && self.default_fov_deg > 1.0 {
+            self.default_fov_deg.clamp(5.0, 140.0)
+        } else {
+            40.0
+        };
+        let fov_rad = fov_deg.to_radians();
+        let aspect = if self.image_hw[0] > 0 && self.image_hw[1] > 0 {
+            self.image_hw[1] as f32 / (self.image_hw[0].max(1) as f32)
+        } else {
+            1.77
+        };
+        let dur = self.effects.loop_duration_s.max(0.5);
+        let cycles = if mist.speed.is_finite() && mist.speed > 0.0 {
+            mist.speed.round().max(1.0)
+        } else {
+            1.0
+        };
+        let phase = (TAU * cycles * self.anim_time_s / dur).rem_euclid(TAU);
+        let vp_arr = vp.to_cols_array_2d();
+        let color = [mist.color_rgb[0], mist.color_rgb[1], mist.color_rgb[2], 1.0];
+        for (i, buf) in self.mist_uniform_bufs.iter().enumerate() {
+            let frac = (i as f32 + 0.35) / MIST_LAYER_COUNT as f32;
+            let z = z_near + (z_far - z_near) * frac;
+            let vis_h = 2.0 * z * (fov_rad * 0.5).tan();
+            let vis_w = vis_h * aspect;
+            // OpenCV (+Y down, +Z forward): glTF (0, y_off + vis_h * 0.04 * (i - 1), -z) -> cv (0, -y, z).
+            let pos_cv = Vec3::new(0.0, -(y_off + vis_h * 0.04 * (i as f32 - 1.0)), z);
+            let scale = Vec3::new(vis_w * 1.35, vis_h * 0.38, 1.0);
+            let model = Mat4::from_translation(pos_cv) * Mat4::from_scale(scale);
+            let layer_density = base_density * (0.45 + 0.25 * frac);
+            let u = MistUniforms {
+                view_proj: vp_arr,
+                model: model.to_cols_array_2d(),
+                params: [phase, layer_density, (i + 1) as f32, target_is_srgb],
+                color,
+            };
+            queue.write_buffer(buf, 0, bytemuck::bytes_of(&u));
+        }
+        true
     }
 
     fn current_phase_rad(&self) -> f32 {

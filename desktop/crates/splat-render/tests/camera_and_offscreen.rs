@@ -2687,3 +2687,58 @@ fn test_water_skips_object_splat_and_hybrid_lazy_loads_flow_and_phase_b() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn test_hybrid_mist_planes_brighten_dark_scene_when_enabled() {
+    use splat_render::{CameraPose, HybridRenderer};
+
+    let mean_luma = |rgba: &[u8]| -> f32 {
+        let pixels = rgba.as_chunks::<4>().0;
+        let sum: f32 = pixels
+            .iter()
+            .map(|px| {
+                0.2126 * f32::from(px[0]) + 0.7152 * f32::from(px[1]) + 0.0722 * f32::from(px[2])
+            })
+            .sum();
+        sum / pixels.len().max(1) as f32
+    };
+
+    let (device, queue) = headless_device_queue();
+    let mut hybrid = HybridRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    hybrid.clear_color = wgpu::Color::BLACK;
+    let pose = CameraPose {
+        position: [0.0, 0.0, 0.0],
+        target: [0.0, 0.0, 20.0],
+        fov_deg: 45.0,
+    };
+    let size = (128, 128);
+
+    hybrid.effects.mist.enabled = false;
+    let mist_off = hybrid
+        .render_offscreen_rgba(&device, &queue, &pose, size)
+        .expect("render mist off");
+
+    hybrid.effects.mist.enabled = true;
+    hybrid.effects.mist.density = 0.0;
+    hybrid.effects.mist.depth_near_m = 5.0;
+    hybrid.effects.mist.depth_far_m = 25.0;
+    hybrid.effects.mist.color_rgb = [0.9, 0.92, 0.95];
+    let mist_zero = hybrid
+        .render_offscreen_rgba(&device, &queue, &pose, size)
+        .expect("render mist zero density");
+    assert_eq!(
+        mist_zero, mist_off,
+        "mist with density=0.0 must match mist disabled"
+    );
+
+    hybrid.effects.mist.density = 0.8;
+    let mist_on = hybrid
+        .render_offscreen_rgba(&device, &queue, &pose, size)
+        .expect("render mist enabled");
+    let luma_off = mean_luma(&mist_off);
+    let luma_on = mean_luma(&mist_on);
+    assert!(
+        luma_on > luma_off + 10.0,
+        "expected enabled mist to brighten dark scene by >10 luma: off={luma_off:.2}, on={luma_on:.2}"
+    );
+}

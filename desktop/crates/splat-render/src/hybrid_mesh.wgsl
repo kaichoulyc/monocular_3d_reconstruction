@@ -276,3 +276,75 @@ fn fs_fx(in: FxOut) -> @location(0) vec4<f32> {
     let col = mix(u_color, vec3<f32>(1.0, 0.99, 0.96), clamp(r3 * 0.55 * (1.0 - along * 0.5), 0.0, 0.65));
     return vec4<f32>(col * alpha, clamp(alpha, 0.0, 1.0));
 }
+
+struct MistUniforms {
+    view_proj: mat4x4<f32>,
+    model: mat4x4<f32>,
+    params: vec4<f32>, // x=phase, y=density, z=layer_seed, w=target_is_srgb
+    color: vec4<f32>,  // rgb=color_rgb (sRGB), a=1.0
+};
+
+@group(0) @binding(0) var<uniform> mist: MistUniforms;
+
+struct MistInput {
+    @location(0) pos: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+};
+
+struct MistOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+fn mist_hash(p: vec2<f32>) -> f32 {
+    return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.5453123);
+}
+
+fn mist_noise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (vec2<f32>(3.0) - 2.0 * f);
+    return mix(
+        mix(mist_hash(i + vec2<f32>(0.0, 0.0)), mist_hash(i + vec2<f32>(1.0, 0.0)), u.x),
+        mix(mist_hash(i + vec2<f32>(0.0, 1.0)), mist_hash(i + vec2<f32>(1.0, 1.0)), u.x),
+        u.y,
+    );
+}
+
+fn mist_fbm(p_in: vec2<f32>) -> f32 {
+    var p = p_in;
+    var v = 0.0;
+    var a = 0.5;
+    for (var i = 0; i < 4; i = i + 1) {
+        v += a * mist_noise(p);
+        p *= 2.03;
+        a *= 0.5;
+    }
+    return v;
+}
+
+@vertex
+fn vs_mist(in: MistInput) -> MistOut {
+    var out: MistOut;
+    out.clip_pos = mist.view_proj * mist.model * vec4<f32>(in.pos, 1.0);
+    out.uv = in.uv;
+    return out;
+}
+
+@fragment
+fn fs_mist(in: MistOut) -> @location(0) vec4<f32> {
+    // Periodic circular drift matching waterFx.js so looping MP4 exports have zero seam.
+    let phase = mist.params.x;
+    let density = mist.params.y;
+    let layer_seed = mist.params.z;
+    let target_is_srgb = mist.params.w;
+    let drift = vec2<f32>(cos(phase), sin(phase) * 0.25) * 0.65;
+    let uv = in.uv * vec2<f32>(4.0, 1.8) + drift + vec2<f32>(layer_seed * 3.1, layer_seed * 1.7);
+    let n = mist_fbm(uv);
+    let v_fade = smoothstep(0.0, 0.35, in.uv.y) * (1.0 - smoothstep(0.25, 1.0, in.uv.y));
+    let h_fade = smoothstep(0.0, 0.15, in.uv.x) * (1.0 - smoothstep(0.85, 1.0, in.uv.x));
+    let alpha = clamp(smoothstep(0.28, 0.85, n) * v_fade * h_fade * density, 0.0, 0.65);
+    let mist_srgb = clamp(mist.color.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    let out_rgb = select(mist_srgb, srgb_to_linear(mist_srgb), target_is_srgb > 0.5);
+    return vec4<f32>(out_rgb, alpha);
+}
