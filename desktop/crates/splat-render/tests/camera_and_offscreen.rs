@@ -1797,3 +1797,295 @@ fn test_hybrid_blended_mesh_does_not_occlude_opaque_mesh_behind() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+fn build_box_glb_bytes(lo_gltf: [f32; 3], hi_gltf: [f32; 3]) -> Vec<u8> {
+    let [x0, y0, z0] = lo_gltf;
+    let [x1, y1, z1] = hi_gltf;
+    let pos = [
+        [x0, y0, z0],
+        [x1, y0, z0],
+        [x1, y1, z0],
+        [x0, y1, z0],
+        [x0, y0, z1],
+        [x1, y0, z1],
+        [x1, y1, z1],
+        [x0, y1, z1],
+    ];
+    let idx: [u32; 36] = [
+        0, 1, 2, 0, 2, 3, // back
+        4, 6, 5, 4, 7, 6, // front
+        0, 4, 5, 0, 5, 1, // bottom
+        3, 2, 6, 3, 6, 7, // top
+        0, 3, 7, 0, 7, 4, // left
+        1, 5, 6, 1, 6, 2, // right
+    ];
+    let mut bin = Vec::new();
+    let (o_p, l_p) = push_vec3s(&mut bin, &pos);
+    let (o_i, l_i) = push_u32s(&mut bin, &idx);
+    let json = format!(
+        r#"{{
+            "asset": {{"version": "2.0"}},
+            "buffers": [{{"byteLength": {}}}],
+            "bufferViews": [
+                {{"buffer": 0, "byteOffset": {o_p}, "byteLength": {l_p}}},
+                {{"buffer": 0, "byteOffset": {o_i}, "byteLength": {l_i}}}
+            ],
+            "accessors": [
+                {{"bufferView": 0, "componentType": 5126, "count": 8, "type": "VEC3", "min": [{x0}, {y0}, {z0}], "max": [{x1}, {y1}, {z1}]}},
+                {{"bufferView": 1, "componentType": 5125, "count": 36, "type": "SCALAR"}}
+            ],
+            "meshes": [{{"primitives": [{{"attributes": {{"POSITION": 0}}, "indices": 1}}]}}],
+            "nodes": [{{"mesh": 0}}],
+            "scenes": [{{"nodes": [0]}}],
+            "scene": 0
+        }}"#,
+        bin.len()
+    );
+    pack_glb_bytes(&json, bin)
+}
+
+fn build_l_shape_glb_bytes() -> Vec<u8> {
+    // In glTF Y-up (mapped to OpenCV via y_cv = -y_gltf, z_cv = -z_gltf):
+    //   vertical arm:   x in [-1.0, -0.2], y_gltf in [-1.0, 1.0] -> y_cv in [-1.0, 1.0]
+    //   horizontal arm: x in [-0.2, 1.0],  y_gltf in [-1.0, -0.2] -> y_cv in [0.2, 1.0]
+    //   empty corner:   x in [-0.2, 1.0],  y_gltf in [-0.2, 1.0] -> y_cv in [-1.0, 0.2]
+    let pos = [
+        // Vertical arm quad
+        [-1.0, -1.0, 0.0],
+        [-0.2, -1.0, 0.0],
+        [-0.2, 1.0, 0.0],
+        [-1.0, 1.0, 0.0],
+        // Horizontal arm quad
+        [-0.2, -1.0, 0.0],
+        [1.0, -1.0, 0.0],
+        [1.0, -0.2, 0.0],
+        [-0.2, -0.2, 0.0],
+    ];
+    let idx: [u32; 12] = [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7];
+    let mut bin = Vec::new();
+    let (o_p, l_p) = push_vec3s(&mut bin, &pos);
+    let (o_i, l_i) = push_u32s(&mut bin, &idx);
+    let json = format!(
+        r#"{{
+            "asset": {{"version": "2.0"}},
+            "buffers": [{{"byteLength": {}}}],
+            "bufferViews": [
+                {{"buffer": 0, "byteOffset": {o_p}, "byteLength": {l_p}}},
+                {{"buffer": 0, "byteOffset": {o_i}, "byteLength": {l_i}}}
+            ],
+            "accessors": [
+                {{"bufferView": 0, "componentType": 5126, "count": 8, "type": "VEC3", "min": [-1, -1, 0], "max": [1, 1, 0]}},
+                {{"bufferView": 1, "componentType": 5125, "count": 12, "type": "SCALAR"}}
+            ],
+            "meshes": [{{"primitives": [{{"attributes": {{"POSITION": 0}}, "indices": 1}}]}}],
+            "nodes": [{{"mesh": 0}}],
+            "scenes": [{{"nodes": [0]}}],
+            "scene": 0
+        }}"#,
+        bin.len()
+    );
+    pack_glb_bytes(&json, bin)
+}
+
+#[test]
+fn test_front_anchored_length_stretch_pins_bounds_min_z() {
+    use splat_render::{CameraPose, HybridRenderer};
+
+    let tmp_dir = std::env::temp_dir().join("splat_render_front_anchor_stretch_test");
+    let obj_dir = tmp_dir.join("objects");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&obj_dir).unwrap();
+
+    // glTF z in [-6.0, -4.0] maps to OpenCV z in [4.0, 6.0].
+    std::fs::write(
+        obj_dir.join("box.glb"),
+        build_box_glb_bytes([-1.0, -1.0, -6.0], [1.0, 1.0, -4.0]),
+    )
+    .unwrap();
+    let manifest_path = tmp_dir.join("scene.json");
+    std::fs::write(
+        &manifest_path,
+        r#"{
+            "schema_version": 1,
+            "objects": [{
+                "id": "box_0",
+                "label": "car",
+                "glb_file": "objects/box.glb",
+                "depth_m": 5.0,
+                "display": "mesh"
+            }]
+        }"#,
+    )
+    .unwrap();
+
+    let (device, queue) = headless_device_queue();
+    let mut hybrid = HybridRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    hybrid
+        .load_scene_json(&device, &queue, &manifest_path)
+        .expect("load box scene");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    assert!(
+        (hybrid.items[0].z_front - 4.0).abs() < 1e-4,
+        "missing z_front must anchor at mesh.bounds_min[2]=4.0, got {}",
+        hybrid.items[0].z_front
+    );
+
+    hybrid.items[0].length_factor = 1.5;
+    let (w_lo, w_hi) = hybrid.item_world_bounds(&hybrid.items[0]);
+    assert!(
+        (w_lo[2] - 4.0).abs() < 1e-4,
+        "front face min[2] must stay pinned at 4.0, got {w_lo:?}"
+    );
+    assert!(
+        (w_hi[2] - 7.0).abs() < 1e-4,
+        "back face max[2] must extend to 7.0, got {w_hi:?}"
+    );
+
+    // Side ray at z = 6.8 must hit the stretched box tail.
+    let side_pose = CameraPose {
+        position: [5.0, 0.0, 6.8],
+        target: [0.0, 0.0, 6.8],
+        fov_deg: 45.0,
+    };
+    assert_eq!(
+        hybrid
+            .pick_object(&side_pose, (640, 480), [0.5, 0.5])
+            .as_deref(),
+        Some("box_0")
+    );
+}
+
+#[test]
+fn test_pick_object_triangle_precision_and_mode_gating() {
+    use glam::{Mat4, Vec3, Vec4};
+    use splat_render::{CameraPose, HybridRenderer, HybridViewMode, ObjectDisplayMode};
+
+    let tmp_dir = std::env::temp_dir().join("splat_render_l_shape_pick_test");
+    let obj_dir = tmp_dir.join("objects");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&obj_dir).unwrap();
+    std::fs::write(obj_dir.join("l_shape.glb"), build_l_shape_glb_bytes()).unwrap();
+
+    let manifest_path = tmp_dir.join("scene.json");
+    std::fs::write(
+        &manifest_path,
+        r#"{
+            "schema_version": 1,
+            "instances": [{
+                "id": "l_shape_0",
+                "label": "prop",
+                "hero_glb": "objects/l_shape.glb",
+                "position_cv": [0.0, 0.0, 10.0],
+                "scale": [2.0, 1.0, 1.5],
+                "yaw_deg": 35.0,
+                "depth_m": 10.0,
+                "display": "mesh"
+            }]
+        }"#,
+    )
+    .unwrap();
+
+    let (device, queue) = headless_device_queue();
+    let mut hybrid = HybridRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    hybrid
+        .load_scene_json(&device, &queue, &manifest_path)
+        .expect("load L-shape scene");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    let model = Mat4::from_translation(Vec3::new(0.0, 0.0, 10.0))
+        * Mat4::from_rotation_y(35.0_f32.to_radians())
+        * Mat4::from_scale(Vec3::new(2.0, 1.0, 1.5));
+    let pose = CameraPose {
+        position: [0.0, 0.0, 0.0],
+        target: [0.0, 0.0, 10.0],
+        fov_deg: 45.0,
+    };
+    let size = (640, 480);
+    let vp = HybridRenderer::view_proj_matrix(&pose, size.0, size.1);
+    let project_local = |local_cv: [f32; 3]| -> ([f32; 3], [f32; 2]) {
+        let world = model.transform_point3(Vec3::from_array(local_cv));
+        let clip: Vec4 = vp * world.extend(1.0);
+        let ndc = clip.truncate() / clip.w;
+        (world.to_array(), [ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5])
+    };
+
+    let (_, vert_arm_xy) = project_local([-0.6, -0.5, 0.0]);
+    let (_, horiz_arm_xy) = project_local([0.5, 0.6, 0.0]);
+    let (empty_corner_world, empty_corner_xy) = project_local([0.5, -0.5, 0.0]);
+
+    let (w_lo, w_hi) = hybrid.item_world_bounds(&hybrid.items[0]);
+    for axis in 0..3 {
+        assert!(
+            empty_corner_world[axis] >= w_lo[axis] && empty_corner_world[axis] <= w_hi[axis],
+            "empty corner {empty_corner_world:?} must lie inside world AABB {w_lo:?}..{w_hi:?}"
+        );
+    }
+
+    hybrid.selected_id = Some("l_shape_0".to_string());
+    assert_eq!(
+        hybrid.pick_object(&pose, size, vert_arm_xy).as_deref(),
+        Some("l_shape_0"),
+        "ray hitting rotated vertical arm must pick l_shape_0"
+    );
+    assert_eq!(
+        hybrid.pick_object(&pose, size, horiz_arm_xy).as_deref(),
+        Some("l_shape_0"),
+        "ray hitting rotated horizontal arm must pick l_shape_0"
+    );
+    assert_eq!(
+        hybrid.pick_object(&pose, size, empty_corner_xy),
+        None,
+        "ray through empty concave AABB corner must miss"
+    );
+    assert!(hybrid.project_active_tag(&pose, size).is_some());
+    assert_eq!(hybrid.overlay_line_count(), 24);
+
+    // Meshes mode keeps picking, tag, and AABB overlay active.
+    hybrid.view_mode = HybridViewMode::Meshes;
+    assert_eq!(
+        hybrid.pick_object(&pose, size, vert_arm_xy).as_deref(),
+        Some("l_shape_0")
+    );
+    assert!(hybrid.project_active_tag(&pose, size).is_some());
+    assert_eq!(hybrid.overlay_line_count(), 24);
+
+    // Street & Fused view modes gate picking, tag, and object AABB lines.
+    for mode in [HybridViewMode::Street, HybridViewMode::Fused] {
+        hybrid.view_mode = mode;
+        assert_eq!(
+            hybrid.pick_object(&pose, size, vert_arm_xy),
+            None,
+            "view_mode={mode:?} must disable object picking"
+        );
+        assert!(
+            hybrid.project_active_tag(&pose, size).is_none(),
+            "view_mode={mode:?} must hide active tag"
+        );
+        assert_eq!(
+            hybrid.overlay_line_count(),
+            0,
+            "view_mode={mode:?} must hide object AABB lines"
+        );
+    }
+
+    // Splat & Off display modes gate picking, tag, and object AABB lines even in Hybrid mode.
+    hybrid.view_mode = HybridViewMode::Hybrid;
+    for disp in [ObjectDisplayMode::Splat, ObjectDisplayMode::Off] {
+        hybrid.items[0].display = disp;
+        assert_eq!(
+            hybrid.pick_object(&pose, size, vert_arm_xy),
+            None,
+            "display={disp:?} must disable object picking"
+        );
+        assert!(
+            hybrid.project_active_tag(&pose, size).is_none(),
+            "display={disp:?} must hide active tag"
+        );
+        assert_eq!(
+            hybrid.overlay_line_count(),
+            0,
+            "display={disp:?} must hide object AABB lines"
+        );
+    }
+}

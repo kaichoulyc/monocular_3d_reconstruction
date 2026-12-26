@@ -186,7 +186,6 @@ struct GpuPrimitive {
     has_texture: bool,
     vertex_count: usize,
     first_normal_cv: [f32; 3],
-    #[allow(dead_code)] // Consumed by Task 4 Möller–Trumbore ray picker.
     triangles: Vec<[[f32; 3]; 3]>,
 }
 
@@ -814,6 +813,9 @@ impl HybridRenderer {
                 if let Some(mesh) = self.ensure_glb_loaded(device, queue, &base_dir, glb_rel) {
                     item.bounds_min = mesh.bounds_min;
                     item.bounds_max = mesh.bounds_max;
+                    if obj.z_front.is_none() {
+                        item.z_front = mesh.bounds_min[2];
+                    }
                 }
             }
             self.items.push(item);
@@ -1153,8 +1155,7 @@ impl HybridRenderer {
         }
 
         let vp = Self::view_proj_matrix(pose, width, height);
-        let loop_dur = self.effects.loop_duration_s.max(0.5);
-        let phase_rad = TAU * (self.anim_time_s / loop_dur);
+        let phase_rad = self.current_phase_rad();
 
         // Prepare splat FX lights and uniforms (matching lightFx.js + splatEffectsDyno.js).
         let fx_lights = build_fx_lights(&self.effects.lights, phase_rad, self.effects.light_boost);
@@ -1310,10 +1311,11 @@ impl HybridRenderer {
                         ]
                     })
                     .unwrap_or([1.0, 1.0, 1.0, 1.0]);
+                let (w_lo, w_hi) = self.item_world_bounds(item);
                 let item_center = Vec3::new(
-                    0.5 * (item.bounds_min[0] + item.bounds_max[0]),
-                    0.5 * (item.bounds_min[1] + item.bounds_max[1]),
-                    0.5 * (item.bounds_min[2] + item.bounds_max[2]),
+                    0.5 * (w_lo[0] + w_hi[0]),
+                    0.5 * (w_lo[1] + w_hi[1]),
+                    0.5 * (w_lo[2] + w_hi[2]),
                 );
                 let (pt_count, pt_pos, pt_col) = select_item_point_lights(
                     &self.effects.lights,
@@ -1607,6 +1609,45 @@ impl HybridRenderer {
             || label.contains("hanging")
     }
 
+    fn current_phase_rad(&self) -> f32 {
+        let loop_dur = self.effects.loop_duration_s.max(0.5);
+        TAU * (self.anim_time_s / loop_dur)
+    }
+
+    /// Return the live world-space OpenCV AABB for `item` after model transform, stretch, and sway.
+    pub fn item_world_bounds(&self, item: &HybridItemState) -> ([f32; 3], [f32; 3]) {
+        let mesh_bounds = item
+            .glb_rel
+            .as_deref()
+            .and_then(|rel| self.mesh_cache.get(rel))
+            .map(|m| (m.bounds_min, m.bounds_max));
+        let (lo, hi) = match mesh_bounds {
+            Some(b) => b,
+            None if item.is_instance => return (item.bounds_min, item.bounds_max),
+            None => (item.bounds_min, item.bounds_max),
+        };
+        let model = self.item_model_matrix(item, self.current_phase_rad());
+        let mut w_lo = [f32::INFINITY; 3];
+        let mut w_hi = [f32::NEG_INFINITY; 3];
+        for x in [lo[0], hi[0]] {
+            for y in [lo[1], hi[1]] {
+                for z in [lo[2], hi[2]] {
+                    let p = model.transform_point3(Vec3::new(x, y, z));
+                    for axis in 0..3 {
+                        w_lo[axis] = w_lo[axis].min(p[axis]);
+                        w_hi[axis] = w_hi[axis].max(p[axis]);
+                    }
+                }
+            }
+        }
+        (w_lo, w_hi)
+    }
+
+    /// Return the number of overlay line vertices (object AABBs and camera path) for the current state.
+    pub fn overlay_line_count(&self) -> usize {
+        self.build_overlay_lines().len()
+    }
+
     fn build_overlay_lines(&self) -> Vec<LineVertex> {
         let mut out = Vec::new();
         let acc = [
@@ -1622,15 +1663,30 @@ impl HybridRenderer {
             0.45,
         ];
 
-        if let Some(sel_id) = &self.selected_id {
-            if let Some(item) = self.items.iter().find(|i| &i.id == sel_id) {
-                push_aabb_lines(&mut out, item.bounds_min, item.bounds_max, acc);
+        if matches!(
+            self.view_mode,
+            HybridViewMode::Hybrid | HybridViewMode::Meshes
+        ) {
+            if let Some(sel_id) = &self.selected_id {
+                if let Some(item) = self
+                    .items
+                    .iter()
+                    .find(|i| &i.id == sel_id && i.display == ObjectDisplayMode::Mesh)
+                {
+                    let (lo, hi) = self.item_world_bounds(item);
+                    push_aabb_lines(&mut out, lo, hi, acc);
+                }
             }
-        }
-        if let Some(hov_id) = &self.hovered_id {
-            if self.selected_id.as_deref() != Some(hov_id.as_str()) {
-                if let Some(item) = self.items.iter().find(|i| &i.id == hov_id) {
-                    push_aabb_lines(&mut out, item.bounds_min, item.bounds_max, hov);
+            if let Some(hov_id) = &self.hovered_id {
+                if self.selected_id.as_deref() != Some(hov_id.as_str()) {
+                    if let Some(item) = self
+                        .items
+                        .iter()
+                        .find(|i| &i.id == hov_id && i.display == ObjectDisplayMode::Mesh)
+                    {
+                        let (lo, hi) = self.item_world_bounds(item);
+                        push_aabb_lines(&mut out, lo, hi, hov);
+                    }
                 }
             }
         }
@@ -1796,13 +1852,19 @@ impl HybridRenderer {
         out
     }
 
-    /// CPU ray-AABB picking returning the closest hit item ID.
+    /// Live ray-AABB broad-phase + Möller–Trumbore triangle picking returning the closest hit item ID.
     pub fn pick_object(
         &self,
         pose: &CameraPose,
         size: (u32, u32),
         norm_xy: [f32; 2],
     ) -> Option<String> {
+        if !matches!(
+            self.view_mode,
+            HybridViewMode::Hybrid | HybridViewMode::Meshes
+        ) {
+            return None;
+        }
         let vp = Self::view_proj_matrix(pose, size.0, size.1);
         let inv_vp = vp.inverse();
         let ndc_x = norm_xy[0] * 2.0 - 1.0;
@@ -1812,13 +1874,53 @@ impl HybridRenderer {
         let orig = near4.truncate() / near4.w.max(1e-6);
         let far = far4.truncate() / far4.w.max(1e-6);
         let dir = (far - orig).normalize_or(Vec3::Z);
+        let phase_rad = self.current_phase_rad();
 
         let mut best: Option<(f32, &str)> = None;
         for item in &self.items {
-            if item.display == ObjectDisplayMode::Off {
+            if item.display != ObjectDisplayMode::Mesh {
                 continue;
             }
-            if let Some(t) = ray_aabb_intersect(orig, dir, item.bounds_min, item.bounds_max) {
+            let (w_lo, w_hi) = self.item_world_bounds(item);
+            let Some(aabb_t) = ray_aabb_intersect(orig, dir, w_lo, w_hi) else {
+                continue;
+            };
+            if best.is_some_and(|(bt, _)| aabb_t >= bt) {
+                continue;
+            }
+            let hit_t = if let Some(mesh) = item
+                .glb_rel
+                .as_deref()
+                .and_then(|rel| self.mesh_cache.get(rel))
+            {
+                let model = self.item_model_matrix(item, phase_rad);
+                let det = model.determinant();
+                if !det.is_finite() || det.abs() <= 1e-8 {
+                    continue;
+                }
+                let inv_model = model.inverse();
+                let local_orig = inv_model.transform_point3(orig);
+                let local_dir_raw = inv_model.transform_vector3(dir);
+                let local_dir_len = local_dir_raw.length();
+                if !local_dir_len.is_finite() || local_dir_len <= 1e-8 {
+                    continue;
+                }
+                let local_dir = local_dir_raw / local_dir_len;
+                let mut best_local: Option<f32> = None;
+                for prim in &mesh.primitives {
+                    for &tri in &prim.triangles {
+                        if let Some(t) = ray_triangle_moller_trumbore(local_orig, local_dir, tri) {
+                            if best_local.is_none_or(|bt| t < bt) {
+                                best_local = Some(t);
+                            }
+                        }
+                    }
+                }
+                best_local.map(|t| t / local_dir_len)
+            } else {
+                Some(aabb_t)
+            };
+            if let Some(t) = hit_t {
                 if best.is_none_or(|(bt, _)| t < bt) {
                     best = Some((t, &item.id));
                 }
@@ -1829,6 +1931,12 @@ impl HybridRenderer {
 
     /// Project the active selected or hovered object's label anchor into viewport pixel coordinates.
     pub fn project_active_tag(&self, pose: &CameraPose, size: (u32, u32)) -> Option<ProjectedTag> {
+        if !matches!(
+            self.view_mode,
+            HybridViewMode::Hybrid | HybridViewMode::Meshes
+        ) {
+            return None;
+        }
         let (id, selected) = if let Some(sel) = &self.selected_id {
             (sel, true)
         } else if let Some(hov) = &self.hovered_id {
@@ -1837,11 +1945,11 @@ impl HybridRenderer {
             return None;
         };
         let item = self.items.iter().find(|i| &i.id == id)?;
-        let anchor = Vec3::new(
-            0.5 * (item.bounds_min[0] + item.bounds_max[0]),
-            item.bounds_min[1],
-            0.5 * (item.bounds_min[2] + item.bounds_max[2]),
-        );
+        if item.display != ObjectDisplayMode::Mesh {
+            return None;
+        }
+        let (lo, hi) = self.item_world_bounds(item);
+        let anchor = Vec3::new(0.5 * (lo[0] + hi[0]), lo[1], 0.5 * (lo[2] + hi[2]));
         let vp = Self::view_proj_matrix(pose, size.0, size.1);
         let clip = vp * anchor.extend(1.0);
         if clip.w <= 0.01 {
@@ -2146,6 +2254,33 @@ fn ray_aabb_intersect(orig: Vec3, dir: Vec3, lo: [f32; 3], hi: [f32; 3]) -> Opti
         }
     }
     Some(tmin)
+}
+
+fn ray_triangle_moller_trumbore(orig: Vec3, dir: Vec3, tri: [[f32; 3]; 3]) -> Option<f32> {
+    const EPS: f32 = 1e-7;
+    let v0 = Vec3::from_array(tri[0]);
+    let v1 = Vec3::from_array(tri[1]);
+    let v2 = Vec3::from_array(tri[2]);
+    let edge1 = v1 - v0;
+    let edge2 = v2 - v0;
+    let h = dir.cross(edge2);
+    let a = edge1.dot(h);
+    if a.abs() < EPS {
+        return None;
+    }
+    let f = 1.0 / a;
+    let s = orig - v0;
+    let u = f * s.dot(h);
+    if !(0.0..=1.0).contains(&u) {
+        return None;
+    }
+    let q = s.cross(edge1);
+    let v = f * dir.dot(q);
+    if v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    let t = f * edge2.dot(q);
+    (t > EPS).then_some(t)
 }
 
 fn resolve_safe_rel(base_dir: &Path, rel: &str) -> Option<PathBuf> {

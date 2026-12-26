@@ -325,12 +325,8 @@ impl ViewportResources {
             return;
         };
         let (_, cur_pos, _) = free_orbit_camera_pose(&state.free_camera);
-        let pose = compute_fly_to_pose(
-            item.bounds_min,
-            item.bounds_max,
-            cur_pos,
-            state.free_camera.fov_deg,
-        );
+        let (bounds_min, bounds_max) = hyb.item_world_bounds(item);
+        let pose = compute_fly_to_pose(bounds_min, bounds_max, cur_pos, state.free_camera.fov_deg);
         let dx = pose.target[0] - pose.position[0];
         let dy = pose.target[1] - pose.position[1];
         let dz = pose.target[2] - pose.position[2];
@@ -1231,7 +1227,7 @@ fn render_hybrid_stage(
         }
 
         // Hover & click raycast picking
-        if let Some(hp) = resp.hover_pos() {
+        if let Some(hp) = resp.hover_pos().filter(|_| resp.hovered()) {
             let nxy = [
                 (hp.x - rect.left()) / rect.width().max(1.0),
                 (hp.y - rect.top()) / rect.height().max(1.0),
@@ -1243,6 +1239,9 @@ fn render_hybrid_stage(
                 state.hybrid_ui.selected_id = hyb.hovered_id.clone();
                 hyb.selected_id = state.hybrid_ui.selected_id.clone();
             }
+        } else {
+            state.hybrid_ui.hovered_id = None;
+            hyb.hovered_id = None;
         }
 
         if let Ok(view) =
