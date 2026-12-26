@@ -12,16 +12,42 @@ use egui::{
 use splat_core::Spv1Scene;
 use splat_render::{
     apply_axis_preset, clamp_dpr, clamp_pan, clamp_scene_tilt, clamp_zoom, compute_fly_to_pose,
-    fit_scale, free_orbit_camera_pose, pan_free_camera, wrap_angle_delta, zoom_around_point,
-    AxisPreset, CameraMode, CameraPose, CameraState, FreeCameraState, HybridRenderer,
-    SplatRenderer, MAX_FREE_PITCH, MAX_ZOOM, MIN_ZOOM,
+    fit_scale, framed_to_free, free_orbit_camera_pose, free_to_framed, pan_free_camera,
+    world_to_camera_matrix, wrap_angle_delta, zoom_around_point, AxisPreset, CameraMode,
+    CameraPose, CameraState, FreeCameraState, HybridRenderer, SplatRenderer, MAX_FREE_PITCH,
+    MAX_ZOOM, MIN_ZOOM,
 };
 
 use crate::mask_canvas::{MaskInteractionMode, MaskTool, MaskView};
 use crate::state::{AppState, StageView, ViewTab, WorkerCommand};
 use crate::theme::{glass_pill_frame, paint_viewfinder_ticks, stroke_inside, StudioPalette};
 use crate::ui::model_setup::render_model_setup;
+use crate::ui::telemetry_bar::{format_splat_count, hybrid_telemetry_parts};
 use crate::worker::WorkerHandle;
+
+/// Project the 6 OpenCV cardinal axis directions into camera space, sorted by ascending `z`
+/// (`-Z` faces the viewer in OpenCV, so draw in reverse for painter's order).
+pub fn project_axis_gizmo_axes(yaw: f32, pitch: f32) -> [(AxisPreset, [f32; 3]); 6] {
+    let cols = world_to_camera_matrix(yaw, pitch).to_cols_array_2d();
+    let mut axes = [
+        (AxisPreset::Right, [1.0_f32, 0.0, 0.0]),
+        (AxisPreset::Left, [-1.0, 0.0, 0.0]),
+        (AxisPreset::Bottom, [0.0, 1.0, 0.0]),
+        (AxisPreset::Top, [0.0, -1.0, 0.0]),
+        (AxisPreset::Front, [0.0, 0.0, -1.0]),
+        (AxisPreset::Back, [0.0, 0.0, 1.0]),
+    ];
+    for (_, dir) in &mut axes {
+        let [x, y, z] = *dir;
+        *dir = [
+            cols[0][0] * x + cols[1][0] * y + cols[2][0] * z,
+            cols[0][1] * x + cols[1][1] * y + cols[2][1] * z,
+            cols[0][2] * x + cols[1][2] * y + cols[2][2] * z,
+        ];
+    }
+    axes.sort_by(|a, b| a.1[2].total_cmp(&b.1[2]));
+    axes
+}
 
 /// Contain-fit a `(scene_w, scene_h)` frame centered inside `viewport`.
 pub fn framed_photo_rect(viewport: Rect, scene_w: u32, scene_h: u32) -> Rect {
@@ -445,13 +471,13 @@ pub fn render_viewport_stage(
             }
 
             // Top-left frosted optical telemetry pill
-            render_telemetry_pill(ui, pal, stage_rect, state);
+            render_telemetry_pill(ui, pal, stage_rect, state, res);
 
-            // Top-right Axis Gizmo for Free 3D / Hybrid
+            // Top-right 3D Axis Gizmo for Free 3D / Hybrid
             if state.view_tab == ViewTab::Hybrid
                 || (state.view_tab == ViewTab::Scene && state.camera_mode == CameraMode::Free3D)
             {
-                render_axis_gizmo(ui, pal, stage_rect, state);
+                render_axis_gizmo_3d(ui, pal, stage_rect, state, res);
             }
 
             // Bottom floating glass HUD pill
@@ -1150,6 +1176,16 @@ fn render_hybrid_stage(
         if let Ok(view) =
             hyb.render_to_color_view(&rs.device, &rs.queue, &pose, (px_w, px_h), false)
         {
+            let dt = ui.input(|i| i.predicted_dt);
+            if dt.is_finite() && dt > 1e-4 {
+                let inst_fps = (1.0 / dt).clamp(0.0, 1000.0);
+                state.hybrid_ui.fps =
+                    if state.hybrid_ui.fps > 0.0 && state.hybrid_ui.fps.is_finite() {
+                        0.85 * state.hybrid_ui.fps + 0.15 * inst_fps
+                    } else {
+                        inst_fps
+                    };
+            }
             match (res.hybrid_tex_id, res.hybrid_tex_size == (px_w, px_h)) {
                 (Some(id), true) => {
                     ui.painter().image(
@@ -1243,6 +1279,7 @@ fn render_telemetry_pill(
     pal: &StudioPalette,
     stage_rect: Rect,
     state: &AppState,
+    res: &ViewportResources,
 ) {
     let view_lbl = match state.view_tab {
         ViewTab::Photo => "PHOTO",
@@ -1257,9 +1294,9 @@ fn render_telemetry_pill(
         },
         ViewTab::Hybrid => "HYBRID 3D",
     };
-    let pos = stage_rect.left_top() + Vec2::new(18.0, 18.0);
     egui::Area::new(egui::Id::unique("stage_telemetry_pill"))
-        .fixed_pos(pos)
+        .constrain_to(stage_rect)
+        .anchor(egui::Align2::LEFT_TOP, egui::vec2(18.0, 18.0))
         .show(ui.ctx(), |ui| {
             glass_pill_frame(pal, 14, 10, 4).show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -1270,61 +1307,290 @@ fn render_telemetry_pill(
                             .strong()
                             .color(pal.accent),
                     );
-                    if let Some((w, h)) = state.active_photo_dims {
-                        ui.label(
-                            RichText::new(format!("{w}×{h}"))
-                                .monospace()
-                                .size(10.0)
-                                .color(pal.muted),
-                        );
-                    }
-                    if let Some(spv) = state.active_spv1() {
-                        ui.label(
-                            RichText::new(format!("{} splats", spv.count))
-                                .monospace()
-                                .size(10.0)
-                                .color(pal.muted),
-                        );
+                    if state.view_tab == ViewTab::Hybrid {
+                        let splat_count = res
+                            .hybrid
+                            .as_ref()
+                            .map(|h| h.street_splat_count())
+                            .unwrap_or(0);
+                        for seg in hybrid_telemetry_parts(
+                            state.free_camera.fov_deg,
+                            splat_count,
+                            state.hybrid_ui.items.len(),
+                            state.hybrid_ui.fps,
+                        ) {
+                            ui.label(RichText::new("·").size(10.0).color(pal.border_strong));
+                            ui.label(RichText::new(seg).monospace().size(10.0).color(pal.muted));
+                        }
+                    } else {
+                        if let Some((w, h)) = state.active_photo_dims {
+                            ui.label(
+                                RichText::new(format!("{w}×{h}"))
+                                    .monospace()
+                                    .size(10.0)
+                                    .color(pal.muted),
+                            );
+                        }
+                        if let Some(spv) = state.active_spv1() {
+                            ui.label(
+                                RichText::new(format_splat_count(spv.count as u32))
+                                    .monospace()
+                                    .size(10.0)
+                                    .color(pal.muted),
+                            );
+                        }
                     }
                 });
             });
         });
 }
 
-fn render_axis_gizmo(
+fn axis_preset_style(preset: AxisPreset) -> (Color32, &'static str, &'static str, bool) {
+    match preset {
+        AxisPreset::Right => (Color32::from_rgb(239, 68, 68), "X", "Right (+X)", true),
+        AxisPreset::Left => (Color32::from_rgb(239, 68, 68), "-X", "Left (-X)", false),
+        AxisPreset::Top => (Color32::from_rgb(34, 197, 94), "Y", "Top (-Y up)", true),
+        AxisPreset::Bottom => (
+            Color32::from_rgb(34, 197, 94),
+            "-Y",
+            "Bottom (+Y down)",
+            false,
+        ),
+        AxisPreset::Front => (Color32::from_rgb(59, 130, 246), "Z", "Front (-Z)", true),
+        AxisPreset::Back => (Color32::from_rgb(59, 130, 246), "-Z", "Back (+Z)", false),
+        AxisPreset::Home => (Color32::WHITE, "H", "Home", true),
+    }
+}
+
+fn render_axis_gizmo_3d(
     ui: &mut egui::Ui,
     pal: &StudioPalette,
     stage_rect: Rect,
-    state: &mut AppState,
+    state: &AppState,
+    res: &mut ViewportResources,
 ) {
-    let pos = stage_rect.right_top() + Vec2::new(-18.0 - 110.0, 18.0);
+    let axes = project_axis_gizmo_axes(state.free_camera.yaw, state.free_camera.pitch);
     egui::Area::new(egui::Id::unique("stage_axis_gizmo"))
-        .fixed_pos(pos)
+        .constrain_to(stage_rect)
+        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16.0, 16.0))
         .show(ui.ctx(), |ui| {
-            glass_pill_frame(pal, 8, 6, 4).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    for (preset, lbl) in [
-                        (AxisPreset::Front, "F"),
-                        (AxisPreset::Right, "R"),
-                        (AxisPreset::Top, "T"),
-                        (AxisPreset::Back, "B"),
-                        (AxisPreset::Left, "L"),
-                    ] {
-                        if ui.small_button(lbl).on_hover_text("Snap view").clicked() {
-                            let fov = state.free_camera.fov_deg;
-                            let mut next = apply_axis_preset(
-                                preset,
-                                state.free_camera.target,
-                                state.free_camera.distance,
-                            );
-                            next.fov_deg = fov;
-                            state.free_camera = next;
+            glass_pill_frame(pal, 10, 6, 6).show(ui, |ui| {
+                let side = 64.0;
+                let radius = 21.0;
+                let (gizmo_rect, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
+                let center = gizmo_rect.center();
+                let cap_pos = |dir: [f32; 3]| {
+                    Pos2::new(center.x + dir[0] * radius, center.y + dir[1] * radius)
+                };
+
+                // Hit-test front-to-back (ascending OpenCV z: smallest z is closest to viewer).
+                let hit_preset = |pt: Pos2| -> Option<AxisPreset> {
+                    axes.iter().find_map(|&(preset, dir)| {
+                        let (_, _, _, primary) = axis_preset_style(preset);
+                        let cap_r = if primary { 6.5 } else { 5.0 };
+                        (pt.distance(cap_pos(dir)) <= cap_r + 3.0).then_some(preset)
+                    })
+                };
+                let hovered = resp.hover_pos().and_then(hit_preset);
+                if hovered.is_some() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+
+                // Draw back-to-front (descending OpenCV z: farthest away drawn first).
+                let painter = ui.painter();
+                for &(preset, dir) in axes.iter().rev() {
+                    let (base_col, label, _, primary) = axis_preset_style(preset);
+                    let is_hovered = hovered == Some(preset);
+                    let front_facing = dir[2] <= 0.0;
+                    let alpha = if is_hovered {
+                        1.0
+                    } else if primary {
+                        if front_facing {
+                            0.95
+                        } else {
+                            0.55
                         }
+                    } else if front_facing {
+                        0.68
+                    } else {
+                        0.38
+                    };
+                    let col = base_col.gamma_multiply(alpha);
+                    let end = cap_pos(dir);
+                    let line_w = if primary || is_hovered { 1.75 } else { 1.2 };
+                    let cap_r =
+                        if primary { 6.5 } else { 5.0 } + if is_hovered { 1.0 } else { 0.0 };
+
+                    painter.line_segment([center, end], Stroke::new(line_w, col));
+                    if primary || is_hovered {
+                        painter.circle_filled(end, cap_r, col);
+                        painter.text(
+                            end,
+                            egui::Align2::CENTER_CENTER,
+                            label,
+                            egui::FontId::proportional(if primary { 8.0 } else { 6.8 }),
+                            Color32::WHITE,
+                        );
+                    } else {
+                        painter.circle_filled(end, cap_r, pal.panel.gamma_multiply(0.85));
+                        painter.circle_stroke(end, cap_r, Stroke::new(1.25, col));
                     }
-                });
+                }
+                painter.circle_filled(center, 2.2, pal.text.gamma_multiply(0.7));
+
+                if resp.clicked() {
+                    if let Some(preset) = resp.interact_pointer_pos().and_then(hit_preset) {
+                        let fov = state.free_camera.fov_deg;
+                        let mut next = apply_axis_preset(
+                            preset,
+                            state.free_camera.target,
+                            state.free_camera.distance,
+                        );
+                        next.fov_deg = fov;
+                        res.fly_anim = Some((next, 0.0));
+                        ui.ctx().request_repaint();
+                    }
+                }
+
+                let tooltip = hovered
+                    .map(|p| format!("Snap to {} view", axis_preset_style(p).2))
+                    .unwrap_or_else(|| "Click an axis cap to snap camera".to_string());
+                resp.on_hover_text(tooltip);
             });
         });
+}
+
+fn switch_splat_camera_mode(state: &mut AppState, target: CameraMode) {
+    if target == state.camera_mode {
+        return;
+    }
+    if target == CameraMode::Free3D {
+        let (h, focal, focus_center) = if let Some(spv) = state.active_spv1() {
+            let fc = spv
+                .focus_center
+                .filter(|c| c.iter().all(|v| v.is_finite()))
+                .unwrap_or([0.0, 0.0, spv.center_depth.max(0.05)]);
+            (spv.height, spv.focal, fc)
+        } else {
+            (720, 1000.0, [0.0, 0.0, 2.0])
+        };
+        state.free_camera = framed_to_free(&state.camera, focus_center, h, focal);
+    } else if let Some(spv) = state.active_spv1() {
+        let fc = spv
+            .focus_center
+            .filter(|c| c.iter().all(|v| v.is_finite()))
+            .unwrap_or([0.0, 0.0, spv.center_depth.max(0.05)]);
+        let mut next = free_to_framed(&state.free_camera, fc, spv.width, spv.height, spv.focal);
+        let (y, p) = clamp_scene_tilt(
+            state.free_camera.yaw,
+            state.free_camera.pitch,
+            spv.width,
+            spv.height,
+            spv.focal,
+            spv.max_tilt_deg,
+        );
+        next.yaw = y;
+        next.pitch = p;
+        state.camera = next;
+    }
+    state.camera_mode = target;
+}
+
+fn apply_hud_zoom(state: &mut AppState, factor: f32) {
+    match state.camera_mode {
+        CameraMode::Framed => {
+            let (z, p) = zoom_around_point(state.camera.pan, state.camera.zoom, factor, [0.0, 0.0]);
+            state.camera.zoom = z.clamp(MIN_ZOOM, MAX_ZOOM);
+            state.camera.pan = p;
+        }
+        CameraMode::Free3D => {
+            state.free_camera.distance = (state.free_camera.distance / factor).clamp(0.05, 2000.0);
+        }
+    }
+}
+
+fn reset_hud_zoom(state: &mut AppState) {
+    match state.camera_mode {
+        CameraMode::Framed => {
+            state.camera.zoom = 1.0;
+            state.camera.pan = [0.0, 0.0];
+        }
+        CameraMode::Free3D => {
+            state.free_camera.distance = state.home_free_camera().distance.max(0.05);
+        }
+    }
+}
+
+fn hud_toggle_button(
+    ui: &mut egui::Ui,
+    pal: &StudioPalette,
+    label: &str,
+    active: bool,
+    enabled: bool,
+) -> egui::Response {
+    let fg = if active { pal.accent } else { pal.text };
+    let fill = if active {
+        pal.accent_soft
+    } else {
+        Color32::TRANSPARENT
+    };
+    let stroke = if active {
+        Stroke::new(1.0, pal.accent_border)
+    } else {
+        Stroke::NONE
+    };
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(RichText::new(label).size(10.5).color(fg))
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(egui::CornerRadius::same(10)),
+    )
+}
+
+fn render_compare_overlay_control(
+    ui: &mut egui::Ui,
+    pal: &StudioPalette,
+    state: &mut AppState,
+    enabled: bool,
+) {
+    let pct = (state.compare_opacity.clamp(0.0, 1.0) * 100.0).round() as u32;
+    if ui
+        .add_enabled(
+            enabled,
+            egui::Button::new(
+                RichText::new(format!("Overlay {pct}%"))
+                    .monospace()
+                    .size(10.0)
+                    .color(if enabled { pal.muted } else { pal.control }),
+            )
+            .frame(false),
+        )
+        .on_hover_text("Toggle original photo compare overlay (C)")
+        .clicked()
+    {
+        state.compare_opacity = if state.compare_opacity > 0.01 {
+            0.0
+        } else {
+            0.5
+        };
+    }
+    ui.add_enabled(
+        enabled,
+        egui::Slider::new(&mut state.compare_opacity, 0.0..=1.0).show_value(false),
+    );
+}
+
+fn render_fullscreen_button(ui: &mut egui::Ui, pal: &StudioPalette) {
+    let is_fs = ui.input(|i| i.viewport().fullscreen.unwrap_or(false));
+    let lbl = if is_fs { "Exit Full" } else { "Fullscreen" };
+    if hud_toggle_button(ui, pal, lbl, is_fs, true)
+        .on_hover_text("Toggle fullscreen viewport")
+        .clicked()
+    {
+        ui.ctx()
+            .send_viewport_cmd(egui::ViewportCommand::Fullscreen(!is_fs));
+    }
 }
 
 fn render_bottom_hud(
@@ -1334,33 +1600,127 @@ fn render_bottom_hud(
     state: &mut AppState,
     res: &mut ViewportResources,
 ) {
-    let pos = Pos2::new(stage_rect.center().x - 165.0, stage_rect.bottom() - 48.0);
     egui::Area::new(egui::Id::unique("stage_bottom_hud"))
-        .fixed_pos(pos)
+        .constrain_to(stage_rect)
+        .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -14.0))
         .show(ui.ctx(), |ui| {
             glass_pill_frame(pal, 16, 12, 5).show(ui, |ui| {
+                ui.spacing_mut().slider_width = 68.0;
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    if ui.small_button("Reset View (R)").clicked() {
-                        state.camera = CameraState::default();
-                        state.free_camera = state.home_free_camera();
-                        res.fly_anim = None;
-                    }
-                    if state.view_tab == ViewTab::Scene && state.preview_photo.is_some() {
-                        ui.separator();
-                        ui.label(RichText::new("Compare").size(10.0).color(pal.muted));
-                        ui.add(
-                            egui::Slider::new(&mut state.compare_opacity, 0.0..=1.0)
-                                .show_value(false),
-                        );
-                    }
-                    if state.view_tab == ViewTab::Hybrid {
-                        ui.separator();
-                        let hint = if state.hybrid_ui.selected_id.is_some() {
-                            "F fly · M/S/H mode"
-                        } else {
-                            "Click object to pick"
-                        };
-                        ui.label(RichText::new(hint).monospace().size(9.5).color(pal.muted));
+                    match state.view_tab {
+                        ViewTab::Scene => {
+                            if hud_toggle_button(
+                                ui,
+                                pal,
+                                "Framed",
+                                state.camera_mode == CameraMode::Framed,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                switch_splat_camera_mode(state, CameraMode::Framed);
+                                res.fly_anim = None;
+                            }
+                            if hud_toggle_button(
+                                ui,
+                                pal,
+                                "Free 3D",
+                                state.camera_mode == CameraMode::Free3D,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                switch_splat_camera_mode(state, CameraMode::Free3D);
+                                res.fly_anim = None;
+                            }
+                            ui.separator();
+
+                            let zoom_pct = match state.camera_mode {
+                                CameraMode::Framed => (state.camera.zoom * 100.0).round() as u32,
+                                CameraMode::Free3D => {
+                                    let home_d = state.home_free_camera().distance.max(0.05);
+                                    ((home_d / state.free_camera.distance.max(0.05)) * 100.0)
+                                        .round()
+                                        .clamp(1.0, 9999.0)
+                                        as u32
+                                }
+                            };
+                            if ui.small_button("−").on_hover_text("Zoom out (-)").clicked() {
+                                apply_hud_zoom(state, 1.0 / 1.1);
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(format!("{zoom_pct}%"))
+                                            .monospace()
+                                            .size(10.0)
+                                            .color(pal.text),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_text("Reset zoom to 100%")
+                                .clicked()
+                            {
+                                reset_hud_zoom(state);
+                            }
+                            if ui.small_button("+").on_hover_text("Zoom in (+)").clicked() {
+                                apply_hud_zoom(state, 1.1);
+                            }
+
+                            if state.preview_photo.is_some() {
+                                ui.separator();
+                                render_compare_overlay_control(ui, pal, state, true);
+                            }
+                            ui.separator();
+                            if ui
+                                .small_button("Reset")
+                                .on_hover_text("Reset view (R)")
+                                .clicked()
+                            {
+                                state.camera = CameraState::default();
+                                state.free_camera = state.home_free_camera();
+                                res.fly_anim = None;
+                            }
+                            render_fullscreen_button(ui, pal);
+                        }
+                        ViewTab::Hybrid => {
+                            let has_photo = state.preview_photo.is_some();
+                            render_compare_overlay_control(ui, pal, state, has_photo);
+                            ui.separator();
+                            if hud_toggle_button(ui, pal, "Wire", state.hybrid_ui.wireframe, true)
+                                .on_hover_text("Toggle wireframe (W)")
+                                .clicked()
+                            {
+                                state.hybrid_ui.wireframe = !state.hybrid_ui.wireframe;
+                            }
+                            let selected_id = state.hybrid_ui.selected_id.clone();
+                            if hud_toggle_button(ui, pal, "Focus", false, selected_id.is_some())
+                                .on_hover_text("Fly to selected object (F)")
+                                .clicked()
+                            {
+                                if let Some(id) = selected_id {
+                                    res.fly_to_item(state, &id);
+                                }
+                            }
+                            if ui
+                                .small_button("Reset")
+                                .on_hover_text("Reset view (R)")
+                                .clicked()
+                            {
+                                state.camera = CameraState::default();
+                                state.free_camera = state.home_free_camera();
+                                res.fly_anim = None;
+                            }
+                            render_fullscreen_button(ui, pal);
+                        }
+                        ViewTab::Photo | ViewTab::Mask => {
+                            if ui.small_button("Reset View (R)").clicked() {
+                                state.camera = CameraState::default();
+                                state.free_camera = state.home_free_camera();
+                                res.fly_anim = None;
+                            }
+                            render_fullscreen_button(ui, pal);
+                        }
                     }
                 });
             });

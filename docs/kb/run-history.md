@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `7f397d8` (+ Optical Darkroom native Rust desktop overhaul)
+Verified against: `1fb4e15` (+ Phase 1 Task 5: 3D Axis Gizmo, centered HUD, Hybrid telemetry)
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -676,3 +676,16 @@ Verified against: `7f397d8` (+ Optical Darkroom native Rust desktop overhaul)
   - `video_panel.rs` previously passed `current_camera_pose(state)` (the already-animated `free_camera`) back into `CameraMotionSampler::new(...)` every frame, causing a runaway 60 FPS feedback loop. Anchored preview strictly to fixed `state.home_free_camera()`, recorded `camera_preview_started_at`, switched `Framed -> Free3D` on preview start, restored home on stop, and reset preview state on scene changes.
   - Aligned camera motion and keyframe storage/jumping/overlay/MP4 export to **glTF Y-up** (`cv_to_gltf_pos` / `gltf_to_cv_pos`) matching web-saved `effects.json` and `camera_path.rs`, and added live Photo → Scene Fade overlay compositing over Hybrid 3D.
 - **Regression test added**: `test_preset_motion_stays_bounded_around_home_pose_in_gltf_and_cv` (`splat-video`).
+
+## 2026-12-26 — Phase 1: Core 3D Splat Scene, Camera, Renderer, Import & HUD Parity (`desktop/`)
+- **Commits**: `1183d2f`, `c11caf0`, `3d7494c`, `c3b368d`, `1fb4e15`, plus Task 5.
+- **Changes**:
+  - **Zero-copy sharing, AA & world framing (`1183d2f`, `c11caf0`)**: Stored `SceneResult.spv1` as `Arc<Spv1Scene>`, added `AppState::active_spv1()` with cached outlier-resistant `world_framing()` (median center + `2.2 * p90` distance, skipped when metadata overrides both `focus_center` and `orbit_distance`), persisted optional framing/AA fields in autosave `metadata.json`, and added lifted-scene `effective_ewa_and_aa`.
+  - **Import parity (`3d7494c`)**: Routed `.splat` through `import_scene_file` keeping negative-Z finite splats with isotropic proportions and `default_free_camera = true`; added ASCII `intrinsic`/`image_size` parsing, trailing `list`/element offset handling, and `90%` positive-Z & `5th/95th` opacity-filtered framing in `ply_import.rs`.
+  - **Async sort wake-up, coalescing & sRGB targets (`c3b368d`)**: Added repaint wake callback + single-flight pose coalescing to `AsyncSplatSorter` / `SplatRenderer` / `HybridRenderer` (`street_splats`, `fused_splats`, `object_splats`), `target_is_srgb` -> `srgb_to_linear` conversion in `shader.wgsl`, and sRGB-aware `StudioPalette::wgpu_clear_color(target_is_srgb)`.
+  - **Camera & overlay parity (`1fb4e15`)**: Added `AxisPreset::{Top, Left, Right}`, steep-pitch-safe `opencv_look_at_rot`, `wrap_angle_delta`, camera-relative `pan_free_camera`, `clamp_scene_tilt`, `Framed↔Free` focal/zoom parity, `dt`-scaled `WASD`/`QE`, `framed_photo_rect`, and height-matched `compare_overlay_rect` for Hybrid 3D.
+  - **3D Axis Gizmo, centered HUD & Hybrid telemetry (Task 5)**: Added `project_axis_gizmo_axes` and interactive `render_axis_gizmo_3d` (OpenCV depth-sorted painter order `.rev()`, front-to-back hit-testing, smooth `fly_anim` snap preserving `fov_deg`), anchored bottom HUD centered inside `stage_rect` (`Framed | Free 3D`, `- / 100% / +`, `Overlay %`, `Wire`, `Focus`, `Reset`, `Fullscreen`), changed `HybridUiState::fps` to `f32` updated via EMA (`0.85 * old + 0.15 * inst_fps`), and rendered Hybrid telemetry (`f≈XXmm`, splat count, object count, live FPS) via `telemetry_bar.rs` + `viewport_stage.rs`.
+- **Quality gates (Windows x64)**:
+  - `cargo fmt --manifest-path desktop/Cargo.toml --all --check`: **passed**.
+  - `cargo clippy --workspace --all-targets --manifest-path desktop/Cargo.toml -- -D warnings`: **passed (0 warnings)**.
+  - `cargo test --workspace --manifest-path desktop/Cargo.toml`: **`140 passed, 0 failed, 1 ignored`** (`splat-app`: 4 unit + 23 `mask_canvas`, `splat-bridge`: 2, `splat-core`: 46 unit + 7 `golden_parity`, `splat-infer`: 16 + 1 ignored, `splat-models`: 2 unit + 11 `downloader`, `splat-render`: 1 unit + 19 `camera_and_offscreen`, `splat-video`: 2 unit + 7 `orbit_and_encode`).

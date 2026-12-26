@@ -1195,3 +1195,45 @@ fn test_compare_overlay_rect_height_fits_hybrid_on_portrait_viewport() {
     assert!((framed_rect.center().x - (base_fit.center().x + 100.0)).abs() < 0.5);
     assert!((framed_rect.center().y - (base_fit.center().y - 112.5)).abs() < 0.5);
 }
+
+#[test]
+fn test_project_axis_gizmo_axes_sorts_back_to_front() {
+    use splat_app::ui::viewport_stage::project_axis_gizmo_axes;
+    use splat_render::AxisPreset;
+
+    let axes = project_axis_gizmo_axes(0.3, -0.2);
+    assert_eq!(axes.len(), 6);
+    for w in axes.windows(2) {
+        assert!(
+            w[0].1[2] <= w[1].1[2] + 1e-6,
+            "axes not sorted back-to-front: {axes:?}"
+        );
+    }
+
+    let id = project_axis_gizmo_axes(0.0, 0.0);
+    let find = |preset: AxisPreset| id.iter().find(|(p, _)| *p == preset).unwrap().1;
+    assert_eq!(find(AxisPreset::Right), [1.0, 0.0, 0.0]);
+    assert_eq!(find(AxisPreset::Left), [-1.0, 0.0, 0.0]);
+    assert_eq!(find(AxisPreset::Bottom), [0.0, 1.0, 0.0]);
+    assert_eq!(find(AxisPreset::Top), [0.0, -1.0, 0.0]);
+    assert_eq!(find(AxisPreset::Front), [0.0, 0.0, -1.0]);
+    assert_eq!(find(AxisPreset::Back), [0.0, 0.0, 1.0]);
+}
+
+#[test]
+fn test_hybrid_telemetry_parts_formats_focal_splats_objects_and_fps() {
+    use splat_app::ui::telemetry_bar::{
+        format_splat_count, fov_to_35mm_equiv, hybrid_telemetry_parts,
+    };
+
+    assert_eq!(fov_to_35mm_equiv(45.0), 29);
+    assert_eq!(fov_to_35mm_equiv(18.612), 73);
+    assert_eq!(format_splat_count(42_500), "42500 splats");
+    assert_eq!(format_splat_count(1_250_000), "1.25M splats");
+
+    let parts = hybrid_telemetry_parts(45.0, 1_250_000, 4, 59.6);
+    assert_eq!(parts, vec!["f≈29mm", "1.25M splats", "4 obj", "60 FPS"]);
+
+    let idle_parts = hybrid_telemetry_parts(45.0, 0, 0, 0.0);
+    assert_eq!(idle_parts, vec!["f≈29mm", "0 obj"]);
+}

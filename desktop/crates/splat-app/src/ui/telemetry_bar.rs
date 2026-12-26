@@ -2,7 +2,7 @@
 
 use egui::{Align, CornerRadius, Frame as EguiFrame, Layout, Margin, RichText, Stroke, Vec2};
 
-use crate::state::{AppMode, AppState};
+use crate::state::{AppMode, AppState, ViewTab};
 use crate::theme::{dock_label, StudioPalette};
 
 pub fn render_telemetry_bar(ui: &mut egui::Ui, pal: &StudioPalette, state: &mut AppState) {
@@ -13,6 +13,9 @@ pub fn render_telemetry_bar(ui: &mut egui::Ui, pal: &StudioPalette, state: &mut 
     let display_mode = state.last_pipeline_mode.unwrap_or(state.mode);
     let stages = AppState::stage_definitions(display_mode);
     let total_s: f32 = state.stage_timings.iter().map(|t| t.seconds).sum();
+    let hybrid_fps =
+        (state.view_tab == ViewTab::Hybrid && state.has_hybrid() && state.hybrid_ui.fps > 0.0)
+            .then_some(state.hybrid_ui.fps);
     let slowest_stage = state
         .stage_timings
         .iter()
@@ -160,6 +163,14 @@ pub fn render_telemetry_bar(ui: &mut egui::Ui, pal: &StudioPalette, state: &mut 
                     {
                         state.telemetry_expanded = !state.telemetry_expanded;
                     }
+                    if let Some(fps) = hybrid_fps {
+                        ui.label(
+                            RichText::new(format!("{:.0} FPS", fps.round()))
+                                .monospace()
+                                .size(10.5)
+                                .color(pal.muted),
+                        );
+                    }
                     if total_s > 0.001 {
                         ui.label(
                             RichText::new(fmt_duration(total_s))
@@ -208,4 +219,37 @@ pub fn fmt_duration(seconds: f32) -> String {
         let mins = (seconds / 60.0).floor() as u32;
         format!("{mins}m {:.1}s", seconds - mins as f32 * 60.0)
     }
+}
+
+/// Convert vertical FOV in degrees to 35mm full-frame (24mm sensor height) equivalent focal length.
+pub fn fov_to_35mm_equiv(fov_y_deg: f32) -> u32 {
+    let half_rad = (fov_y_deg.clamp(5.0, 140.0) * 0.5).to_radians();
+    (12.0 / half_rad.tan().max(1e-4)).round().clamp(1.0, 2000.0) as u32
+}
+
+/// Format splat count compactly (`1.23M splats` or `12345 splats`).
+pub fn format_splat_count(count: u32) -> String {
+    if count >= 1_000_000 {
+        format!("{:.2}M splats", count as f32 / 1_000_000.0)
+    } else {
+        format!("{count} splats")
+    }
+}
+
+/// Build the telemetry segments shown in the Hybrid 3D viewport pill.
+pub fn hybrid_telemetry_parts(
+    fov_y_deg: f32,
+    splat_count: u32,
+    object_count: usize,
+    fps: f32,
+) -> Vec<String> {
+    let mut parts = vec![format!("f≈{}mm", fov_to_35mm_equiv(fov_y_deg))];
+    if splat_count > 0 {
+        parts.push(format_splat_count(splat_count));
+    }
+    parts.push(format!("{object_count} obj"));
+    if fps.is_finite() && fps > 0.0 {
+        parts.push(format!("{:.0} FPS", fps.round()));
+    }
+    parts
 }
