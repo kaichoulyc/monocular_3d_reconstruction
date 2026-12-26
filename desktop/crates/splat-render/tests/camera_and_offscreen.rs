@@ -202,18 +202,121 @@ fn test_offscreen_render_pan_zoom_cull_and_bgra_target_compat() {
         shifted[0] > 200 && shifted[1] < 20 && shifted[2] < 20,
         "expected panned red splat at (48, 32), got {shifted:?}"
     );
-    // 2.5 sigma away at (32, 32) falls within the 2.8 sigma quad tail, while (16, 32) is outside 2.8 sigma.
+    // 2.5 sigma away at (32, 32) falls within the 3.33 sigma quad tail, while (8, 32) (4.0 sigma) is outside.
     let tail_idx = (32 * 64 + 32) * 4;
     let tail = &rgba[tail_idx..tail_idx + 4];
     assert!(
-        tail[0] > 15 && tail[0] < 40,
+        tail[0] > 15 && tail[0] < 45,
         "expected soft Gaussian tail at 2.5 sigma (32, 32), got {tail:?}"
     );
-    let far_left_idx = (32 * 64 + 16) * 4;
+    let far_left_idx = (32 * 64 + 8) * 4;
     let far_left = &rgba[far_left_idx..far_left_idx + 4];
     assert_eq!(
         far_left,
         [11, 13, 18, 255],
-        "expected background outside 2.8 sigma quad at (16, 32)"
+        "expected background outside 3.33 sigma quad at (8, 32)"
     );
+}
+
+#[test]
+fn test_free_camera_continuity_and_depth_sort() {
+    use splat_render::{
+        apply_axis_preset, compute_fly_to_pose, framed_to_free, free_orbit_camera_pose,
+        free_to_framed, sort_splats_depth, AxisPreset, SortScratch,
+    };
+
+    let cam = CameraState {
+        yaw: 0.08,
+        pitch: -0.04,
+        zoom: 1.5,
+        pan: [0.0, 0.0],
+    };
+    let free = framed_to_free(&cam, [0.0, 0.0, 3.0], 720, 900.0);
+    assert!((free.yaw - cam.yaw).abs() < 1e-6);
+    assert!((free.pitch - cam.pitch).abs() < 1e-6);
+    let (_rot, cam_pos, dir) = free_orbit_camera_pose(&free);
+    assert!(cam_pos[2] < 3.0 && dir[2] > 0.9);
+
+    let back = free_to_framed(&free, 1280, 720, 900.0);
+    assert!((back.yaw - cam.yaw).abs() < 1e-5);
+
+    let top = apply_axis_preset(AxisPreset::Top, [0.0, 0.0, 5.0], 4.0);
+    assert!(top.pitch < -1.0);
+
+    let fly = compute_fly_to_pose([-1.0, -1.0, 4.0], [1.0, 1.0, 6.0], [0.0, 0.0, 0.0], 45.0);
+    assert!((fly.target[2] - 5.0).abs() < 1e-4);
+    assert!(fly.position[2] < 4.0);
+
+    // Depth sort: back-to-front ordering and culling behind-camera (d <= 0.01).
+    let positions = [
+        [0.0, 0.0, -2.0],
+        [0.0, 0.0, 2.0],
+        [0.0, 0.0, 8.0],
+        [0.0, 0.0, 4.0],
+    ];
+    let mut scratch = SortScratch::default();
+    let mut out = Vec::new();
+    let vis = sort_splats_depth(
+        &positions,
+        [0.0, 0.0, 1.0],
+        [0.0, 0.0, 0.0],
+        &mut scratch,
+        &mut out,
+    );
+    assert_eq!(vis, 3);
+    assert_eq!(&out[..vis], &[2, 3, 1]);
+}
+
+#[test]
+fn test_hybrid_renderer_offscreen_and_raycast_pick() {
+    use splat_render::{CameraPose, HybridItemState, HybridRenderer, ObjectDisplayMode};
+
+    let (device, queue) = headless_device_queue();
+    let mut hybrid = HybridRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    hybrid.items.push(HybridItemState {
+        id: "car_01".to_string(),
+        label: "car".to_string(),
+        prompt: None,
+        prompt_slug: None,
+        is_instance: false,
+        depth_m: 10.0,
+        display: ObjectDisplayMode::Mesh,
+        has_mesh: false,
+        has_splat: false,
+        cutout_applied: false,
+        length_factor: 1.0,
+        pivot: "bottom".to_string(),
+        axis_long: [0.0, 0.0, 1.0],
+        z_front: 9.0,
+        bounds_min: [-1.0, -1.0, 9.0],
+        bounds_max: [1.0, 1.0, 11.0],
+        base_pos: [0.0; 3],
+        base_scale: 1.0,
+        yaw_deg: 0.0,
+        glb_rel: None,
+        splat_rel: None,
+    });
+    hybrid.selected_id = Some("car_01".to_string());
+
+    let pose = CameraPose {
+        position: [0.0, 0.0, 0.0],
+        target: [0.0, 0.0, 10.0],
+        fov_deg: 45.0,
+    };
+    let picked = hybrid.pick_object(&pose, (640, 480), [0.5, 0.5]);
+    assert_eq!(picked.as_deref(), Some("car_01"));
+    assert!(hybrid
+        .pick_object(&pose, (640, 480), [0.05, 0.05])
+        .is_none());
+
+    let tag = hybrid
+        .project_active_tag(&pose, (640, 480))
+        .expect("tag visible");
+    assert_eq!(tag.id, "car_01");
+    assert!(tag.selected);
+
+    let rgba = hybrid
+        .render_offscreen_rgba(&device, &queue, &pose, (64, 64))
+        .expect("hybrid offscreen render succeeds");
+    assert_eq!(rgba.len(), 64 * 64 * 4);
 }

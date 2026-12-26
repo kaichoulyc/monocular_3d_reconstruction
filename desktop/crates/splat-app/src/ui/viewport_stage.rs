@@ -1,0 +1,1128 @@
+//! Full-bleed central Optical Darkroom viewport stage hosting Photo, 2D Mask/SAM 3 editor,
+//! 3D Splat (`egui_wgpu::CallbackTrait`), zero-readback Hybrid 3D (`render_to_color_view`),
+//! viewfinder corner ticks, optical telemetry pill, Axis Gizmo, bottom glass HUD, and drag-and-drop overlay.
+
+use std::f32::consts::PI;
+use std::sync::Arc;
+
+use egui::{
+    Align, Color32, ColorImage, CursorIcon, Frame as EguiFrame, Layout, PointerButton, Pos2, Rect,
+    RichText, Sense, Stroke, TextureHandle, TextureOptions, Vec2,
+};
+use splat_core::Spv1Scene;
+use splat_render::{
+    apply_axis_preset, clamp_dpr, clamp_pan, clamp_tilt, compute_fly_to_pose, fit_scale,
+    free_orbit_camera_pose, zoom_around_point, AxisPreset, CameraMode, CameraPose, CameraState,
+    FreeCameraState, HybridRenderer, SplatRenderer, MAX_FREE_PITCH, MAX_ZOOM, MIN_ZOOM,
+};
+
+use crate::mask_canvas::{MaskInteractionMode, MaskTool, MaskView};
+use crate::state::{AppState, StageView, ViewTab, WorkerCommand};
+use crate::theme::{glass_pill_frame, paint_viewfinder_ticks, stroke_inside, StudioPalette};
+use crate::ui::model_setup::render_model_setup;
+use crate::worker::WorkerHandle;
+
+pub struct SplatGpuResource {
+    pub renderer: SplatRenderer,
+    pub uploaded_scene_id: Option<u64>,
+}
+
+struct SplatViewportCallback {
+    rect: Rect,
+    camera_mode: CameraMode,
+    camera: CameraState,
+    free_camera: FreeCameraState,
+    spv1: Option<Arc<Spv1Scene>>,
+    scene_id: u64,
+    target_format: wgpu::TextureFormat,
+    clear_color: wgpu::Color,
+}
+
+impl egui_wgpu::CallbackTrait for SplatViewportCallback {
+    fn prepare(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        screen_descriptor: &egui_wgpu::ScreenDescriptor,
+        _egui_encoder: &mut wgpu::CommandEncoder,
+        callback_resources: &mut egui_wgpu::CallbackResources,
+    ) -> Vec<wgpu::CommandBuffer> {
+        if callback_resources.get::<SplatGpuResource>().is_none() {
+            callback_resources.insert(SplatGpuResource {
+                renderer: SplatRenderer::new(device, self.target_format),
+                uploaded_scene_id: None,
+            });
+        }
+        if let Some(resource) = callback_resources.get_mut::<SplatGpuResource>() {
+            resource.renderer.set_clear_color(self.clear_color);
+            if let Some(spv) = &self.spv1 {
+                if resource.uploaded_scene_id != Some(self.scene_id) {
+                    resource.renderer.upload_spv1(device, queue, spv);
+                    resource.uploaded_scene_id = Some(self.scene_id);
+                }
+                let info = egui::epaint::PaintCallbackInfo {
+                    viewport: self.rect,
+                    clip_rect: self.rect,
+                    pixels_per_point: screen_descriptor.pixels_per_point,
+                    screen_size_px: screen_descriptor.size_in_pixels,
+                };
+                let vp = info.viewport_in_pixels();
+                let dpr = clamp_dpr(screen_descriptor.pixels_per_point);
+                let size = (vp.width_px.max(1) as u32, vp.height_px.max(1) as u32);
+                match self.camera_mode {
+                    CameraMode::Framed => {
+                        let (_, pos, dir) = splat_render::framed_camera_pose(
+                            [0.0, 0.0, spv.center_depth.max(0.05)],
+                            self.camera.yaw,
+                            self.camera.pitch,
+                        );
+                        resource.renderer.update_sort_async(
+                            device,
+                            queue,
+                            dir,
+                            pos,
+                            spv.center_depth.max(1.0),
+                        );
+                        resource
+                            .renderer
+                            .prepare_uniforms(queue, &self.camera, size, dpr);
+                    }
+                    CameraMode::Free3D => {
+                        let (_, pos, dir) = free_orbit_camera_pose(&self.free_camera);
+                        resource.renderer.update_sort_async(
+                            device,
+                            queue,
+                            dir,
+                            pos,
+                            self.free_camera.distance.max(1.0),
+                        );
+                        resource.renderer.prepare_free_uniforms(
+                            queue,
+                            &self.free_camera,
+                            size,
+                            dpr,
+                        );
+                    }
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    fn paint(
+        &self,
+        _info: egui::epaint::PaintCallbackInfo,
+        render_pass: &mut wgpu::RenderPass<'static>,
+        callback_resources: &egui_wgpu::CallbackResources,
+    ) {
+        if let Some(resource) = callback_resources.get::<SplatGpuResource>() {
+            resource.renderer.draw_pass(render_pass);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum ViewportDrag {
+    Tilt {
+        origin_pos: Pos2,
+        start_yaw: f32,
+        start_pitch: f32,
+    },
+    OrbitFree {
+        origin_pos: Pos2,
+        start_yaw: f32,
+        start_pitch: f32,
+    },
+    PanFramed {
+        origin_pos: Pos2,
+        start_pan: [f32; 2],
+    },
+    PanFree {
+        origin_pos: Pos2,
+        start_target: [f32; 3],
+    },
+}
+
+/// Persistent GPU + texture state owned by `SplatStudioApp` for the viewport stage.
+pub struct ViewportResources {
+    pub target_format: wgpu::TextureFormat,
+    pub preview_texture: Option<TextureHandle>,
+    pub preview_tex_revision: u64,
+    pub mask_texture: Option<TextureHandle>,
+    pub mask_tex_revision: u64,
+    pub drag: Option<ViewportDrag>,
+    pub hybrid: Option<HybridRenderer>,
+    pub hybrid_tex_id: Option<egui::TextureId>,
+    pub hybrid_tex_size: (u32, u32),
+    pub fly_anim: Option<(FreeCameraState, f64)>,
+}
+
+impl ViewportResources {
+    pub fn new(target_format: wgpu::TextureFormat) -> Self {
+        Self {
+            target_format,
+            preview_texture: None,
+            preview_tex_revision: 0,
+            mask_texture: None,
+            mask_tex_revision: 0,
+            drag: None,
+            hybrid: None,
+            hybrid_tex_id: None,
+            hybrid_tex_size: (0, 0),
+            fly_anim: None,
+        }
+    }
+
+    pub fn sync_preview_texture(&mut self, ctx: &egui::Context, state: &AppState) {
+        if state.preview_revision == self.preview_tex_revision && self.preview_texture.is_some() {
+            return;
+        }
+        let Some(rgb) = &state.preview_photo else {
+            self.preview_texture = None;
+            self.preview_tex_revision = state.preview_revision;
+            return;
+        };
+        let img = crate::ui::build_rgb_color_image(rgb);
+        if let Some(tex) = &mut self.preview_texture {
+            tex.set(img, TextureOptions::LINEAR);
+        } else {
+            self.preview_texture =
+                Some(ctx.load_texture("photo_preview_tex", img, TextureOptions::LINEAR));
+        }
+        self.preview_tex_revision = state.preview_revision;
+    }
+
+    pub fn sync_mask_texture(&mut self, ctx: &egui::Context, state: &mut AppState) {
+        let Some(editor) = state.mask_editor.as_mut() else {
+            self.mask_texture = None;
+            self.mask_tex_revision = 0;
+            return;
+        };
+        if editor.preview_revision() == self.mask_tex_revision && self.mask_texture.is_some() {
+            return;
+        }
+        let (pw, ph) = editor.preview_dims();
+        let rgba = editor.render_preview_rgba();
+        let img = ColorImage::from_rgba_unmultiplied([pw as usize, ph as usize], rgba);
+        if let Some(tex) = &mut self.mask_texture {
+            tex.set(img, TextureOptions::LINEAR);
+        } else {
+            self.mask_texture =
+                Some(ctx.load_texture("mask_preview_tex", img, TextureOptions::LINEAR));
+        }
+        self.mask_tex_revision = editor.preview_revision();
+    }
+
+    pub fn fly_to_item(&mut self, state: &AppState, item_id: &str) {
+        let Some(hyb) = &self.hybrid else {
+            return;
+        };
+        let Some(item) = hyb.items.iter().find(|i| i.id == item_id) else {
+            return;
+        };
+        let (_, cur_pos, _) = free_orbit_camera_pose(&state.free_camera);
+        let pose = compute_fly_to_pose(
+            item.bounds_min,
+            item.bounds_max,
+            cur_pos,
+            state.free_camera.fov_deg,
+        );
+        let dx = pose.target[0] - pose.position[0];
+        let dy = pose.target[1] - pose.position[1];
+        let dz = pose.target[2] - pose.position[2];
+        let dist = (dx * dx + dy * dy + dz * dz).sqrt().max(0.2);
+        let target_state = FreeCameraState {
+            target: pose.target,
+            distance: dist,
+            yaw: dx.atan2(dz),
+            pitch: (dy / dist).clamp(-0.98, 0.98).asin(),
+            fov_deg: pose.fov_deg,
+        };
+        self.fly_anim = Some((target_state, 0.0));
+    }
+
+    pub fn sync_hybrid_from_state(
+        &mut self,
+        wgpu_rs: Option<&egui_wgpu::RenderState>,
+        pal: &StudioPalette,
+        state: &mut AppState,
+    ) {
+        let Some(rs) = wgpu_rs else {
+            return;
+        };
+        if state.hybrid_ui.needs_reload {
+            if let Some(path) = state.hybrid_ui.scene_json_path.clone() {
+                let mut hyb = HybridRenderer::new(&rs.device, rs.target_format);
+                if hyb.load_scene_json(&rs.device, &rs.queue, &path).is_ok() {
+                    state.hybrid_ui.items = hyb.items.clone();
+                    state.hybrid_ui.effects = hyb.effects.clone();
+                    state.hybrid_ui.street_has_backup = hyb.street_has_backup;
+                    if let Some(first) = hyb.items.first() {
+                        let z = first.depth_m.max(2.0);
+                        state.free_camera.target = [0.0, 0.0, z];
+                        state.free_camera.distance = z;
+                    }
+                    self.hybrid = Some(hyb);
+                    self.hybrid_tex_size = (0, 0);
+                } else {
+                    state.error_banner = Some("Failed to load hybrid/scene.json.".to_string());
+                }
+            }
+            state.hybrid_ui.needs_reload = false;
+        }
+        if let Some(hyb) = &mut self.hybrid {
+            hyb.view_mode = state.hybrid_ui.view_mode;
+            hyb.shading = state.hybrid_ui.shading;
+            hyb.wireframe = state.hybrid_ui.wireframe;
+            hyb.brightness = state.hybrid_ui.brightness;
+            hyb.accent_rgb = pal.accent_rgb_f32();
+            hyb.clear_color = pal.wgpu_clear_color();
+            hyb.selected_id = state.hybrid_ui.selected_id.clone();
+            hyb.hovered_id = state.hybrid_ui.hovered_id.clone();
+            hyb.effects = state.hybrid_ui.effects.clone();
+            for st_item in &state.hybrid_ui.items {
+                if let Some(h_item) = hyb.items.iter_mut().find(|i| i.id == st_item.id) {
+                    h_item.display = st_item.display;
+                    h_item.length_factor = st_item.length_factor;
+                }
+            }
+            if state.hybrid_ui.view_mode == splat_render::HybridViewMode::Fused {
+                hyb.ensure_fused_loaded(&rs.device, &rs.queue);
+            }
+        }
+    }
+}
+
+/// User actions requested from the central viewport stage.
+#[derive(Debug, Default)]
+pub struct ViewportStageActions {
+    pub open_photo_req: bool,
+    pub load_sample_req: bool,
+}
+
+/// Render the central viewport stage.
+pub fn render_viewport_stage(
+    ui: &mut egui::Ui,
+    pal: &StudioPalette,
+    state: &mut AppState,
+    worker: &mut WorkerHandle,
+    res: &mut ViewportResources,
+    wgpu_rs: Option<&egui_wgpu::RenderState>,
+) -> ViewportStageActions {
+    let mut actions = ViewportStageActions::default();
+    // Advance smooth fly-to animation if active.
+    if let Some((goal, _)) = res.fly_anim {
+        let dt = ui.input(|i| i.stable_dt).clamp(0.001, 0.1);
+        let alpha = (dt * 7.5).clamp(0.0, 1.0);
+        let fc = &mut state.free_camera;
+        for k in 0..3 {
+            fc.target[k] += (goal.target[k] - fc.target[k]) * alpha;
+        }
+        fc.distance += (goal.distance - fc.distance) * alpha;
+        fc.yaw += (goal.yaw - fc.yaw) * alpha;
+        fc.pitch += (goal.pitch - fc.pitch) * alpha;
+        fc.fov_deg += (goal.fov_deg - fc.fov_deg) * alpha;
+        let err = (goal.distance - fc.distance).abs()
+            + (goal.yaw - fc.yaw).abs()
+            + (goal.pitch - fc.pitch).abs();
+        if err < 0.005 {
+            *fc = goal;
+            res.fly_anim = None;
+        } else {
+            ui.ctx().request_repaint();
+        }
+    }
+
+    egui::CentralPanel::default()
+        .frame(EguiFrame::new().fill(pal.bg))
+        .show(ui, |ui| {
+            let stage_rect = ui.max_rect();
+            if state.stage == StageView::ModelSetup {
+                ui.add_space(20.0);
+                render_model_setup(ui, pal, state, worker);
+                return;
+            }
+
+            // Corner viewfinder ticks
+            paint_viewfinder_ticks(ui.painter(), stage_rect, pal.tick);
+
+            match state.view_tab {
+                ViewTab::Photo => {
+                    render_photo_stage(
+                        ui,
+                        pal,
+                        state,
+                        res,
+                        &mut actions.open_photo_req,
+                        &mut actions.load_sample_req,
+                    );
+                }
+                ViewTab::Mask => {
+                    render_mask_stage(ui, pal, state, worker, res);
+                }
+                ViewTab::Scene => {
+                    render_splat_stage(ui, pal, state, res);
+                }
+                ViewTab::Hybrid => {
+                    render_hybrid_stage(ui, pal, state, res, wgpu_rs);
+                }
+            }
+
+            // Top-left frosted optical telemetry pill
+            render_telemetry_pill(ui, pal, stage_rect, state);
+
+            // Top-right Axis Gizmo for Free 3D / Hybrid
+            if state.view_tab == ViewTab::Hybrid
+                || (state.view_tab == ViewTab::Scene && state.camera_mode == CameraMode::Free3D)
+            {
+                render_axis_gizmo(ui, pal, stage_rect, state);
+            }
+
+            // Bottom floating glass HUD pill
+            if state.has_photo() || state.has_scene() || state.has_hybrid() {
+                render_bottom_hud(ui, pal, stage_rect, state, res);
+            }
+
+            // Accented drag-and-drop overlay
+            let hovering_files = !ui.ctx().input(|i| i.raw.hovered_files.is_empty());
+            if hovering_files {
+                let inner = stage_rect.shrink(16.0);
+                ui.painter().rect_filled(inner, 10.0, pal.accent_soft);
+                stroke_inside(ui.painter(), inner, 10.0, Stroke::new(2.0, pal.accent));
+                ui.painter().text(
+                    inner.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "Drop Photo or .ply / .splat / .spv1 to Open",
+                    egui::FontId::proportional(18.0),
+                    pal.text,
+                );
+            }
+        });
+    actions
+}
+
+fn render_photo_stage(
+    ui: &mut egui::Ui,
+    pal: &StudioPalette,
+    state: &mut AppState,
+    res: &mut ViewportResources,
+    open_photo_req: &mut bool,
+    load_sample_req: &mut bool,
+) {
+    res.sync_preview_texture(ui.ctx(), state);
+    if let Some(tex) = &res.preview_texture {
+        let avail = ui.available_rect_before_wrap().shrink(24.0);
+        let size = tex.resolution_vec2();
+        let fit = fit_scale(
+            size.x as u32,
+            size.y as u32,
+            avail.width().max(1.0) as u32,
+            avail.height().max(1.0) as u32,
+        );
+        let draw_size = size * fit;
+        let draw_rect = Rect::from_center_size(avail.center(), draw_size);
+        ui.painter().image(
+            tex.id(),
+            draw_rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        stroke_inside(
+            ui.painter(),
+            draw_rect,
+            2.0,
+            Stroke::new(1.0, pal.border_strong),
+        );
+        return;
+    }
+
+    // Empty-state optical dropzone
+    let avail = ui.available_rect_before_wrap();
+    let card_size = Vec2::new(420.0, 210.0);
+    let card_rect = Rect::from_center_size(avail.center(), card_size);
+    ui.painter().rect_filled(card_rect, 12.0, pal.panel);
+    stroke_inside(
+        ui.painter(),
+        card_rect,
+        12.0,
+        Stroke::new(1.0, pal.border_strong),
+    );
+
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(card_rect.shrink(24.0)));
+    child.vertical_centered(|ui| {
+        ui.add_space(14.0);
+        ui.label(
+            RichText::new("Optical Darkroom")
+                .size(20.0)
+                .strong()
+                .color(pal.text),
+        );
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("Drop a photo, or import a .ply / .splat / .spv1 file.")
+                .size(12.0)
+                .color(pal.muted),
+        );
+        ui.add_space(18.0);
+        ui.horizontal(|ui| {
+            ui.add_space(44.0);
+            if crate::theme::accent_button(ui, pal, "Open Photo", true, false).clicked() {
+                *open_photo_req = true;
+            }
+            ui.add_space(8.0);
+            if ui.button("Try Sample").clicked() {
+                *load_sample_req = true;
+            }
+        });
+        ui.add_space(12.0);
+        ui.label(
+            RichText::new("Standalone Rust · Zero Python/CUDA required")
+                .size(10.0)
+                .color(pal.muted),
+        );
+    });
+}
+
+fn render_mask_stage(
+    ui: &mut egui::Ui,
+    pal: &StudioPalette,
+    state: &mut AppState,
+    worker: &mut WorkerHandle,
+    res: &mut ViewportResources,
+) {
+    res.sync_mask_texture(ui.ctx(), state);
+    let Some(tex) = &res.mask_texture else {
+        return;
+    };
+    let avail = ui.available_rect_before_wrap().shrink(20.0);
+    let tex_size = tex.resolution_vec2();
+    let fit = fit_scale(
+        tex_size.x as u32,
+        tex_size.y as u32,
+        avail.width().max(1.0) as u32,
+        avail.height().max(1.0) as u32,
+    );
+    let draw_rect = Rect::from_center_size(avail.center(), tex_size * fit);
+    let resp = ui.allocate_rect(draw_rect, Sense::click_and_drag());
+    ui.painter().image(
+        tex.id(),
+        draw_rect,
+        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+        Color32::WHITE,
+    );
+    stroke_inside(
+        ui.painter(),
+        draw_rect,
+        2.0,
+        Stroke::new(1.0, pal.border_strong),
+    );
+
+    let Some(editor) = state.mask_editor.as_mut() else {
+        return;
+    };
+    let img_w = editor.width().max(1) as f32;
+    let img_h = editor.height().max(1) as f32;
+    let to_img = |p: Pos2| -> (f32, f32) {
+        let u = ((p.x - draw_rect.left()) / draw_rect.width().max(1.0)).clamp(0.0, 1.0);
+        let v = ((p.y - draw_rect.top()) / draw_rect.height().max(1.0)).clamp(0.0, 1.0);
+        (u * img_w, v * img_h)
+    };
+    let to_screen = |x: f32, y: f32| -> Pos2 {
+        Pos2::new(
+            draw_rect.left() + (x / img_w) * draw_rect.width(),
+            draw_rect.top() + (y / img_h) * draw_rect.height(),
+        )
+    };
+
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+    }
+
+    let mut stroke_ended = false;
+    if editor.interaction_mode() == MaskInteractionMode::Brush {
+        if resp.drag_started_by(PointerButton::Primary) {
+            if let Some(p) = resp.interact_pointer_pos() {
+                let (x, y) = to_img(p);
+                editor.begin_stroke(x, y);
+            }
+        } else if resp.dragged_by(PointerButton::Primary) {
+            if let Some(p) = resp.interact_pointer_pos() {
+                let (x, y) = to_img(p);
+                editor.stroke_to(x, y);
+            }
+        } else if resp.drag_stopped() {
+            editor.end_stroke();
+            stroke_ended = true;
+        }
+        if let Some(p) = resp.hover_pos() {
+            let r_px = (editor.brush_size() * 0.5) * (draw_rect.width() / img_w);
+            let col = match editor.tool() {
+                MaskTool::Add => pal.accent,
+                MaskTool::Erase => pal.signal_err,
+            };
+            ui.painter()
+                .circle_stroke(p, r_px.max(2.0), Stroke::new(1.5, col));
+        }
+    } else {
+        // SAM 3 point-click prompting
+        if resp.clicked_by(PointerButton::Primary) {
+            if let Some(p) = resp.interact_pointer_pos() {
+                let (x, y) = to_img(p);
+                let label = editor.sam_click_label();
+                editor.add_sam_point(x, y, label);
+                if let Some(job_id) = state.bridge_job_id.clone() {
+                    let pts: Vec<(f32, f32, i32)> = editor
+                        .sam_points()
+                        .iter()
+                        .map(|sp| (sp.x, sp.y, sp.label))
+                        .collect();
+                    state.sam_busy = true;
+                    worker.send(WorkerCommand::BridgeSamPoints {
+                        url: state.bridge_url.clone(),
+                        job_id,
+                        points: pts,
+                    });
+                }
+            }
+        }
+        for sp in editor.sam_points() {
+            let c = to_screen(sp.x, sp.y);
+            let col = if sp.label == 1 {
+                pal.signal_ok
+            } else {
+                pal.signal_err
+            };
+            ui.painter().circle_filled(c, 5.0, col);
+            ui.painter()
+                .circle_stroke(c, 5.0, Stroke::new(1.5, Color32::WHITE));
+        }
+    }
+    if stroke_ended {
+        state.update_no_subject_from_editor();
+    }
+}
+
+fn render_splat_stage(
+    ui: &mut egui::Ui,
+    pal: &StudioPalette,
+    state: &mut AppState,
+    res: &mut ViewportResources,
+) {
+    let rect = ui.available_rect_before_wrap();
+    let resp = ui.allocate_rect(rect, Sense::click_and_drag());
+    let spv = state.active_spv1();
+
+    // Pointer interactions
+    if resp.drag_started_by(PointerButton::Primary) {
+        if let Some(origin) = resp.interact_pointer_pos() {
+            let shift = ui.input(|i| i.modifiers.shift);
+            res.drag = Some(match (state.camera_mode, shift) {
+                (CameraMode::Framed, false) => ViewportDrag::Tilt {
+                    origin_pos: origin,
+                    start_yaw: state.camera.yaw,
+                    start_pitch: state.camera.pitch,
+                },
+                (CameraMode::Framed, true) => ViewportDrag::PanFramed {
+                    origin_pos: origin,
+                    start_pan: state.camera.pan,
+                },
+                (CameraMode::Free3D, false) => ViewportDrag::OrbitFree {
+                    origin_pos: origin,
+                    start_yaw: state.free_camera.yaw,
+                    start_pitch: state.free_camera.pitch,
+                },
+                (CameraMode::Free3D, true) => ViewportDrag::PanFree {
+                    origin_pos: origin,
+                    start_target: state.free_camera.target,
+                },
+            });
+        }
+    } else if resp.drag_started_by(PointerButton::Secondary)
+        || resp.drag_started_by(PointerButton::Middle)
+    {
+        if let Some(origin) = resp.interact_pointer_pos() {
+            res.drag = Some(match state.camera_mode {
+                CameraMode::Framed => ViewportDrag::PanFramed {
+                    origin_pos: origin,
+                    start_pan: state.camera.pan,
+                },
+                CameraMode::Free3D => ViewportDrag::PanFree {
+                    origin_pos: origin,
+                    start_target: state.free_camera.target,
+                },
+            });
+        }
+    }
+    if let (Some(drag), Some(pos)) = (res.drag, resp.interact_pointer_pos()) {
+        if resp.dragged() {
+            match drag {
+                ViewportDrag::Tilt {
+                    origin_pos,
+                    start_yaw,
+                    start_pitch,
+                } => {
+                    let dx = pos.x - origin_pos.x;
+                    let dy = pos.y - origin_pos.y;
+                    let raw_yaw = start_yaw - (dx / rect.width().max(1.0)) * PI * 0.45;
+                    let raw_pitch = start_pitch - (dy / rect.height().max(1.0)) * PI * 0.45;
+                    let (sw, sh, focal) = spv
+                        .as_ref()
+                        .map(|s| (s.width, s.height, s.focal))
+                        .unwrap_or((1280, 720, 1000.0));
+                    let (y, p) = clamp_tilt(raw_yaw, raw_pitch, sw, sh, focal);
+                    state.camera.yaw = y;
+                    state.camera.pitch = p;
+                }
+                ViewportDrag::OrbitFree {
+                    origin_pos,
+                    start_yaw,
+                    start_pitch,
+                } => {
+                    let dx = pos.x - origin_pos.x;
+                    let dy = pos.y - origin_pos.y;
+                    state.free_camera.yaw = start_yaw - dx * 0.0055;
+                    state.free_camera.pitch =
+                        (start_pitch + dy * 0.0055).clamp(-MAX_FREE_PITCH, MAX_FREE_PITCH);
+                }
+                ViewportDrag::PanFramed {
+                    origin_pos,
+                    start_pan,
+                } => {
+                    let dx = (pos.x - origin_pos.x) / rect.width().max(1.0);
+                    let dy = (pos.y - origin_pos.y) / rect.height().max(1.0);
+                    state.camera.pan =
+                        clamp_pan([start_pan[0] + dx, start_pan[1] + dy], state.camera.zoom);
+                }
+                ViewportDrag::PanFree {
+                    origin_pos,
+                    start_target,
+                } => {
+                    let pan_scale = state.free_camera.distance.max(0.5) * 0.0015;
+                    let dx = (pos.x - origin_pos.x) * pan_scale;
+                    let dy = (pos.y - origin_pos.y) * pan_scale;
+                    state.free_camera.target =
+                        [start_target[0] - dx, start_target[1] - dy, start_target[2]];
+                }
+            }
+        }
+    }
+    if resp.drag_stopped() {
+        res.drag = None;
+    }
+
+    if resp.hovered() {
+        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+        if scroll.abs() > 0.1 {
+            let factor = (scroll * 0.002).exp();
+            match state.camera_mode {
+                CameraMode::Framed => {
+                    let anchor = resp
+                        .hover_pos()
+                        .map(|p| {
+                            [
+                                ((p.x - rect.left()) / rect.width().max(1.0)) - 0.5,
+                                ((p.y - rect.top()) / rect.height().max(1.0)) - 0.5,
+                            ]
+                        })
+                        .unwrap_or([0.0, 0.0]);
+                    let (z, p) =
+                        zoom_around_point(state.camera.pan, state.camera.zoom, factor, anchor);
+                    state.camera.zoom = z.clamp(MIN_ZOOM, MAX_ZOOM);
+                    state.camera.pan = p;
+                }
+                CameraMode::Free3D => {
+                    state.free_camera.distance =
+                        (state.free_camera.distance / factor).clamp(0.15, 500.0);
+                }
+            }
+        }
+    }
+
+    if state.camera_mode == CameraMode::Free3D && !ui.ctx().egui_wants_keyboard_input() {
+        let (mut fwd, mut right, mut up) = (0.0, 0.0, 0.0);
+        ui.input(|i| {
+            if i.key_down(egui::Key::W) {
+                fwd += 1.0;
+            }
+            if i.key_down(egui::Key::S) {
+                fwd -= 1.0;
+            }
+            if i.key_down(egui::Key::D) {
+                right += 1.0;
+            }
+            if i.key_down(egui::Key::A) {
+                right -= 1.0;
+            }
+            if i.key_down(egui::Key::E) {
+                up += 1.0;
+            }
+            if i.key_down(egui::Key::Q) {
+                up -= 1.0;
+            }
+        });
+        if fwd != 0.0 || right != 0.0 || up != 0.0 {
+            splat_render::fly_move_free_camera(&mut state.free_camera, fwd, right, up);
+            ui.ctx().request_repaint();
+        }
+    }
+
+    let cb = SplatViewportCallback {
+        rect,
+        camera_mode: state.camera_mode,
+        camera: state.camera,
+        free_camera: state.free_camera,
+        spv1: spv,
+        scene_id: state.scene_id,
+        target_format: res.target_format,
+        clear_color: pal.wgpu_clear_color(),
+    };
+    ui.painter().add(egui::PaintCallback {
+        rect,
+        callback: Arc::new(cb),
+    });
+
+    // Original photo compare overlay (C shortcut or slider)
+    if state.compare_opacity > 0.01 {
+        res.sync_preview_texture(ui.ctx(), state);
+        if let Some(tex) = &res.preview_texture {
+            let tint = Color32::from_rgba_unmultiplied(
+                255,
+                255,
+                255,
+                (state.compare_opacity.clamp(0.0, 1.0) * 255.0) as u8,
+            );
+            let ts = tex.resolution_vec2();
+            let fit = fit_scale(
+                ts.x as u32,
+                ts.y as u32,
+                rect.width() as u32,
+                rect.height() as u32,
+            );
+            let dr = Rect::from_center_size(rect.center(), ts * fit);
+            ui.painter().image(
+                tex.id(),
+                dr,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                tint,
+            );
+        }
+    }
+}
+
+fn render_hybrid_stage(
+    ui: &mut egui::Ui,
+    pal: &StudioPalette,
+    state: &mut AppState,
+    res: &mut ViewportResources,
+    wgpu_rs: Option<&egui_wgpu::RenderState>,
+) {
+    res.sync_hybrid_from_state(wgpu_rs, pal, state);
+    let rect = ui.available_rect_before_wrap();
+    let resp = ui.allocate_rect(rect, Sense::click_and_drag());
+    let Some(rs) = wgpu_rs else {
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "wgpu backend required for Hybrid 3D viewer",
+            egui::FontId::proportional(14.0),
+            pal.muted,
+        );
+        return;
+    };
+
+    // Orbit / pan / zoom controls
+    if resp.drag_started_by(PointerButton::Primary) {
+        if let Some(origin) = resp.interact_pointer_pos() {
+            res.drag = Some(if ui.input(|i| i.modifiers.shift) {
+                ViewportDrag::PanFree {
+                    origin_pos: origin,
+                    start_target: state.free_camera.target,
+                }
+            } else {
+                ViewportDrag::OrbitFree {
+                    origin_pos: origin,
+                    start_yaw: state.free_camera.yaw,
+                    start_pitch: state.free_camera.pitch,
+                }
+            });
+        }
+    } else if resp.drag_started_by(PointerButton::Secondary) {
+        if let Some(origin) = resp.interact_pointer_pos() {
+            res.drag = Some(ViewportDrag::PanFree {
+                origin_pos: origin,
+                start_target: state.free_camera.target,
+            });
+        }
+    }
+    if let (Some(drag), Some(pos)) = (res.drag, resp.interact_pointer_pos()) {
+        if resp.dragged() {
+            match drag {
+                ViewportDrag::OrbitFree {
+                    origin_pos,
+                    start_yaw,
+                    start_pitch,
+                } => {
+                    state.free_camera.yaw = start_yaw - (pos.x - origin_pos.x) * 0.0055;
+                    state.free_camera.pitch = (start_pitch + (pos.y - origin_pos.y) * 0.0055)
+                        .clamp(-MAX_FREE_PITCH, MAX_FREE_PITCH);
+                }
+                ViewportDrag::PanFree {
+                    origin_pos,
+                    start_target,
+                } => {
+                    let s = state.free_camera.distance.max(0.5) * 0.0015;
+                    state.free_camera.target = [
+                        start_target[0] - (pos.x - origin_pos.x) * s,
+                        start_target[1] - (pos.y - origin_pos.y) * s,
+                        start_target[2],
+                    ];
+                }
+                _ => {}
+            }
+        }
+    }
+    if resp.drag_stopped() {
+        res.drag = None;
+    }
+    if resp.hovered() {
+        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+        if scroll.abs() > 0.1 {
+            let factor = (scroll * 0.002).exp();
+            state.free_camera.distance = (state.free_camera.distance / factor).clamp(0.2, 500.0);
+        }
+    }
+
+    let dpr = clamp_dpr(ui.ctx().pixels_per_point());
+    let px_w = ((rect.width() * dpr).round() as u32).max(16);
+    let px_h = ((rect.height() * dpr).round() as u32).max(16);
+    let (_, pos, _) = free_orbit_camera_pose(&state.free_camera);
+    let pose = CameraPose {
+        position: pos,
+        target: state.free_camera.target,
+        fov_deg: state.free_camera.fov_deg,
+    };
+
+    if let Some(hyb) = &mut res.hybrid {
+        if state.hybrid_ui.playing {
+            let dt = ui.input(|i| i.stable_dt).clamp(0.0, 0.1);
+            hyb.anim_time_s += dt;
+            ui.ctx().request_repaint();
+        }
+        if state.show_path_overlay {
+            let home = CameraPose {
+                position: [0.0, 0.0, 0.0],
+                target: [0.0, 0.0, 20.0],
+                fov_deg: 45.0,
+            };
+            hyb.camera_path_points = splat_video::sample_camera_path_positions(
+                &state.hybrid_ui.effects.camera_motion,
+                &home,
+                64,
+            );
+        } else {
+            hyb.camera_path_points.clear();
+        }
+
+        // Hover & click raycast picking
+        if let Some(hp) = resp.hover_pos() {
+            let nxy = [
+                (hp.x - rect.left()) / rect.width().max(1.0),
+                (hp.y - rect.top()) / rect.height().max(1.0),
+            ];
+            let hit = hyb.pick_object(&pose, (px_w, px_h), nxy);
+            state.hybrid_ui.hovered_id = hit.clone();
+            hyb.hovered_id = hit;
+            if resp.clicked_by(PointerButton::Primary) {
+                state.hybrid_ui.selected_id = hyb.hovered_id.clone();
+                hyb.selected_id = state.hybrid_ui.selected_id.clone();
+            }
+        }
+
+        if let Ok(view) =
+            hyb.render_to_color_view(&rs.device, &rs.queue, &pose, (px_w, px_h), false)
+        {
+            match (res.hybrid_tex_id, res.hybrid_tex_size == (px_w, px_h)) {
+                (Some(id), true) => {
+                    ui.painter().image(
+                        id,
+                        rect,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                }
+                (Some(id), false) => {
+                    rs.renderer.write().update_egui_texture_from_wgpu_texture(
+                        &rs.device,
+                        view,
+                        wgpu::FilterMode::Linear,
+                        id,
+                    );
+                    res.hybrid_tex_size = (px_w, px_h);
+                    ui.painter().image(
+                        id,
+                        rect,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                }
+                (None, _) => {
+                    let id = rs.renderer.write().register_native_texture(
+                        &rs.device,
+                        view,
+                        wgpu::FilterMode::Linear,
+                    );
+                    res.hybrid_tex_id = Some(id);
+                    res.hybrid_tex_size = (px_w, px_h);
+                    ui.painter().image(
+                        id,
+                        rect,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                }
+            }
+        }
+
+        // Projected active object tag pill
+        if let Some(tag) =
+            hyb.project_active_tag(&pose, (rect.width() as u32, rect.height() as u32))
+        {
+            let p = Pos2::new(rect.left() + tag.x, rect.top() + tag.y - 16.0);
+            let txt = format!("{} · {:.1}m", tag.id, tag.depth_m);
+            let col = if tag.selected { pal.accent } else { pal.text };
+            ui.painter().text(
+                p,
+                egui::Align2::CENTER_CENTER,
+                txt,
+                egui::FontId::monospace(10.5),
+                col,
+            );
+        }
+    }
+}
+
+fn render_telemetry_pill(
+    ui: &mut egui::Ui,
+    pal: &StudioPalette,
+    stage_rect: Rect,
+    state: &AppState,
+) {
+    let view_lbl = match state.view_tab {
+        ViewTab::Photo => "PHOTO",
+        ViewTab::Mask => match state.mask_editor.as_ref().map(|m| m.view()) {
+            Some(MaskView::Cutout) => "MASK · CUTOUT",
+            Some(MaskView::Defocus) => "MASK · DEFOCUS",
+            _ => "MASK · OVERLAY",
+        },
+        ViewTab::Scene => match state.camera_mode {
+            CameraMode::Framed => "3D SPLAT · FRAMED",
+            CameraMode::Free3D => "3D SPLAT · FREE 3D",
+        },
+        ViewTab::Hybrid => "HYBRID 3D",
+    };
+    let pos = stage_rect.left_top() + Vec2::new(18.0, 18.0);
+    egui::Area::new(egui::Id::unique("stage_telemetry_pill"))
+        .fixed_pos(pos)
+        .show(ui.ctx(), |ui| {
+            glass_pill_frame(pal, 14, 10, 4).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(view_lbl)
+                            .monospace()
+                            .size(10.0)
+                            .strong()
+                            .color(pal.accent),
+                    );
+                    if let Some((w, h)) = state.active_photo_dims {
+                        ui.label(
+                            RichText::new(format!("{w}×{h}"))
+                                .monospace()
+                                .size(10.0)
+                                .color(pal.muted),
+                        );
+                    }
+                    if let Some(spv) = state.active_spv1() {
+                        ui.label(
+                            RichText::new(format!("{} splats", spv.count))
+                                .monospace()
+                                .size(10.0)
+                                .color(pal.muted),
+                        );
+                    }
+                });
+            });
+        });
+}
+
+fn render_axis_gizmo(
+    ui: &mut egui::Ui,
+    pal: &StudioPalette,
+    stage_rect: Rect,
+    state: &mut AppState,
+) {
+    let pos = stage_rect.right_top() + Vec2::new(-18.0 - 110.0, 18.0);
+    egui::Area::new(egui::Id::unique("stage_axis_gizmo"))
+        .fixed_pos(pos)
+        .show(ui.ctx(), |ui| {
+            glass_pill_frame(pal, 8, 6, 4).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for (preset, lbl) in [
+                        (AxisPreset::Front, "F"),
+                        (AxisPreset::Right, "R"),
+                        (AxisPreset::Top, "T"),
+                        (AxisPreset::Back, "B"),
+                        (AxisPreset::Left, "L"),
+                    ] {
+                        if ui.small_button(lbl).on_hover_text("Snap view").clicked() {
+                            state.free_camera = apply_axis_preset(
+                                preset,
+                                state.free_camera.target,
+                                state.free_camera.distance,
+                            );
+                        }
+                    }
+                });
+            });
+        });
+}
+
+fn render_bottom_hud(
+    ui: &mut egui::Ui,
+    pal: &StudioPalette,
+    stage_rect: Rect,
+    state: &mut AppState,
+    res: &mut ViewportResources,
+) {
+    let pos = Pos2::new(stage_rect.center().x - 165.0, stage_rect.bottom() - 48.0);
+    egui::Area::new(egui::Id::unique("stage_bottom_hud"))
+        .fixed_pos(pos)
+        .show(ui.ctx(), |ui| {
+            glass_pill_frame(pal, 16, 12, 5).show(ui, |ui| {
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    if ui.small_button("Reset View (R)").clicked() {
+                        state.camera = CameraState::default();
+                        state.free_camera = FreeCameraState::default();
+                        res.fly_anim = None;
+                    }
+                    if state.view_tab == ViewTab::Scene && state.preview_photo.is_some() {
+                        ui.separator();
+                        ui.label(RichText::new("Compare").size(10.0).color(pal.muted));
+                        ui.add(
+                            egui::Slider::new(&mut state.compare_opacity, 0.0..=1.0)
+                                .show_value(false),
+                        );
+                    }
+                    if state.view_tab == ViewTab::Hybrid {
+                        ui.separator();
+                        let hint = if state.hybrid_ui.selected_id.is_some() {
+                            "F fly · M/S/H mode"
+                        } else {
+                            "Click object to pick"
+                        };
+                        ui.label(RichText::new(hint).monospace().size(9.5).color(pal.muted));
+                    }
+                });
+            });
+        });
+}

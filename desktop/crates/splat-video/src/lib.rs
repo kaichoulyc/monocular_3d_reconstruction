@@ -2,6 +2,7 @@
 
 #[cfg(target_os = "macos")]
 mod avf_writer;
+pub mod camera_path;
 #[cfg(target_os = "windows")]
 pub mod mf_writer;
 pub mod orbit;
@@ -11,10 +12,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use splat_core::PackedScene;
-use splat_render::{max_tilt_angle, CameraState, SplatRenderer};
+use splat_core::{PackedScene, RgbImage};
+use splat_render::{
+    max_tilt_angle, CameraMotionData, CameraPose, CameraState, HybridRenderer, SplatRenderer,
+};
 use thiserror::Error;
 
+pub use camera_path::{
+    evaluate_overlay_opacity, evaluate_preset_pose, remap_hold_time_to_camera_u,
+    resolve_motion_timeline, sample_camera_path_positions, ArcLengthSpline, CameraMotionSampler,
+    CameraPreset, MotionTimeline, PathLoopMode,
+};
 #[cfg(target_os = "windows")]
 pub use mf_writer::map_mf_hresult;
 pub use orbit::{export_video_size, loop_orbit_angles};
@@ -256,6 +264,254 @@ pub fn export_loop_mp4(
         }
         writer.finish()?;
     }
+
+    fs::rename(&tmp_path, out_path)?;
+    tmp_guard.disarm();
+    Ok(())
+}
+
+/// Options for C2 camera-path and Hybrid 3D MP4 export (`1080p`/`1440p`/`4K`, `24`/`30`/`60 FPS`).
+#[derive(Debug, Clone)]
+pub struct ExportVideoOptions {
+    pub duration_sec: u32,
+    pub max_edge: u32,
+    pub fps: u32,
+    pub camera_motion: CameraMotionData,
+    pub overlay_photo: Option<RgbImage>,
+}
+
+impl Default for ExportVideoOptions {
+    fn default() -> Self {
+        Self {
+            duration_sec: 6,
+            max_edge: 1920,
+            fps: 30,
+            camera_motion: CameraMotionData::default(),
+            overlay_photo: None,
+        }
+    }
+}
+
+impl ExportVideoOptions {
+    /// Compute an auto-scaled H.264 bitrate matching output resolution and FPS.
+    pub fn target_bitrate(&self, width: u32, height: u32) -> u32 {
+        let px = f64::from(width) * f64::from(height);
+        let base = if px >= 3840.0 * 2000.0 {
+            36_000_000.0
+        } else if px >= 2560.0 * 1400.0 {
+            20_000_000.0
+        } else {
+            12_000_000.0
+        };
+        let fps_scale = (f64::from(self.fps.max(1)) / 30.0).clamp(0.75, 2.0);
+        (base * fps_scale).round() as u32
+    }
+}
+
+/// Resize `photo` to vertical-FOV cover-fit `(width, height)` as RGBA8 for fast per-frame compositing.
+pub fn fit_photo_overlay_rgba(photo: &RgbImage, width: u32, height: u32) -> Vec<u8> {
+    let dw = width as usize;
+    let dh = height as usize;
+    let sw = photo.width as usize;
+    let sh = photo.height as usize;
+    if dw == 0 || dh == 0 || sw == 0 || sh == 0 {
+        return Vec::new();
+    }
+    let scale = dh as f64 / sh as f64;
+    let scaled_w = sw as f64 * scale;
+    let x_offset = (scaled_w - dw as f64) * 0.5;
+    let mut out = vec![0u8; dw * dh * 4];
+    for dy in 0..dh {
+        let sy = ((dy as f64 / scale).floor() as usize).min(sh - 1);
+        for dx in 0..dw {
+            let sx_f = (dx as f64 + x_offset) / scale;
+            let dst = (dy * dw + dx) * 4;
+            if sx_f < 0.0 || sx_f >= sw as f64 {
+                out[dst + 3] = 0;
+                continue;
+            }
+            let sx = (sx_f.floor() as usize).min(sw - 1);
+            let src = (sy * sw + sx) * 3;
+            out[dst] = photo.data[src];
+            out[dst + 1] = photo.data[src + 1];
+            out[dst + 2] = photo.data[src + 2];
+            out[dst + 3] = 255;
+        }
+    }
+    out
+}
+
+/// Blend a vertical-FOV-aligned photo overlay onto an RGBA8 frame using `alpha` in `[0, 1]`.
+pub fn composite_photo_overlay_rgba(frame_rgba: &mut [u8], photo_rgba: &[u8], alpha: f32) {
+    let a = alpha.clamp(0.0, 1.0);
+    if a <= 1e-4 || photo_rgba.len() != frame_rgba.len() {
+        return;
+    }
+    for (dst, src) in frame_rgba
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(photo_rgba.as_chunks::<4>().0)
+    {
+        if src[3] == 0 {
+            continue;
+        }
+        let inv = 1.0 - a;
+        dst[0] = (f32::from(dst[0]) * inv + f32::from(src[0]) * a)
+            .clamp(0.0, 255.0)
+            .round_ties_even() as u8;
+        dst[1] = (f32::from(dst[1]) * inv + f32::from(src[1]) * a)
+            .clamp(0.0, 255.0)
+            .round_ties_even() as u8;
+        dst[2] = (f32::from(dst[2]) * inv + f32::from(src[2]) * a)
+            .clamp(0.0, 255.0)
+            .round_ties_even() as u8;
+        dst[3] = 255;
+    }
+}
+
+/// Export a 3D Splat scene along a C2 cubic B-spline or preset camera path with optional photo fade.
+#[allow(clippy::too_many_arguments)]
+pub fn export_camera_path_mp4(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    renderer: &mut SplatRenderer,
+    scene_dims: (u32, u32),
+    home_pose: CameraPose,
+    out_path: &Path,
+    opts: &ExportVideoOptions,
+    on_frame: &(dyn Fn(u32, u32) + Sync),
+    cancel: &AtomicBool,
+) -> Result<(), VideoError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(VideoError::Cancelled);
+    }
+    let (width, height) = export_video_size(scene_dims.0, scene_dims.1, opts.max_edge);
+    let fps = opts.fps.max(1);
+    let sampler = CameraMotionSampler::new(
+        opts.camera_motion.clone(),
+        home_pose,
+        opts.duration_sec.max(1) as f32,
+    );
+    let total_frames = ((sampler.timeline.total_duration_s * fps as f32).round() as u32).max(1);
+    let cfg = VideoConfig {
+        duration_ms: (sampler.timeline.total_duration_s * 1000.0).round() as u32,
+        fps,
+        max_edge: opts.max_edge,
+        bitrate: opts.target_bitrate(width, height),
+    };
+    let overlay_rgba = opts
+        .overlay_photo
+        .as_ref()
+        .map(|p| fit_photo_overlay_rgba(p, width, height));
+
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let tmp_path = temp_mp4_path(out_path);
+    let _ = fs::remove_file(&tmp_path);
+    let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
+
+    {
+        let mut writer = PlatformH264Writer::new(&tmp_path, width, height, &cfg)?;
+        for frame_idx in 0..total_frames {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(VideoError::Cancelled);
+            }
+            let t_sec = frame_idx as f32 / fps as f32;
+            let pose = sampler.evaluate_at_time(t_sec);
+            let mut rgba = renderer
+                .render_offscreen_pose_rgba(device, queue, &pose, (width, height))
+                .map_err(|e| VideoError::Encode(e.to_string()))?;
+            if let Some(ov) = &overlay_rgba {
+                let alpha = sampler.overlay_opacity_at_time(t_sec);
+                composite_photo_overlay_rgba(&mut rgba, ov, alpha);
+            }
+            writer.write_rgba_frame(&rgba)?;
+            on_frame(frame_idx + 1, total_frames);
+        }
+        writer.finish()?;
+    }
+
+    fs::rename(&tmp_path, out_path)?;
+    tmp_guard.disarm();
+    Ok(())
+}
+
+/// Export an animated Hybrid 3D scene (`.glb` + splats + FX) along a C2 camera path with optional photo fade.
+#[allow(clippy::too_many_arguments)]
+pub fn export_hybrid_mp4(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    hybrid: &mut HybridRenderer,
+    home_pose: CameraPose,
+    out_path: &Path,
+    opts: &ExportVideoOptions,
+    on_frame: &(dyn Fn(u32, u32) + Sync),
+    cancel: &AtomicBool,
+) -> Result<(), VideoError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(VideoError::Cancelled);
+    }
+    let (width, height) = export_video_size(hybrid.image_hw[1], hybrid.image_hw[0], opts.max_edge);
+    let fps = opts.fps.max(1);
+    let sampler = CameraMotionSampler::new(
+        opts.camera_motion.clone(),
+        home_pose,
+        opts.duration_sec.max(1) as f32,
+    );
+    let total_frames = ((sampler.timeline.total_duration_s * fps as f32).round() as u32).max(1);
+    let cfg = VideoConfig {
+        duration_ms: (sampler.timeline.total_duration_s * 1000.0).round() as u32,
+        fps,
+        max_edge: opts.max_edge,
+        bitrate: opts.target_bitrate(width, height),
+    };
+    let overlay_rgba = opts
+        .overlay_photo
+        .as_ref()
+        .map(|p| fit_photo_overlay_rgba(p, width, height));
+    let saved_loop = hybrid.effects.loop_duration_s;
+    let saved_time = hybrid.anim_time_s;
+    hybrid.effects.loop_duration_s = sampler.timeline.total_duration_s.max(0.5);
+
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let tmp_path = temp_mp4_path(out_path);
+    let _ = fs::remove_file(&tmp_path);
+    let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
+
+    let result = (|| -> Result<(), VideoError> {
+        let mut writer = PlatformH264Writer::new(&tmp_path, width, height, &cfg)?;
+        for frame_idx in 0..total_frames {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(VideoError::Cancelled);
+            }
+            let t_sec = frame_idx as f32 / fps as f32;
+            hybrid.anim_time_s = t_sec;
+            let pose = sampler.evaluate_at_time(t_sec);
+            let mut rgba = hybrid
+                .render_offscreen_rgba(device, queue, &pose, (width, height))
+                .map_err(|e| VideoError::Encode(e.to_string()))?;
+            if let Some(ov) = &overlay_rgba {
+                let alpha = sampler.overlay_opacity_at_time(t_sec);
+                composite_photo_overlay_rgba(&mut rgba, ov, alpha);
+            }
+            writer.write_rgba_frame(&rgba)?;
+            on_frame(frame_idx + 1, total_frames);
+        }
+        writer.finish()?;
+        Ok(())
+    })();
+
+    hybrid.effects.loop_duration_s = saved_loop;
+    hybrid.anim_time_s = saved_time;
+    result?;
 
     fs::rename(&tmp_path, out_path)?;
     tmp_guard.disarm();

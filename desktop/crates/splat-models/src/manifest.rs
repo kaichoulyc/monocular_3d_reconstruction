@@ -87,13 +87,74 @@ pub enum ComputeDevice {
     Cpu,
 }
 
+/// Default URL for the optional local Python/CUDA Splat Studio backend bridge.
+pub const DEFAULT_PYTHON_BRIDGE_URL: &str = "http://127.0.0.1:8765";
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_bridge_url() -> String {
+    DEFAULT_PYTHON_BRIDGE_URL.to_string()
+}
+
+/// Optical Darkroom surface theme mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    #[default]
+    Dark,
+    Light,
+}
+
+/// Optical Darkroom live accent color preset.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AccentPreset {
+    #[default]
+    Amber,
+    Cyan,
+    Mint,
+    Vermilion,
+}
+
 /// Local user configuration (`%LOCALAPPDATA%\SplatStudio\config.json` on Windows, `~/Library/Application Support/SplatStudio/config.json` on macOS).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserConfig {
     #[serde(default)]
     pub compute_device: ComputeDevice,
     #[serde(default)]
+    pub theme: ThemeMode,
+    #[serde(default)]
+    pub accent: AccentPreset,
+    #[serde(default = "default_true")]
+    pub left_dock_open: bool,
+    #[serde(default = "default_true")]
+    pub right_inspector_open: bool,
+    #[serde(default = "default_true")]
+    pub autosave_enabled: bool,
+    #[serde(default = "default_true")]
+    pub python_bridge_enabled: bool,
+    #[serde(default = "default_bridge_url")]
+    pub python_bridge_url: String,
+    #[serde(default)]
     pub models: HashMap<ModelId, ModelOverride>,
+}
+
+impl Default for UserConfig {
+    fn default() -> Self {
+        Self {
+            compute_device: ComputeDevice::default(),
+            theme: ThemeMode::default(),
+            accent: AccentPreset::default(),
+            left_dock_open: true,
+            right_inspector_open: true,
+            autosave_enabled: true,
+            python_bridge_enabled: true,
+            python_bridge_url: default_bridge_url(),
+            models: HashMap::new(),
+        }
+    }
 }
 
 impl UserConfig {

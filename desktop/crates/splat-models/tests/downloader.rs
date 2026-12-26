@@ -790,3 +790,23 @@ fn test_user_config_compute_device_roundtrip_preserves_overrides() {
         splat_models::ComputeDevice::Auto
     );
 }
+
+#[test]
+fn test_legacy_user_config_defaults_new_studio_fields() {
+    let temp = TempDir::new("legacy_cfg");
+    let data_dir = temp.path();
+    let legacy = r#"{"compute_device":"cpu","models":{}}"#;
+    std::fs::write(data_dir.join("config.json"), legacy).unwrap();
+    let cfg = splat_models::UserConfig::load(data_dir).unwrap();
+    assert_eq!(cfg.compute_device, splat_models::ComputeDevice::Cpu);
+    assert_eq!(cfg.theme, splat_models::ThemeMode::Dark);
+    assert_eq!(cfg.accent, splat_models::AccentPreset::Amber);
+    assert!(cfg.left_dock_open);
+    assert!(cfg.right_inspector_open);
+    assert!(cfg.autosave_enabled);
+    assert!(cfg.python_bridge_enabled);
+    assert_eq!(
+        cfg.python_bridge_url,
+        splat_models::DEFAULT_PYTHON_BRIDGE_URL
+    );
+}

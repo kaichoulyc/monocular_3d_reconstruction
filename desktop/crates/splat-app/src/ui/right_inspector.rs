@@ -1,0 +1,802 @@
+//! 300px collapsible Optical Darkroom RightInspector switching contextually on `ViewTab`.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use egui::{Align, Button, CornerRadius, Frame as EguiFrame, Layout, Margin, RichText, Stroke};
+use splat_core::{DefocusSettings, MAX_EDGE_FEATHER};
+use splat_render::{CameraMode, HybridShading, HybridViewMode, ObjectDisplayMode};
+
+use crate::mask_canvas::{MaskInteractionMode, MaskTool, MaskView, SamApplyAction};
+use crate::state::{ActiveTask, AppState, ViewTab, WorkerCommand};
+use crate::theme::{
+    accent_button, card_frame, dock_label, seg_track_frame, segmented_option, StudioPalette,
+};
+use crate::ui::effects_panel::render_effects_panel;
+use crate::ui::video_panel::render_video_panel;
+use crate::worker::WorkerHandle;
+
+pub struct InspectorActions {
+    pub sync_hybrid_modes: bool,
+    pub fly_to_item: Option<String>,
+    pub load_splat_for_item: Option<String>,
+}
+
+pub fn render_right_inspector(
+    ui: &mut egui::Ui,
+    pal: &StudioPalette,
+    state: &mut AppState,
+    worker: &mut WorkerHandle,
+    flow_brush_open: &mut bool,
+) -> InspectorActions {
+    let mut actions = InspectorActions {
+        sync_hybrid_modes: false,
+        fly_to_item: None,
+        load_splat_for_item: None,
+    };
+
+    if !state.right_inspector_open || state.zen_mode {
+        return actions;
+    }
+
+    egui::Panel::right("optical_right_inspector")
+        .resizable(true)
+        .default_size(300.0)
+        .min_size(260.0)
+        .max_size(380.0)
+        .frame(
+            EguiFrame::new()
+                .fill(pal.panel)
+                .stroke(Stroke::new(1.0, pal.border))
+                .inner_margin(Margin::same(10)),
+        )
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| match state.view_tab {
+                    ViewTab::Photo => render_photo_inspector(ui, pal, state, worker),
+                    ViewTab::Mask => render_mask_inspector(ui, pal, state, worker),
+                    ViewTab::Scene => render_scene_inspector(ui, pal, state, worker),
+                    ViewTab::Hybrid => {
+                        actions = render_hybrid_inspector(ui, pal, state, worker, flow_brush_open);
+                    }
+                });
+        });
+
+    actions
+}
+
+fn render_photo_inspector(
+    ui: &mut egui::Ui,
+    pal: &StudioPalette,
+    state: &mut AppState,
+    worker: &mut WorkerHandle,
+) {
+    dock_label(ui, pal, "Photo Inspector");
+    ui.add_space(6.0);
+    card_frame(pal, false).show(ui, |ui| {
+        ui.label(
+            RichText::new("Quick Workflow")
+                .strong()
+                .size(11.5)
+                .color(pal.text),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(
+                "1. Pick a photo or drag & drop an image (or .ply/.splat/.spv1) onto the canvas.\n\
+                 2. Choose Focus (layered subject + background) or Full Scene in the left dock.\n\
+                 3. Click Generate Scene to reconstruct 3D Gaussians locally.",
+            )
+            .size(11.0)
+            .color(pal.muted),
+        );
+    });
+
+    ui.add_space(10.0);
+    dock_label(ui, pal, "Optional Python / CUDA Bridge");
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new(
+            "Connect to a local splat_studio server for SAM 3, Full Scene gs-refine, SAM 3D UV meshes, and Scene Effects.",
+        )
+        .size(10.5)
+        .color(pal.muted),
+    );
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        if ui.checkbox(&mut state.bridge_enabled, "Enabled").changed() {
+            worker.send(WorkerCommand::SaveUserConfig(state.to_user_config()));
+        }
+    });
+    ui.add(
+        egui::TextEdit::singleline(&mut state.bridge_url)
+            .desired_width(ui.available_width())
+            .hint_text("http://127.0.0.1:8765"),
+    );
+    ui.add_space(4.0);
+    if ui.button("Probe Bridge").clicked() {
+        worker.send(WorkerCommand::SaveUserConfig(state.to_user_config()));
+        worker.send(WorkerCommand::ProbePythonBridge {
+            url: state.bridge_url.clone(),
+        });
+    }
+    if let Some(st) = &state.bridge_status {
+        let col = if st.ready {
+            pal.signal_ok
+        } else {
+            pal.signal_warn
+        };
+        ui.label(
+            RichText::new(format!(
+                "Ready: {} · gs-refine: {} · SAM 3D: {} · SAM 3: {}",
+                st.ready, st.gs_refine_available, st.sam3d_available, st.sam3_available
+            ))
+            .size(10.0)
+            .color(col),
+        );
+    } else {
+        ui.label(
+            RichText::new("Running standalone (ONNX Runtime + wgpu).")
+                .size(10.0)
+                .color(pal.muted),
+        );
+    }
+}
+
+fn render_mask_inspector(
+    ui: &mut egui::Ui,
+    pal: &StudioPalette,
+    state: &mut AppState,
+    worker: &mut WorkerHandle,
+) {
+    let idle = state.busy_task.is_none();
+    let bridge_sam = state.bridge_ready()
+        && state
+            .bridge_status
+            .as_ref()
+            .is_some_and(|s| s.sam3_available);
+    let can_sam_job = bridge_sam && state.bridge_job_id.is_some();
+
+    let Some(editor) = state.mask_editor.as_mut() else {
+        ui.label(RichText::new("No active mask.").color(pal.muted));
+        return;
+    };
+
+    dock_label(ui, pal, "Preview View");
+    ui.add_space(4.0);
+    let mut view = editor.view();
+    seg_track_frame(pal).show(ui, |ui| {
+        ui.columns(3, |cols| {
+            segmented_option(
+                &mut cols[0],
+                pal,
+                &mut view,
+                MaskView::Overlay,
+                "Overlay",
+                true,
+            );
+            segmented_option(
+                &mut cols[1],
+                pal,
+                &mut view,
+                MaskView::Cutout,
+                "Cutout",
+                true,
+            );
+            segmented_option(
+                &mut cols[2],
+                pal,
+                &mut view,
+                MaskView::Defocus,
+                "Defocus",
+                true,
+            );
+        });
+    });
+    if view != editor.view() {
+        editor.set_view(view);
+    }
+
+    ui.add_space(8.0);
+    dock_label(ui, pal, "Selection Mode");
+    ui.add_space(4.0);
+    let mut imode = editor.interaction_mode();
+    seg_track_frame(pal).show(ui, |ui| {
+        ui.columns(2, |cols| {
+            segmented_option(
+                &mut cols[0],
+                pal,
+                &mut imode,
+                MaskInteractionMode::Brush,
+                "Brush",
+                true,
+            );
+            segmented_option(
+                &mut cols[1],
+                pal,
+                &mut imode,
+                MaskInteractionMode::Sam,
+                "SAM 3",
+                can_sam_job,
+            )
+            .on_disabled_hover_text("Requires local Python/CUDA bridge with SAM 3 job");
+        });
+    });
+    if imode != editor.interaction_mode() {
+        editor.set_interaction_mode(imode);
+    }
+
+    ui.add_space(6.0);
+    if editor.interaction_mode() == MaskInteractionMode::Brush {
+        let mut tool = editor.tool();
+        seg_track_frame(pal).show(ui, |ui| {
+            ui.columns(2, |cols| {
+                segmented_option(
+                    &mut cols[0],
+                    pal,
+                    &mut tool,
+                    MaskTool::Add,
+                    "Add Subject",
+                    true,
+                );
+                segmented_option(&mut cols[1], pal, &mut tool, MaskTool::Erase, "Erase", true);
+            });
+        });
+        if tool != editor.tool() {
+            editor.set_tool(tool);
+        }
+        let mut size = editor.brush_size();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Brush").size(11.0).color(pal.muted));
+            if ui
+                .add(egui::Slider::new(&mut size, 1.0..=200.0).suffix(" px"))
+                .changed()
+            {
+                editor.set_brush_size(size);
+            }
+        });
+    } else {
+        let mut lbl = editor.sam_click_label();
+        seg_track_frame(pal).show(ui, |ui| {
+            ui.columns(2, |cols| {
+                segmented_option(&mut cols[0], pal, &mut lbl, 1, "Pick (+)", true);
+                segmented_option(&mut cols[1], pal, &mut lbl, 0, "Trim (−)", true);
+            });
+        });
+        editor.set_sam_click_label(lbl);
+        ui.label(
+            RichText::new(format!(
+                "{} pins placed on image",
+                editor.sam_points().len()
+            ))
+            .size(10.5)
+            .color(pal.muted),
+        );
+        ui.horizontal(|ui| {
+            if ui.small_button("Undo Pin").clicked() {
+                editor.undo_sam_point();
+            }
+            if ui.small_button("Clear Pins").clicked() {
+                editor.clear_sam();
+            }
+        });
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut state.sam_text)
+                    .desired_width(175.0)
+                    .hint_text("concept e.g. lantern"),
+            );
+            if ui
+                .add_enabled(!state.sam_busy && can_sam_job, Button::new("Find").small())
+                .clicked()
+            {
+                if let Some(job_id) = state.bridge_job_id.clone() {
+                    state.sam_busy = true;
+                    worker.send(WorkerCommand::BridgeSamText {
+                        url: state.bridge_url.clone(),
+                        job_id,
+                        prompt: state.sam_text.clone(),
+                    });
+                }
+            }
+        });
+        if !state.sam_instances.is_empty() {
+            let mut pick_idx: Option<usize> = None;
+            ui.horizontal_wrapped(|ui| {
+                for inst in &state.sam_instances {
+                    if ui
+                        .small_button(format!("#{} ({:.0}%)", inst.index, inst.score * 100.0))
+                        .clicked()
+                    {
+                        pick_idx = Some(inst.index);
+                    }
+                }
+            });
+            if let Some(idx) = pick_idx {
+                if let Some(job_id) = state.bridge_job_id.clone() {
+                    state.sam_busy = true;
+                    worker.send(WorkerCommand::BridgeFetchSamInstance {
+                        url: state.bridge_url.clone(),
+                        job_id,
+                        index: idx,
+                    });
+                }
+            }
+        }
+
+        if editor.has_sam_preview() {
+            ui.add_space(4.0);
+            let mut hovered: Option<SamApplyAction> = None;
+            let mut clicked: Option<SamApplyAction> = None;
+            ui.horizontal(|ui| {
+                for (act, title) in [
+                    (SamApplyAction::Add, "Add"),
+                    (SamApplyAction::Remove, "Remove"),
+                    (SamApplyAction::Replace, "Replace"),
+                ] {
+                    let r = ui.button(title);
+                    if r.hovered() {
+                        hovered = Some(act);
+                    }
+                    if r.clicked() {
+                        clicked = Some(act);
+                    }
+                }
+                if ui.small_button("Clear").clicked() {
+                    editor.clear_sam();
+                }
+            });
+            editor.set_sam_hover_action(hovered);
+            if let Some(act) = clicked {
+                editor.apply_sam_preview(act);
+            }
+        }
+    }
+
+    // Edge controls & BiRefNet refine
+    ui.add_space(8.0);
+    ui.separator();
+    ui.add_space(6.0);
+    dock_label(ui, pal, "Edge Refinement");
+    ui.add_space(4.0);
+    let mut grow = editor.edge_grow();
+    let mut feather = editor.edge_feather();
+    let mut inpaint = editor.inpaint_bg();
+    ui.checkbox(&mut inpaint, "Inpaint background behind subject");
+    editor.set_inpaint_bg(inpaint);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Grow").size(11.0).color(pal.muted));
+        ui.add(egui::Slider::new(&mut grow, -10..=10).suffix(" px"));
+    });
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Softness").size(11.0).color(pal.muted));
+        ui.add(egui::Slider::new(&mut feather, 0..=MAX_EDGE_FEATHER).suffix(" px"));
+    });
+    editor.set_edge_params(grow, feather);
+
+    // Background Defocus (Standalone Rust!)
+    ui.add_space(6.0);
+    dock_label(ui, pal, "Background Defocus");
+    ui.add_space(3.0);
+    let mut defocus = editor.defocus_strength();
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Strength").size(11.0).color(pal.muted));
+        if ui
+            .add(egui::Slider::new(&mut defocus, 0.0..=1.0).max_decimals(2))
+            .changed()
+        {
+            editor.set_defocus_strength(defocus);
+            if editor.view() != MaskView::Defocus && defocus > 0.01 {
+                editor.set_view(MaskView::Defocus);
+            }
+        }
+    });
+
+    let export_focus_req = ui
+        .add_enabled(
+            idle && state.segment_result.is_some(),
+            Button::new("Export Focus PNG").min_size(egui::vec2(ui.available_width(), 26.0)),
+        )
+        .clicked();
+    let refine_req = ui
+        .add_enabled(
+            idle && state.models_ready && state.segment_result.is_some(),
+            Button::new(if state.biref_busy {
+                "Refining Edges…"
+            } else {
+                "Refine Edges (BiRefNet)"
+            })
+            .min_size(egui::vec2(ui.available_width(), 26.0)),
+        )
+        .clicked();
+
+    let undo_req = ui.horizontal(|ui| {
+        let u = ui
+            .add_enabled(idle && editor.can_undo(), Button::new("Undo"))
+            .clicked();
+        if ui
+            .add_enabled(idle && editor.is_dirty(), Button::new("Reset Mask"))
+            .clicked()
+        {
+            editor.reset();
+        }
+        u
+    });
+
+    if undo_req.inner {
+        state.undo_mask_edit();
+    }
+    if export_focus_req {
+        if let (Some(seg), Some(ed)) = (state.segment_result.clone(), state.mask_editor.as_ref()) {
+            let stem = state
+                .active_photo_path
+                .as_ref()
+                .and_then(|p| p.file_stem())
+                .and_then(|s| s.to_str())
+                .unwrap_or("photo");
+            if let Some(out) = rfd::FileDialog::new()
+                .set_file_name(format!("{stem}-focus.png"))
+                .add_filter("PNG Image", &["png"])
+                .save_file()
+            {
+                state.busy_task = Some(ActiveTask::ExportingFocusPng);
+                worker.send(WorkerCommand::ExportFocusPng {
+                    source_rgb: Arc::new(seg.source_rgb.clone()),
+                    mask: ed.export_mask(),
+                    settings: DefocusSettings::new(
+                        ed.defocus_strength(),
+                        ed.edge_grow(),
+                        ed.edge_feather(),
+                    ),
+                    out_path: out,
+                });
+            }
+        }
+    }
+    if refine_req {
+        if let (Some(seg), Some(ed)) = (state.segment_result.clone(), state.mask_editor.as_ref()) {
+            state.biref_busy = true;
+            state.busy_task = Some(ActiveTask::RefiningEdges);
+            worker.send(WorkerCommand::RefineBiRefNet {
+                source_rgb: Arc::new(seg.source_rgb.clone()),
+                current_mask: ed.export_mask(),
+                compute_device: state.compute_device,
+            });
+        }
+    }
+
+    ui.add_space(10.0);
+    if accent_button(
+        ui,
+        pal,
+        "Reconstruct 3D",
+        idle && state.models_ready && state.segment_result.is_some(),
+        true,
+    )
+    .clicked()
+    {
+        if let Some(cmd) = state.reconstruct_layered_command() {
+            worker.send(cmd);
+        }
+    }
+    if state.show_no_subject_banner {
+        ui.add_space(4.0);
+        if ui.button("Switch to Full Scene").clicked() {
+            if let Some(cmd) = state.switch_to_full_scene_command() {
+                worker.send(cmd);
+            }
+        }
+    }
+}
+
+fn render_scene_inspector(
+    ui: &mut egui::Ui,
+    pal: &StudioPalette,
+    state: &mut AppState,
+    worker: &mut WorkerHandle,
+) {
+    dock_label(ui, pal, "Camera Mode");
+    ui.add_space(4.0);
+    let mut cmode = state.camera_mode;
+    seg_track_frame(pal).show(ui, |ui| {
+        ui.columns(2, |cols| {
+            segmented_option(
+                &mut cols[0],
+                pal,
+                &mut cmode,
+                CameraMode::Framed,
+                "Framed",
+                true,
+            );
+            segmented_option(
+                &mut cols[1],
+                pal,
+                &mut cmode,
+                CameraMode::Free3D,
+                "Free 3D",
+                true,
+            );
+        });
+    });
+    if cmode != state.camera_mode {
+        if cmode == CameraMode::Free3D {
+            let (w, h, focal, center_z) = if let Some(spv) = state.active_spv1() {
+                (spv.width, spv.height, spv.focal, spv.center_depth)
+            } else {
+                (1280, 720, 1000.0, 2.0)
+            };
+            state.free_camera =
+                splat_render::framed_to_free(&state.camera, [0.0, 0.0, center_z], h, focal);
+            let _ = w;
+        } else if let Some(spv) = state.active_spv1() {
+            state.camera =
+                splat_render::free_to_framed(&state.free_camera, spv.width, spv.height, spv.focal);
+        }
+        state.camera_mode = cmode;
+    }
+
+    // Scene Details KPI cards
+    ui.add_space(10.0);
+    dock_label(ui, pal, "Scene Details");
+    ui.add_space(4.0);
+    let spv = state.active_spv1();
+    let count = spv.as_ref().map(|s| s.count).unwrap_or(0);
+    let sh_deg = spv.as_ref().map(|s| s.sh_degree).unwrap_or(0);
+    let total_s: f32 = state.stage_timings.iter().map(|t| t.seconds).sum();
+
+    ui.columns(2, |cols| {
+        kpi_card(&mut cols[0], pal, "SPLATS", &format!("{count}"));
+        kpi_card(&mut cols[1], pal, "SH DEGREE", &format!("SH{sh_deg}"));
+    });
+    ui.add_space(4.0);
+    ui.columns(2, |cols| {
+        let pred = state
+            .scene_result
+            .as_ref()
+            .map(|r| format!("{}", r.merged.means.len()))
+            .unwrap_or_else(|| "—".to_string());
+        kpi_card(&mut cols[0], pal, "PREDICTED", &pred);
+        let t_lbl = if total_s > 0.01 {
+            format!("{total_s:.1}s")
+        } else {
+            "—".to_string()
+        };
+        kpi_card(&mut cols[1], pal, "BUILD TIME", &t_lbl);
+    });
+
+    ui.add_space(10.0);
+    ui.separator();
+    ui.add_space(8.0);
+    render_video_panel(ui, pal, state, worker, false);
+}
+
+fn kpi_card(ui: &mut egui::Ui, pal: &StudioPalette, label: &str, value: &str) {
+    EguiFrame::new()
+        .fill(pal.elevated)
+        .stroke(Stroke::new(1.0, pal.border))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.label(RichText::new(label).size(9.0).strong().color(pal.muted));
+                ui.label(
+                    RichText::new(value)
+                        .monospace()
+                        .size(13.0)
+                        .strong()
+                        .color(pal.text),
+                );
+            });
+        });
+}
+
+fn render_hybrid_inspector(
+    ui: &mut egui::Ui,
+    pal: &StudioPalette,
+    state: &mut AppState,
+    worker: &mut WorkerHandle,
+    flow_brush_open: &mut bool,
+) -> InspectorActions {
+    let mut actions = InspectorActions {
+        sync_hybrid_modes: false,
+        fly_to_item: None,
+        load_splat_for_item: None,
+    };
+
+    seg_track_frame(pal).show(ui, |ui| {
+        ui.columns(2, |cols| {
+            segmented_option(
+                &mut cols[0],
+                pal,
+                &mut state.hybrid_ui.sub_tab_effects,
+                false,
+                "Objects",
+                true,
+            );
+            segmented_option(
+                &mut cols[1],
+                pal,
+                &mut state.hybrid_ui.sub_tab_effects,
+                true,
+                "Effects & FX",
+                true,
+            );
+        });
+    });
+    ui.add_space(8.0);
+
+    if state.hybrid_ui.sub_tab_effects {
+        render_effects_panel(ui, pal, state, worker, flow_brush_open);
+        return actions;
+    }
+
+    // ─── Objects Outliner ───────────────────────────────────────────────────
+    dock_label(ui, pal, "View Mode");
+    ui.add_space(4.0);
+    egui::Grid::new("hybrid_vm_grid")
+        .num_columns(2)
+        .spacing([4.0, 4.0])
+        .show(ui, |ui| {
+            for (i, (vm, lbl)) in [
+                (HybridViewMode::Hybrid, "Hybrid"),
+                (HybridViewMode::Meshes, "Meshes"),
+                (HybridViewMode::Street, "Street"),
+                (HybridViewMode::Fused, "Fused"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut cur = state.hybrid_ui.view_mode;
+                if segmented_option(ui, pal, &mut cur, vm, lbl, true).clicked() {
+                    state.hybrid_ui.view_mode = vm;
+                    actions.sync_hybrid_modes = true;
+                }
+                if i == 1 {
+                    ui.end_row();
+                }
+            }
+        });
+    ui.add_space(6.0);
+    seg_track_frame(pal).show(ui, |ui| {
+        ui.columns(2, |cols| {
+            segmented_option(
+                &mut cols[0],
+                pal,
+                &mut state.hybrid_ui.shading,
+                HybridShading::Unlit,
+                "Unlit",
+                true,
+            );
+            segmented_option(
+                &mut cols[1],
+                pal,
+                &mut state.hybrid_ui.shading,
+                HybridShading::Lit,
+                "Lit PBR",
+                true,
+            );
+        });
+    });
+    ui.horizontal(|ui| {
+        ui.checkbox(&mut state.hybrid_ui.wireframe, "Wireframe");
+        ui.label(RichText::new("Bright").size(10.5).color(pal.muted));
+        ui.add(egui::Slider::new(
+            &mut state.hybrid_ui.brightness,
+            0.3..=2.2,
+        ));
+    });
+
+    ui.add_space(6.0);
+    ui.add(
+        egui::TextEdit::singleline(&mut state.hybrid_ui.outliner_query)
+            .desired_width(ui.available_width())
+            .hint_text("Search objects…"),
+    );
+
+    // Batch visibility buttons
+    ui.add_space(4.0);
+    let mut batch_mode: Option<ObjectDisplayMode> = None;
+    ui.horizontal(|ui| {
+        if ui.small_button("All Mesh").clicked() {
+            batch_mode = Some(ObjectDisplayMode::Mesh);
+        }
+        if ui.small_button("All Splat").clicked() {
+            batch_mode = Some(ObjectDisplayMode::Splat);
+        }
+        if ui.small_button("All Off").clicked() {
+            batch_mode = Some(ObjectDisplayMode::Off);
+        }
+    });
+
+    let q = state.hybrid_ui.outliner_query.to_ascii_lowercase();
+    let mut patch_updates: HashMap<String, String> = HashMap::new();
+    if let Some(bm) = batch_mode {
+        for item in &mut state.hybrid_ui.items {
+            item.display = bm;
+            patch_updates.insert(item.id.clone(), bm.as_str().to_string());
+        }
+        actions.sync_hybrid_modes = true;
+    }
+
+    ui.add_space(4.0);
+    for item in &mut state.hybrid_ui.items {
+        if !q.is_empty()
+            && !item.id.to_ascii_lowercase().contains(&q)
+            && !item.label.to_ascii_lowercase().contains(&q)
+        {
+            continue;
+        }
+        let selected = state.hybrid_ui.selected_id.as_deref() == Some(item.id.as_str());
+        card_frame(pal, selected).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if ui
+                    .selectable_label(selected, RichText::new(&item.label).strong().size(11.0))
+                    .clicked()
+                {
+                    state.hybrid_ui.selected_id = Some(item.id.clone());
+                    actions.fly_to_item = Some(item.id.clone());
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("{:.1}m", item.depth_m))
+                            .monospace()
+                            .size(9.5)
+                            .color(pal.muted),
+                    );
+                });
+            });
+            ui.horizontal(|ui| {
+                for (m, lbl, avail) in [
+                    (ObjectDisplayMode::Mesh, "M", item.has_mesh),
+                    (ObjectDisplayMode::Splat, "S", item.has_splat),
+                    (ObjectDisplayMode::Off, "H", true),
+                ] {
+                    if ui
+                        .add_enabled(
+                            avail,
+                            Button::new(RichText::new(lbl).size(10.0).color(
+                                if item.display == m {
+                                    pal.accent
+                                } else {
+                                    pal.muted
+                                },
+                            ))
+                            .small(),
+                        )
+                        .clicked()
+                    {
+                        item.display = m;
+                        patch_updates.insert(item.id.clone(), m.as_str().to_string());
+                        if m == ObjectDisplayMode::Splat {
+                            actions.load_splat_for_item = Some(item.id.clone());
+                        }
+                        actions.sync_hybrid_modes = true;
+                    }
+                }
+                ui.label(RichText::new("Len").size(9.5).color(pal.muted));
+                if ui
+                    .add(egui::Slider::new(&mut item.length_factor, 0.5..=2.2).show_value(false))
+                    .changed()
+                {
+                    actions.sync_hybrid_modes = true;
+                }
+            });
+        });
+        ui.add_space(2.0);
+    }
+
+    if !patch_updates.is_empty() && state.bridge_ready() {
+        if let Some(sref) = &state.hybrid_ui.bridge_scene_ref {
+            worker.send(WorkerCommand::BridgePatchPropsVisibility {
+                url: state.bridge_url.clone(),
+                scene_ref: sref.clone(),
+                updates: patch_updates,
+            });
+        }
+    }
+
+    actions
+}

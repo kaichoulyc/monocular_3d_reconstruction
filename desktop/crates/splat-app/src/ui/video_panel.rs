@@ -1,0 +1,517 @@
+//! C2 Camera Motion & Video Export panel matching `frontend/src/components/studio/CameraMotionPanel.jsx`
+//! and `VideoExportPanel.jsx`.
+
+use egui::{Align, Button, CornerRadius, Frame as EguiFrame, Layout, Margin, RichText, Stroke};
+use splat_render::{free_orbit_camera_pose, CameraKeyframeData, CameraPose};
+use splat_video::{resolve_motion_timeline, CameraMotionSampler};
+
+use crate::state::{ActiveTask, AppState, WorkerCommand};
+use crate::theme::{accent_button, card_frame, dock_label, seg_track_frame, StudioPalette};
+use crate::worker::WorkerHandle;
+
+const PRESETS: &[(&str, &str)] = &[
+    ("subtle_drift", "Subtle Drift"),
+    ("living_still", "Living Still"),
+    ("slow_push", "Slow Push"),
+    ("gentle_arc", "Gentle Arc"),
+    ("ken_burns", "Ken Burns"),
+];
+
+const LOOP_MODES: &[(&str, &str)] = &[
+    ("ping_pong", "Ping-Pong"),
+    ("closed", "Closed Loop"),
+    ("one_way", "One-Way"),
+];
+
+fn current_camera_pose(state: &AppState) -> CameraPose {
+    let (_, pos, _) = free_orbit_camera_pose(&state.free_camera);
+    CameraPose {
+        position: pos,
+        target: state.free_camera.target,
+        fov_deg: state.free_camera.fov_deg,
+    }
+}
+
+fn next_keyframe_id(kfs: &[CameraKeyframeData]) -> String {
+    let mut max_n = kfs.len();
+    for k in kfs {
+        if let Some(num) =
+            k.id.strip_prefix("kf_")
+                .and_then(|s| s.parse::<usize>().ok())
+        {
+            max_n = max_n.max(num);
+        }
+    }
+    format!("kf_{}", max_n + 1)
+}
+
+fn jump_free_camera_to(state: &mut AppState, pos: [f32; 3], target: [f32; 3], fov_deg: f32) {
+    let dx = target[0] - pos[0];
+    let dy = target[1] - pos[1];
+    let dz = target[2] - pos[2];
+    let dist = (dx * dx + dy * dy + dz * dz).sqrt().max(0.05);
+    let pitch = (dy / dist).clamp(-0.99, 0.99).asin();
+    let yaw = dx.atan2(dz);
+    state.free_camera.target = target;
+    state.free_camera.distance = dist;
+    state.free_camera.yaw = yaw;
+    state.free_camera.pitch = pitch;
+    state.free_camera.fov_deg = fov_deg.clamp(5.0, 140.0);
+}
+
+/// Render the embedded Camera Motion & MP4 Export controls.
+pub fn render_video_panel(
+    ui: &mut egui::Ui,
+    pal: &StudioPalette,
+    state: &mut AppState,
+    worker: &mut WorkerHandle,
+    is_hybrid: bool,
+) {
+    let mut fx_dirty = false;
+    let motion_dur = state.video_options.duration_sec.max(1) as f32;
+    let cur_pose = current_camera_pose(state);
+    let home_z = state
+        .active_spv1()
+        .map(|s| s.median_depth().max(1.0))
+        .unwrap_or(2.0);
+    let motion = &mut state.hybrid_ui.effects.camera_motion;
+
+    dock_label(ui, pal, "Camera Motion");
+    ui.add_space(4.0);
+
+    // Auto Preset | Custom Path
+    seg_track_frame(pal).show(ui, |ui| {
+        ui.columns(2, |cols| {
+            let is_preset = motion.mode != "custom_path";
+            if cols[0]
+                .add(
+                    Button::new(RichText::new("Auto Preset").size(11.0).color(if is_preset {
+                        pal.accent
+                    } else {
+                        pal.muted
+                    }))
+                    .fill(if is_preset {
+                        pal.accent_soft
+                    } else {
+                        egui::Color32::TRANSPARENT
+                    })
+                    .stroke(if is_preset {
+                        Stroke::new(1.0, pal.accent_border)
+                    } else {
+                        Stroke::NONE
+                    })
+                    .corner_radius(CornerRadius::same(5)),
+                )
+                .clicked()
+            {
+                motion.mode = "preset".to_string();
+                fx_dirty = true;
+            }
+            let is_custom = !is_preset;
+            if cols[1]
+                .add(
+                    Button::new(RichText::new("Custom Path").size(11.0).color(if is_custom {
+                        pal.accent
+                    } else {
+                        pal.muted
+                    }))
+                    .fill(if is_custom {
+                        pal.accent_soft
+                    } else {
+                        egui::Color32::TRANSPARENT
+                    })
+                    .stroke(if is_custom {
+                        Stroke::new(1.0, pal.accent_border)
+                    } else {
+                        Stroke::NONE
+                    })
+                    .corner_radius(CornerRadius::same(5)),
+                )
+                .clicked()
+            {
+                motion.mode = "custom_path".to_string();
+                fx_dirty = true;
+            }
+        });
+    });
+
+    ui.add_space(6.0);
+    if motion.mode != "custom_path" {
+        let cur_label = PRESETS
+            .iter()
+            .find(|(id, _)| *id == motion.preset)
+            .map(|(_, l)| *l)
+            .unwrap_or("Subtle Drift");
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Preset").size(11.0).color(pal.muted));
+            egui::ComboBox::from_id_salt("cam_preset_cb")
+                .selected_text(cur_label)
+                .width(150.0)
+                .show_ui(ui, |ui| {
+                    for &(id, lbl) in PRESETS {
+                        if ui.selectable_label(motion.preset == id, lbl).clicked() {
+                            motion.preset = id.to_string();
+                            fx_dirty = true;
+                        }
+                    }
+                });
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Intensity").size(11.0).color(pal.muted));
+            if ui
+                .add(egui::Slider::new(&mut motion.intensity, 0.05..=1.0).max_decimals(2))
+                .changed()
+            {
+                fx_dirty = true;
+            }
+        });
+    } else {
+        // Custom keyframe list & actions
+        ui.horizontal(|ui| {
+            if ui.small_button("+ Add View").clicked() {
+                let id = next_keyframe_id(&motion.keyframes);
+                motion.keyframes.push(CameraKeyframeData {
+                    id,
+                    position: cur_pose.position,
+                    target: cur_pose.target,
+                    fov: cur_pose.fov_deg,
+                });
+                fx_dirty = true;
+            }
+            if ui
+                .add_enabled(!motion.keyframes.is_empty(), Button::new("Clear").small())
+                .clicked()
+            {
+                motion.keyframes.clear();
+                fx_dirty = true;
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!("{} pts", motion.keyframes.len()))
+                        .monospace()
+                        .size(10.0)
+                        .color(pal.muted),
+                );
+            });
+        });
+        ui.add_space(4.0);
+
+        let mut jump_to: Option<([f32; 3], [f32; 3], f32)> = None;
+        let mut update_idx: Option<usize> = None;
+        let mut delete_idx: Option<usize> = None;
+        let mut swap_pair: Option<(usize, usize)> = None;
+
+        let kf_len = motion.keyframes.len();
+        for (i, kf) in motion.keyframes.iter().enumerate() {
+            card_frame(pal, false).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("#{}", i + 1))
+                            .monospace()
+                            .size(10.5)
+                            .strong()
+                            .color(pal.accent),
+                    );
+                    ui.label(
+                        RichText::new(format!("fov {:.0}°", kf.fov))
+                            .monospace()
+                            .size(10.0)
+                            .color(pal.muted),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .small_button("×")
+                            .on_hover_text("Delete keyframe")
+                            .clicked()
+                        {
+                            delete_idx = Some(i);
+                        }
+                        if i + 1 < kf_len
+                            && ui.small_button("↓").on_hover_text("Move down").clicked()
+                        {
+                            swap_pair = Some((i, i + 1));
+                        }
+                        if i > 0 && ui.small_button("↑").on_hover_text("Move up").clicked() {
+                            swap_pair = Some((i - 1, i));
+                        }
+                        if ui
+                            .small_button("Set")
+                            .on_hover_text("Update with current view")
+                            .clicked()
+                        {
+                            update_idx = Some(i);
+                        }
+                        if ui
+                            .small_button("Go")
+                            .on_hover_text("Jump camera here")
+                            .clicked()
+                        {
+                            jump_to = Some((kf.position, kf.target, kf.fov));
+                        }
+                    });
+                });
+            });
+            ui.add_space(2.0);
+        }
+
+        if let Some(i) = update_idx {
+            motion.keyframes[i].position = cur_pose.position;
+            motion.keyframes[i].target = cur_pose.target;
+            motion.keyframes[i].fov = cur_pose.fov_deg;
+            fx_dirty = true;
+        }
+        if let Some(i) = delete_idx {
+            motion.keyframes.remove(i);
+            fx_dirty = true;
+        }
+        if let Some((a, b)) = swap_pair {
+            motion.keyframes.swap(a, b);
+            fx_dirty = true;
+        }
+
+        let loop_lbl = LOOP_MODES
+            .iter()
+            .find(|(id, _)| *id == motion.loop_mode)
+            .map(|(_, l)| *l)
+            .unwrap_or("Ping-Pong");
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Loop").size(11.0).color(pal.muted));
+            egui::ComboBox::from_id_salt("cam_loop_mode_cb")
+                .selected_text(loop_lbl)
+                .width(120.0)
+                .show_ui(ui, |ui| {
+                    for &(id, lbl) in LOOP_MODES {
+                        if ui.selectable_label(motion.loop_mode == id, lbl).clicked() {
+                            motion.loop_mode = id.to_string();
+                            fx_dirty = true;
+                        }
+                    }
+                });
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Smoothness").size(11.0).color(pal.muted));
+            if ui
+                .add(egui::Slider::new(&mut motion.smoothness, 0.0..=1.0).max_decimals(2))
+                .changed()
+            {
+                fx_dirty = true;
+            }
+        });
+        ui.checkbox(&mut state.show_path_overlay, "Show path overlay");
+
+        if let Some((p, t, f)) = jump_to {
+            jump_free_camera_to(state, p, t, f);
+        }
+    }
+
+    // Additive Start / End Holds
+    let motion = &mut state.hybrid_ui.effects.camera_motion;
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Start Hold").size(11.0).color(pal.muted));
+        if ui
+            .add(
+                egui::Slider::new(&mut motion.start_hold_s, 0.0..=6.0)
+                    .suffix(" s")
+                    .max_decimals(1),
+            )
+            .changed()
+        {
+            fx_dirty = true;
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("End Hold").size(11.0).color(pal.muted));
+        if ui
+            .add(
+                egui::Slider::new(&mut motion.end_hold_s, 0.0..=6.0)
+                    .suffix(" s")
+                    .max_decimals(1),
+            )
+            .changed()
+        {
+            fx_dirty = true;
+        }
+    });
+
+    // Photo -> Scene Fade intro/outro
+    ui.add_space(4.0);
+    let ov = &mut motion.overlay_transition;
+    if ui.checkbox(&mut ov.enabled, "Photo → Scene Fade").changed() {
+        fx_dirty = true;
+    }
+    if ov.enabled {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Intro").size(11.0).color(pal.muted));
+            if ui
+                .add(
+                    egui::Slider::new(&mut ov.intro_s, 0.2..=4.0)
+                        .suffix(" s")
+                        .max_decimals(1),
+                )
+                .changed()
+            {
+                fx_dirty = true;
+            }
+        });
+        if ui
+            .checkbox(&mut ov.outro_enabled, "Outro fade back to photo")
+            .changed()
+        {
+            fx_dirty = true;
+        }
+        if ov.outro_enabled {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Outro").size(11.0).color(pal.muted));
+                if ui
+                    .add(
+                        egui::Slider::new(&mut ov.outro_s, 0.2..=4.0)
+                            .suffix(" s")
+                            .max_decimals(1),
+                    )
+                    .changed()
+                {
+                    fx_dirty = true;
+                }
+            });
+        }
+        if ui
+            .small_button("Insert Home as #1")
+            .on_hover_text("Insert exact photo-match camera view at start of Custom Path")
+            .clicked()
+        {
+            motion.mode = "custom_path".to_string();
+            motion.keyframes.insert(
+                0,
+                CameraKeyframeData {
+                    id: next_keyframe_id(&motion.keyframes),
+                    position: [0.0, 0.0, 0.0],
+                    target: [0.0, 0.0, home_z],
+                    fov: 45.0,
+                },
+            );
+            fx_dirty = true;
+        }
+    }
+
+    let tl = resolve_motion_timeline(motion_dur, motion);
+    EguiFrame::new()
+        .fill(pal.bg)
+        .stroke(Stroke::new(1.0, pal.border))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Total duration").size(10.5).color(pal.muted));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("{:.1}s", tl.total_duration_s))
+                            .monospace()
+                            .size(11.0)
+                            .color(pal.accent),
+                    );
+                });
+            });
+        });
+
+    ui.add_space(6.0);
+    // Preview Motion toggle & Export Settings
+    ui.horizontal(|ui| {
+        let preview_lbl = if state.camera_preview_active {
+            "Stop Preview"
+        } else {
+            "Preview Motion"
+        };
+        if ui.button(preview_lbl).clicked() {
+            state.camera_preview_active = !state.camera_preview_active;
+        }
+    });
+    if state.camera_preview_active {
+        let sampler = CameraMotionSampler::new(
+            state.hybrid_ui.effects.camera_motion.clone(),
+            current_camera_pose(state),
+            motion_dur,
+        );
+        let t = (ui.input(|i| i.time) as f32) % sampler.timeline.total_duration_s.max(0.5);
+        let p = sampler.evaluate_at_time(t);
+        jump_free_camera_to(state, p.position, p.target, p.fov_deg);
+        ui.ctx().request_repaint();
+    }
+
+    ui.add_space(8.0);
+    ui.separator();
+    ui.add_space(6.0);
+    dock_label(ui, pal, "Export Video (MP4)");
+    ui.add_space(4.0);
+
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Motion").size(11.0).color(pal.muted));
+        ui.add(egui::Slider::new(&mut state.video_options.duration_sec, 2..=30).suffix(" s"));
+    });
+
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Res").size(11.0).color(pal.muted));
+        for &(edge, lbl) in &[(1920u32, "1080p"), (2560, "1440p"), (3840, "4K")] {
+            if ui
+                .selectable_label(state.video_options.max_edge == edge, lbl)
+                .clicked()
+            {
+                state.video_options.max_edge = edge;
+            }
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("FPS").size(11.0).color(pal.muted));
+        for &fps in &[24u32, 30, 60] {
+            if ui
+                .selectable_label(state.video_options.fps == fps, format!("{fps}"))
+                .clicked()
+            {
+                state.video_options.fps = fps;
+            }
+        }
+    });
+
+    ui.add_space(6.0);
+    let can_export = state.busy_task.is_none()
+        && ((is_hybrid && state.has_hybrid()) || (!is_hybrid && state.active_spv1().is_some()));
+    if accent_button(ui, pal, "Export MP4", can_export, true).clicked() {
+        let stem = state
+            .active_photo_path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .unwrap_or("scene");
+        if let Some(out) = rfd::FileDialog::new()
+            .set_file_name(format!("{stem}-motion.mp4"))
+            .add_filter("MP4 Video", &["mp4"])
+            .save_file()
+        {
+            state.busy_task = Some(ActiveTask::ExportingMp4);
+            state.progress_pct = Some(0);
+            let mut opts = state.video_options.clone();
+            opts.camera_motion = state.hybrid_ui.effects.camera_motion.clone();
+            opts.overlay_photo = state.preview_photo.clone();
+            if is_hybrid {
+                if let Some(hyb_path) = state.hybrid_ui.scene_json_path.clone() {
+                    worker.send(WorkerCommand::ExportHybridMp4 {
+                        scene_json_path: hyb_path,
+                        effects: state.hybrid_ui.effects.clone(),
+                        out_path: out,
+                        opts,
+                    });
+                }
+            } else if let Some(spv1) = state.active_spv1() {
+                worker.send(WorkerCommand::ExportCameraPathMp4 {
+                    spv1,
+                    out_path: out,
+                    opts,
+                });
+            }
+        }
+    }
+
+    if fx_dirty {
+        state.hybrid_ui.effects.loop_duration_s = state.video_options.duration_sec.max(1) as f32;
+    }
+}

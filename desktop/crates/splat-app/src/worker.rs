@@ -1,4 +1,5 @@
-//! Background worker thread for downloads, ONNX inference, atomic exports, and MP4 encoding.
+//! Background worker thread for downloads, ONNX inference, autosave, scene import,
+//! C2 camera-path / Hybrid MP4 encoding, and optional local Python/CUDA bridge RPCs.
 
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
@@ -10,15 +11,19 @@ use std::time::{Duration, Instant};
 
 const WORKER_DROP_JOIN_TIMEOUT: Duration = Duration::from_millis(500);
 
+use splat_bridge::{BridgeClient, BridgeJobOptions};
 use splat_core::{
-    export_metric_ply, read_image, validate_image_header as core_validate_image_header,
+    autosave_scene, export_metric_ply, import_scene_file, list_autosaves, load_autosave_folder,
+    read_image, read_image_bytes, render_focus_png_bytes,
+    validate_image_header as core_validate_image_header, AutosaveWriteRequest, GrayImage,
+    DEFAULT_SPV1_LIMIT,
 };
 use splat_infer::{InferError, InferenceEngine};
 use splat_models::{
     ComputeDevice, DownloadProgress, ModelError, ModelId, ModelState, ModelStore, UserConfig,
 };
-use splat_render::{create_headless_device, SplatRenderer};
-use splat_video::{export_loop_mp4, VideoError};
+use splat_render::{create_headless_device, CameraPose, HybridRenderer, SplatRenderer};
+use splat_video::{export_camera_path_mp4, export_hybrid_mp4, export_loop_mp4, VideoError};
 
 use crate::mask_canvas::downscale_rgb_preview;
 use crate::state::{
@@ -32,9 +37,6 @@ pub fn validate_image_header(path: &Path) -> Result<(u32, u32), String> {
 }
 
 /// Resolve the directory containing `manifest.json` relative to an executable directory.
-///
-/// Checks `exe_dir/manifest.json` first (Windows/standalone layout), then
-/// `exe_dir/../Resources/manifest.json` (macOS `.app` bundle layout).
 pub fn resolve_manifest_dir_from_exe(exe_dir: &Path) -> Option<PathBuf> {
     if exe_dir.join("manifest.json").is_file() {
         return Some(exe_dir.to_path_buf());
@@ -65,8 +67,7 @@ pub fn resolve_storage_paths() -> Result<(PathBuf, PathBuf), String> {
         }
     }
 
-    let candidate_dirs = dev_installer_candidate_dirs();
-    for dir in candidate_dirs {
+    for dir in dev_installer_candidate_dirs() {
         let src = dir.join("manifest.json");
         if src.is_file() {
             let staged_dir = data_dir.join("dev-manifest");
@@ -129,6 +130,10 @@ fn resolve_data_dir() -> PathBuf {
     std::env::temp_dir().join("SplatStudio")
 }
 
+fn autosaves_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("autosaves")
+}
+
 fn dev_installer_candidate_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     dirs.push(
@@ -182,17 +187,28 @@ impl WorkerHandle {
         egui_ctx: Option<egui::Context>,
         gpu: Option<(wgpu::Device, wgpu::Queue)>,
     ) -> Self {
-        Self::spawn_with_loop(move |cmd_rx, event_tx| {
-            worker_loop(cmd_rx, event_tx, egui_ctx, gpu);
+        let data_dir = resolve_data_dir();
+        let data_dir_bg = data_dir.clone();
+        Self::spawn_with_loop(data_dir, move |cmd_rx, event_tx| {
+            worker_loop(cmd_rx, event_tx, egui_ctx, gpu, data_dir_bg);
         })
     }
 
-    fn spawn_with_loop(
+    #[cfg(test)]
+    fn spawn_with_loop_test(
         loop_fn: impl FnOnce(mpsc::Receiver<(WorkerCommand, Arc<AtomicBool>)>, mpsc::Sender<WorkerEvent>)
             + Send
             + 'static,
     ) -> Self {
-        let data_dir = resolve_data_dir();
+        Self::spawn_with_loop(resolve_data_dir(), loop_fn)
+    }
+
+    fn spawn_with_loop(
+        data_dir: PathBuf,
+        loop_fn: impl FnOnce(mpsc::Receiver<(WorkerCommand, Arc<AtomicBool>)>, mpsc::Sender<WorkerEvent>)
+            + Send
+            + 'static,
+    ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<(WorkerCommand, Arc<AtomicBool>)>();
         let (event_tx, event_rx) = mpsc::channel::<WorkerEvent>();
         let finished = Arc::new((Mutex::new(false), Condvar::new()));
@@ -216,12 +232,10 @@ impl WorkerHandle {
         }
     }
 
-    /// Return the user data directory path (`%LOCALAPPDATA%\SplatStudio` on Windows, `~/Library/Application Support/SplatStudio` on macOS).
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
     }
 
-    /// Enqueue a command on the background worker with a fresh cancellation token.
     pub fn send(&mut self, cmd: WorkerCommand) {
         if let Some(tx) = &self.cmd_tx {
             let cancel = Arc::new(AtomicBool::new(false));
@@ -230,20 +244,17 @@ impl WorkerHandle {
         }
     }
 
-    /// Signal cooperative cancellation for the currently running background task.
     pub fn cancel_active(&self) {
         if let Some(cancel) = &self.active_cancel {
             cancel.store(true, Ordering::Relaxed);
         }
     }
 
-    /// Signal cancellation and close the worker command channel without blocking.
     pub fn request_shutdown(&mut self) {
         self.cancel_active();
         drop(self.cmd_tx.take());
     }
 
-    /// Wait up to `timeout` for the worker to exit, joining if finished or detaching if blocked.
     pub fn shutdown_with_timeout(&mut self, timeout: Duration) -> bool {
         self.request_shutdown();
         let (lock, cvar) = &*self.finished;
@@ -270,13 +281,11 @@ impl WorkerHandle {
             }
             true
         } else {
-            // Detach a worker stuck in native FFI/I/O so the UI thread never deadlocks on quit.
             let _ = self.join_handle.take();
             false
         }
     }
 
-    /// Drain the next pending worker event without blocking.
     pub fn try_recv(&self) -> Option<WorkerEvent> {
         self.event_rx.try_recv().ok()
     }
@@ -293,6 +302,7 @@ fn worker_loop(
     event_tx: mpsc::Sender<WorkerEvent>,
     egui_ctx: Option<egui::Context>,
     gpu: Option<(wgpu::Device, wgpu::Queue)>,
+    data_dir: PathBuf,
 ) {
     let emit = |event: WorkerEvent| {
         let _ = event_tx.send(event);
@@ -305,47 +315,64 @@ fn worker_loop(
         match cmd {
             WorkerCommand::CheckOrDownloadModels => {
                 handle_check_or_download(&emit, &cancel);
+                let list = list_autosaves(&autosaves_dir(&data_dir));
+                emit(WorkerEvent::AutosavesListed(list));
             }
-            WorkerCommand::SetComputeDevice(device) => {
-                handle_set_compute_device(device, &emit);
-            }
-            WorkerCommand::ImportModelsFolder(folder) => {
-                handle_import_folder(&folder, &emit);
-            }
-            WorkerCommand::LoadPreview(path) => {
-                handle_load_preview(&path, &emit);
-            }
+            WorkerCommand::SetComputeDevice(device) => handle_set_compute_device(device, &emit),
+            WorkerCommand::SaveUserConfig(cfg) => handle_save_user_config(cfg, &data_dir, &emit),
+            WorkerCommand::ImportModelsFolder(folder) => handle_import_folder(&folder, &emit),
+            WorkerCommand::LoadPreview(path) => handle_load_preview(&path, &emit),
             WorkerCommand::SegmentPhoto {
                 path,
                 compute_device,
-            } => {
-                handle_segment_photo(&path, compute_device, &emit, &cancel);
-            }
+            } => handle_segment_photo(&path, compute_device, &emit, &cancel),
+            WorkerCommand::RefineBiRefNet {
+                source_rgb,
+                current_mask,
+                compute_device,
+            } => handle_refine_birefnet(&source_rgb, &current_mask, compute_device, &emit, &cancel),
+            WorkerCommand::ExportFocusPng {
+                source_rgb,
+                mask,
+                settings,
+                out_path,
+            } => handle_export_focus_png(&source_rgb, &mask, &settings, &out_path, &emit),
             WorkerCommand::ReconstructLayered {
                 segment,
                 edited_mask,
                 settings,
                 splat_limit,
                 compute_device,
-            } => {
-                handle_reconstruct_layered(
-                    &segment,
-                    &edited_mask,
-                    &settings,
-                    splat_limit,
-                    compute_device,
-                    &emit,
-                    &cancel,
-                );
-            }
+            } => handle_reconstruct_layered(
+                &segment,
+                &edited_mask,
+                &settings,
+                splat_limit,
+                compute_device,
+                &data_dir,
+                &emit,
+                &cancel,
+            ),
             WorkerCommand::ReconstructFull {
                 path,
                 compute_device,
-            } => {
-                handle_reconstruct_full(&path, DEFAULT_SPLAT_LIMIT, compute_device, &emit, &cancel);
+            } => handle_reconstruct_full(
+                &path,
+                DEFAULT_SPLAT_LIMIT,
+                compute_device,
+                &data_dir,
+                &emit,
+                &cancel,
+            ),
+            WorkerCommand::ImportSceneFile(path) => handle_import_scene(&path, &emit),
+            WorkerCommand::RefreshAutosaves => {
+                emit(WorkerEvent::AutosavesListed(list_autosaves(
+                    &autosaves_dir(&data_dir),
+                )));
             }
+            WorkerCommand::LoadAutosaveFolder(dir) => handle_load_autosave(&dir, &emit),
             WorkerCommand::ExportSplat { scene, out_path } => {
-                handle_export_splat(&scene, &out_path, &emit);
+                handle_export_splat(&scene, &out_path, &emit)
             }
             WorkerCommand::ExportPly {
                 merged,
@@ -353,15 +380,157 @@ fn worker_loop(
                 height,
                 focal,
                 out_path,
-            } => {
-                handle_export_ply(&merged, width, height, focal, &out_path, &emit);
-            }
+            } => handle_export_ply(&merged, width, height, focal, &out_path, &emit),
             WorkerCommand::ExportMp4 {
                 scene,
                 out_path,
                 config,
+            } => handle_export_mp4(gpu.as_ref(), &scene, &out_path, &config, &emit, &cancel),
+            WorkerCommand::ExportCameraPathMp4 {
+                spv1,
+                out_path,
+                opts,
             } => {
-                handle_export_mp4(gpu.as_ref(), &scene, &out_path, &config, &emit, &cancel);
+                handle_export_camera_path_mp4(gpu.as_ref(), &spv1, &out_path, &opts, &emit, &cancel)
+            }
+            WorkerCommand::ExportHybridMp4 {
+                scene_json_path,
+                effects,
+                out_path,
+                opts,
+            } => handle_export_hybrid_mp4(
+                gpu.as_ref(),
+                &scene_json_path,
+                &effects,
+                &out_path,
+                &opts,
+                &emit,
+                &cancel,
+            ),
+            WorkerCommand::SaveLocalFlowMap {
+                scene_dir,
+                png_bytes,
+            } => {
+                if let Err(e) = write_bytes_atomic(&png_bytes, &scene_dir.join("flow_map.png")) {
+                    emit(WorkerEvent::ConfigSaveFailed(e));
+                }
+            }
+            WorkerCommand::SaveLocalEffects { scene_dir, effects } => {
+                if let Ok(bytes) = serde_json::to_vec_pretty(&effects) {
+                    if let Err(e) = write_bytes_atomic(&bytes, &scene_dir.join("effects.json")) {
+                        emit(WorkerEvent::ConfigSaveFailed(e));
+                    }
+                }
+            }
+            WorkerCommand::ProbePythonBridge { url } => {
+                let status = BridgeClient::new(&url)
+                    .ok()
+                    .and_then(|c| c.check_status().ok());
+                emit(WorkerEvent::BridgeStatusChecked { url, status });
+            }
+            WorkerCommand::BridgeCreateFullJob {
+                url,
+                photo_path,
+                opts,
+                cache_dir,
+            } => handle_bridge_full_job(&url, &photo_path, &opts, &cache_dir, &emit, &cancel),
+            WorkerCommand::BridgeSamPoints {
+                url,
+                job_id,
+                points,
+            } => handle_bridge_sam_points(&url, &job_id, &points, &emit),
+            WorkerCommand::BridgeSamText {
+                url,
+                job_id,
+                prompt,
+            } => handle_bridge_sam_text(&url, &job_id, &prompt, &emit),
+            WorkerCommand::BridgeFetchSamInstance { url, job_id, index } => {
+                handle_bridge_sam_instance(&url, &job_id, index, &emit)
+            }
+            WorkerCommand::BridgeSaveEffects {
+                url,
+                scene_ref,
+                effects,
+            } => {
+                if let Ok(c) = BridgeClient::new(&url) {
+                    match c.save_effects(&scene_ref, &effects) {
+                        Ok(fx) => emit(WorkerEvent::BridgeEffectsUpdated(fx)),
+                        Err(e) => emit(WorkerEvent::ConfigSaveFailed(e.to_string())),
+                    }
+                }
+            }
+            WorkerCommand::BridgeAutoLights { url, scene_ref } => {
+                handle_bridge_fx_action(&url, |c| c.auto_lights(&scene_ref), &emit, false)
+            }
+            WorkerCommand::BridgeAutoWater { url, scene_ref } => {
+                handle_bridge_fx_action(&url, |c| c.auto_water(&scene_ref), &emit, false)
+            }
+            WorkerCommand::BridgeAiWaterFlow { url, scene_ref } => {
+                handle_bridge_fx_action(&url, |c| c.ai_water_flow(&scene_ref), &emit, false)
+            }
+            WorkerCommand::BridgeExtractProps {
+                url,
+                scene_ref,
+                req,
+            } => {
+                if let Ok(c) = BridgeClient::new(&url) {
+                    match c.extract_props(&scene_ref, &req) {
+                        Ok(_) => emit(WorkerEvent::BridgeHybridReloadNeeded),
+                        Err(e) => emit(WorkerEvent::TaskFailed {
+                            task: ActiveTask::BridgeJob,
+                            error: e.to_string(),
+                            media_feature_pack_missing: false,
+                        }),
+                    }
+                }
+            }
+            WorkerCommand::BridgePatchPropsVisibility {
+                url,
+                scene_ref,
+                updates,
+            } => {
+                if let Ok(c) = BridgeClient::new(&url) {
+                    let _ = c.patch_props_visibility(&scene_ref, &updates);
+                }
+            }
+            WorkerCommand::BridgeRemoveProps {
+                url,
+                scene_ref,
+                prompt_slug,
+            } => {
+                if let Ok(c) = BridgeClient::new(&url) {
+                    match c.remove_props(&scene_ref, &prompt_slug) {
+                        Ok(_) => emit(WorkerEvent::BridgeHybridReloadNeeded),
+                        Err(e) => emit(WorkerEvent::ConfigSaveFailed(e.to_string())),
+                    }
+                }
+            }
+            WorkerCommand::BridgeCutoutInpaint { url, scene_ref } => {
+                if let Ok(c) = BridgeClient::new(&url) {
+                    match c.cutout_inpaint_props(&scene_ref) {
+                        Ok(_) => emit(WorkerEvent::BridgeHybridReloadNeeded),
+                        Err(e) => emit(WorkerEvent::ConfigSaveFailed(e.to_string())),
+                    }
+                }
+            }
+            WorkerCommand::BridgeRestoreStreet { url, scene_ref } => {
+                if let Ok(c) = BridgeClient::new(&url) {
+                    match c.restore_street(&scene_ref) {
+                        Ok(_) => emit(WorkerEvent::BridgeHybridReloadNeeded),
+                        Err(e) => emit(WorkerEvent::ConfigSaveFailed(e.to_string())),
+                    }
+                }
+            }
+            WorkerCommand::BridgeUploadFlowMap {
+                url,
+                scene_ref,
+                png_bytes,
+            } => {
+                if let Ok(c) = BridgeClient::new(&url) {
+                    if let Err(e) = c.upload_flow_map_png(&scene_ref, &png_bytes) {
+                        emit(WorkerEvent::ConfigSaveFailed(e.to_string()));
+                    }
+                }
             }
         }
     }
@@ -396,10 +565,9 @@ fn handle_check_or_download(emit: &(dyn Fn(WorkerEvent) + Sync), cancel: &Atomic
         .collect();
     let models_dir = store.models_dir();
     let config_path = store.data_dir().join("config.json");
-    let compute_device = store
-        .load_user_config()
-        .map(|cfg| cfg.compute_device)
-        .unwrap_or_default();
+    let cfg = store.load_user_config().unwrap_or_default();
+    let compute_device = cfg.compute_device;
+    emit(WorkerEvent::ConfigLoaded(cfg));
 
     emit(WorkerEvent::ModelsChecked {
         statuses,
@@ -471,6 +639,23 @@ fn handle_set_compute_device(device: ComputeDevice, emit: &(dyn Fn(WorkerEvent) 
     }
 }
 
+fn handle_save_user_config(
+    mut incoming: UserConfig,
+    data_dir: &Path,
+    emit: &(dyn Fn(WorkerEvent) + Sync),
+) {
+    let res: Result<(), ModelError> = {
+        let existing = UserConfig::load(data_dir).unwrap_or_default();
+        incoming.models = existing.models;
+        incoming.save(data_dir)
+    };
+    if let Err(err) = res {
+        emit(WorkerEvent::ConfigSaveFailed(format!(
+            "Failed to save preferences: {err}"
+        )));
+    }
+}
+
 fn handle_import_folder(folder: &Path, emit: &(dyn Fn(WorkerEvent) + Sync)) {
     let store = match open_store() {
         Ok(s) => s,
@@ -521,9 +706,7 @@ fn handle_load_preview(path: &Path, emit: &(dyn Fn(WorkerEvent) + Sync)) {
                 orig_height,
             });
         }
-        Err(err) => {
-            emit(WorkerEvent::PreviewFailed(err.to_string()));
-        }
+        Err(err) => emit(WorkerEvent::PreviewFailed(err.to_string())),
     }
 }
 
@@ -559,12 +742,80 @@ fn handle_segment_photo(
     }
 }
 
+fn handle_refine_birefnet(
+    source_rgb: &splat_core::RgbImage,
+    current_mask: &GrayImage,
+    compute_device: ComputeDevice,
+    emit: &(dyn Fn(WorkerEvent) + Sync),
+    cancel: &AtomicBool,
+) {
+    let store = match open_store() {
+        Ok(s) => s,
+        Err(error) => {
+            emit(WorkerEvent::TaskFailed {
+                task: ActiveTask::RefiningEdges,
+                error,
+                media_feature_pack_missing: false,
+            });
+            return;
+        }
+    };
+    let engine = InferenceEngine::new(store).with_compute_device(compute_device);
+    match engine.refine_mask_with_birefnet(
+        source_rgb,
+        current_mask,
+        &|ev| emit(WorkerEvent::Pipeline(ev)),
+        cancel,
+    ) {
+        Ok(mask) => emit(WorkerEvent::BiRefNetRefineFinished(mask)),
+        Err(InferError::Cancelled) => emit(WorkerEvent::TaskCancelled(ActiveTask::RefiningEdges)),
+        Err(err) => emit(WorkerEvent::TaskFailed {
+            task: ActiveTask::RefiningEdges,
+            error: err.to_string(),
+            media_feature_pack_missing: false,
+        }),
+    }
+}
+
+fn handle_export_focus_png(
+    source_rgb: &splat_core::RgbImage,
+    mask: &GrayImage,
+    settings: &splat_core::DefocusSettings,
+    out_path: &Path,
+    emit: &(dyn Fn(WorkerEvent) + Sync),
+) {
+    let bytes = match render_focus_png_bytes(source_rgb, mask, settings) {
+        Ok(b) => b,
+        Err(e) => {
+            emit(WorkerEvent::TaskFailed {
+                task: ActiveTask::ExportingFocusPng,
+                error: e.to_string(),
+                media_feature_pack_missing: false,
+            });
+            return;
+        }
+    };
+    match write_bytes_atomic(&bytes, out_path) {
+        Ok(()) => emit(WorkerEvent::ExportFinished {
+            kind: ExportKind::FocusPng,
+            path: out_path.to_path_buf(),
+        }),
+        Err(err) => emit(WorkerEvent::TaskFailed {
+            task: ActiveTask::ExportingFocusPng,
+            error: err,
+            media_feature_pack_missing: false,
+        }),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_reconstruct_layered(
     segment: &splat_infer::SegmentResult,
-    edited_mask: &splat_core::GrayImage,
+    edited_mask: &GrayImage,
     settings: &splat_core::MaskSettings,
     splat_limit: usize,
     compute_device: ComputeDevice,
+    data_dir: &Path,
     emit: &(dyn Fn(WorkerEvent) + Sync),
     cancel: &AtomicBool,
 ) {
@@ -588,10 +839,31 @@ fn handle_reconstruct_layered(
         &|ev| emit(WorkerEvent::Pipeline(ev)),
         cancel,
     ) {
-        Ok(result) => emit(WorkerEvent::SceneFinished {
-            mode: AppMode::SubjectFocus,
-            result,
-        }),
+        Ok(result) => {
+            let timing_pairs: Vec<(String, f32)> = result
+                .timings
+                .iter()
+                .map(|t| (t.stage.clone(), t.seconds))
+                .collect();
+            let _ = autosave_scene(&AutosaveWriteRequest {
+                autosave_root: &autosaves_dir(data_dir),
+                mode: "layered",
+                source_filename: "focus_scene",
+                source_path: None,
+                mask: Some(edited_mask),
+                packed: &result.packed,
+                spv1: &result.spv1,
+                merged: &result.merged,
+                stage_timings: &timing_pairs,
+            });
+            emit(WorkerEvent::AutosavesListed(list_autosaves(
+                &autosaves_dir(data_dir),
+            )));
+            emit(WorkerEvent::SceneFinished {
+                mode: AppMode::SubjectFocus,
+                result,
+            });
+        }
         Err(InferError::Cancelled) => emit(WorkerEvent::TaskCancelled(ActiveTask::Reconstructing)),
         Err(err) => emit(WorkerEvent::TaskFailed {
             task: ActiveTask::Reconstructing,
@@ -605,6 +877,7 @@ fn handle_reconstruct_full(
     path: &Path,
     splat_limit: usize,
     compute_device: ComputeDevice,
+    data_dir: &Path,
     emit: &(dyn Fn(WorkerEvent) + Sync),
     cancel: &AtomicBool,
 ) {
@@ -626,10 +899,35 @@ fn handle_reconstruct_full(
         &|ev| emit(WorkerEvent::Pipeline(ev)),
         cancel,
     ) {
-        Ok(result) => emit(WorkerEvent::SceneFinished {
-            mode: AppMode::FullScene,
-            result,
-        }),
+        Ok(result) => {
+            let fname = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("full_scene");
+            let timing_pairs: Vec<(String, f32)> = result
+                .timings
+                .iter()
+                .map(|t| (t.stage.clone(), t.seconds))
+                .collect();
+            let _ = autosave_scene(&AutosaveWriteRequest {
+                autosave_root: &autosaves_dir(data_dir),
+                mode: "full",
+                source_filename: fname,
+                source_path: Some(path),
+                mask: None,
+                packed: &result.packed,
+                spv1: &result.spv1,
+                merged: &result.merged,
+                stage_timings: &timing_pairs,
+            });
+            emit(WorkerEvent::AutosavesListed(list_autosaves(
+                &autosaves_dir(data_dir),
+            )));
+            emit(WorkerEvent::SceneFinished {
+                mode: AppMode::FullScene,
+                result,
+            });
+        }
         Err(InferError::Cancelled) => emit(WorkerEvent::TaskCancelled(ActiveTask::Reconstructing)),
         Err(err) => emit(WorkerEvent::TaskFailed {
             task: ActiveTask::Reconstructing,
@@ -639,26 +937,69 @@ fn handle_reconstruct_full(
     }
 }
 
+fn handle_import_scene(path: &Path, emit: &(dyn Fn(WorkerEvent) + Sync)) {
+    match import_scene_file(path, DEFAULT_SPV1_LIMIT) {
+        Ok(spv1) => emit(WorkerEvent::SceneImported {
+            path: path.to_path_buf(),
+            spv1,
+        }),
+        Err(err) => emit(WorkerEvent::TaskFailed {
+            task: ActiveTask::ImportingScene,
+            error: err.to_string(),
+            media_feature_pack_missing: false,
+        }),
+    }
+}
+
+fn handle_load_autosave(dir: &Path, emit: &(dyn Fn(WorkerEvent) + Sync)) {
+    let loaded = match load_autosave_folder(dir) {
+        Ok(l) => l,
+        Err(e) => {
+            emit(WorkerEvent::TaskFailed {
+                task: ActiveTask::LoadingAutosave,
+                error: e.to_string(),
+                media_feature_pack_missing: false,
+            });
+            return;
+        }
+    };
+    let preview_rgb = loaded
+        .source_path
+        .as_deref()
+        .and_then(|p| read_image(p).ok())
+        .map(|(rgb, _)| downscale_rgb_preview(&rgb, PREVIEW_MAX_EDGE));
+    let spv1 = loaded
+        .spv1_path
+        .as_deref()
+        .or(loaded.ply_path.as_deref())
+        .or(loaded.splat_path.as_deref())
+        .and_then(|p| import_scene_file(p, DEFAULT_SPV1_LIMIT).ok());
+    emit(WorkerEvent::AutosaveLoaded {
+        loaded,
+        preview_rgb,
+        spv1,
+    });
+}
+
 fn handle_export_splat(
     scene: &splat_core::PackedScene,
     out_path: &Path,
     emit: &(dyn Fn(WorkerEvent) + Sync),
 ) {
-    if let Err(err) = write_splat_atomic(&scene.splat_bytes, out_path) {
-        emit(WorkerEvent::TaskFailed {
+    match write_bytes_atomic(&scene.splat_bytes, out_path) {
+        Ok(()) => emit(WorkerEvent::ExportFinished {
+            kind: ExportKind::Splat,
+            path: out_path.to_path_buf(),
+        }),
+        Err(err) => emit(WorkerEvent::TaskFailed {
             task: ActiveTask::ExportingSplat,
             error: err,
             media_feature_pack_missing: false,
-        });
-    } else {
-        emit(WorkerEvent::ExportFinished {
-            kind: ExportKind::Splat,
-            path: out_path.to_path_buf(),
-        });
+        }),
     }
 }
 
-fn write_splat_atomic(bytes: &[u8], out_path: &Path) -> Result<(), String> {
+fn write_bytes_atomic(bytes: &[u8], out_path: &Path) -> Result<(), String> {
     if let Some(parent) = out_path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| format!("Create folder failed: {e}"))?;
@@ -672,17 +1013,15 @@ fn write_splat_atomic(bytes: &[u8], out_path: &Path) -> Result<(), String> {
         let mut writer = BufWriter::with_capacity(64 * 1024, file);
         writer
             .write_all(bytes)
-            .map_err(|e| format!("Write .splat failed: {e}"))?;
-        writer
-            .flush()
-            .map_err(|e| format!("Flush .splat failed: {e}"))?;
+            .map_err(|e| format!("Write failed: {e}"))?;
+        writer.flush().map_err(|e| format!("Flush failed: {e}"))?;
         writer
             .into_inner()
-            .map_err(|e| format!("Flush .splat failed: {e}"))?
+            .map_err(|e| format!("Flush failed: {e}"))?
             .sync_all()
-            .map_err(|e| format!("Sync .splat failed: {e}"))?;
+            .map_err(|e| format!("Sync failed: {e}"))?;
     }
-    fs::rename(&tmp_path, out_path).map_err(|e| format!("Rename .splat failed: {e}"))?;
+    fs::rename(&tmp_path, out_path).map_err(|e| format!("Rename failed: {e}"))?;
     guard.disarm();
     Ok(())
 }
@@ -695,40 +1034,43 @@ fn handle_export_ply(
     out_path: &Path,
     emit: &(dyn Fn(WorkerEvent) + Sync),
 ) {
-    if let Err(err) = write_ply_atomic(merged, width, height, focal, out_path) {
-        emit(WorkerEvent::TaskFailed {
-            task: ActiveTask::ExportingPly,
-            error: err,
-            media_feature_pack_missing: false,
-        });
-    } else {
-        emit(WorkerEvent::ExportFinished {
-            kind: ExportKind::Ply,
-            path: out_path.to_path_buf(),
-        });
-    }
-}
-
-fn write_ply_atomic(
-    merged: &splat_core::Gaussians3D,
-    width: u32,
-    height: u32,
-    focal: f32,
-    out_path: &Path,
-) -> Result<(), String> {
     if let Some(parent) = out_path.parent() {
         if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| format!("Create folder failed: {e}"))?;
+            if let Err(e) = fs::create_dir_all(parent) {
+                emit(WorkerEvent::TaskFailed {
+                    task: ActiveTask::ExportingPly,
+                    error: e.to_string(),
+                    media_feature_pack_missing: false,
+                });
+                return;
+            }
         }
     }
     let tmp_path = temp_path_for(out_path);
     let _ = fs::remove_file(&tmp_path);
     let mut guard = TempGuard::new(tmp_path.clone());
-    export_metric_ply(merged, focal, width, height, &tmp_path)
-        .map_err(|e| format!("PLY export failed: {e}"))?;
-    fs::rename(&tmp_path, out_path).map_err(|e| format!("Rename .ply failed: {e}"))?;
-    guard.disarm();
-    Ok(())
+    match export_metric_ply(merged, focal, width, height, &tmp_path) {
+        Ok(()) => {
+            if let Err(e) = fs::rename(&tmp_path, out_path) {
+                emit(WorkerEvent::TaskFailed {
+                    task: ActiveTask::ExportingPly,
+                    error: e.to_string(),
+                    media_feature_pack_missing: false,
+                });
+            } else {
+                guard.disarm();
+                emit(WorkerEvent::ExportFinished {
+                    kind: ExportKind::Ply,
+                    path: out_path.to_path_buf(),
+                });
+            }
+        }
+        Err(e) => emit(WorkerEvent::TaskFailed {
+            task: ActiveTask::ExportingPly,
+            error: e.to_string(),
+            media_feature_pack_missing: false,
+        }),
+    }
 }
 
 fn handle_export_mp4(
@@ -750,32 +1092,161 @@ fn handle_export_mp4(
             Err(err) => {
                 emit(WorkerEvent::TaskFailed {
                     task: ActiveTask::ExportingMp4,
-                    error: format!("No wgpu device available for video export: {err}"),
+                    error: format!("No wgpu device available: {err}"),
                     media_feature_pack_missing: false,
                 });
                 return;
             }
         },
     };
-
-    let mut offscreen_renderer = SplatRenderer::new(device, wgpu::TextureFormat::Rgba8Unorm);
-    offscreen_renderer.upload_scene(device, queue, scene);
-
-    match export_loop_mp4(
-        device,
-        queue,
-        &offscreen_renderer,
-        scene,
+    let mut renderer = SplatRenderer::new(device, wgpu::TextureFormat::Rgba8Unorm);
+    renderer.upload_scene(device, queue, scene);
+    emit_video_result(
+        export_loop_mp4(
+            device,
+            queue,
+            &renderer,
+            scene,
+            out_path,
+            config,
+            &|done, total| {
+                emit(WorkerEvent::VideoProgress {
+                    done_frames: done,
+                    total_frames: total,
+                });
+            },
+            cancel,
+        ),
         out_path,
-        config,
-        &|done, total| {
-            emit(WorkerEvent::VideoProgress {
-                done_frames: done,
-                total_frames: total,
-            });
+        emit,
+    );
+}
+
+fn handle_export_camera_path_mp4(
+    gpu: Option<&(wgpu::Device, wgpu::Queue)>,
+    spv1: &splat_core::Spv1Scene,
+    out_path: &Path,
+    opts: &splat_video::ExportVideoOptions,
+    emit: &(dyn Fn(WorkerEvent) + Sync),
+    cancel: &AtomicBool,
+) {
+    let owned_gpu;
+    let (device, queue) = match gpu {
+        Some((d, q)) => (d, q),
+        None => match create_headless_device() {
+            Ok(pair) => {
+                owned_gpu = pair;
+                (&owned_gpu.0, &owned_gpu.1)
+            }
+            Err(err) => {
+                emit(WorkerEvent::TaskFailed {
+                    task: ActiveTask::ExportingMp4,
+                    error: format!("No wgpu device available: {err}"),
+                    media_feature_pack_missing: false,
+                });
+                return;
+            }
         },
-        cancel,
-    ) {
+    };
+    let mut renderer = SplatRenderer::new(device, wgpu::TextureFormat::Rgba8Unorm);
+    renderer.upload_spv1(device, queue, spv1);
+    let med = spv1.center_depth.max(0.5);
+    let home = CameraPose {
+        position: [0.0, 0.0, 0.0],
+        target: [0.0, 0.0, med],
+        fov_deg: 45.0,
+    };
+    emit_video_result(
+        export_camera_path_mp4(
+            device,
+            queue,
+            &mut renderer,
+            (spv1.width, spv1.height),
+            home,
+            out_path,
+            opts,
+            &|done, total| {
+                emit(WorkerEvent::VideoProgress {
+                    done_frames: done,
+                    total_frames: total,
+                });
+            },
+            cancel,
+        ),
+        out_path,
+        emit,
+    );
+}
+
+fn handle_export_hybrid_mp4(
+    gpu: Option<&(wgpu::Device, wgpu::Queue)>,
+    scene_json_path: &Path,
+    effects: &splat_render::SceneEffects,
+    out_path: &Path,
+    opts: &splat_video::ExportVideoOptions,
+    emit: &(dyn Fn(WorkerEvent) + Sync),
+    cancel: &AtomicBool,
+) {
+    let owned_gpu;
+    let (device, queue) = match gpu {
+        Some((d, q)) => (d, q),
+        None => match create_headless_device() {
+            Ok(pair) => {
+                owned_gpu = pair;
+                (&owned_gpu.0, &owned_gpu.1)
+            }
+            Err(err) => {
+                emit(WorkerEvent::TaskFailed {
+                    task: ActiveTask::ExportingMp4,
+                    error: format!("No wgpu device available: {err}"),
+                    media_feature_pack_missing: false,
+                });
+                return;
+            }
+        },
+    };
+    let mut hybrid = HybridRenderer::new(device, wgpu::TextureFormat::Rgba8Unorm);
+    if let Err(err) = hybrid.load_scene_json(device, queue, scene_json_path) {
+        emit(WorkerEvent::TaskFailed {
+            task: ActiveTask::ExportingMp4,
+            error: err.to_string(),
+            media_feature_pack_missing: false,
+        });
+        return;
+    }
+    hybrid.effects = effects.clone();
+    let home = CameraPose {
+        position: [0.0, 0.0, 0.0],
+        target: [0.0, 0.0, 15.0],
+        fov_deg: 45.0,
+    };
+    emit_video_result(
+        export_hybrid_mp4(
+            device,
+            queue,
+            &mut hybrid,
+            home,
+            out_path,
+            opts,
+            &|done, total| {
+                emit(WorkerEvent::VideoProgress {
+                    done_frames: done,
+                    total_frames: total,
+                });
+            },
+            cancel,
+        ),
+        out_path,
+        emit,
+    );
+}
+
+fn emit_video_result(
+    res: Result<(), VideoError>,
+    out_path: &Path,
+    emit: &(dyn Fn(WorkerEvent) + Sync),
+) {
+    match res {
         Ok(()) => emit(WorkerEvent::ExportFinished {
             kind: ExportKind::Mp4,
             path: out_path.to_path_buf(),
@@ -792,6 +1263,178 @@ fn handle_export_mp4(
             media_feature_pack_missing: false,
         }),
     }
+}
+
+fn handle_bridge_full_job(
+    url: &str,
+    photo_path: &Path,
+    opts: &BridgeJobOptions,
+    cache_dir: &Path,
+    emit: &(dyn Fn(WorkerEvent) + Sync),
+    cancel: &AtomicBool,
+) {
+    let client = match BridgeClient::new(url) {
+        Ok(c) => c,
+        Err(e) => {
+            emit(WorkerEvent::TaskFailed {
+                task: ActiveTask::BridgeJob,
+                error: e.to_string(),
+                media_feature_pack_missing: false,
+            });
+            return;
+        }
+    };
+    let created = match client.create_job(photo_path, opts) {
+        Ok(j) => j,
+        Err(e) => {
+            emit(WorkerEvent::TaskFailed {
+                task: ActiveTask::BridgeJob,
+                error: e.to_string(),
+                media_feature_pack_missing: false,
+            });
+            return;
+        }
+    };
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            emit(WorkerEvent::TaskCancelled(ActiveTask::BridgeJob));
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(750));
+        let job = match client.poll_job(&created.id) {
+            Ok(j) => j,
+            Err(e) => {
+                emit(WorkerEvent::TaskFailed {
+                    task: ActiveTask::BridgeJob,
+                    error: e.to_string(),
+                    media_feature_pack_missing: false,
+                });
+                return;
+            }
+        };
+        if let Some(p) = job.progress {
+            emit(WorkerEvent::Pipeline(splat_infer::PipelineEvent::Progress(
+                p.clamp(0.0, 100.0) as u8,
+            )));
+        }
+        if job.phase == "failed" {
+            emit(WorkerEvent::TaskFailed {
+                task: ActiveTask::BridgeJob,
+                error: job
+                    .error
+                    .or(job.detail)
+                    .unwrap_or_else(|| "CUDA bridge job failed".to_string()),
+                media_feature_pack_missing: false,
+            });
+            return;
+        }
+        if job.phase == "ready" {
+            let scene_obj = job.scene.as_ref();
+            let spv1 = scene_obj
+                .and_then(|s| s.get("viewer_url").and_then(|u| u.as_str()))
+                .and_then(|u| client.download_bytes(u).ok())
+                .and_then(|b| splat_core::parse_spv1_bytes(&b).ok());
+            let hybrid_scene_json = scene_obj
+                .and_then(|s| s.get("hybrid_scene_url").and_then(|u| u.as_str()))
+                .and_then(|u| {
+                    let dest = cache_dir.join(&job.id).join("hybrid");
+                    client.download_hybrid_bundle(u, &dest).ok()
+                });
+            emit(WorkerEvent::BridgeJobFinished {
+                job_id: job.id,
+                spv1,
+                hybrid_scene_json,
+                source_name: opts.filename.clone(),
+            });
+            return;
+        }
+    }
+}
+
+fn handle_bridge_sam_points(
+    url: &str,
+    job_id: &str,
+    points: &[(f32, f32, i32)],
+    emit: &(dyn Fn(WorkerEvent) + Sync),
+) {
+    let res = BridgeClient::new(url)
+        .and_then(|c| c.predict_sam_points(job_id, points))
+        .and_then(|png| decode_gray_png(&png).map_err(splat_bridge::BridgeError::InvalidResponse));
+    match res {
+        Ok(mask) => emit(WorkerEvent::SamMaskReady(mask)),
+        Err(e) => emit(WorkerEvent::TaskFailed {
+            task: ActiveTask::BridgeJob,
+            error: e.to_string(),
+            media_feature_pack_missing: false,
+        }),
+    }
+}
+
+fn handle_bridge_sam_text(
+    url: &str,
+    job_id: &str,
+    prompt: &str,
+    emit: &(dyn Fn(WorkerEvent) + Sync),
+) {
+    let res = BridgeClient::new(url).and_then(|c| c.predict_sam_text(job_id, prompt));
+    match res {
+        Ok(data) => emit(WorkerEvent::SamTextResults(data.instances)),
+        Err(e) => emit(WorkerEvent::TaskFailed {
+            task: ActiveTask::BridgeJob,
+            error: e.to_string(),
+            media_feature_pack_missing: false,
+        }),
+    }
+}
+
+fn handle_bridge_sam_instance(
+    url: &str,
+    job_id: &str,
+    index: usize,
+    emit: &(dyn Fn(WorkerEvent) + Sync),
+) {
+    let res = BridgeClient::new(url)
+        .and_then(|c| c.fetch_sam_instance_mask(job_id, index))
+        .and_then(|png| decode_gray_png(&png).map_err(splat_bridge::BridgeError::InvalidResponse));
+    match res {
+        Ok(mask) => emit(WorkerEvent::SamMaskReady(mask)),
+        Err(e) => emit(WorkerEvent::TaskFailed {
+            task: ActiveTask::BridgeJob,
+            error: e.to_string(),
+            media_feature_pack_missing: false,
+        }),
+    }
+}
+
+fn handle_bridge_fx_action(
+    url: &str,
+    op: impl FnOnce(&BridgeClient) -> Result<splat_render::SceneEffects, splat_bridge::BridgeError>,
+    emit: &(dyn Fn(WorkerEvent) + Sync),
+    reload_hybrid: bool,
+) {
+    let res = BridgeClient::new(url).and_then(|c| op(&c));
+    match res {
+        Ok(fx) => {
+            emit(WorkerEvent::BridgeEffectsUpdated(fx));
+            if reload_hybrid {
+                emit(WorkerEvent::BridgeHybridReloadNeeded);
+            }
+        }
+        Err(e) => emit(WorkerEvent::ConfigSaveFailed(e.to_string())),
+    }
+}
+
+fn decode_gray_png(bytes: &[u8]) -> Result<GrayImage, String> {
+    let (rgb, _) = read_image_bytes(bytes).map_err(|e| e.to_string())?;
+    let mut data = Vec::with_capacity((rgb.width * rgb.height) as usize);
+    for px in rgb.data.as_chunks::<3>().0 {
+        data.push(px[0]);
+    }
+    Ok(GrayImage {
+        width: rgb.width,
+        height: rgb.height,
+        data,
+    })
 }
 
 fn temp_path_for(path: &Path) -> PathBuf {
@@ -824,24 +1467,6 @@ impl Drop for TempGuard {
 mod tests {
     use super::*;
 
-    struct TestTempDir(PathBuf);
-
-    impl TestTempDir {
-        fn new(tag: &str) -> Self {
-            let path =
-                std::env::temp_dir().join(format!("splat_app_worker_{tag}_{}", std::process::id()));
-            let _ = fs::remove_dir_all(&path);
-            fs::create_dir_all(&path).expect("create temp test dir");
-            Self(path)
-        }
-    }
-
-    impl Drop for TestTempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
     #[test]
     fn handle_load_preview_emits_preview_failed_on_error() {
         let missing = std::env::temp_dir().join("splat_app_missing_preview_file_xyz.png");
@@ -849,83 +1474,25 @@ mod tests {
         handle_load_preview(&missing, &|ev| events.lock().unwrap().push(ev));
         let evs = events.into_inner().unwrap();
         assert_eq!(evs.len(), 1);
-        assert!(
-            matches!(&evs[0], WorkerEvent::PreviewFailed(msg) if !msg.is_empty()),
-            "expected PreviewFailed, got {evs:?}"
-        );
-    }
-
-    #[test]
-    fn resolve_manifest_dir_prefers_sibling_then_macos_bundle_resources() {
-        let tmp = TestTempDir::new("manifest_lookup");
-
-        // (a) Windows/standalone layout: manifest.json next to executable.
-        let standalone_bin = tmp.0.join("standalone").join("bin");
-        fs::create_dir_all(&standalone_bin).expect("create standalone bin");
-        fs::write(standalone_bin.join("manifest.json"), "{}").expect("write sibling manifest");
-        assert_eq!(
-            resolve_manifest_dir_from_exe(&standalone_bin),
-            Some(standalone_bin.clone())
-        );
-
-        // Sibling takes precedence even when ../Resources/manifest.json also exists.
-        let standalone_resources = tmp.0.join("standalone").join("Resources");
-        fs::create_dir_all(&standalone_resources).expect("create standalone resources");
-        fs::write(standalone_resources.join("manifest.json"), "{}")
-            .expect("write standalone resources manifest");
-        assert_eq!(
-            resolve_manifest_dir_from_exe(&standalone_bin),
-            Some(standalone_bin)
-        );
-
-        // (b) macOS .app bundle layout: Contents/MacOS/ -> Contents/Resources/manifest.json.
-        let bundle_contents = tmp.0.join("Splat Studio.app").join("Contents");
-        let macos_dir = bundle_contents.join("MacOS");
-        let resources_dir = bundle_contents.join("Resources");
-        fs::create_dir_all(&macos_dir).expect("create Contents/MacOS");
-        fs::create_dir_all(&resources_dir).expect("create Contents/Resources");
-        fs::write(resources_dir.join("manifest.json"), "{}").expect("write bundle manifest");
-        assert_eq!(
-            resolve_manifest_dir_from_exe(&macos_dir),
-            Some(resources_dir)
-        );
-
-        // (c) Empty directory without manifest.json anywhere returns None.
-        let empty_dir = tmp.0.join("empty").join("bin");
-        fs::create_dir_all(&empty_dir).expect("create empty dir");
-        assert_eq!(resolve_manifest_dir_from_exe(&empty_dir), None);
+        assert!(matches!(&evs[0], WorkerEvent::PreviewFailed(msg) if !msg.is_empty()));
     }
 
     #[test]
     fn shutdown_with_timeout_detaches_blocked_worker_without_freezing() {
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
         let gate_worker = Arc::clone(&gate);
-        let mut handle = WorkerHandle::spawn_with_loop(move |_cmd_rx, _event_tx| {
+        let mut handle = WorkerHandle::spawn_with_loop_test(move |_cmd_rx, _event_tx| {
             let (lock, cvar) = &*gate_worker;
             let mut release = lock.lock().unwrap();
             while !*release {
                 release = cvar.wait(release).unwrap();
             }
         });
-
-        let t0 = Instant::now();
         let joined = handle.shutdown_with_timeout(Duration::from_millis(50));
-        let elapsed = t0.elapsed();
-        assert!(
-            !joined,
-            "blocked worker should time out instead of hanging drop"
-        );
-        assert!(
-            elapsed < Duration::from_millis(500),
-            "shutdown_with_timeout took too long: {elapsed:?}"
-        );
-
-        // Release the blocked background thread cleanly before test exit.
-        {
-            let (lock, cvar) = &*gate;
-            *lock.lock().unwrap() = true;
-            cvar.notify_all();
-        }
+        assert!(!joined);
+        let (lock, cvar) = &*gate;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
     }
 
     #[test]

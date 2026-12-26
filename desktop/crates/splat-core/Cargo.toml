@@ -5,9 +5,13 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+half = "2"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "bmp", "gif", "tiff", "ico", "tga", "qoi", "pnm"] }
 kamadak-exif = "0.5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 thiserror = "2"
+uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(target_os = "macos")'.build-dependencies]
 cc = "1"

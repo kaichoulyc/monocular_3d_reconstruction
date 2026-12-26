@@ -1,0 +1,887 @@
+//! Compact GPU-ready `SPV1` binary packer, parser, and serializer.
+//!
+//! Binary-compatible with `splat_studio/viewer_pack.py` and `web/viewer.js`.
+
+use std::f64::consts::PI;
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::path::Path;
+
+use half::f16;
+
+use crate::bg_align::percentile_f64;
+use crate::image_io::CoreError;
+use crate::lifting::{quat_from_rot_f64, rot_from_quat_f64, svd_3x3, Gaussians3D};
+use crate::pack::{linear_to_srgb_f32, PackedScene};
+
+pub const SPV1_MAGIC: [u8; 4] = *b"SPV1";
+pub const SPV1_VERSION: u32 = 1;
+pub const SPV1_HEADER_BYTES: usize = 64;
+pub const SPV1_TEX_WIDTH: u32 = 2048;
+pub const SPV1_FLAG_ANTIALIASED: u32 = 1;
+pub const SPV1_FLAG_METRIC: u32 = 2;
+pub const DEFAULT_SPV1_LIMIT: usize = 2_500_000;
+
+const SQRT2: f32 = std::f32::consts::SQRT_2;
+const INV_SQRT2: f32 = std::f32::consts::FRAC_1_SQRT_2;
+const MIN_LOG_SCALE: f32 = -15.0;
+const MAX_LOG_SCALE: f32 = 10.0;
+const MAX_DC_VAL: f32 = 32.0;
+const MIN_OPACITY_U8: f32 = 1.0 / 255.0;
+const SH_BAND_SLICES: [(usize, usize); 3] = [(0, 3), (3, 8), (8, 15)];
+
+/// In-memory representation of a GPU-ready `SPV1` scene.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Spv1Scene {
+    pub count: usize,
+    pub predicted: usize,
+    pub sh_degree: u8,
+    pub antialiased: bool,
+    pub metric: bool,
+    pub ewa_filter: f32,
+    pub sh_scales: [f32; 3],
+    pub tex_width: u32,
+    pub tex_height: u32,
+    pub width: u32,
+    pub height: u32,
+    pub focal: f32,
+    pub center_depth: f32,
+    pub default_free_camera: bool,
+    /// `RGBA32F` metric positions (`xyz`) and linear opacity (`w`).
+    pub pos_alpha: Vec<[f32; 4]>,
+    /// `RGBA32UI` packed `half2(ls0, ls1)`, `half2(ls2, dc_r)`, `half2(dc_g, dc_b)`, `quat_s3`.
+    pub geom: Vec<[u32; 4]>,
+    /// Optional 0..3 quantized SH1–SH3 band buffers (`RGBA32UI` per splat, signed-norm bytes + 128).
+    pub sh_bands: Vec<Vec<[u32; 4]>>,
+}
+
+impl Spv1Scene {
+    /// Extract flat metric `[x, y, z]` positions for the active `count` splats.
+    pub fn positions(&self) -> Vec<[f32; 3]> {
+        self.pos_alpha
+            .iter()
+            .take(self.count)
+            .map(|p| [p[0], p[1], p[2]])
+            .collect()
+    }
+
+    /// Return median positive depth across active splats (fallback `1.0`).
+    pub fn median_depth(&self) -> f32 {
+        let mut depths: Vec<f32> = self
+            .pos_alpha
+            .iter()
+            .take(self.count)
+            .filter_map(|p| (p[2].is_finite() && p[2] > 0.0).then_some(p[2]))
+            .collect();
+        if depths.is_empty() {
+            depths = self
+                .pos_alpha
+                .iter()
+                .take(self.count)
+                .filter_map(|p| {
+                    let d = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+                    (d.is_finite() && d > 0.0).then_some(d)
+                })
+                .collect();
+        }
+        if depths.is_empty() {
+            1.0
+        } else {
+            percentile_f64(&depths, 50.0) as f32
+        }
+    }
+
+    /// Compute bounding box `(min, max)` across active splats.
+    pub fn bounds(&self) -> ([f32; 3], [f32; 3]) {
+        if self.count == 0 {
+            return ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        }
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        for p in self.pos_alpha.iter().take(self.count) {
+            if !(p[0].is_finite() && p[1].is_finite() && p[2].is_finite()) {
+                continue;
+            }
+            for c in 0..3 {
+                lo[c] = lo[c].min(p[c]);
+                hi[c] = hi[c].max(p[c]);
+            }
+        }
+        if !lo[0].is_finite() {
+            ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0])
+        } else {
+            (lo, hi)
+        }
+    }
+}
+
+/// Pack a unit `(w, x, y, z)` quaternion into smallest-3 `u32` (matching `viewer_pack.py`).
+pub fn encode_smallest_three_quat(q_wxyz: [f32; 4]) -> u32 {
+    let norm = (q_wxyz[0] * q_wxyz[0]
+        + q_wxyz[1] * q_wxyz[1]
+        + q_wxyz[2] * q_wxyz[2]
+        + q_wxyz[3] * q_wxyz[3])
+        .sqrt();
+    let mut q = if norm > 1e-8 && norm.is_finite() {
+        [
+            q_wxyz[0] / norm,
+            q_wxyz[1] / norm,
+            q_wxyz[2] / norm,
+            q_wxyz[3] / norm,
+        ]
+    } else {
+        [1.0, 0.0, 0.0, 0.0]
+    };
+
+    let mut largest = 0usize;
+    let mut max_abs = q[0].abs();
+    for (i, &val) in q.iter().enumerate().skip(1) {
+        if val.abs() > max_abs {
+            max_abs = val.abs();
+            largest = i;
+        }
+    }
+    if q[largest] < 0.0 {
+        q = [-q[0], -q[1], -q[2], -q[3]];
+    }
+
+    let mut rem = [0.0_f32; 3];
+    let mut out_i = 0usize;
+    for (i, &val) in q.iter().enumerate() {
+        if i != largest {
+            rem[out_i] = val;
+            out_i += 1;
+        }
+    }
+    let qa = ((rem[0] * SQRT2 * 0.5 + 0.5).clamp(0.0, 1.0) * 1023.0).round_ties_even() as u32;
+    let qb = ((rem[1] * SQRT2 * 0.5 + 0.5).clamp(0.0, 1.0) * 1023.0).round_ties_even() as u32;
+    let qc = ((rem[2] * SQRT2 * 0.5 + 0.5).clamp(0.0, 1.0) * 1023.0).round_ties_even() as u32;
+    ((largest as u32) << 30) | (qc << 20) | (qb << 10) | qa
+}
+
+/// Decode a smallest-3 `u32` quaternion back to unit `(w, x, y, z)`.
+pub fn decode_smallest_three_quat(packed: u32) -> [f32; 4] {
+    let largest = (packed >> 30) & 3;
+    let a = ((packed & 1023) as f32 / 1023.0 * 2.0 - 1.0) * INV_SQRT2;
+    let b = (((packed >> 10) & 1023) as f32 / 1023.0 * 2.0 - 1.0) * INV_SQRT2;
+    let c = (((packed >> 20) & 1023) as f32 / 1023.0 * 2.0 - 1.0) * INV_SQRT2;
+    let w = (1.0 - (a * a + b * b + c * c)).max(0.0).sqrt();
+    match largest {
+        0 => [w, a, b, c],
+        1 => [a, w, b, c],
+        2 => [a, b, w, c],
+        _ => [a, b, c, w],
+    }
+}
+
+pub(crate) fn pack_half2x16(a: f32, b: f32) -> u32 {
+    let lo = u32::from(f16::from_f32(a).to_bits());
+    let hi = u32::from(f16::from_f32(b).to_bits());
+    lo | (hi << 16)
+}
+
+pub(crate) fn pack_geom_entry(
+    log_scales: [f32; 3],
+    dc_srgb: [f32; 3],
+    quat_wxyz: [f32; 4],
+) -> [u32; 4] {
+    let ls = [
+        log_scales[0].clamp(MIN_LOG_SCALE, MAX_LOG_SCALE),
+        log_scales[1].clamp(MIN_LOG_SCALE, MAX_LOG_SCALE),
+        log_scales[2].clamp(MIN_LOG_SCALE, MAX_LOG_SCALE),
+    ];
+    let dc = [
+        dc_srgb[0].clamp(-MAX_DC_VAL, MAX_DC_VAL),
+        dc_srgb[1].clamp(-MAX_DC_VAL, MAX_DC_VAL),
+        dc_srgb[2].clamp(-MAX_DC_VAL, MAX_DC_VAL),
+    ];
+    [
+        pack_half2x16(ls[0], ls[1]),
+        pack_half2x16(ls[2], dc[0]),
+        pack_half2x16(dc[1], dc[2]),
+        encode_smallest_three_quat(quat_wxyz),
+    ]
+}
+
+/// Compute opaque center-ray focus depth directly from metric `pos_alpha`.
+pub fn center_depth_metric(pos_alpha: &[[f32; 4]], count: usize, fallback: f32) -> f32 {
+    if count == 0 {
+        return fallback;
+    }
+    let stride = (count / 150_000).max(1);
+    let mut samples: Vec<(f32, f64)> = Vec::new();
+    let mut weight = 0.0_f64;
+    let mut i = 0usize;
+    while i < count {
+        let p = pos_alpha[i];
+        if p[3] >= 0.25 && p[2].is_finite() && p[2] > 0.0 {
+            let radius = f64::from(p[0]).hypot(f64::from(p[1])) / f64::from(p[2]);
+            if radius < 0.35 {
+                let c = f64::from(p[3]) * (1.0 - radius / 0.35);
+                samples.push((p[2], c));
+                weight += c;
+            }
+        }
+        i += stride;
+    }
+    samples.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut cumulative = 0.0_f64;
+    let target = weight * 0.35;
+    for (d, c) in samples {
+        cumulative += c;
+        if cumulative >= target {
+            return d;
+        }
+    }
+    fallback
+}
+
+/// Raw metric Gaussian attribute arrays used internally by `ply_import` and `spv1`.
+pub(crate) struct RawSpv1Input {
+    pub xyz: Vec<[f32; 3]>,
+    pub log_scales: Vec<[f32; 3]>,
+    pub quats_wxyz: Vec<[f32; 4]>,
+    pub dc_srgb: Vec<[f32; 3]>,
+    pub opacities: Vec<f32>,
+    /// Basis-major SH rest coefficients: per-splat 15 RGB triplets (padded with 0 for degree < 3).
+    pub sh_rest: Option<Vec<[[f32; 3]; 15]>>,
+    pub sh_degree: u8,
+    pub ewa_filter: f32,
+    pub antialiased: bool,
+    pub allow_negative_z: bool,
+    pub width: u32,
+    pub height: u32,
+    pub focal: f32,
+    pub default_free_camera: bool,
+    pub limit: usize,
+}
+
+pub(crate) fn pack_raw_to_spv1(raw: RawSpv1Input) -> Result<Spv1Scene, CoreError> {
+    let total = raw.xyz.len();
+    let mut valid_idx = Vec::with_capacity(total);
+    for i in 0..total {
+        let p = raw.xyz[i];
+        let ls = raw.log_scales[i];
+        let q = raw.quats_wxyz[i];
+        let dc = raw.dc_srgb[i];
+        let o = raw.opacities[i];
+        let ok = p.iter().all(|v| v.is_finite())
+            && ls.iter().all(|v| v.is_finite())
+            && q.iter().all(|v| v.is_finite())
+            && dc.iter().all(|v| v.is_finite())
+            && o.is_finite()
+            && o >= MIN_OPACITY_U8
+            && (raw.allow_negative_z || p[2] > 0.0);
+        if ok {
+            valid_idx.push(i);
+        }
+    }
+    if valid_idx.is_empty() {
+        return Err(CoreError::InvalidInput(
+            "cannot pack an empty scene into SPV1".into(),
+        ));
+    }
+
+    if raw.limit > 0 && valid_idx.len() > raw.limit {
+        let mut scored: Vec<(f32, usize)> = valid_idx
+            .iter()
+            .map(|&idx| {
+                let s_max = raw.log_scales[idx]
+                    .into_iter()
+                    .fold(f32::NEG_INFINITY, f32::max)
+                    .clamp(MIN_LOG_SCALE, MAX_LOG_SCALE)
+                    .exp();
+                let p = raw.xyz[idx];
+                let dist = if p[2] > 0.0 {
+                    p[2].max(1e-3)
+                } else {
+                    (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt().max(1e-3)
+                };
+                let ratio = s_max / dist;
+                (raw.opacities[idx] * ratio * ratio, idx)
+            })
+            .collect();
+        let nth = raw.limit - 1;
+        scored.select_nth_unstable_by(nth, |a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        valid_idx = scored[..raw.limit].iter().map(|&(_, idx)| idx).collect();
+        valid_idx.sort_unstable();
+    }
+
+    let count = valid_idx.len();
+    let tex_height = count.div_ceil(SPV1_TEX_WIDTH as usize).max(1) as u32;
+    let texels = (SPV1_TEX_WIDTH as usize) * (tex_height as usize);
+    let mut pos_alpha = vec![[0.0_f32; 4]; texels];
+    let mut geom = vec![[0_u32; 4]; texels];
+
+    for (out_i, &src_i) in valid_idx.iter().enumerate() {
+        let p = raw.xyz[src_i];
+        pos_alpha[out_i] = [p[0], p[1], p[2], raw.opacities[src_i].clamp(0.0, 1.0)];
+        geom[out_i] = pack_geom_entry(
+            raw.log_scales[src_i],
+            raw.dc_srgb[src_i],
+            raw.quats_wxyz[src_i],
+        );
+    }
+
+    let sh_degree = raw.sh_degree.min(3);
+    let (sh_scales, sh_bands) = match (sh_degree, raw.sh_rest.as_deref()) {
+        (deg, Some(sh_rest)) if deg > 0 => quantize_sh_bands(sh_rest, &valid_idx, deg, texels),
+        _ => ([0.0_f32; 3], Vec::new()),
+    };
+
+    let mut scene = Spv1Scene {
+        count,
+        predicted: total,
+        sh_degree: sh_bands.len() as u8,
+        antialiased: raw.antialiased,
+        metric: true,
+        ewa_filter: raw.ewa_filter,
+        sh_scales,
+        tex_width: SPV1_TEX_WIDTH,
+        tex_height,
+        width: raw.width.max(1),
+        height: raw.height.max(1),
+        focal: raw.focal.max(1.0),
+        center_depth: 1.0,
+        default_free_camera: raw.default_free_camera,
+        pos_alpha,
+        geom,
+        sh_bands,
+    };
+    let med = scene.median_depth();
+    scene.center_depth = center_depth_metric(&scene.pos_alpha, scene.count, med);
+    Ok(scene)
+}
+
+fn quantize_sh_bands(
+    sh_rest: &[[[f32; 3]; 15]],
+    valid_idx: &[usize],
+    sh_degree: u8,
+    texels: usize,
+) -> ([f32; 3], Vec<Vec<[u32; 4]>>) {
+    let mut scales = [0.0_f32; 3];
+    let deg = sh_degree as usize;
+    for (band_idx, &(start, end)) in SH_BAND_SLICES.iter().enumerate().take(deg) {
+        let mut max_abs = 0.0_f32;
+        for &src_i in valid_idx {
+            for basis in &sh_rest[src_i][start..end] {
+                for &ch in basis {
+                    if ch.is_finite() {
+                        max_abs = max_abs.max(ch.abs());
+                    }
+                }
+            }
+        }
+        scales[band_idx] = if max_abs >= 1e-8 { max_abs } else { 0.0 };
+    }
+
+    let mut bands = vec![vec![[0x8080_8080_u32; 4]; texels]; deg];
+    let max_bytes = match deg {
+        1 => 9usize,
+        2 => 24usize,
+        _ => 45usize,
+    };
+
+    for (out_i, &src_i) in valid_idx.iter().enumerate() {
+        let mut flat = [128u8; 48];
+        let mut byte_pos = 0usize;
+        for (band_idx, &(start, end)) in SH_BAND_SLICES.iter().enumerate().take(deg) {
+            let scale = scales[band_idx];
+            for basis in &sh_rest[src_i][start..end] {
+                for &ch in basis {
+                    let norm = if scale > 0.0 && ch.is_finite() {
+                        (ch / scale).clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    flat[byte_pos] =
+                        (norm * 127.0 + 128.0).round_ties_even().clamp(0.0, 255.0) as u8;
+                    byte_pos += 1;
+                }
+            }
+        }
+        for b in &mut flat[byte_pos..48] {
+            *b = 128;
+        }
+        for (tex_idx, band) in bands.iter_mut().enumerate().take(deg) {
+            let start = tex_idx * 16;
+            let end = (start + 16).min(max_bytes);
+            if end <= start {
+                continue;
+            }
+            let mut words = [0x8080_8080_u32; 4];
+            for (w_idx, word) in words.iter_mut().enumerate() {
+                let off = start + w_idx * 4;
+                *word =
+                    u32::from_le_bytes([flat[off], flat[off + 1], flat[off + 2], flat[off + 3]]);
+            }
+            band[out_i] = words;
+        }
+    }
+
+    (scales, bands)
+}
+
+/// Unproject NDC `Gaussians3D` to metric space and pack into `Spv1Scene`.
+pub fn pack_gaussians_to_spv1(
+    gaussians: &Gaussians3D,
+    width: u32,
+    height: u32,
+    focal: f32,
+    limit: usize,
+) -> Result<Spv1Scene, CoreError> {
+    let n = gaussians.len();
+    let sx = f64::from(width) / (2.0 * f64::from(focal.max(1e-3)));
+    let sy = f64::from(height) / (2.0 * f64::from(focal.max(1e-3)));
+    let lin_scale = [sx, sy, 1.0_f64];
+
+    let mut xyz = Vec::with_capacity(n);
+    let mut log_scales = Vec::with_capacity(n);
+    let mut quats_wxyz = Vec::with_capacity(n);
+    let mut dc_srgb = Vec::with_capacity(n);
+    let mut opacities = Vec::with_capacity(n);
+
+    for i in 0..n {
+        let m = gaussians.means[i];
+        let s = gaussians.scales[i];
+        let q = gaussians.quats[i];
+        let c = gaussians.colors_lin[i];
+        let o = gaussians.opacities[i];
+        if !(m[0].is_finite()
+            && m[1].is_finite()
+            && m[2].is_finite()
+            && s[0].is_finite()
+            && s[1].is_finite()
+            && s[2].is_finite()
+            && q[0].is_finite()
+            && q[1].is_finite()
+            && q[2].is_finite()
+            && q[3].is_finite()
+            && c[0].is_finite()
+            && c[1].is_finite()
+            && c[2].is_finite()
+            && o.is_finite()
+            && m[2] > 0.0
+            && s[0] > 0.0
+            && s[1] > 0.0
+            && s[2] > 0.0)
+        {
+            continue;
+        }
+        let rot = rot_from_quat_f64(q);
+        let mut cov_factor = [[0.0_f64; 3]; 3];
+        for r in 0..3 {
+            for col in 0..3 {
+                cov_factor[r][col] = lin_scale[r] * rot[r][col] * f64::from(s[col]).abs();
+            }
+        }
+        let (s_metric, u_metric) = svd_3x3(cov_factor);
+        let q_metric = quat_from_rot_f64(u_metric);
+        xyz.push([
+            (f64::from(m[0]) * sx) as f32,
+            (f64::from(m[1]) * sy) as f32,
+            m[2],
+        ]);
+        log_scales.push([
+            (s_metric[0].max(1e-8).ln()) as f32,
+            (s_metric[1].max(1e-8).ln()) as f32,
+            (s_metric[2].max(1e-8).ln()) as f32,
+        ]);
+        quats_wxyz.push(q_metric);
+        dc_srgb.push([
+            linear_to_srgb_f32(c[0]),
+            linear_to_srgb_f32(c[1]),
+            linear_to_srgb_f32(c[2]),
+        ]);
+        opacities.push(o.clamp(0.0, 1.0));
+    }
+
+    pack_raw_to_spv1(RawSpv1Input {
+        xyz,
+        log_scales,
+        quats_wxyz,
+        dc_srgb,
+        opacities,
+        sh_rest: None,
+        sh_degree: 0,
+        ewa_filter: 0.15,
+        antialiased: true,
+        allow_negative_z: false,
+        width,
+        height,
+        focal,
+        default_free_camera: false,
+        limit,
+    })
+}
+
+/// Convert a legacy 32-byte-per-splat [`PackedScene`] into a metric [`Spv1Scene`].
+pub fn convert_packed_splat_to_spv1(packed: &PackedScene) -> Result<Spv1Scene, CoreError> {
+    convert_splat_bytes_to_spv1(
+        &packed.splat_bytes,
+        packed.width,
+        packed.height,
+        packed.focal,
+    )
+}
+
+/// Convert raw 32-byte-per-splat NDC `.splat` bytes into a metric [`Spv1Scene`].
+pub fn convert_splat_bytes_to_spv1(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+    focal: f32,
+) -> Result<Spv1Scene, CoreError> {
+    let count = bytes.len() / 32;
+    if count == 0 {
+        return Err(CoreError::InvalidInput("empty .splat buffer".into()));
+    }
+    let eff_w = width.max(1);
+    let eff_h = height.max(1);
+    let eff_f = if focal.is_finite() && focal > 0.0 {
+        focal
+    } else {
+        eff_w.max(eff_h) as f32
+    };
+    let sx = f64::from(eff_w) / (2.0 * f64::from(eff_f));
+    let sy = f64::from(eff_h) / (2.0 * f64::from(eff_f));
+    let lin_scale = [sx, sy, 1.0_f64];
+
+    let mut xyz = Vec::with_capacity(count);
+    let mut log_scales = Vec::with_capacity(count);
+    let mut quats_wxyz = Vec::with_capacity(count);
+    let mut dc_srgb = Vec::with_capacity(count);
+    let mut opacities = Vec::with_capacity(count);
+
+    for rec in bytes.as_chunks::<32>().0 {
+        let px = f32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]);
+        let py = f32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]);
+        let pz = f32::from_le_bytes([rec[8], rec[9], rec[10], rec[11]]);
+        let scx = f32::from_le_bytes([rec[12], rec[13], rec[14], rec[15]]);
+        let scy = f32::from_le_bytes([rec[16], rec[17], rec[18], rec[19]]);
+        let scz = f32::from_le_bytes([rec[20], rec[21], rec[22], rec[23]]);
+        let r = f32::from(rec[24]) / 255.0;
+        let g = f32::from(rec[25]) / 255.0;
+        let b = f32::from(rec[26]) / 255.0;
+        let a = f32::from(rec[27]) / 255.0;
+        let q = [
+            (f32::from(rec[28]) - 128.0) / 127.0,
+            (f32::from(rec[29]) - 128.0) / 127.0,
+            (f32::from(rec[30]) - 128.0) / 127.0,
+            (f32::from(rec[31]) - 128.0) / 127.0,
+        ];
+        if !(px.is_finite()
+            && py.is_finite()
+            && pz.is_finite()
+            && scx.is_finite()
+            && scy.is_finite()
+            && scz.is_finite()
+            && pz > 0.0
+            && scx > 0.0
+            && scy > 0.0
+            && scz > 0.0
+            && a >= MIN_OPACITY_U8)
+        {
+            continue;
+        }
+        let rot = rot_from_quat_f64(q);
+        let mut cov_factor = [[0.0_f64; 3]; 3];
+        for row in 0..3 {
+            for col in 0..3 {
+                cov_factor[row][col] =
+                    lin_scale[row] * rot[row][col] * f64::from([scx, scy, scz][col]).abs();
+            }
+        }
+        let (s_metric, u_metric) = svd_3x3(cov_factor);
+        xyz.push([(f64::from(px) * sx) as f32, (f64::from(py) * sy) as f32, pz]);
+        log_scales.push([
+            (s_metric[0].max(1e-8).ln()) as f32,
+            (s_metric[1].max(1e-8).ln()) as f32,
+            (s_metric[2].max(1e-8).ln()) as f32,
+        ]);
+        quats_wxyz.push(quat_from_rot_f64(u_metric));
+        dc_srgb.push([r, g, b]);
+        opacities.push(a);
+    }
+
+    pack_raw_to_spv1(RawSpv1Input {
+        xyz,
+        log_scales,
+        quats_wxyz,
+        dc_srgb,
+        opacities,
+        sh_rest: None,
+        sh_degree: 0,
+        ewa_filter: 0.15,
+        antialiased: true,
+        allow_negative_z: false,
+        width: eff_w,
+        height: eff_h,
+        focal: eff_f,
+        default_free_camera: false,
+        limit: DEFAULT_SPV1_LIMIT,
+    })
+}
+
+/// Parse an `SPV1` binary buffer into an [`Spv1Scene`].
+pub fn parse_spv1_bytes(bytes: &[u8]) -> Result<Spv1Scene, CoreError> {
+    if bytes.len() < SPV1_HEADER_BYTES {
+        return Err(CoreError::InvalidInput("SPV1 header truncated".into()));
+    }
+    if bytes[0..4] != SPV1_MAGIC {
+        return Err(CoreError::InvalidInput("invalid SPV1 magic bytes".into()));
+    }
+    let u32_at = |off: usize| {
+        u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+    };
+    let f32_at = |off: usize| {
+        f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+    };
+
+    let version = u32_at(4);
+    if version != SPV1_VERSION {
+        return Err(CoreError::InvalidInput(format!(
+            "unsupported SPV1 version {version}"
+        )));
+    }
+    let count = u32_at(8) as usize;
+    let sh_degree = u32_at(12);
+    let flags = u32_at(16);
+    let predicted = u32_at(20) as usize;
+    let ewa_filter = f32_at(24);
+    let sh_scales = [f32_at(28), f32_at(32), f32_at(36)];
+    let tex_width = u32_at(40);
+    let tex_height = u32_at(44);
+    if count == 0
+        || sh_degree > 3
+        || tex_width == 0
+        || tex_height == 0
+        || !tex_width.is_power_of_two()
+    {
+        return Err(CoreError::InvalidInput("invalid SPV1 header fields".into()));
+    }
+    let texels = (tex_width as usize)
+        .checked_mul(tex_height as usize)
+        .ok_or_else(|| CoreError::InvalidInput("SPV1 dimensions overflow".into()))?;
+    let expected_len = SPV1_HEADER_BYTES
+        .checked_add(
+            texels
+                .saturating_mul(16)
+                .saturating_mul(2 + sh_degree as usize),
+        )
+        .ok_or_else(|| CoreError::InvalidInput("SPV1 payload size overflow".into()))?;
+    if bytes.len() != expected_len {
+        return Err(CoreError::InvalidInput(format!(
+            "SPV1 size mismatch: expected {expected_len} bytes, got {}",
+            bytes.len()
+        )));
+    }
+
+    let mut offset = SPV1_HEADER_BYTES;
+    let mut pos_alpha = Vec::with_capacity(texels);
+    for _ in 0..texels {
+        pos_alpha.push([
+            f32_at(offset),
+            f32_at(offset + 4),
+            f32_at(offset + 8),
+            f32_at(offset + 12),
+        ]);
+        offset += 16;
+    }
+    let mut geom = Vec::with_capacity(texels);
+    for _ in 0..texels {
+        geom.push([
+            u32_at(offset),
+            u32_at(offset + 4),
+            u32_at(offset + 8),
+            u32_at(offset + 12),
+        ]);
+        offset += 16;
+    }
+    let mut sh_bands = Vec::with_capacity(sh_degree as usize);
+    for _ in 0..sh_degree {
+        let mut band = Vec::with_capacity(texels);
+        for _ in 0..texels {
+            band.push([
+                u32_at(offset),
+                u32_at(offset + 4),
+                u32_at(offset + 8),
+                u32_at(offset + 12),
+            ]);
+            offset += 16;
+        }
+        sh_bands.push(band);
+    }
+
+    let neg_z_count = pos_alpha.iter().take(count).filter(|p| p[2] <= 0.0).count();
+    let default_free_camera = neg_z_count > count / 20;
+
+    let mut scene = Spv1Scene {
+        count,
+        predicted: predicted.max(count),
+        sh_degree: sh_degree as u8,
+        antialiased: (flags & SPV1_FLAG_ANTIALIASED) != 0,
+        metric: (flags & SPV1_FLAG_METRIC) != 0,
+        ewa_filter: if ewa_filter.is_finite() && ewa_filter >= 0.0 {
+            ewa_filter
+        } else {
+            0.15
+        },
+        sh_scales,
+        tex_width,
+        tex_height,
+        width: 1280,
+        height: 720,
+        focal: 1280.0,
+        center_depth: 1.0,
+        default_free_camera,
+        pos_alpha,
+        geom,
+        sh_bands,
+    };
+    let med = scene.median_depth();
+    scene.center_depth = center_depth_metric(&scene.pos_alpha, scene.count, med);
+    Ok(scene)
+}
+
+/// Serialize an [`Spv1Scene`] to exact `SPV1` binary bytes.
+pub fn serialize_spv1_bytes(scene: &Spv1Scene) -> Vec<u8> {
+    let texels = (scene.tex_width as usize) * (scene.tex_height as usize);
+    let deg = scene.sh_bands.len().min(3);
+    let total_bytes = SPV1_HEADER_BYTES + texels * 16 * (2 + deg);
+    let mut out = Vec::with_capacity(total_bytes);
+
+    let flags = if scene.metric { SPV1_FLAG_METRIC } else { 0 }
+        | if scene.antialiased {
+            SPV1_FLAG_ANTIALIASED
+        } else {
+            0
+        };
+
+    out.extend_from_slice(&SPV1_MAGIC);
+    out.extend_from_slice(&SPV1_VERSION.to_le_bytes());
+    out.extend_from_slice(&(scene.count as u32).to_le_bytes());
+    out.extend_from_slice(&(deg as u32).to_le_bytes());
+    out.extend_from_slice(&flags.to_le_bytes());
+    out.extend_from_slice(&(scene.predicted.max(scene.count) as u32).to_le_bytes());
+    out.extend_from_slice(&scene.ewa_filter.to_le_bytes());
+    for sc in scene.sh_scales {
+        out.extend_from_slice(&sc.to_le_bytes());
+    }
+    out.extend_from_slice(&scene.tex_width.to_le_bytes());
+    out.extend_from_slice(&scene.tex_height.to_le_bytes());
+    for _ in 0..4 {
+        out.extend_from_slice(&0_u32.to_le_bytes());
+    }
+
+    for p in scene.pos_alpha.iter().take(texels) {
+        for v in p {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    for g in scene.geom.iter().take(texels) {
+        for v in g {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    for band in scene.sh_bands.iter().take(deg) {
+        for entry in band.iter().take(texels) {
+            for v in entry {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+    }
+    out
+}
+
+/// Atomically serialize and write an [`Spv1Scene`] to disk.
+pub fn write_spv1_atomic(scene: &Spv1Scene, out_path: &Path) -> Result<(), CoreError> {
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let tmp = out_path.with_extension("spv1.tmp");
+    let bytes = serialize_spv1_bytes(scene);
+    let write_res = (|| -> Result<(), std::io::Error> {
+        let f = File::create(&tmp)?;
+        let mut w = BufWriter::with_capacity(64 * 1024, f);
+        w.write_all(&bytes)?;
+        w.flush()?;
+        w.into_inner()?.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(CoreError::Io(e));
+    }
+    if let Err(e) = fs::rename(&tmp, out_path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(CoreError::Io(e));
+    }
+    Ok(())
+}
+
+/// Convert SH0 coefficient `f_dc` to sRGB `(f_dc * sqrt(1/(4*pi)) + 0.5)`.
+pub(crate) fn sh0_to_srgb(f_dc: [f32; 3]) -> [f32; 3] {
+    let c0 = (1.0_f64 / (4.0 * PI)).sqrt() as f32;
+    [f_dc[0] * c0 + 0.5, f_dc[1] * c0 + 0.5, f_dc[2] * c0 + 0.5]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pack::pack_scene;
+
+    #[test]
+    fn test_smallest_three_quat_roundtrip_all_components() {
+        let cases = [
+            [0.9238795, 0.3826834, 0.0, 0.0],
+            [0.1, 0.9, -0.3, 0.2],
+            [0.2, -0.1, 0.95, 0.15],
+            [-0.25, 0.1, -0.2, 0.94],
+        ];
+        for raw in cases {
+            let norm = raw.iter().map(|v| v * v).sum::<f32>().sqrt();
+            let unit = raw.map(|v| v / norm);
+            let packed = encode_smallest_three_quat(unit);
+            let decoded = decode_smallest_three_quat(packed);
+            let dot: f32 = unit.iter().zip(decoded.iter()).map(|(a, b)| a * b).sum();
+            assert!(
+                dot.abs() > 0.9999,
+                "quat mismatch: unit={unit:?} decoded={decoded:?} dot={dot}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_spv1_serialize_parse_roundtrip_and_splat_conversion() {
+        let g = Gaussians3D {
+            means: vec![[0.0, 0.0, 2.0], [0.25, -0.1, 4.0]],
+            scales: vec![[0.05, 0.05, 0.01], [0.1, 0.08, 0.02]],
+            quats: vec![[1.0, 0.0, 0.0, 0.0], [INV_SQRT2, INV_SQRT2, 0.0, 0.0]],
+            colors_lin: vec![[0.8, 0.2, 0.1], [0.1, 0.7, 0.9]],
+            opacities: vec![0.95, 0.8],
+        };
+        let spv = pack_gaussians_to_spv1(&g, 800, 600, 700.0, DEFAULT_SPV1_LIMIT).unwrap();
+        assert_eq!(spv.count, 2);
+        assert_eq!(spv.tex_width, SPV1_TEX_WIDTH);
+        assert_eq!(spv.tex_height, 1);
+
+        let bytes = serialize_spv1_bytes(&spv);
+        assert_eq!(bytes.len(), SPV1_HEADER_BYTES + 2048 * 16 * 2);
+        assert_eq!(&bytes[0..4], b"SPV1");
+
+        let parsed = parse_spv1_bytes(&bytes).unwrap();
+        assert_eq!(parsed.count, 2);
+        assert_eq!(parsed.sh_degree, 0);
+        assert!(parsed.metric);
+        assert!(parsed.antialiased);
+        assert!((parsed.pos_alpha[0][2] - 2.0).abs() < 1e-6);
+
+        let packed = pack_scene(&g, 100, (800.0 / 1400.0, 600.0 / 1400.0), (800, 600, 700.0));
+        let conv = convert_packed_splat_to_spv1(&packed).unwrap();
+        assert_eq!(conv.count, 2);
+        assert!(!conv.default_free_camera);
+    }
+}

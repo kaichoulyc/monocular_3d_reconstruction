@@ -6,6 +6,7 @@ members = [
     "crates/splat-infer",
     "crates/splat-render",
     "crates/splat-video",
+    "crates/splat-bridge",
     "crates/splat-app",
 ]
 

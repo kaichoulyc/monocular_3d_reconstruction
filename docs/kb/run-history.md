@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `ed323f0` (+ merge `custom_path_camera_smoother`)
+Verified against: `7f397d8` (+ Optical Darkroom native Rust desktop overhaul)
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -644,3 +644,16 @@ Verified against: `ed323f0` (+ merge `custom_path_camera_smoother`)
   - `npm --prefix frontend run build`: succeeded (`6.11s`, `1774` modules).
   - `ruff format --check` (`70 files already formatted`), `ruff check` (`All checks passed!`), strict `mypy` (`Success: no issues found in 70 source files`).
   - `pytest -v tests/test_scene_effects.py tests/test_video_mp4.py tests/test_docs_sync_hook.py`: **`15 passed in 9.13s`**.
+
+## 2026-12-26 — Optical Darkroom Native Rust Desktop Overhaul & Optional Python/CUDA Bridge (`desktop/`)
+- **Implementation**:
+  - Added standalone web-parity modules across 7 Rust crates (`splat-core`: `defocus.rs`, `spv1.rs`, `ply_import.rs`, `autosave.rs`, `MAX_EDGE_FEATHER = 30`; `splat-models`: `ThemeMode`, `AccentPreset`, `DEFAULT_PYTHON_BRIDGE_URL`, `UserConfig` studio fields; `splat-infer`: `SceneResult.spv1`, `refine_mask_with_birefnet`; `splat-render`: split `SPV1` storage buffers `<= 40 MB`, SH0–3, `Free 3D` + `AxisPreset` + fly-to, async 65k-bucket log-depth sorter, native `wgpu` Hybrid 3D viewer via `gltf` + zero-readback `render_to_color_view` + per-item uniform buffers + ray-AABB picking; `splat-video`: C2 cubic B-spline `camera_path.rs` + additive holds + photo fade + `ExportVideoOptions` + `export_camera_path_mp4` + `export_hybrid_mp4`; new `splat-bridge`: pure-Rust `reqwest` blocking client for optional local Python/CUDA server).
+  - Replaced monolithic `desktop/crates/splat-app/src/ui.rs` with modular Optical Darkroom `src/ui/` (`top_bar`, `left_dock`, `right_inspector`, `viewport_stage`, `model_setup`, `telemetry_bar`, `shortcuts`, `video_panel`, `effects_panel`), `theme.rs` (Dark/Light + 4 live accents), and `flow_brush.rs` (2D Water Flow Brush modal). Zero-readback Hybrid 3D renders via `egui_wgpu::Renderer::register_native_texture`.
+  - Preserved `#[cfg(target_os = "macos")]` / `#[cfg(target_os = "windows")]` guards across `splat-core`, `splat-infer`, `splat-video`, and `splat-app` (`public.image`, `device_badge_copy`).
+- **Quality gates (Windows x64, `rustc 1.100.1`)**:
+  - `cargo fmt --manifest-path desktop/Cargo.toml --all --check`: **passed**.
+  - `cargo clippy --workspace --all-targets --manifest-path desktop/Cargo.toml -- -D warnings`: **passed (0 warnings)**.
+  - `cargo test --workspace --manifest-path desktop/Cargo.toml`: **`107 passed, 0 failed, 1 ignored`** (`splat-app`: 3 unit + 17 `mask_canvas`, `splat-bridge`: 2, `splat-core`: 34 unit + 7 `golden_parity`, `splat-infer`: 16 + 1 ignored, `splat-models`: 2 unit + 11 `downloader`, `splat-render`: 7, `splat-video`: 2 unit + 6 `orbit_and_encode`).
+- **Windows NSIS Installer (`desktop/installer/build_installer.ps1`)**:
+  - Release build: `splat-studio.exe` (`47,438,336` bytes / `45.24 MB`), `DirectML.dll` (`18,527,776` bytes / `17.67 MB`).
+  - Installer: `SplatStudio-Setup-0.1.0-x64.exe` (**`19.96 MB` / `20,929,053` bytes**, strictly `< 35 MB`, LZMA solid compression).

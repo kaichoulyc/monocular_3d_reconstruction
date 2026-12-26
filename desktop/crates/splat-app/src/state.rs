@@ -1,18 +1,30 @@
-//! Headless application state machine, workflow timings, and worker message contracts.
+//! Headless Optical Darkroom application state machine, multi-source store,
+//! workflow timings, Hybrid 3D state, and worker message contracts.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use splat_core::{is_no_subject, Gaussians3D, GrayImage, MaskSettings, PackedScene, RgbImage};
+use splat_bridge::{BridgeJobOptions, BridgeStatus, ExtractPropsRequest, SamTextInstance};
+use splat_core::{
+    is_no_subject, AutosaveSummary, DefocusSettings, Gaussians3D, GrayImage, LoadedAutosave,
+    MaskSettings, PackedScene, RgbImage, Spv1Scene,
+};
 use splat_infer::{ExecutionDevice, PipelineEvent, SceneResult, SegmentResult, StageTiming};
-use splat_models::{ComputeDevice, DownloadProgress, ModelEntry, ModelId, ModelState};
-use splat_render::CameraState;
-use splat_video::VideoConfig;
+use splat_models::{
+    AccentPreset, ComputeDevice, DownloadProgress, ModelEntry, ModelId, ModelState, ThemeMode,
+    UserConfig, DEFAULT_PYTHON_BRIDGE_URL,
+};
+use splat_render::{
+    CameraMode, CameraState, FreeCameraState, HybridItemState, HybridShading, HybridViewMode,
+    SceneEffects,
+};
+use splat_video::{ExportVideoOptions, VideoConfig};
 
 use crate::mask_canvas::{downscale_rgb_preview, MaskEditorState};
 
-/// Default maximum Gaussian splats packed into interactive scenes.
+/// Default maximum Gaussian splats packed into legacy `.splat` export.
 pub const DEFAULT_SPLAT_LIMIT: usize = 1_000_000;
 
 /// Maximum edge length in pixels for sidebar/viewport photo preview thumbnails.
@@ -31,13 +43,113 @@ pub enum AppMode {
     FullScene,
 }
 
-/// Active view displayed in the Main Stage panel.
+/// Active view displayed in the Main Stage panel (preserved for existing state machine contracts).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StageView {
     ModelSetup,
     Empty,
     MaskEditor,
     Viewport3D,
+}
+
+/// Unified Optical Darkroom viewport tab (`1`–`4`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ViewTab {
+    #[default]
+    Photo,
+    Mask,
+    Scene,
+    Hybrid,
+}
+
+/// Source entry kind in the LeftDock multi-source list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceKind {
+    Photo,
+    Sample,
+    ImportedSplat,
+    Autosave,
+}
+
+/// Entry stored in the LeftDock multi-source list.
+#[derive(Debug, Clone)]
+pub struct SourceItem {
+    pub id: u64,
+    pub kind: SourceKind,
+    pub name: String,
+    pub status: String,
+    pub path: Option<PathBuf>,
+    pub dims: Option<(u32, u32)>,
+    pub preview_rgb: Option<RgbImage>,
+    pub scene: Option<Arc<SceneResult>>,
+    pub spv1: Option<Arc<Spv1Scene>>,
+    pub hybrid_scene_json: Option<PathBuf>,
+    pub bridge_job_id: Option<String>,
+    pub removable: bool,
+}
+
+/// UI state mirrored for the native `wgpu` Hybrid 3D viewer and Effects inspector.
+#[derive(Debug, Clone)]
+pub struct HybridUiState {
+    pub view_mode: HybridViewMode,
+    pub shading: HybridShading,
+    pub wireframe: bool,
+    pub brightness: f32,
+    pub playing: bool,
+    pub placing_light: bool,
+    pub place_light_kind: String,
+    pub selected_light_id: Option<String>,
+    pub selected_id: Option<String>,
+    pub hovered_id: Option<String>,
+    pub items: Vec<HybridItemState>,
+    pub effects: SceneEffects,
+    pub scene_json_path: Option<PathBuf>,
+    pub bridge_scene_ref: Option<String>,
+    pub street_has_backup: bool,
+    pub fps: Option<u32>,
+    pub needs_reload: bool,
+    pub sub_tab_effects: bool,
+    pub outliner_query: String,
+    pub class_filter: String,
+    pub draft_prompt: String,
+    pub prompt_list: Vec<String>,
+    pub prop_mode: String,
+    pub prop_heroes: u32,
+    pub prop_max_per_prompt: u32,
+    pub prop_cutout: bool,
+}
+
+impl Default for HybridUiState {
+    fn default() -> Self {
+        Self {
+            view_mode: HybridViewMode::Hybrid,
+            shading: HybridShading::Unlit,
+            wireframe: false,
+            brightness: 1.0,
+            playing: true,
+            placing_light: false,
+            place_light_kind: "headlight".to_string(),
+            selected_light_id: None,
+            selected_id: None,
+            hovered_id: None,
+            items: Vec::new(),
+            effects: SceneEffects::default(),
+            scene_json_path: None,
+            bridge_scene_ref: None,
+            street_has_backup: false,
+            fps: None,
+            needs_reload: false,
+            sub_tab_effects: true,
+            outliner_query: String::new(),
+            class_filter: "all".to_string(),
+            draft_prompt: String::new(),
+            prompt_list: vec!["red paper lantern".to_string()],
+            prop_mode: "unique".to_string(),
+            prop_heroes: 2,
+            prop_max_per_prompt: 8,
+            prop_cutout: false,
+        }
+    }
 }
 
 /// Long-running background job currently executing on the worker thread.
@@ -47,10 +159,15 @@ pub enum ActiveTask {
     DownloadingModels,
     ImportingModels,
     Segmenting,
+    RefiningEdges,
+    ExportingFocusPng,
     Reconstructing,
+    ImportingScene,
+    LoadingAutosave,
     ExportingSplat,
     ExportingPly,
     ExportingMp4,
+    BridgeJob,
 }
 
 /// File export format identifier.
@@ -59,6 +176,7 @@ pub enum ExportKind {
     Splat,
     Ply,
     Mp4,
+    FocusPng,
 }
 
 /// Commands dispatched from the UI thread to the background worker thread.
@@ -66,11 +184,23 @@ pub enum ExportKind {
 pub enum WorkerCommand {
     CheckOrDownloadModels,
     SetComputeDevice(ComputeDevice),
+    SaveUserConfig(UserConfig),
     ImportModelsFolder(PathBuf),
     LoadPreview(PathBuf),
     SegmentPhoto {
         path: PathBuf,
         compute_device: ComputeDevice,
+    },
+    RefineBiRefNet {
+        source_rgb: Arc<RgbImage>,
+        current_mask: GrayImage,
+        compute_device: ComputeDevice,
+    },
+    ExportFocusPng {
+        source_rgb: Arc<RgbImage>,
+        mask: GrayImage,
+        settings: DefocusSettings,
+        out_path: PathBuf,
     },
     ReconstructLayered {
         segment: Arc<SegmentResult>,
@@ -83,6 +213,9 @@ pub enum WorkerCommand {
         path: PathBuf,
         compute_device: ComputeDevice,
     },
+    ImportSceneFile(PathBuf),
+    RefreshAutosaves,
+    LoadAutosaveFolder(PathBuf),
     ExportSplat {
         scene: Arc<PackedScene>,
         out_path: PathBuf,
@@ -99,6 +232,94 @@ pub enum WorkerCommand {
         out_path: PathBuf,
         config: VideoConfig,
     },
+    ExportCameraPathMp4 {
+        spv1: Arc<Spv1Scene>,
+        out_path: PathBuf,
+        opts: ExportVideoOptions,
+    },
+    ExportHybridMp4 {
+        scene_json_path: PathBuf,
+        effects: SceneEffects,
+        out_path: PathBuf,
+        opts: ExportVideoOptions,
+    },
+    ProbePythonBridge {
+        url: String,
+    },
+    BridgeCreateFullJob {
+        url: String,
+        photo_path: PathBuf,
+        opts: BridgeJobOptions,
+        cache_dir: PathBuf,
+    },
+    BridgeSamPoints {
+        url: String,
+        job_id: String,
+        points: Vec<(f32, f32, i32)>,
+    },
+    BridgeSamText {
+        url: String,
+        job_id: String,
+        prompt: String,
+    },
+    BridgeFetchSamInstance {
+        url: String,
+        job_id: String,
+        index: usize,
+    },
+    BridgeSaveEffects {
+        url: String,
+        scene_ref: String,
+        effects: SceneEffects,
+    },
+    BridgeAutoLights {
+        url: String,
+        scene_ref: String,
+    },
+    BridgeExtractProps {
+        url: String,
+        scene_ref: String,
+        req: ExtractPropsRequest,
+    },
+    BridgePatchPropsVisibility {
+        url: String,
+        scene_ref: String,
+        updates: HashMap<String, String>,
+    },
+    BridgeRemoveProps {
+        url: String,
+        scene_ref: String,
+        prompt_slug: String,
+    },
+    BridgeCutoutInpaint {
+        url: String,
+        scene_ref: String,
+    },
+    BridgeRestoreStreet {
+        url: String,
+        scene_ref: String,
+    },
+    BridgeAutoWater {
+        url: String,
+        scene_ref: String,
+    },
+    BridgeAiWaterFlow {
+        url: String,
+        scene_ref: String,
+    },
+    BridgeUploadFlowMap {
+        url: String,
+        scene_ref: String,
+        png_bytes: Vec<u8>,
+    },
+    SaveLocalFlowMap {
+        scene_dir: PathBuf,
+        png_bytes: Vec<u8>,
+    },
+    SaveLocalEffects {
+        scene_dir: PathBuf,
+        effects: SceneEffects,
+    },
 }
 
 /// Events emitted by the background worker thread to the UI thread.
@@ -113,6 +334,7 @@ pub enum WorkerEvent {
         config_path: PathBuf,
         compute_device: ComputeDevice,
     },
+    ConfigLoaded(UserConfig),
     ConfigSaveFailed(String),
     DownloadProgress(DownloadProgress),
     ModelsDownloadFinished {
@@ -139,9 +361,20 @@ pub enum WorkerEvent {
         photo_path: PathBuf,
         result: SegmentResult,
     },
+    BiRefNetRefineFinished(GrayImage),
     SceneFinished {
         mode: AppMode,
         result: SceneResult,
+    },
+    SceneImported {
+        path: PathBuf,
+        spv1: Spv1Scene,
+    },
+    AutosavesListed(Vec<AutosaveSummary>),
+    AutosaveLoaded {
+        loaded: LoadedAutosave,
+        preview_rgb: Option<RgbImage>,
+        spv1: Option<Spv1Scene>,
     },
     VideoProgress {
         done_frames: u32,
@@ -151,6 +384,20 @@ pub enum WorkerEvent {
         kind: ExportKind,
         path: PathBuf,
     },
+    BridgeStatusChecked {
+        url: String,
+        status: Option<BridgeStatus>,
+    },
+    BridgeJobFinished {
+        job_id: String,
+        spv1: Option<Spv1Scene>,
+        hybrid_scene_json: Option<PathBuf>,
+        source_name: String,
+    },
+    SamMaskReady(GrayImage),
+    SamTextResults(Vec<SamTextInstance>),
+    BridgeEffectsUpdated(SceneEffects),
+    BridgeHybridReloadNeeded,
     TaskCancelled(ActiveTask),
     TaskFailed {
         task: ActiveTask,
@@ -163,7 +410,21 @@ pub enum WorkerEvent {
 #[derive(Debug)]
 pub struct AppState {
     pub stage: StageView,
+    pub view_tab: ViewTab,
     pub mode: AppMode,
+    pub theme: ThemeMode,
+    pub accent: AccentPreset,
+    pub left_dock_open: bool,
+    pub right_inspector_open: bool,
+    pub zen_mode: bool,
+    pub shortcuts_open: bool,
+    pub telemetry_expanded: bool,
+    pub compare_opacity: f32,
+    pub autosave_enabled: bool,
+    pub autosaves: Vec<AutosaveSummary>,
+    pub sources: Vec<SourceItem>,
+    pub selected_source_id: Option<u64>,
+    next_source_id: u64,
     pub active_photo_path: Option<PathBuf>,
     pub active_photo_name: String,
     pub active_photo_dims: Option<(u32, u32)>,
@@ -172,10 +433,31 @@ pub struct AppState {
     pub segment_result: Option<Arc<SegmentResult>>,
     pub mask_editor: Option<MaskEditorState>,
     pub show_no_subject_banner: bool,
+    pub sam_text: String,
+    pub sam_instances: Vec<SamTextInstance>,
+    pub selected_instance_ids: Vec<usize>,
+    pub sam_busy: bool,
+    pub biref_busy: bool,
     pub scene_result: Option<Arc<SceneResult>>,
+    pub imported_spv1: Option<Arc<Spv1Scene>>,
     pub scene_id: u64,
+    pub camera_mode: CameraMode,
     pub camera: CameraState,
+    pub free_camera: FreeCameraState,
     pub viewing_photo_in_scene: bool,
+    pub full_quality: String,
+    pub full_auto_objects: bool,
+    pub full_export_meshes: bool,
+    pub full_object_preset: String,
+    pub hybrid_ui: HybridUiState,
+    pub video_options: ExportVideoOptions,
+    pub video_source_hybrid: bool,
+    pub camera_preview_active: bool,
+    pub show_path_overlay: bool,
+    pub bridge_enabled: bool,
+    pub bridge_url: String,
+    pub bridge_status: Option<BridgeStatus>,
+    pub bridge_job_id: Option<String>,
     pub model_statuses: Vec<(ModelEntry, ModelState)>,
     pub models_ready: bool,
     pub has_unconfigured_urls: bool,
@@ -213,7 +495,21 @@ impl AppState {
     pub fn new() -> Self {
         Self {
             stage: StageView::Empty,
+            view_tab: ViewTab::Photo,
             mode: AppMode::SubjectFocus,
+            theme: ThemeMode::Dark,
+            accent: AccentPreset::Amber,
+            left_dock_open: true,
+            right_inspector_open: true,
+            zen_mode: false,
+            shortcuts_open: false,
+            telemetry_expanded: false,
+            compare_opacity: 0.0,
+            autosave_enabled: true,
+            autosaves: Vec::new(),
+            sources: Vec::new(),
+            selected_source_id: None,
+            next_source_id: 1,
             active_photo_path: None,
             active_photo_name: "No photo selected".to_string(),
             active_photo_dims: None,
@@ -222,10 +518,31 @@ impl AppState {
             segment_result: None,
             mask_editor: None,
             show_no_subject_banner: false,
+            sam_text: String::new(),
+            sam_instances: Vec::new(),
+            selected_instance_ids: Vec::new(),
+            sam_busy: false,
+            biref_busy: false,
             scene_result: None,
+            imported_spv1: None,
             scene_id: 0,
+            camera_mode: CameraMode::Framed,
             camera: CameraState::default(),
+            free_camera: FreeCameraState::default(),
             viewing_photo_in_scene: false,
+            full_quality: "high".to_string(),
+            full_auto_objects: true,
+            full_export_meshes: true,
+            full_object_preset: "vehicles".to_string(),
+            hybrid_ui: HybridUiState::default(),
+            video_options: ExportVideoOptions::default(),
+            video_source_hybrid: false,
+            camera_preview_active: false,
+            show_path_overlay: true,
+            bridge_enabled: true,
+            bridge_url: DEFAULT_PYTHON_BRIDGE_URL.to_string(),
+            bridge_status: None,
+            bridge_job_id: None,
             model_statuses: Vec::new(),
             models_ready: false,
             has_unconfigured_urls: false,
@@ -250,6 +567,166 @@ impl AppState {
             status_message: "Checking local ONNX models…".to_string(),
             error_banner: None,
             info_banner: None,
+        }
+    }
+
+    /// Build a [`UserConfig`] snapshot of current UI & runtime settings.
+    pub fn to_user_config(&self) -> UserConfig {
+        UserConfig {
+            compute_device: self.compute_device,
+            theme: self.theme,
+            accent: self.accent,
+            left_dock_open: self.left_dock_open,
+            right_inspector_open: self.right_inspector_open,
+            autosave_enabled: self.autosave_enabled,
+            python_bridge_enabled: self.bridge_enabled,
+            python_bridge_url: self.bridge_url.clone(),
+            models: HashMap::new(),
+        }
+    }
+
+    /// Apply persisted [`UserConfig`] fields loaded at startup.
+    pub fn apply_user_config(&mut self, cfg: &UserConfig) {
+        self.compute_device = cfg.compute_device;
+        self.theme = cfg.theme;
+        self.accent = cfg.accent;
+        self.left_dock_open = cfg.left_dock_open;
+        self.right_inspector_open = cfg.right_inspector_open;
+        self.autosave_enabled = cfg.autosave_enabled;
+        self.bridge_enabled = cfg.python_bridge_enabled;
+        if !cfg.python_bridge_url.trim().is_empty() {
+            self.bridge_url = cfg.python_bridge_url.clone();
+        }
+    }
+
+    /// Return the currently displayed [`Spv1Scene`], whether generated or imported.
+    pub fn active_spv1(&self) -> Option<Arc<Spv1Scene>> {
+        if let Some(imp) = &self.imported_spv1 {
+            return Some(Arc::clone(imp));
+        }
+        self.scene_result.as_ref().map(|r| Arc::new(r.spv1.clone()))
+    }
+
+    pub fn has_photo(&self) -> bool {
+        self.preview_photo.is_some() || self.active_photo_path.is_some()
+    }
+
+    pub fn has_mask(&self) -> bool {
+        self.mask_editor.is_some()
+    }
+
+    pub fn has_scene(&self) -> bool {
+        self.scene_result.is_some() || self.imported_spv1.is_some()
+    }
+
+    pub fn has_hybrid(&self) -> bool {
+        self.hybrid_ui.scene_json_path.is_some()
+    }
+
+    pub fn bridge_ready(&self) -> bool {
+        self.bridge_enabled && self.bridge_status.as_ref().is_some_and(|s| s.ready)
+    }
+
+    /// Switch the Optical Darkroom view tab if its backing content is available.
+    pub fn switch_view_tab(&mut self, tab: ViewTab) -> bool {
+        let allowed = match tab {
+            ViewTab::Photo => true,
+            ViewTab::Mask => self.has_mask(),
+            ViewTab::Scene => self.has_scene(),
+            ViewTab::Hybrid => self.has_hybrid(),
+        };
+        if !allowed {
+            return false;
+        }
+        self.view_tab = tab;
+        self.viewing_photo_in_scene = tab == ViewTab::Photo && self.has_scene();
+        if self.stage != StageView::ModelSetup {
+            self.stage = match tab {
+                ViewTab::Photo => {
+                    if self.has_scene() {
+                        StageView::Viewport3D
+                    } else {
+                        StageView::Empty
+                    }
+                }
+                ViewTab::Mask => StageView::MaskEditor,
+                ViewTab::Scene | ViewTab::Hybrid => StageView::Viewport3D,
+            };
+        }
+        true
+    }
+
+    /// Register or activate a source entry in the LeftDock multi-source list.
+    pub fn register_source(&mut self, mut item: SourceItem) -> u64 {
+        if let Some(path) = &item.path {
+            if let Some(existing) = self
+                .sources
+                .iter_mut()
+                .find(|s| s.path.as_ref() == Some(path))
+            {
+                let id = existing.id;
+                if item.preview_rgb.is_some() {
+                    existing.preview_rgb = item.preview_rgb;
+                }
+                if item.dims.is_some() {
+                    existing.dims = item.dims;
+                }
+                self.selected_source_id = Some(id);
+                return id;
+            }
+        }
+        let id = self.next_source_id;
+        self.next_source_id += 1;
+        item.id = id;
+        self.sources.push(item);
+        self.selected_source_id = Some(id);
+        id
+    }
+
+    /// Remove a user source entry by ID.
+    pub fn remove_source(&mut self, id: u64) {
+        if let Some(pos) = self.sources.iter().position(|s| s.id == id && s.removable) {
+            self.sources.remove(pos);
+            if self.selected_source_id == Some(id) {
+                self.selected_source_id = self.sources.last().map(|s| s.id);
+            }
+        }
+    }
+
+    /// Activate an existing source entry from the LeftDock list.
+    pub fn select_source_by_id(&mut self, id: u64) {
+        let Some(item) = self.sources.iter().find(|s| s.id == id).cloned() else {
+            return;
+        };
+        self.selected_source_id = Some(id);
+        self.active_photo_name = item.name.clone();
+        self.active_photo_path = item.path.clone();
+        self.active_photo_dims = item.dims;
+        self.preview_photo = item.preview_rgb.clone();
+        self.preview_revision = self.preview_revision.wrapping_add(1);
+        self.scene_result = item.scene.clone();
+        self.imported_spv1 = item.spv1.clone();
+        self.hybrid_ui.scene_json_path = item.hybrid_scene_json.clone();
+        if item.hybrid_scene_json.is_some() {
+            self.hybrid_ui.needs_reload = true;
+        }
+        self.scene_id = self.scene_id.wrapping_add(1);
+        self.mask_editor = None;
+        self.segment_result = None;
+        self.camera = CameraState::default();
+        if item.hybrid_scene_json.is_some() {
+            self.view_tab = ViewTab::Hybrid;
+            self.stage = StageView::Viewport3D;
+        } else if item.scene.is_some() || item.spv1.is_some() {
+            self.view_tab = ViewTab::Scene;
+            self.stage = StageView::Viewport3D;
+        } else {
+            self.view_tab = ViewTab::Photo;
+            self.stage = if self.models_ready {
+                StageView::Empty
+            } else {
+                StageView::ModelSetup
+            };
         }
     }
 
@@ -286,21 +763,28 @@ impl AppState {
             .and_then(|n| n.to_str())
             .unwrap_or("photo")
             .to_string();
-        self.active_photo_name = display_name.unwrap_or(fallback_name);
-        self.active_photo_path = Some(photo_path);
-        self.active_photo_dims = dims;
-        self.preview_photo = preview.map(|rgb| {
+        let name = display_name.unwrap_or(fallback_name);
+        let bounded = preview.map(|rgb| {
             if rgb.width.max(rgb.height) > PREVIEW_MAX_EDGE {
                 downscale_rgb_preview(&rgb, PREVIEW_MAX_EDGE)
             } else {
                 rgb
             }
         });
+        let is_sample = name == EXAMPLE_DISPLAY_NAME;
+        self.active_photo_name = name.clone();
+        self.active_photo_path = Some(photo_path.clone());
+        self.active_photo_dims = dims;
+        self.preview_photo = bounded.clone();
         self.preview_revision = self.preview_revision.wrapping_add(1);
         self.segment_result = None;
         self.mask_editor = None;
+        self.sam_instances.clear();
+        self.selected_instance_ids.clear();
         self.show_no_subject_banner = false;
         self.scene_result = None;
+        self.imported_spv1 = None;
+        self.hybrid_ui.scene_json_path = None;
         self.viewing_photo_in_scene = false;
         self.camera = CameraState::default();
         self.stage_timings.clear();
@@ -310,11 +794,30 @@ impl AppState {
         self.progress_pct = None;
         self.error_banner = None;
         self.info_banner = None;
+        self.view_tab = ViewTab::Photo;
         self.stage = if self.models_ready {
             StageView::Empty
         } else {
             StageView::ModelSetup
         };
+        self.register_source(SourceItem {
+            id: 0,
+            kind: if is_sample {
+                SourceKind::Sample
+            } else {
+                SourceKind::Photo
+            },
+            name,
+            status: if is_sample { "Sample" } else { "Ready" }.to_string(),
+            path: Some(photo_path),
+            dims,
+            preview_rgb: bounded,
+            scene: None,
+            spv1: None,
+            hybrid_scene_json: None,
+            bridge_job_id: None,
+            removable: !is_sample,
+        });
         self.status_message = "Ready to generate scene.".to_string();
     }
 
@@ -327,6 +830,7 @@ impl AppState {
         self.error_banner = None;
         self.info_banner = None;
         self.scene_result = None;
+        self.imported_spv1 = None;
         self.mask_editor = None;
         self.segment_result = None;
         self.show_no_subject_banner = false;
@@ -335,6 +839,7 @@ impl AppState {
         self.segment_elapsed_s = None;
         self.last_pipeline_mode = Some(self.mode);
         self.stage = StageView::Empty;
+        self.view_tab = ViewTab::Photo;
         self.device = initial_execution_device(self.compute_device);
         self.stage_started_at = Some(Instant::now());
         self.cancelling = false;
@@ -379,6 +884,7 @@ impl AppState {
         self.error_banner = None;
         self.info_banner = None;
         self.scene_result = None;
+        self.imported_spv1 = None;
         self.stage_timings.clear();
         if let Some(seg_s) = self.segment_elapsed_s {
             self.stage_timings.push(StageTiming {
@@ -425,7 +931,9 @@ impl AppState {
         self.error_banner = None;
         self.info_banner = None;
         self.scene_result = None;
+        self.imported_spv1 = None;
         self.stage = StageView::Empty;
+        self.view_tab = ViewTab::Photo;
         self.stage_timings.clear();
         self.segment_elapsed_s = None;
         self.busy_task = Some(ActiveTask::Reconstructing);
@@ -527,6 +1035,7 @@ impl AppState {
         ));
         self.segment_result = Some(Arc::new(result));
         self.stage = StageView::MaskEditor;
+        self.view_tab = ViewTab::Mask;
         self.busy_task = None;
         self.cancelling = false;
         self.progress_pct = None;
@@ -577,7 +1086,7 @@ impl AppState {
                     self.download_eta_s = None;
                     self.download_sample = None;
                     if self.stage == StageView::ModelSetup {
-                        self.stage = if self.scene_result.is_some() {
+                        self.stage = if self.has_scene() {
                             StageView::Viewport3D
                         } else if self.mask_editor.is_some() {
                             StageView::MaskEditor
@@ -601,6 +1110,7 @@ impl AppState {
                     }
                 }
             }
+            WorkerEvent::ConfigLoaded(cfg) => self.apply_user_config(&cfg),
             WorkerEvent::DownloadProgress(prog) => {
                 self.update_download_metrics(prog);
                 self.download_progress = Some(prog);
@@ -632,7 +1142,7 @@ impl AppState {
                 self.download_sample = None;
                 if all_ready {
                     self.error_banner = None;
-                    self.stage = if self.scene_result.is_some() {
+                    self.stage = if self.has_scene() {
                         StageView::Viewport3D
                     } else if self.mask_editor.is_some() {
                         StageView::MaskEditor
@@ -664,11 +1174,7 @@ impl AppState {
                 self.busy_task = None;
                 self.cancelling = false;
                 self.progress_pct = None;
-                if let Some(err) = error {
-                    self.error_banner = Some(err);
-                } else {
-                    self.error_banner = None;
-                }
+                self.error_banner = error;
                 if all_ready {
                     self.stage = StageView::Empty;
                     self.info_banner = Some("All ONNX models verified and imported.".to_string());
@@ -677,7 +1183,7 @@ impl AppState {
                     self.stage = StageView::ModelSetup;
                     if imported.is_empty() && self.error_banner.is_none() {
                         self.info_banner = Some(
-                            "No matching birefnet.onnx, lama.onnx, or moge2.onnx files found in folder."
+                            "No matching birefnet.onnx, lama.onnx, or moge2.onnx files found."
                                 .to_string(),
                         );
                     } else if !imported.is_empty() {
@@ -692,13 +1198,21 @@ impl AppState {
                 orig_width,
                 orig_height,
             } => {
+                let bounded = if preview_rgb.width.max(preview_rgb.height) > PREVIEW_MAX_EDGE {
+                    downscale_rgb_preview(&preview_rgb, PREVIEW_MAX_EDGE)
+                } else {
+                    preview_rgb
+                };
+                if let Some(src) = self
+                    .sources
+                    .iter_mut()
+                    .find(|s| s.path.as_ref() == Some(&photo_path))
+                {
+                    src.preview_rgb = Some(bounded.clone());
+                    src.dims = Some((orig_width, orig_height));
+                }
                 if self.active_photo_path.as_ref() == Some(&photo_path) {
                     self.active_photo_dims = Some((orig_width, orig_height));
-                    let bounded = if preview_rgb.width.max(preview_rgb.height) > PREVIEW_MAX_EDGE {
-                        downscale_rgb_preview(&preview_rgb, PREVIEW_MAX_EDGE)
-                    } else {
-                        preview_rgb
-                    };
                     self.preview_photo = Some(bounded);
                     self.preview_revision = self.preview_revision.wrapping_add(1);
                 }
@@ -709,6 +1223,18 @@ impl AppState {
             WorkerEvent::Pipeline(pev) => self.handle_pipeline_event(pev),
             WorkerEvent::SegmentFinished { photo_path, result } => {
                 self.apply_segment_result(photo_path, result);
+            }
+            WorkerEvent::BiRefNetRefineFinished(mask) => {
+                self.biref_busy = false;
+                self.busy_task = None;
+                self.progress_pct = None;
+                self.current_stage = None;
+                self.stage_started_at = None;
+                if let Some(editor) = &mut self.mask_editor {
+                    editor.replace_working_mask(mask);
+                    self.update_no_subject_from_editor();
+                    self.status_message = "BiRefNet edge refinement applied.".to_string();
+                }
             }
             WorkerEvent::SceneFinished { mode, result } => {
                 self.device = result.device.clone();
@@ -725,14 +1251,25 @@ impl AppState {
                 }
                 combined_timings.extend(result.timings.iter().cloned());
                 self.stage_timings = combined_timings;
-                let count = result.packed.splat_count;
-                self.scene_result = Some(Arc::new(result));
+                let count = result.spv1.count.max(result.packed.splat_count);
+                let arc_res = Arc::new(result);
+                if let Some(sel) = self.selected_source_id {
+                    if let Some(src) = self.sources.iter_mut().find(|s| s.id == sel) {
+                        src.scene = Some(Arc::clone(&arc_res));
+                        src.spv1 = Some(Arc::new(arc_res.spv1.clone()));
+                        src.status = format!("{count} splats");
+                    }
+                }
+                self.scene_result = Some(arc_res);
+                self.imported_spv1 = None;
                 self.mask_editor = None;
                 self.segment_result = None;
                 self.scene_id = self.scene_id.wrapping_add(1);
                 self.camera = CameraState::default();
+                self.camera_mode = CameraMode::Framed;
                 self.viewing_photo_in_scene = false;
                 self.stage = StageView::Viewport3D;
+                self.view_tab = ViewTab::Scene;
                 self.busy_task = None;
                 self.cancelling = false;
                 self.progress_pct = None;
@@ -740,6 +1277,110 @@ impl AppState {
                 self.stage_started_at = None;
                 self.error_banner = None;
                 self.status_message = format!("3D scene ready ({count} splats).");
+            }
+            WorkerEvent::SceneImported { path, spv1 } => {
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("scene")
+                    .to_string();
+                let count = spv1.count;
+                let free_cam = spv1.default_free_camera;
+                let med = spv1.median_depth();
+                let spv_arc = Arc::new(spv1);
+                self.imported_spv1 = Some(Arc::clone(&spv_arc));
+                self.scene_result = None;
+                self.hybrid_ui.scene_json_path = None;
+                self.mask_editor = None;
+                self.segment_result = None;
+                self.active_photo_name = name.clone();
+                self.active_photo_path = Some(path.clone());
+                self.preview_photo = None;
+                self.scene_id = self.scene_id.wrapping_add(1);
+                self.camera = CameraState::default();
+                self.free_camera = FreeCameraState {
+                    target: [0.0, 0.0, med],
+                    distance: med.max(1.0),
+                    ..Default::default()
+                };
+                self.camera_mode = if free_cam {
+                    CameraMode::Free3D
+                } else {
+                    CameraMode::Framed
+                };
+                self.view_tab = ViewTab::Scene;
+                self.stage = StageView::Viewport3D;
+                self.busy_task = None;
+                self.progress_pct = None;
+                self.register_source(SourceItem {
+                    id: 0,
+                    kind: SourceKind::ImportedSplat,
+                    name,
+                    status: format!("{count} splats"),
+                    path: Some(path),
+                    dims: None,
+                    preview_rgb: None,
+                    scene: None,
+                    spv1: Some(spv_arc),
+                    hybrid_scene_json: None,
+                    bridge_job_id: None,
+                    removable: true,
+                });
+                self.status_message = format!("Imported {count} splats.");
+            }
+            WorkerEvent::AutosavesListed(list) => {
+                self.autosaves = list;
+            }
+            WorkerEvent::AutosaveLoaded {
+                loaded,
+                preview_rgb,
+                spv1,
+            } => {
+                let spv_arc = spv1.map(Arc::new);
+                let has_hyb = loaded.hybrid_scene_json.is_some();
+                self.active_photo_name = loaded.name.clone();
+                self.active_photo_path = loaded.source_path.clone();
+                self.active_photo_dims = match (loaded.width, loaded.height) {
+                    (Some(w), Some(h)) => Some((w, h)),
+                    _ => preview_rgb.as_ref().map(|p| (p.width, p.height)),
+                };
+                self.preview_photo = preview_rgb.clone();
+                self.preview_revision = self.preview_revision.wrapping_add(1);
+                self.scene_result = None;
+                self.imported_spv1 = spv_arc.clone();
+                self.hybrid_ui.scene_json_path = loaded.hybrid_scene_json.clone();
+                self.hybrid_ui.bridge_scene_ref = Some(loaded.folder.clone());
+                if has_hyb {
+                    self.hybrid_ui.needs_reload = true;
+                    self.video_source_hybrid = true;
+                } else {
+                    self.video_source_hybrid = false;
+                }
+                self.scene_id = self.scene_id.wrapping_add(1);
+                self.camera = CameraState::default();
+                self.busy_task = None;
+                self.progress_pct = None;
+                self.stage = StageView::Viewport3D;
+                self.view_tab = if has_hyb {
+                    ViewTab::Hybrid
+                } else {
+                    ViewTab::Scene
+                };
+                self.register_source(SourceItem {
+                    id: 0,
+                    kind: SourceKind::Autosave,
+                    name: loaded.name,
+                    status: if has_hyb { "Hybrid" } else { "Saved" }.to_string(),
+                    path: loaded.source_path,
+                    dims: self.active_photo_dims,
+                    preview_rgb,
+                    scene: None,
+                    spv1: spv_arc,
+                    hybrid_scene_json: loaded.hybrid_scene_json,
+                    bridge_job_id: None,
+                    removable: true,
+                });
+                self.status_message = "Loaded saved scene.".to_string();
             }
             WorkerEvent::VideoProgress {
                 done_frames,
@@ -753,7 +1394,7 @@ impl AppState {
                     self.progress_pct = Some(pct.min(100) as u8);
                 }
                 self.status_message =
-                    format!("Exporting looping MP4 ({done_frames}/{total_frames} frames)…");
+                    format!("Exporting MP4 ({done_frames}/{total_frames} frames)…");
             }
             WorkerEvent::ExportFinished { kind, path } => {
                 self.busy_task = None;
@@ -764,13 +1405,68 @@ impl AppState {
                 let label = match kind {
                     ExportKind::Splat => ".splat scene",
                     ExportKind::Ply => "metric .ply",
-                    ExportKind::Mp4 => "looping .mp4 video",
+                    ExportKind::Mp4 => "MP4 video",
+                    ExportKind::FocusPng => "Focus PNG",
                 };
                 self.info_banner = Some(format!("Saved {label} to {}", path.display()));
                 self.status_message = "Export complete.".to_string();
             }
+            WorkerEvent::BridgeStatusChecked { url, status } => {
+                if self.bridge_url.trim_end_matches('/') == url.trim_end_matches('/') {
+                    self.bridge_status = status;
+                }
+            }
+            WorkerEvent::BridgeJobFinished {
+                job_id,
+                spv1,
+                hybrid_scene_json,
+                source_name,
+            } => {
+                self.busy_task = None;
+                self.progress_pct = None;
+                self.bridge_job_id = Some(job_id.clone());
+                self.imported_spv1 = spv1.map(Arc::new);
+                if let Some(hyb) = hybrid_scene_json {
+                    self.hybrid_ui.scene_json_path = Some(hyb);
+                    self.hybrid_ui.bridge_scene_ref = Some(job_id);
+                    self.hybrid_ui.needs_reload = true;
+                    self.video_source_hybrid = true;
+                    self.view_tab = ViewTab::Hybrid;
+                } else {
+                    self.view_tab = ViewTab::Scene;
+                }
+                self.stage = StageView::Viewport3D;
+                self.scene_id = self.scene_id.wrapping_add(1);
+                self.status_message = format!("CUDA reconstruction ready for {source_name}.");
+            }
+            WorkerEvent::SamMaskReady(mask) => {
+                self.sam_busy = false;
+                if let Some(editor) = &mut self.mask_editor {
+                    editor.set_sam_preview(mask);
+                    self.status_message =
+                        "SAM 3 selection ready — hover & choose Add / Remove / Replace."
+                            .to_string();
+                }
+            }
+            WorkerEvent::SamTextResults(instances) => {
+                self.sam_busy = false;
+                self.sam_instances = instances;
+                self.selected_instance_ids.clear();
+                self.status_message =
+                    format!("Found {} SAM 3 instances.", self.sam_instances.len());
+            }
+            WorkerEvent::BridgeEffectsUpdated(fx) => {
+                self.hybrid_ui.effects = fx;
+                self.status_message = "Scene effects updated.".to_string();
+            }
+            WorkerEvent::BridgeHybridReloadNeeded => {
+                self.hybrid_ui.needs_reload = true;
+                self.status_message = "Hybrid scene updated — reloading…".to_string();
+            }
             WorkerEvent::TaskCancelled(task) => {
                 self.busy_task = None;
+                self.biref_busy = false;
+                self.sam_busy = false;
                 self.cancelling = false;
                 self.progress_pct = None;
                 self.video_progress = None;
@@ -790,6 +1486,8 @@ impl AppState {
                 media_feature_pack_missing,
             } => {
                 self.busy_task = None;
+                self.biref_busy = false;
+                self.sam_busy = false;
                 self.cancelling = false;
                 self.progress_pct = None;
                 self.video_progress = None;
@@ -862,17 +1560,27 @@ impl AppState {
             ActiveTask::Segmenting => {
                 self.stage = StageView::Empty;
             }
+            ActiveTask::RefiningEdges | ActiveTask::ExportingFocusPng => {
+                if self.mask_editor.is_some() {
+                    self.stage = StageView::MaskEditor;
+                }
+            }
             ActiveTask::Reconstructing => {
                 if self.mode == AppMode::SubjectFocus && self.mask_editor.is_some() {
                     self.stage = StageView::MaskEditor;
-                } else if self.scene_result.is_some() {
+                } else if self.has_scene() {
                     self.stage = StageView::Viewport3D;
                 } else {
                     self.stage = StageView::Empty;
                 }
             }
-            ActiveTask::ExportingSplat | ActiveTask::ExportingPly | ActiveTask::ExportingMp4 => {
-                if self.scene_result.is_some() {
+            ActiveTask::ExportingSplat
+            | ActiveTask::ExportingPly
+            | ActiveTask::ExportingMp4
+            | ActiveTask::ImportingScene
+            | ActiveTask::LoadingAutosave
+            | ActiveTask::BridgeJob => {
+                if self.has_scene() {
                     self.stage = StageView::Viewport3D;
                 }
             }
@@ -920,6 +1628,7 @@ fn initial_execution_device(device: ComputeDevice) -> ExecutionDevice {
 fn friendly_stage_label(stage: &str) -> &'static str {
     match stage {
         "segment" => "Segmenting subject…",
+        "refine_edges" => "Refining edges with BiRefNet…",
         "inpaint" => "Inpainting background…",
         "predict_bg" => "Reconstructing background 3D…",
         "predict_fg" => "Reconstructing foreground 3D…",

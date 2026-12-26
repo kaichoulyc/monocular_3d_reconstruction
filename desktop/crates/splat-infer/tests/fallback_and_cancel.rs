@@ -1896,3 +1896,69 @@ fn test_live_coreml_vs_cpu_benchmark() {
 
     let _ = fs::remove_dir_all(&store_root);
 }
+
+#[test]
+fn test_refine_mask_with_birefnet_core_gating_fallback_and_cancel() {
+    let root = make_temp_dir("refine_birefnet");
+    let store = make_dummy_store(&root);
+    let runner = Arc::new(FakeRunner::new(FakeConfig {
+        fail_run_dml: vec![ModelId::BiRefNet],
+        ..Default::default()
+    }));
+    let engine = InferenceEngine::with_runner(store.clone(), Arc::new(ArcRunner(runner.clone())))
+        .with_model_policy(ModelId::BiRefNet, ModelEpPolicy::GpuWithCpuFallback);
+
+    let w = 120u32;
+    let h = 100u32;
+    let rgb = RgbImage {
+        width: w,
+        height: h,
+        data: vec![120u8; (w * h * 3) as usize],
+    };
+    let mut mask = GrayImage {
+        width: w,
+        height: h,
+        data: vec![0u8; (w * h) as usize],
+    };
+    for y in 25..75 {
+        for x in 30..90 {
+            mask.data[(y * w + x) as usize] = 255;
+        }
+    }
+
+    let cancel = AtomicBool::new(false);
+    let events = Mutex::new(Vec::new());
+    let refined = engine
+        .refine_mask_with_birefnet(&rgb, &mask, &|ev| events.lock().unwrap().push(ev), &cancel)
+        .expect("refine_mask_with_birefnet should succeed via CPU fallback");
+    assert_eq!((refined.width, refined.height), (w, h));
+    // Solid interior core stays preserved even if BiRefNet returns low logits inside.
+    assert!(refined.data[(50 * w + 60) as usize] > 200);
+    // Far background outside padded bbox stays strictly 0.
+    assert_eq!(refined.data[0], 0);
+    assert_eq!(runner.active_sessions(), 0);
+    assert!(events.lock().unwrap().iter().any(|e| matches!(
+        e,
+        PipelineEvent::DeviceChanged(ExecutionDevice::CpuFallback(_))
+    )));
+
+    // Pre-cancelled refine returns Err(Cancelled).
+    let pre_cancel = AtomicBool::new(true);
+    let err = engine
+        .refine_mask_with_birefnet(&rgb, &mask, &|_| {}, &pre_cancel)
+        .expect_err("cancelled refine must return Err");
+    assert!(matches!(err, InferError::Cancelled));
+
+    // Empty mask returns error.
+    let empty_mask = GrayImage {
+        width: w,
+        height: h,
+        data: vec![0u8; (w * h) as usize],
+    };
+    let err = engine
+        .refine_mask_with_birefnet(&rgb, &empty_mask, &|_| {}, &cancel)
+        .expect_err("empty mask must fail");
+    assert!(matches!(err, InferError::Core(_)));
+
+    let _ = fs::remove_dir_all(&root);
+}

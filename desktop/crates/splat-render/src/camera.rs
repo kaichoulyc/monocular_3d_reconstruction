@@ -154,3 +154,215 @@ pub fn world_to_camera_matrix(yaw: f32, pitch: f32) -> Mat3 {
     let (sx, cx) = pitch.sin_cos();
     Mat3::from_cols_array(&[cy, -sx * sy, cx * sy, 0.0, cx, sx, -sy, -sx * cy, cx * cy])
 }
+
+/// Maximum pitch magnitude allowed in Free 3D mode (`89°`).
+pub const MAX_FREE_PITCH: f32 = 89.0 * PI / 180.0;
+
+/// Active navigation mode in the 3D Splat viewer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CameraMode {
+    #[default]
+    Framed,
+    Free3D,
+}
+
+/// Axis Gizmo orientation presets for instant camera snap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AxisPreset {
+    Home,
+    Front,
+    Back,
+    Left,
+    Right,
+    Top,
+}
+
+/// Orbit camera state for unconstrained `Free 3D` navigation (OpenCV `+X` right, `+Y` down, `+Z` forward).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FreeCameraState {
+    pub target: [f32; 3],
+    pub distance: f32,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub fov_deg: f32,
+}
+
+impl Default for FreeCameraState {
+    fn default() -> Self {
+        Self {
+            target: [0.0, 0.0, 2.0],
+            distance: 2.0,
+            yaw: 0.0,
+            pitch: 0.0,
+            fov_deg: 45.0,
+        }
+    }
+}
+
+/// Explicit camera pose in world space (used for `Free 3D`, Hybrid 3D, and C2 camera paths).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CameraPose {
+    pub position: [f32; 3],
+    pub target: [f32; 3],
+    pub fov_deg: f32,
+}
+
+impl Default for CameraPose {
+    fn default() -> Self {
+        Self {
+            position: [0.0, 0.0, 0.0],
+            target: [0.0, 0.0, 2.0],
+            fov_deg: 45.0,
+        }
+    }
+}
+
+/// Forward unit view vector for `(yaw, pitch)` in OpenCV camera space.
+pub fn view_direction(yaw: f32, pitch: f32) -> [f32; 3] {
+    let (sy, cy) = yaw.sin_cos();
+    let (sx, cx) = pitch.sin_cos();
+    [cx * sy, sx, cx * cy]
+}
+
+/// Compute `(world_to_camera, camera_pos, view_dir)` for a [`FreeCameraState`].
+pub fn free_orbit_camera_pose(state: &FreeCameraState) -> (Mat3, [f32; 3], [f32; 3]) {
+    let pitch = state.pitch.clamp(-MAX_FREE_PITCH, MAX_FREE_PITCH);
+    let view_dir = view_direction(state.yaw, pitch);
+    let rot = world_to_camera_matrix(state.yaw, pitch);
+    let dist = state.distance.max(0.05);
+    let cam_pos = [
+        state.target[0] - view_dir[0] * dist,
+        state.target[1] - view_dir[1] * dist,
+        state.target[2] - view_dir[2] * dist,
+    ];
+    (rot, cam_pos, view_dir)
+}
+
+/// Compute `(world_to_camera, camera_pos, view_dir)` for a `Framed` tilt camera orbiting `focus_center`.
+pub fn framed_camera_pose(
+    focus_center: [f32; 3],
+    yaw: f32,
+    pitch: f32,
+) -> (Mat3, [f32; 3], [f32; 3]) {
+    let view_dir = view_direction(yaw, pitch);
+    let rot = world_to_camera_matrix(yaw, pitch);
+    let f = glam::Vec3::from_array(focus_center);
+    // R^T * focusCenter (columns of world_to_camera are rows of R^T).
+    let r = rot.transpose() * f;
+    let cam_pos = [f.x - r.x, f.y - r.y, f.z - r.z];
+    (rot, cam_pos, view_dir)
+}
+
+/// Convert a `Framed` [`CameraState`] into a [`FreeCameraState`] with zero visual jump.
+pub fn framed_to_free(
+    cam: &CameraState,
+    focus_center: [f32; 3],
+    scene_height: u32,
+    focal: f32,
+) -> FreeCameraState {
+    let dist = (focus_center[0] * focus_center[0]
+        + focus_center[1] * focus_center[1]
+        + focus_center[2] * focus_center[2])
+        .sqrt()
+        .max(0.25);
+    let eff_focal = (focal * cam.zoom).max(1.0);
+    let fov_deg = (2.0 * (0.5 * scene_height.max(1) as f32 / eff_focal).atan())
+        .to_degrees()
+        .clamp(5.0, 140.0);
+    FreeCameraState {
+        target: focus_center,
+        distance: dist,
+        yaw: cam.yaw,
+        pitch: cam.pitch.clamp(-MAX_FREE_PITCH, MAX_FREE_PITCH),
+        fov_deg,
+    }
+}
+
+/// Convert a [`FreeCameraState`] back into a clamped `Framed` [`CameraState`].
+pub fn free_to_framed(free: &FreeCameraState, width: u32, height: u32, focal: f32) -> CameraState {
+    let (yaw, pitch) = clamp_tilt(free.yaw, free.pitch, width, height, focal);
+    CameraState {
+        yaw,
+        pitch,
+        zoom: 1.0,
+        pan: [0.0, 0.0],
+    }
+}
+
+/// Translate `free.target` along camera-relative forward/right/up vectors (`WASD`/`QE`).
+pub fn fly_move_free_camera(free: &mut FreeCameraState, forward: f32, right: f32, up: f32) {
+    let speed = (free.distance * 0.04).max(0.05);
+    let rot = world_to_camera_matrix(free.yaw, free.pitch.clamp(-MAX_FREE_PITCH, MAX_FREE_PITCH));
+    let rt = rot.transpose();
+    let dir_r = rt.x_axis;
+    let dir_u = -rt.y_axis; // OpenCV +Y is down
+    let dir_f = rt.z_axis;
+    let delta = dir_f * (forward * speed) + dir_r * (right * speed) + dir_u * (up * speed);
+    free.target = [
+        free.target[0] + delta.x,
+        free.target[1] + delta.y,
+        free.target[2] + delta.z,
+    ];
+}
+
+/// Snap a [`FreeCameraState`] to a standard Axis Gizmo viewpoint.
+pub fn apply_axis_preset(
+    preset: AxisPreset,
+    base_target: [f32; 3],
+    base_dist: f32,
+) -> FreeCameraState {
+    let (yaw, pitch) = match preset {
+        AxisPreset::Home | AxisPreset::Front => (0.0, 0.0),
+        AxisPreset::Back => (PI, 0.0),
+        AxisPreset::Left => (-PI * 0.5, 0.0),
+        AxisPreset::Right => (PI * 0.5, 0.0),
+        AxisPreset::Top => (0.0, -MAX_FREE_PITCH * 0.92),
+    };
+    FreeCameraState {
+        target: base_target,
+        distance: base_dist.max(0.25),
+        yaw,
+        pitch,
+        fov_deg: 45.0,
+    }
+}
+
+/// Compute a smooth fly-to camera pose framing an axis-aligned bounding box.
+pub fn compute_fly_to_pose(
+    bounds_min: [f32; 3],
+    bounds_max: [f32; 3],
+    current_pos: [f32; 3],
+    fov_deg: f32,
+) -> CameraPose {
+    let center = [
+        0.5 * (bounds_min[0] + bounds_max[0]),
+        0.5 * (bounds_min[1] + bounds_max[1]),
+        0.5 * (bounds_min[2] + bounds_max[2]),
+    ];
+    let ext = [
+        (bounds_max[0] - bounds_min[0]).abs(),
+        (bounds_max[1] - bounds_min[1]).abs(),
+        (bounds_max[2] - bounds_min[2]).abs(),
+    ];
+    let radius = (0.5 * (ext[0] * ext[0] + ext[1] * ext[1] + ext[2] * ext[2]).sqrt()).max(0.25);
+    let half_fov = (fov_deg.clamp(5.0, 140.0) * 0.5).to_radians();
+    let dist = (radius / half_fov.sin().max(0.1)) * 1.45;
+    let dx = current_pos[0] - center[0];
+    let dy = current_pos[1] - center[1];
+    let dz = current_pos[2] - center[2];
+    let len = (dx * dx + dy * dy + dz * dz).sqrt();
+    let dir = if len > 1e-4 {
+        [dx / len, dy / len, dz / len]
+    } else {
+        [0.0, 0.25, 0.968]
+    };
+    CameraPose {
+        position: [
+            center[0] + dir[0] * dist,
+            center[1] + dir[1] * dist,
+            center[2] + dir[2] * dist,
+        ],
+        target: center,
+        fov_deg,
+    }
+}
