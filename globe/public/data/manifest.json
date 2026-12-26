@@ -1,0 +1,697 @@
+{
+  "version": 1,
+  "generated_at": "2026-12-26T21:53:26Z",
+  "default_view": {
+    "lat": 35.0,
+    "lon": 135.7,
+    "distance": 2.75
+  },
+  "arcs": [
+    {
+      "from": "kyoto-gion",
+      "to": "kyoto-arashiyama"
+    },
+    {
+      "from": "kyoto-gion",
+      "to": "osaka-dotonbori"
+    },
+    {
+      "from": "kyoto-gion",
+      "to": "tokyo-shinjuku"
+    },
+    {
+      "from": "tokyo-shinjuku",
+      "to": "reykjavik-harbor"
+    },
+    {
+      "from": "reykjavik-harbor",
+      "to": "berlin-mitte"
+    },
+    {
+      "from": "berlin-mitte",
+      "to": "kyoto-gion"
+    }
+  ],
+  "places": [
+    {
+      "id": "kyoto-gion",
+      "name": "Kyoto \u2014 Gion",
+      "region": "Japan",
+      "lat": 35.0037,
+      "lon": 135.7785,
+      "description": "Vermilion torii gates and lantern-lit machiya alleys.",
+      "photos": [
+        {
+          "id": "hanamikoji_dusk",
+          "title": "Hanamikoji Dusk",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/kyoto-gion/hanamikoji_dusk_mini.glp1",
+          "full_cloud": "places/kyoto-gion/hanamikoji_dusk_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "yasaka_lanterns",
+          "title": "Yasaka Lanterns",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/kyoto-gion/yasaka_lanterns_mini.glp1",
+          "full_cloud": "places/kyoto-gion/yasaka_lanterns_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "shrine_approach",
+          "title": "Shrine Approach",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/kyoto-gion/shrine_approach_mini.glp1",
+          "full_cloud": "places/kyoto-gion/shrine_approach_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "gion_corridor",
+          "title": "Gion Corridor",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/kyoto-gion/gion_corridor_mini.glp1",
+          "full_cloud": "places/kyoto-gion/gion_corridor_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "tatsumi_bridge",
+          "title": "Tatsumi Bridge",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/kyoto-gion/tatsumi_bridge_mini.glp1",
+          "full_cloud": "places/kyoto-gion/tatsumi_bridge_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "pagoda_vista",
+          "title": "Pagoda Vista",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/kyoto-gion/pagoda_vista_mini.glp1",
+          "full_cloud": "places/kyoto-gion/pagoda_vista_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "back_alley_glow",
+          "title": "Back Alley Glow",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/kyoto-gion/back_alley_glow_mini.glp1",
+          "full_cloud": "places/kyoto-gion/back_alley_glow_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "cedar_gate",
+          "title": "Cedar Gate",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/kyoto-gion/cedar_gate_mini.glp1",
+          "full_cloud": "places/kyoto-gion/cedar_gate_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "canal_walk",
+          "title": "Canal Walk",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/kyoto-gion/canal_walk_mini.glp1",
+          "full_cloud": "places/kyoto-gion/canal_walk_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "night_teahouse",
+          "title": "Night Teahouse",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/kyoto-gion/night_teahouse_mini.glp1",
+          "full_cloud": "places/kyoto-gion/night_teahouse_full.glp1",
+          "hybrid": null
+        }
+      ]
+    },
+    {
+      "id": "kyoto-arashiyama",
+      "name": "Kyoto \u2014 Arashiyama",
+      "region": "Japan",
+      "lat": 35.0094,
+      "lon": 135.6668,
+      "description": "Bamboo corridors, misty bridges, and cedar slopes.",
+      "photos": [
+        {
+          "id": "bamboo_grove",
+          "title": "Bamboo Grove",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/kyoto-arashiyama/bamboo_grove_mini.glp1",
+          "full_cloud": "places/kyoto-arashiyama/bamboo_grove_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "togetsukyo_span",
+          "title": "Togetsukyo Span",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/kyoto-arashiyama/togetsukyo_span_mini.glp1",
+          "full_cloud": "places/kyoto-arashiyama/togetsukyo_span_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "river_cliffs",
+          "title": "River Cliffs",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/kyoto-arashiyama/river_cliffs_mini.glp1",
+          "full_cloud": "places/kyoto-arashiyama/river_cliffs_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "temple_gate",
+          "title": "Temple Gate",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/kyoto-arashiyama/temple_gate_mini.glp1",
+          "full_cloud": "places/kyoto-arashiyama/temple_gate_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "evening_lanterns",
+          "title": "Evening Lanterns",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/kyoto-arashiyama/evening_lanterns_mini.glp1",
+          "full_cloud": "places/kyoto-arashiyama/evening_lanterns_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "bamboo_bend",
+          "title": "Bamboo Bend",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/kyoto-arashiyama/bamboo_bend_mini.glp1",
+          "full_cloud": "places/kyoto-arashiyama/bamboo_bend_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "katsura_bank",
+          "title": "Katsura Bank",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/kyoto-arashiyama/katsura_bank_mini.glp1",
+          "full_cloud": "places/kyoto-arashiyama/katsura_bank_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "observation_tower",
+          "title": "Observation Tower",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/kyoto-arashiyama/observation_tower_mini.glp1",
+          "full_cloud": "places/kyoto-arashiyama/observation_tower_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "dawn_crossing",
+          "title": "Dawn Crossing",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/kyoto-arashiyama/dawn_crossing_mini.glp1",
+          "full_cloud": "places/kyoto-arashiyama/dawn_crossing_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "moss_shrine",
+          "title": "Moss Shrine",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/kyoto-arashiyama/moss_shrine_mini.glp1",
+          "full_cloud": "places/kyoto-arashiyama/moss_shrine_full.glp1",
+          "hybrid": null
+        }
+      ]
+    },
+    {
+      "id": "osaka-dotonbori",
+      "name": "Osaka \u2014 Dotonbori",
+      "region": "Japan",
+      "lat": 34.6687,
+      "lon": 135.5013,
+      "description": "Canal reflections, glowing lanterns, and footbridges.",
+      "photos": [
+        {
+          "id": "canal_neon",
+          "title": "Canal Neon",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/osaka-dotonbori/canal_neon_mini.glp1",
+          "full_cloud": "places/osaka-dotonbori/canal_neon_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "ebisubashi_arch",
+          "title": "Ebisubashi Arch",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/osaka-dotonbori/ebisubashi_arch_mini.glp1",
+          "full_cloud": "places/osaka-dotonbori/ebisubashi_arch_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "arcade_canyon",
+          "title": "Arcade Canyon",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/osaka-dotonbori/arcade_canyon_mini.glp1",
+          "full_cloud": "places/osaka-dotonbori/arcade_canyon_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "tower_glow",
+          "title": "Tower Glow",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/osaka-dotonbori/tower_glow_mini.glp1",
+          "full_cloud": "places/osaka-dotonbori/tower_glow_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "lantern_facade",
+          "title": "Lantern Facade",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/osaka-dotonbori/lantern_facade_mini.glp1",
+          "full_cloud": "places/osaka-dotonbori/lantern_facade_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "waterfront_span",
+          "title": "Waterfront Span",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/osaka-dotonbori/waterfront_span_mini.glp1",
+          "full_cloud": "places/osaka-dotonbori/waterfront_span_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "shrine_alley",
+          "title": "Shrine Alley",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/osaka-dotonbori/shrine_alley_mini.glp1",
+          "full_cloud": "places/osaka-dotonbori/shrine_alley_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "skyline_deck",
+          "title": "Skyline Deck",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/osaka-dotonbori/skyline_deck_mini.glp1",
+          "full_cloud": "places/osaka-dotonbori/skyline_deck_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "yokocho_lane",
+          "title": "Yokocho Lane",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/osaka-dotonbori/yokocho_lane_mini.glp1",
+          "full_cloud": "places/osaka-dotonbori/yokocho_lane_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "night_quay",
+          "title": "Night Quay",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/osaka-dotonbori/night_quay_mini.glp1",
+          "full_cloud": "places/osaka-dotonbori/night_quay_full.glp1",
+          "hybrid": null
+        }
+      ]
+    },
+    {
+      "id": "tokyo-shinjuku",
+      "name": "Tokyo \u2014 Shinjuku",
+      "region": "Japan",
+      "lat": 35.6938,
+      "lon": 139.7034,
+      "description": "Glass high-rise canyons and late-night neon alleys.",
+      "photos": [
+        {
+          "id": "west_skyscrapers",
+          "title": "West Skyscrapers",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/tokyo-shinjuku/west_skyscrapers_mini.glp1",
+          "full_cloud": "places/tokyo-shinjuku/west_skyscrapers_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "omoide_lane",
+          "title": "Omoide Lane",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/tokyo-shinjuku/omoide_lane_mini.glp1",
+          "full_cloud": "places/tokyo-shinjuku/omoide_lane_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "neon_corridor",
+          "title": "Neon Corridor",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/tokyo-shinjuku/neon_corridor_mini.glp1",
+          "full_cloud": "places/tokyo-shinjuku/neon_corridor_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "torii_courtyard",
+          "title": "Torii Courtyard",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/tokyo-shinjuku/torii_courtyard_mini.glp1",
+          "full_cloud": "places/tokyo-shinjuku/torii_courtyard_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "overpass_span",
+          "title": "Overpass Span",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/tokyo-shinjuku/overpass_span_mini.glp1",
+          "full_cloud": "places/tokyo-shinjuku/overpass_span_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "metro_spire",
+          "title": "Metro Spire",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/tokyo-shinjuku/metro_spire_mini.glp1",
+          "full_cloud": "places/tokyo-shinjuku/metro_spire_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "rain_alley",
+          "title": "Rain Alley",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/tokyo-shinjuku/rain_alley_mini.glp1",
+          "full_cloud": "places/tokyo-shinjuku/rain_alley_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "station_canyon",
+          "title": "Station Canyon",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/tokyo-shinjuku/station_canyon_mini.glp1",
+          "full_cloud": "places/tokyo-shinjuku/station_canyon_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "park_arch",
+          "title": "Park Arch",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/tokyo-shinjuku/park_arch_mini.glp1",
+          "full_cloud": "places/tokyo-shinjuku/park_arch_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "midnight_tower",
+          "title": "Midnight Tower",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/tokyo-shinjuku/midnight_tower_mini.glp1",
+          "full_cloud": "places/tokyo-shinjuku/midnight_tower_full.glp1",
+          "hybrid": null
+        }
+      ]
+    },
+    {
+      "id": "berlin-mitte",
+      "name": "Berlin \u2014 Mitte",
+      "region": "Germany",
+      "lat": 52.52,
+      "lon": 13.405,
+      "description": "TV tower spires, colonnades, and Spree river bridges.",
+      "photos": [
+        {
+          "id": "tv_tower_dusk",
+          "title": "Tv Tower Dusk",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/berlin-mitte/tv_tower_dusk_mini.glp1",
+          "full_cloud": "places/berlin-mitte/tv_tower_dusk_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "museum_colonnade",
+          "title": "Museum Colonnade",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/berlin-mitte/museum_colonnade_mini.glp1",
+          "full_cloud": "places/berlin-mitte/museum_colonnade_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "spree_crossing",
+          "title": "Spree Crossing",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/berlin-mitte/spree_crossing_mini.glp1",
+          "full_cloud": "places/berlin-mitte/spree_crossing_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "alexanderplatz",
+          "title": "Alexanderplatz",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/berlin-mitte/alexanderplatz_mini.glp1",
+          "full_cloud": "places/berlin-mitte/alexanderplatz_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "courtyard_arch",
+          "title": "Courtyard Arch",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/berlin-mitte/courtyard_arch_mini.glp1",
+          "full_cloud": "places/berlin-mitte/courtyard_arch_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "river_promenade",
+          "title": "River Promenade",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/berlin-mitte/river_promenade_mini.glp1",
+          "full_cloud": "places/berlin-mitte/river_promenade_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "lantern_market",
+          "title": "Lantern Market",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/berlin-mitte/lantern_market_mini.glp1",
+          "full_cloud": "places/berlin-mitte/lantern_market_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "arcade_passage",
+          "title": "Arcade Passage",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/berlin-mitte/arcade_passage_mini.glp1",
+          "full_cloud": "places/berlin-mitte/arcade_passage_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "spire_silhouette",
+          "title": "Spire Silhouette",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/berlin-mitte/spire_silhouette_mini.glp1",
+          "full_cloud": "places/berlin-mitte/spire_silhouette_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "canal_locks",
+          "title": "Canal Locks",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/berlin-mitte/canal_locks_mini.glp1",
+          "full_cloud": "places/berlin-mitte/canal_locks_full.glp1",
+          "hybrid": null
+        }
+      ]
+    },
+    {
+      "id": "reykjavik-harbor",
+      "name": "Reykjavik \u2014 Harbor",
+      "region": "Iceland",
+      "lat": 64.1466,
+      "lon": -21.9426,
+      "description": "Basalt cliffs, harbor beacons, and crisp twilight seas.",
+      "photos": [
+        {
+          "id": "basalt_headland",
+          "title": "Basalt Headland",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/reykjavik-harbor/basalt_headland_mini.glp1",
+          "full_cloud": "places/reykjavik-harbor/basalt_headland_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "harbor_beacon",
+          "title": "Harbor Beacon",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/reykjavik-harbor/harbor_beacon_mini.glp1",
+          "full_cloud": "places/reykjavik-harbor/harbor_beacon_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "north_pier",
+          "title": "North Pier",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/reykjavik-harbor/north_pier_mini.glp1",
+          "full_cloud": "places/reykjavik-harbor/north_pier_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "sea_stacks",
+          "title": "Sea Stacks",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/reykjavik-harbor/sea_stacks_mini.glp1",
+          "full_cloud": "places/reykjavik-harbor/sea_stacks_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "dusk_promenade",
+          "title": "Dusk Promenade",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/reykjavik-harbor/dusk_promenade_mini.glp1",
+          "full_cloud": "places/reykjavik-harbor/dusk_promenade_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "fjord_corridor",
+          "title": "Fjord Corridor",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/reykjavik-harbor/fjord_corridor_mini.glp1",
+          "full_cloud": "places/reykjavik-harbor/fjord_corridor_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "cliff_trail",
+          "title": "Cliff Trail",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/reykjavik-harbor/cliff_trail_mini.glp1",
+          "full_cloud": "places/reykjavik-harbor/cliff_trail_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "lighthouse_point",
+          "title": "Lighthouse Point",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/reykjavik-harbor/lighthouse_point_mini.glp1",
+          "full_cloud": "places/reykjavik-harbor/lighthouse_point_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "harbor_bridge",
+          "title": "Harbor Bridge",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/reykjavik-harbor/harbor_bridge_mini.glp1",
+          "full_cloud": "places/reykjavik-harbor/harbor_bridge_full.glp1",
+          "hybrid": null
+        },
+        {
+          "id": "coastal_mist",
+          "title": "Coastal Mist",
+          "width": 1024,
+          "height": 768,
+          "focal_px": 880.0,
+          "mini_cloud": "places/reykjavik-harbor/coastal_mist_mini.glp1",
+          "full_cloud": "places/reykjavik-harbor/coastal_mist_full.glp1",
+          "hybrid": null
+        }
+      ]
+    }
+  ]
+}
