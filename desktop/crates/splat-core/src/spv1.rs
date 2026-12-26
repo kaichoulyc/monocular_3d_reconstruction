@@ -601,14 +601,65 @@ pub fn pack_gaussians_to_spv1(
     Ok(scene)
 }
 
+struct ParsedSplatRecord {
+    pos: [f32; 3],
+    scale: [f32; 3],
+    dc_srgb: [f32; 3],
+    opacity: f32,
+    quat_wxyz: [f32; 4],
+}
+
+fn parse_splat_record(rec: &[u8; 32]) -> Option<ParsedSplatRecord> {
+    let px = f32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]);
+    let py = f32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]);
+    let pz = f32::from_le_bytes([rec[8], rec[9], rec[10], rec[11]]);
+    let scx = f32::from_le_bytes([rec[12], rec[13], rec[14], rec[15]]);
+    let scy = f32::from_le_bytes([rec[16], rec[17], rec[18], rec[19]]);
+    let scz = f32::from_le_bytes([rec[20], rec[21], rec[22], rec[23]]);
+    let r = f32::from(rec[24]) / 255.0;
+    let g = f32::from(rec[25]) / 255.0;
+    let b = f32::from(rec[26]) / 255.0;
+    let a = f32::from(rec[27]) / 255.0;
+    let q = [
+        (f32::from(rec[28]) - 128.0) / 127.0,
+        (f32::from(rec[29]) - 128.0) / 127.0,
+        (f32::from(rec[30]) - 128.0) / 127.0,
+        (f32::from(rec[31]) - 128.0) / 127.0,
+    ];
+    if !(px.is_finite()
+        && py.is_finite()
+        && pz.is_finite()
+        && scx.is_finite()
+        && scy.is_finite()
+        && scz.is_finite()
+        && scx > 0.0
+        && scy > 0.0
+        && scz > 0.0
+        && a >= MIN_OPACITY_U8)
+    {
+        return None;
+    }
+    Some(ParsedSplatRecord {
+        pos: [px, py, pz],
+        scale: [scx, scy, scz],
+        dc_srgb: [r, g, b],
+        opacity: a,
+        quat_wxyz: q,
+    })
+}
+
 /// Convert a legacy 32-byte-per-splat [`PackedScene`] into a metric [`Spv1Scene`].
 pub fn convert_packed_splat_to_spv1(packed: &PackedScene) -> Result<Spv1Scene, CoreError> {
-    convert_splat_bytes_to_spv1(
+    let mut scene = convert_splat_bytes_to_spv1(
         &packed.splat_bytes,
         packed.width,
         packed.height,
         packed.focal,
-    )
+    )?;
+    scene.ewa_filter = 0.1;
+    scene.antialiased = false;
+    scene.is_lifted = true;
+    Ok(scene)
 }
 
 /// Convert raw 32-byte-per-splat NDC `.splat` bytes into a metric [`Spv1Scene`].
@@ -640,54 +691,34 @@ pub fn convert_splat_bytes_to_spv1(
     let mut opacities = Vec::with_capacity(count);
 
     for rec in bytes.as_chunks::<32>().0 {
-        let px = f32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]);
-        let py = f32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]);
-        let pz = f32::from_le_bytes([rec[8], rec[9], rec[10], rec[11]]);
-        let scx = f32::from_le_bytes([rec[12], rec[13], rec[14], rec[15]]);
-        let scy = f32::from_le_bytes([rec[16], rec[17], rec[18], rec[19]]);
-        let scz = f32::from_le_bytes([rec[20], rec[21], rec[22], rec[23]]);
-        let r = f32::from(rec[24]) / 255.0;
-        let g = f32::from(rec[25]) / 255.0;
-        let b = f32::from(rec[26]) / 255.0;
-        let a = f32::from(rec[27]) / 255.0;
-        let q = [
-            (f32::from(rec[28]) - 128.0) / 127.0,
-            (f32::from(rec[29]) - 128.0) / 127.0,
-            (f32::from(rec[30]) - 128.0) / 127.0,
-            (f32::from(rec[31]) - 128.0) / 127.0,
-        ];
-        if !(px.is_finite()
-            && py.is_finite()
-            && pz.is_finite()
-            && scx.is_finite()
-            && scy.is_finite()
-            && scz.is_finite()
-            && pz > 0.0
-            && scx > 0.0
-            && scy > 0.0
-            && scz > 0.0
-            && a >= MIN_OPACITY_U8)
-        {
+        let Some(r) = parse_splat_record(rec) else {
+            continue;
+        };
+        if r.pos[2] <= 0.0 {
             continue;
         }
-        let rot = rot_from_quat_f64(q);
+        let rot = rot_from_quat_f64(r.quat_wxyz);
         let mut cov_factor = [[0.0_f64; 3]; 3];
         for row in 0..3 {
             for col in 0..3 {
                 cov_factor[row][col] =
-                    lin_scale[row] * rot[row][col] * f64::from([scx, scy, scz][col]).abs();
+                    lin_scale[row] * rot[row][col] * f64::from(r.scale[col]).abs();
             }
         }
         let (s_metric, u_metric) = svd_3x3(cov_factor);
-        xyz.push([(f64::from(px) * sx) as f32, (f64::from(py) * sy) as f32, pz]);
+        xyz.push([
+            (f64::from(r.pos[0]) * sx) as f32,
+            (f64::from(r.pos[1]) * sy) as f32,
+            r.pos[2],
+        ]);
         log_scales.push([
             (s_metric[0].max(1e-8).ln()) as f32,
             (s_metric[1].max(1e-8).ln()) as f32,
             (s_metric[2].max(1e-8).ln()) as f32,
         ]);
         quats_wxyz.push(quat_from_rot_f64(u_metric));
-        dc_srgb.push([r, g, b]);
-        opacities.push(a);
+        dc_srgb.push(r.dc_srgb);
+        opacities.push(r.opacity);
     }
 
     pack_raw_to_spv1(RawSpv1Input {
@@ -706,6 +737,64 @@ pub fn convert_splat_bytes_to_spv1(
         focal: eff_f,
         default_free_camera: false,
         limit: DEFAULT_SPV1_LIMIT,
+    })
+}
+
+/// Import a standalone 32-byte-per-splat `.splat` buffer into an [`Spv1Scene`] with isotropic coordinates.
+pub fn import_splat_bytes_to_spv1(bytes: &[u8], limit: usize) -> Result<Spv1Scene, CoreError> {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(32) {
+        return Err(CoreError::InvalidInput(
+            "invalid .splat buffer length (expected non-empty multiple of 32 bytes)".into(),
+        ));
+    }
+    let count = bytes.len() / 32;
+    let mut xyz = Vec::with_capacity(count);
+    let mut log_scales = Vec::with_capacity(count);
+    let mut quats_wxyz = Vec::with_capacity(count);
+    let mut dc_srgb = Vec::with_capacity(count);
+    let mut opacities = Vec::with_capacity(count);
+    let mut pos_z = 0usize;
+
+    for rec in bytes.as_chunks::<32>().0 {
+        let Some(r) = parse_splat_record(rec) else {
+            continue;
+        };
+        if r.pos[2] > 0.0 {
+            pos_z += 1;
+        }
+        xyz.push(r.pos);
+        log_scales.push([
+            r.scale[0].max(1e-8).ln(),
+            r.scale[1].max(1e-8).ln(),
+            r.scale[2].max(1e-8).ln(),
+        ]);
+        quats_wxyz.push(r.quat_wxyz);
+        dc_srgb.push(r.dc_srgb);
+        opacities.push(r.opacity);
+    }
+
+    let valid_count = xyz.len();
+    let default_free_camera = pos_z * 10 < valid_count * 9;
+    pack_raw_to_spv1(RawSpv1Input {
+        xyz,
+        log_scales,
+        quats_wxyz,
+        dc_srgb,
+        opacities,
+        sh_rest: None,
+        sh_degree: 0,
+        ewa_filter: 0.1,
+        antialiased: false,
+        allow_negative_z: true,
+        width: 1024,
+        height: 1024,
+        focal: 512.0,
+        default_free_camera,
+        limit: if limit == 0 {
+            DEFAULT_SPV1_LIMIT
+        } else {
+            limit
+        },
     })
 }
 
@@ -804,8 +893,9 @@ pub fn parse_spv1_bytes(bytes: &[u8]) -> Result<Spv1Scene, CoreError> {
         .take(count)
         .map(|p| [p[0], p[1], p[2]])
         .collect();
+    let opacities: Vec<f32> = pos_alpha.iter().take(count).map(|p| p[3]).collect();
     let (inf_w, inf_h, inf_focal, default_free_camera) =
-        crate::ply_import::infer_camera_framing(&positions, None);
+        crate::ply_import::infer_camera_framing(&positions, Some(&opacities), None);
 
     let mut scene = Spv1Scene {
         count,
@@ -1088,6 +1178,9 @@ mod tests {
         let conv = convert_packed_splat_to_spv1(&packed).unwrap();
         assert_eq!(conv.count, 2);
         assert!(!conv.default_free_camera);
+        assert!(conv.is_lifted);
+        assert!(!conv.antialiased);
+        assert!((conv.ewa_filter - 0.1).abs() < 1e-6);
     }
 
     #[test]
