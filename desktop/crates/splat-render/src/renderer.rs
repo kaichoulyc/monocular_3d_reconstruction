@@ -19,7 +19,7 @@ use crate::sort::{
 const NEAR_PLANE: f32 = 0.01;
 const HYBRID_NEAR: f32 = 0.1;
 const HYBRID_FAR: f32 = 5000.0;
-const MAX_DYN_LIGHTS: usize = 32;
+const MAX_DYN_LIGHTS: usize = 64;
 
 /// Errors produced during headless adapter creation or offscreen rendering.
 #[derive(Debug, Error)]

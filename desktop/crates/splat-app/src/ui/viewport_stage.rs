@@ -278,11 +278,19 @@ impl ViewportResources {
             hyb.selected_id = state.hybrid_ui.selected_id.clone();
             hyb.hovered_id = state.hybrid_ui.hovered_id.clone();
             hyb.effects = state.hybrid_ui.effects.clone();
+            let mut need_splat_load = Vec::new();
             for st_item in &state.hybrid_ui.items {
                 if let Some(h_item) = hyb.items.iter_mut().find(|i| i.id == st_item.id) {
                     h_item.display = st_item.display;
                     h_item.length_factor = st_item.length_factor;
+                    if h_item.display == splat_render::ObjectDisplayMode::Splat && h_item.has_splat
+                    {
+                        need_splat_load.push(h_item.id.clone());
+                    }
                 }
+            }
+            for id in need_splat_load {
+                hyb.ensure_object_splat_loaded(&rs.device, &rs.queue, &id);
             }
             if state.hybrid_ui.view_mode == splat_render::HybridViewMode::Fused {
                 hyb.ensure_fused_loaded(&rs.device, &rs.queue);
