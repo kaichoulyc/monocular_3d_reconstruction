@@ -2493,3 +2493,106 @@ fn test_sam_instance_mask_ready_union_and_birefnet_clears_sam_state() {
         "BiRefNetRefineFinished with 25% subject mask must clear show_no_subject_banner"
     );
 }
+
+#[test]
+fn test_autosave_loaded_sets_server_vs_local_bridge_refs_and_reconstruct_layered_metadata() {
+    use splat_core::LoadedAutosave;
+
+    let mut state = AppState::new();
+    let base_loaded = |folder: &str| LoadedAutosave {
+        folder: folder.to_string(),
+        dir: PathBuf::from(format!("/autosaves/{folder}")),
+        name: "scene.jpg".to_string(),
+        mode: "full".to_string(),
+        saved_at: Some("2025-01-01T00:00:00Z".to_string()),
+        source_path: None,
+        mask_path: None,
+        spv1_path: None,
+        splat_path: None,
+        ply_path: None,
+        hybrid_scene_json: Some(PathBuf::from(format!("/cache/{folder}/hybrid/scene.json"))),
+        width: Some(640),
+        height: Some(480),
+        focal: Some(500.0),
+        depth: Some(2.0),
+        focus_center: None,
+        orbit_distance: None,
+        max_tilt_deg: None,
+        ewa_filter: None,
+        antialiased: None,
+        is_lifted: None,
+        default_camera_mode: Some("framed".to_string()),
+    };
+
+    // Server autosave binds bridge_scene_ref = autosave:<folder> and leaves local_autosave_dir = None.
+    state.handle_worker_event(WorkerEvent::AutosaveLoaded {
+        loaded: Box::new(base_loaded("srv-1234")),
+        preview_rgb: None,
+        spv1: None,
+        bridge_scene_ref: Some("autosave:srv-1234".to_string()),
+        local_autosave_dir: None,
+        ai_water_flow_available: Some(true),
+    });
+    assert_eq!(
+        state.hybrid_ui.bridge_scene_ref.as_deref(),
+        Some("autosave:srv-1234")
+    );
+    assert_eq!(state.hybrid_ui.local_autosave_dir, None);
+    assert_eq!(state.hybrid_ui.ai_water_flow_available, Some(true));
+
+    // Local autosave leaves bridge_scene_ref = None and stores local_autosave_dir for Task 4 auto-import.
+    let local_dir = PathBuf::from("/local/autosaves/loc-5678");
+    state.handle_worker_event(WorkerEvent::AutosaveLoaded {
+        loaded: Box::new(base_loaded("loc-5678")),
+        preview_rgb: None,
+        spv1: None,
+        bridge_scene_ref: None,
+        local_autosave_dir: Some(local_dir.clone()),
+        ai_water_flow_available: None,
+    });
+    assert_eq!(state.hybrid_ui.bridge_scene_ref, None);
+    assert_eq!(state.hybrid_ui.local_autosave_dir, Some(local_dir));
+    assert_eq!(state.hybrid_ui.ai_water_flow_available, None);
+
+    // BridgeSceneRefBound updates bridge_scene_ref in place.
+    state.handle_worker_event(WorkerEvent::BridgeSceneRefBound(
+        "autosave:imported-99".to_string(),
+    ));
+    assert_eq!(
+        state.hybrid_ui.bridge_scene_ref.as_deref(),
+        Some("autosave:imported-99")
+    );
+
+    // reconstruct_layered_command propagates real source_filename, source_path, and autosave_enabled.
+    state.models_ready = true;
+    state.autosave_enabled = false;
+    let photo_path = PathBuf::from("/photos/portrait_hero.webp");
+    state.select_photo(photo_path.clone(), None, Some((16, 16)), None);
+    state.handle_worker_event(WorkerEvent::SegmentFinished {
+        photo_path: photo_path.clone(),
+        result: SegmentResult {
+            source_rgb: synthetic_rgb(16, 16),
+            focal: 200.0,
+            mask: GrayImage {
+                width: 16,
+                height: 16,
+                data: vec![255u8; 16 * 16],
+            },
+            coverage: 1.0,
+            no_subject_detected: false,
+            elapsed_s: 0.1,
+        },
+    });
+    let cmd = state
+        .reconstruct_layered_command()
+        .expect("reconstruct_layered_command");
+    assert!(matches!(
+        cmd,
+        WorkerCommand::ReconstructLayered {
+            autosave_enabled: false,
+            ref source_filename,
+            ref source_path,
+            ..
+        } if source_filename == "portrait_hero.webp" && source_path.as_ref() == Some(&photo_path)
+    ));
+}

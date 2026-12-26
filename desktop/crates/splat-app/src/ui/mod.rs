@@ -86,7 +86,7 @@ impl SplatStudioApp {
         let mut state = initial_state;
         state.busy_task = Some(ActiveTask::CheckingModels);
         worker.send(WorkerCommand::CheckOrDownloadModels);
-        worker.send(WorkerCommand::RefreshAutosaves);
+        worker.send(WorkerCommand::RefreshAutosaves { bridge_url: None });
         worker.send(WorkerCommand::ProbePythonBridge {
             url: state.bridge_url.clone(),
         });

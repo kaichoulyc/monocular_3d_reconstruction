@@ -15,9 +15,9 @@ pub mod ply_import;
 pub mod spv1;
 
 pub use autosave::{
-    autosave_scene, build_autosave_folder_name, list_autosaves, load_autosave_folder,
-    sanitize_filename_stem, validate_autosave_folder_name, AutosaveSummary, AutosaveWriteRequest,
-    LoadedAutosave,
+    autosave_scene, build_autosave_folder_name, format_unix_iso8601_utc, list_autosaves,
+    load_autosave_folder, resolve_autosave_dir, sanitize_filename_stem,
+    validate_autosave_folder_name, AutosaveSummary, AutosaveWriteRequest, LoadedAutosave,
 };
 pub use bg_align::{align_moge_background, extrapolate_border_inv_depth};
 pub use defocus::{

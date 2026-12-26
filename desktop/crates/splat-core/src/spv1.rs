@@ -189,6 +189,9 @@ impl Spv1Scene {
         focal: Option<f32>,
         depth: Option<f32>,
     ) {
+        let has_width = width.is_some_and(|w| w > 0);
+        let has_height = height.is_some_and(|h| h > 0);
+        let has_focal = focal.is_some_and(|f| f.is_finite() && f > 0.0);
         if let Some(w) = width.filter(|&v| v > 0) {
             self.width = w;
         }
@@ -200,6 +203,9 @@ impl Spv1Scene {
         }
         if let Some(d) = depth.filter(|v| v.is_finite() && *v > 0.05) {
             self.center_depth = d;
+        }
+        if has_width && has_height && has_focal {
+            self.default_free_camera = false;
         }
     }
 }
@@ -1581,5 +1587,26 @@ mod tests {
         assert_eq!(rescaled, [192, 64, 128, 128]);
         // Layer B keeps exact bytes because old_scale == new_scale.
         assert_eq!(merged.sh_bands[0][1][0].to_le_bytes(), [200, 56, 128, 128]);
+    }
+
+    #[test]
+    fn test_apply_camera_metadata_clears_default_free_camera() {
+        let mut spv = make_spv1_from_positions(&[[0.0, 0.0, 2.0]]);
+        spv.default_free_camera = true;
+
+        // Incomplete or invalid camera metadata keeps default_free_camera = true.
+        spv.apply_camera_metadata(Some(800), Some(600), Some(f32::NAN), Some(2.0));
+        assert!(spv.default_free_camera);
+        spv.apply_camera_metadata(Some(0), Some(600), Some(500.0), Some(2.0));
+        assert!(spv.default_free_camera);
+        spv.apply_camera_metadata(Some(800), Some(600), None, Some(2.0));
+        assert!(spv.default_free_camera);
+
+        // Explicit positive width, height, and finite focal clears default_free_camera.
+        spv.apply_camera_metadata(Some(800), Some(600), Some(525.0), Some(2.5));
+        assert!(!spv.default_free_camera);
+        assert_eq!((spv.width, spv.height), (800, 600));
+        assert!((spv.focal - 525.0).abs() < 1e-6);
+        assert!((spv.center_depth - 2.5).abs() < 1e-6);
     }
 }

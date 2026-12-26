@@ -69,6 +69,7 @@ pub struct LoadedAutosave {
     pub ewa_filter: Option<f32>,
     pub antialiased: Option<bool>,
     pub is_lifted: Option<bool>,
+    pub default_camera_mode: Option<String>,
 }
 
 /// Inputs for persisting a completed generation to the local autosave root.
@@ -132,6 +133,8 @@ struct AutosaveSceneMeta {
     antialiased: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     is_lifted: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    default_camera_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -241,12 +244,87 @@ fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
     Ok(())
 }
 
-fn now_unix_string() -> String {
+/// Format Unix epoch seconds as UTC ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`) using
+/// Howard Hinnant's `civil_from_days` algorithm with zero external date crates.
+pub fn format_unix_iso8601_utc(unix_secs: u64) -> String {
+    let days = unix_secs / 86_400;
+    let rem = unix_secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+
+    let z = days as i64 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+pub(crate) fn resolve_autosave_dir_from(
+    default_root: &Path,
+    env_val: Option<&str>,
+) -> Option<PathBuf> {
+    let Some(raw) = env_val else {
+        return Some(default_root.to_path_buf());
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Some(default_root.to_path_buf());
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "off" | "none" | "false" | "0" => None,
+        _ => Some(PathBuf::from(trimmed)),
+    }
+}
+
+/// Resolve the local autosave directory, honoring `SPLAT_AUTOSAVE_DIR`.
+///
+/// Unset or empty returns `Some(default_root.to_path_buf())`; case-insensitive
+/// `"off"`, `"none"`, `"false"`, or `"0"` disables autosaves (`None`); any other
+/// value overrides the root directory path.
+pub fn resolve_autosave_dir(default_root: &Path) -> Option<PathBuf> {
+    let val = std::env::var("SPLAT_AUTOSAVE_DIR").ok();
+    resolve_autosave_dir_from(default_root, val.as_deref())
+}
+
+fn now_iso8601_utc() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    format!("{secs:012}")
+    format_unix_iso8601_utc(secs)
+}
+
+fn saved_at_sort_key(s: &str) -> (&str, &str) {
+    let bytes = s.as_bytes();
+    if s.is_ascii()
+        && bytes.len() >= 20
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[10] == b'T'
+        && bytes[13] == b':'
+        && bytes[16] == b':'
+        && (s.ends_with('Z') || s.ends_with("+00:00") || s.ends_with("-00:00"))
+    {
+        let date_sec = &s[..19];
+        let rest = &s[19..];
+        let frac = if let Some(after_dot) = rest.strip_prefix('.') {
+            let digits_end = after_dot
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(after_dot.len());
+            after_dot[..digits_end].trim_end_matches('0')
+        } else {
+            ""
+        };
+        return (date_sec, frac);
+    }
+    (s, "")
 }
 
 /// Persist a completed generation into `<autosave_root>/<stem>-<8hex>/`.
@@ -315,7 +393,7 @@ pub fn autosave_scene(req: &AutosaveWriteRequest<'_>) -> Result<PathBuf, CoreErr
         job_id: Some(folder.clone()),
         mode: Some(req.mode.to_string()),
         source_filename: Some(req.source_filename.to_string()),
-        saved_at: Some(now_unix_string()),
+        saved_at: Some(now_iso8601_utc()),
         files,
         scene: AutosaveSceneMeta {
             mode: Some(req.mode.to_string()),
@@ -332,6 +410,14 @@ pub fn autosave_scene(req: &AutosaveWriteRequest<'_>) -> Result<PathBuf, CoreErr
             ewa_filter: Some(req.spv1.ewa_filter),
             antialiased: Some(req.spv1.antialiased),
             is_lifted: Some(req.spv1.is_lifted),
+            default_camera_mode: Some(
+                if req.spv1.default_free_camera {
+                    "free"
+                } else {
+                    "framed"
+                }
+                .to_string(),
+            ),
         },
         workflow: Some(AutosaveWorkflowMeta { seconds }),
     };
@@ -368,8 +454,8 @@ fn summarize_dir(dir: &Path) -> Option<AutosaveSummary> {
             .and_then(|m| m.modified())
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| format!("{:012}", d.as_secs()))
-            .unwrap_or_else(|| "0".to_string())
+            .map(|d| format_unix_iso8601_utc(d.as_secs()))
+            .unwrap_or_else(|| format_unix_iso8601_utc(0))
     });
 
     Some(AutosaveSummary {
@@ -405,8 +491,8 @@ pub fn list_autosaves(autosave_root: &Path) -> Vec<AutosaveSummary> {
         }
     }
     out.sort_by(|a, b| {
-        b.saved_at
-            .cmp(&a.saved_at)
+        saved_at_sort_key(&b.saved_at)
+            .cmp(&saved_at_sort_key(&a.saved_at))
             .then_with(|| b.folder.cmp(&a.folder))
     });
     out
@@ -477,6 +563,7 @@ pub fn load_autosave_folder(dir: &Path) -> Result<LoadedAutosave, CoreError> {
         ewa_filter: meta.scene.ewa_filter,
         antialiased: meta.scene.antialiased,
         is_lifted: meta.scene.is_lifted,
+        default_camera_mode: meta.scene.default_camera_mode,
     })
 }
 
@@ -618,6 +705,135 @@ mod tests {
             loaded.hybrid_scene_json,
             Some(hybrid_dir.join("scene.json"))
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_format_unix_iso8601_utc_epochs_and_leap_day() {
+        assert_eq!(format_unix_iso8601_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(
+            format_unix_iso8601_utc(1_735_689_600),
+            "2025-01-01T00:00:00Z"
+        );
+        assert_eq!(
+            format_unix_iso8601_utc(1_709_164_800),
+            "2024-02-29T00:00:00Z"
+        );
+        assert_eq!(
+            format_unix_iso8601_utc(1_709_251_199),
+            "2024-02-29T23:59:59Z"
+        );
+    }
+
+    #[test]
+    fn test_list_autosaves_sorts_iso8601_z_and_python_offset_chronologically() {
+        let root = std::env::temp_dir().join(format!("splat_autosave_sort_{}", Uuid::new_v4()));
+        let entries = [
+            ("older_z", "2025-01-01T12:00:00Z"),
+            ("newer_py_same_sec", "2025-01-01T12:00:00.500000+00:00"),
+            ("newest_z", "2025-01-01T12:00:01Z"),
+            ("oldest_py", "2024-12-31T23:59:59.999999+00:00"),
+        ];
+        for (folder, saved_at) in entries {
+            let dir = root.join(folder);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("scene.splat"), b"0").unwrap();
+            fs::write(
+                dir.join("metadata.json"),
+                format!(r#"{{"source_filename":"{folder}.jpg","saved_at":"{saved_at}"}}"#),
+            )
+            .unwrap();
+        }
+        let listed = list_autosaves(&root);
+        let folders: Vec<&str> = listed.iter().map(|s| s.folder.as_str()).collect();
+        assert_eq!(
+            folders,
+            vec!["newest_z", "newer_py_same_sec", "older_z", "oldest_py"]
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_resolve_autosave_dir_from_values() {
+        let default = Path::new("/tmp/default_autosaves");
+        assert_eq!(
+            resolve_autosave_dir_from(default, None),
+            Some(default.to_path_buf())
+        );
+        assert_eq!(
+            resolve_autosave_dir_from(default, Some("")),
+            Some(default.to_path_buf())
+        );
+        assert_eq!(
+            resolve_autosave_dir_from(default, Some("   ")),
+            Some(default.to_path_buf())
+        );
+        assert_eq!(
+            resolve_autosave_dir_from(default, Some(" /custom/dir ")),
+            Some(PathBuf::from("/custom/dir"))
+        );
+        for disabled in ["off", "OFF", "none", "None", "false", "FALSE", "0", " 0 "] {
+            assert_eq!(
+                resolve_autosave_dir_from(default, Some(disabled)),
+                None,
+                "expected {disabled:?} to disable autosave"
+            );
+        }
+    }
+
+    #[test]
+    fn test_default_camera_mode_roundtrip() {
+        let root = std::env::temp_dir().join(format!("splat_autosave_cam_mode_{}", Uuid::new_v4()));
+        let g = Gaussians3D {
+            means: vec![[0.0, 0.0, 2.0]],
+            scales: vec![[0.05, 0.05, 0.01]],
+            quats: vec![[1.0, 0.0, 0.0, 0.0]],
+            colors_lin: vec![[0.5, 0.5, 0.5]],
+            opacities: vec![0.9],
+        };
+        let packed = pack_scene(&g, 100, (0.5, 0.5), (64, 64, 64.0));
+        let mut free_spv = pack_gaussians_to_spv1(&g, 64, 64, 64.0, DEFAULT_SPV1_LIMIT).unwrap();
+        free_spv.default_free_camera = true;
+        let free_dir = autosave_scene(&AutosaveWriteRequest {
+            autosave_root: &root,
+            mode: "full",
+            source_filename: "free.jpg",
+            source_path: None,
+            mask: None,
+            packed: &packed,
+            spv1: &free_spv,
+            merged: &g,
+            stage_timings: &[],
+        })
+        .unwrap();
+        let free_loaded = load_autosave_folder(&free_dir).unwrap();
+        assert_eq!(free_loaded.default_camera_mode.as_deref(), Some("free"));
+        assert!(
+            free_loaded
+                .saved_at
+                .as_deref()
+                .is_some_and(|s| s.len() == 20 && s.ends_with('Z') && s.contains('T')),
+            "expected ISO-8601 UTC saved_at, got {:?}",
+            free_loaded.saved_at
+        );
+
+        let mut framed_spv = pack_gaussians_to_spv1(&g, 64, 64, 64.0, DEFAULT_SPV1_LIMIT).unwrap();
+        framed_spv.default_free_camera = false;
+        let framed_dir = autosave_scene(&AutosaveWriteRequest {
+            autosave_root: &root,
+            mode: "layered",
+            source_filename: "framed.jpg",
+            source_path: None,
+            mask: None,
+            packed: &packed,
+            spv1: &framed_spv,
+            merged: &g,
+            stage_timings: &[],
+        })
+        .unwrap();
+        let framed_loaded = load_autosave_folder(&framed_dir).unwrap();
+        assert_eq!(framed_loaded.default_camera_mode.as_deref(), Some("framed"));
 
         let _ = fs::remove_dir_all(&root);
     }

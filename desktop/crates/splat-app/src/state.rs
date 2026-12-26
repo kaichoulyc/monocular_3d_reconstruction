@@ -10,8 +10,8 @@ use std::time::Instant;
 
 use splat_bridge::{BridgeJobOptions, BridgeStatus, ExtractPropsRequest, SamTextInstance};
 use splat_core::{
-    is_no_subject, AutosaveSummary, DefocusSettings, Gaussians3D, GrayImage, LoadedAutosave,
-    MaskSettings, PackedScene, RgbImage, Spv1Scene,
+    is_no_subject, DefocusSettings, Gaussians3D, GrayImage, LoadedAutosave, MaskSettings,
+    PackedScene, RgbImage, Spv1Scene,
 };
 use splat_infer::{ExecutionDevice, PipelineEvent, SceneResult, SegmentResult, StageTiming};
 use splat_models::{
@@ -90,6 +90,25 @@ pub struct SourceItem {
     pub removable: bool,
 }
 
+/// Origin backing an entry in the Saved Scenes browser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SavedSceneOrigin {
+    Local(PathBuf),
+    Server { folder: String },
+}
+
+/// Unified local or server-backed entry displayed in the LeftDock Saved Scenes list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedSceneEntry {
+    pub origin: SavedSceneOrigin,
+    pub folder: String,
+    pub name: String,
+    pub mode: String,
+    pub saved_at: String,
+    pub splats: Option<usize>,
+    pub has_hybrid: bool,
+}
+
 /// UI state mirrored for the native `wgpu` Hybrid 3D viewer and Effects inspector.
 #[derive(Debug, Clone)]
 pub struct HybridUiState {
@@ -107,6 +126,8 @@ pub struct HybridUiState {
     pub effects: SceneEffects,
     pub scene_json_path: Option<PathBuf>,
     pub bridge_scene_ref: Option<String>,
+    pub local_autosave_dir: Option<PathBuf>,
+    pub ai_water_flow_available: Option<bool>,
     pub street_has_backup: bool,
     pub has_fused_ply: bool,
     pub home_fov_deg: f32,
@@ -143,6 +164,8 @@ impl Default for HybridUiState {
             effects: SceneEffects::default(),
             scene_json_path: None,
             bridge_scene_ref: None,
+            local_autosave_dir: None,
+            ai_water_flow_available: None,
             street_has_backup: false,
             has_fused_ply: false,
             home_fov_deg: 45.0,
@@ -220,14 +243,25 @@ pub enum WorkerCommand {
         settings: MaskSettings,
         splat_limit: usize,
         compute_device: ComputeDevice,
+        autosave_enabled: bool,
+        source_filename: String,
+        source_path: Option<PathBuf>,
     },
     ReconstructFull {
         path: PathBuf,
         compute_device: ComputeDevice,
+        autosave_enabled: bool,
     },
     ImportSceneFile(PathBuf),
-    RefreshAutosaves,
+    RefreshAutosaves {
+        bridge_url: Option<String>,
+    },
     LoadAutosaveFolder(PathBuf),
+    LoadServerAutosave {
+        url: String,
+        folder: String,
+        cache_dir: PathBuf,
+    },
     ExportSplat {
         scene: Arc<PackedScene>,
         out_path: PathBuf,
@@ -381,12 +415,16 @@ pub enum WorkerEvent {
         path: PathBuf,
         spv1: Spv1Scene,
     },
-    AutosavesListed(Vec<AutosaveSummary>),
+    SavedScenesListed(Vec<SavedSceneEntry>),
     AutosaveLoaded {
         loaded: Box<LoadedAutosave>,
         preview_rgb: Option<RgbImage>,
         spv1: Option<Spv1Scene>,
+        bridge_scene_ref: Option<String>,
+        local_autosave_dir: Option<PathBuf>,
+        ai_water_flow_available: Option<bool>,
     },
+    BridgeSceneRefBound(String),
     VideoProgress {
         done_frames: u32,
         total_frames: u32,
@@ -446,7 +484,7 @@ pub struct AppState {
     pub telemetry_expanded: bool,
     pub compare_opacity: f32,
     pub autosave_enabled: bool,
-    pub autosaves: Vec<AutosaveSummary>,
+    pub autosaves: Vec<SavedSceneEntry>,
     pub sources: Vec<SourceItem>,
     pub selected_source_id: Option<u64>,
     next_source_id: u64,
@@ -1039,6 +1077,7 @@ impl AppState {
                 Some(WorkerCommand::ReconstructFull {
                     path,
                     compute_device: self.compute_device,
+                    autosave_enabled: self.autosave_enabled,
                 })
             }
         }
@@ -1083,12 +1122,31 @@ impl AppState {
             "Reconstructing background 3D…".to_string()
         };
 
+        let source_path = self.active_photo_path.clone();
+        let source_filename = source_path
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                let trimmed = self.active_photo_name.trim();
+                if trimmed.is_empty() || trimmed == "No photo selected" {
+                    "focus_scene".to_string()
+                } else {
+                    trimmed.to_string()
+                }
+            });
+
         Some(WorkerCommand::ReconstructLayered {
             segment,
             edited_mask,
             settings,
             splat_limit: DEFAULT_SPLAT_LIMIT,
             compute_device: self.compute_device,
+            autosave_enabled: self.autosave_enabled,
+            source_filename,
+            source_path,
         })
     }
 
@@ -1121,6 +1179,7 @@ impl AppState {
         Some(WorkerCommand::ReconstructFull {
             path,
             compute_device: self.compute_device,
+            autosave_enabled: self.autosave_enabled,
         })
     }
 
@@ -1514,13 +1573,16 @@ impl AppState {
                 });
                 self.status_message = format!("Imported {count} splats.");
             }
-            WorkerEvent::AutosavesListed(list) => {
+            WorkerEvent::SavedScenesListed(list) => {
                 self.autosaves = list;
             }
             WorkerEvent::AutosaveLoaded {
                 loaded,
                 preview_rgb,
                 spv1,
+                bridge_scene_ref,
+                local_autosave_dir,
+                ai_water_flow_available,
             } => {
                 let spv_arc = spv1.map(Arc::new);
                 let has_hyb = loaded.hybrid_scene_json.is_some();
@@ -1535,7 +1597,9 @@ impl AppState {
                 self.scene_result = None;
                 self.imported_spv1 = spv_arc.clone();
                 self.hybrid_ui.scene_json_path = loaded.hybrid_scene_json.clone();
-                self.hybrid_ui.bridge_scene_ref = Some(loaded.folder.clone());
+                self.hybrid_ui.bridge_scene_ref = bridge_scene_ref;
+                self.hybrid_ui.local_autosave_dir = local_autosave_dir;
+                self.hybrid_ui.ai_water_flow_available = ai_water_flow_available;
                 if has_hyb {
                     self.hybrid_ui.needs_reload = true;
                     self.video_source_hybrid = true;
@@ -1569,6 +1633,9 @@ impl AppState {
                     removable: true,
                 });
                 self.status_message = "Loaded saved scene.".to_string();
+            }
+            WorkerEvent::BridgeSceneRefBound(scene_ref) => {
+                self.hybrid_ui.bridge_scene_ref = Some(scene_ref);
             }
             WorkerEvent::VideoProgress {
                 done_frames,

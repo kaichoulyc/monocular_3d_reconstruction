@@ -15,6 +15,7 @@ use splat_bridge::{BridgeClient, BridgeJobOptions};
 use splat_core::{
     autosave_scene, convert_splat_bytes_to_spv1, export_metric_ply, import_scene_file,
     list_autosaves, load_autosave_folder, read_image, read_image_bytes, render_focus_png_bytes,
+    resolve_autosave_dir, validate_autosave_folder_name,
     validate_image_header as core_validate_image_header, AutosaveWriteRequest, GrayImage,
     LoadedAutosave, RgbImage, Spv1Scene, DEFAULT_SPV1_LIMIT,
 };
@@ -29,8 +30,8 @@ use splat_video::{export_camera_path_mp4, export_hybrid_mp4, VideoError};
 
 use crate::mask_canvas::downscale_rgb_preview;
 use crate::state::{
-    ActiveTask, AppMode, ExportKind, WorkerCommand, WorkerEvent, DEFAULT_SPLAT_LIMIT,
-    EXAMPLE_WEBP_BYTES, PREVIEW_MAX_EDGE,
+    ActiveTask, AppMode, ExportKind, SavedSceneEntry, SavedSceneOrigin, WorkerCommand, WorkerEvent,
+    DEFAULT_SPLAT_LIMIT, EXAMPLE_WEBP_BYTES, PREVIEW_MAX_EDGE,
 };
 
 /// Fast header-only validation rejecting unsupported formats and >32 MP photos before queuing.
@@ -317,8 +318,7 @@ fn worker_loop(
         match cmd {
             WorkerCommand::CheckOrDownloadModels => {
                 handle_check_or_download(&emit, &cancel);
-                let list = list_autosaves(&autosaves_dir(&data_dir));
-                emit(WorkerEvent::AutosavesListed(list));
+                handle_refresh_autosaves(&data_dir, None, &emit);
             }
             WorkerCommand::SetComputeDevice(device) => handle_set_compute_device(device, &emit),
             WorkerCommand::SaveUserConfig(cfg) => handle_save_user_config(cfg, &data_dir, &emit),
@@ -345,12 +345,18 @@ fn worker_loop(
                 settings,
                 splat_limit,
                 compute_device,
+                autosave_enabled,
+                source_filename,
+                source_path,
             } => handle_reconstruct_layered(
                 &segment,
                 &edited_mask,
                 &settings,
                 splat_limit,
                 compute_device,
+                autosave_enabled,
+                &source_filename,
+                source_path.as_deref(),
                 &data_dir,
                 &emit,
                 &cancel,
@@ -358,21 +364,26 @@ fn worker_loop(
             WorkerCommand::ReconstructFull {
                 path,
                 compute_device,
+                autosave_enabled,
             } => handle_reconstruct_full(
                 &path,
                 DEFAULT_SPLAT_LIMIT,
                 compute_device,
+                autosave_enabled,
                 &data_dir,
                 &emit,
                 &cancel,
             ),
             WorkerCommand::ImportSceneFile(path) => handle_import_scene(&path, &emit),
-            WorkerCommand::RefreshAutosaves => {
-                emit(WorkerEvent::AutosavesListed(list_autosaves(
-                    &autosaves_dir(&data_dir),
-                )));
+            WorkerCommand::RefreshAutosaves { bridge_url } => {
+                handle_refresh_autosaves(&data_dir, bridge_url.as_deref(), &emit);
             }
             WorkerCommand::LoadAutosaveFolder(dir) => handle_load_autosave(&dir, &emit),
+            WorkerCommand::LoadServerAutosave {
+                url,
+                folder,
+                cache_dir,
+            } => handle_load_server_autosave(&url, &folder, &cache_dir, &emit),
             WorkerCommand::ExportSplat { scene, out_path } => {
                 handle_export_splat(&scene, &out_path, &emit)
             }
@@ -824,6 +835,9 @@ fn handle_reconstruct_layered(
     settings: &splat_core::MaskSettings,
     splat_limit: usize,
     compute_device: ComputeDevice,
+    autosave_enabled: bool,
+    source_filename: &str,
+    source_path: Option<&Path>,
     data_dir: &Path,
     emit: &(dyn Fn(WorkerEvent) + Sync),
     cancel: &AtomicBool,
@@ -854,20 +868,22 @@ fn handle_reconstruct_layered(
                 .iter()
                 .map(|t| (t.stage.clone(), t.seconds))
                 .collect();
-            let _ = autosave_scene(&AutosaveWriteRequest {
-                autosave_root: &autosaves_dir(data_dir),
-                mode: "layered",
-                source_filename: "focus_scene",
-                source_path: None,
-                mask: Some(edited_mask),
-                packed: &result.packed,
-                spv1: &result.spv1,
-                merged: &result.merged,
-                stage_timings: &timing_pairs,
-            });
-            emit(WorkerEvent::AutosavesListed(list_autosaves(
-                &autosaves_dir(data_dir),
-            )));
+            if autosave_enabled {
+                if let Some(root) = resolve_autosave_dir(&autosaves_dir(data_dir)) {
+                    let _ = autosave_scene(&AutosaveWriteRequest {
+                        autosave_root: &root,
+                        mode: "layered",
+                        source_filename,
+                        source_path,
+                        mask: Some(edited_mask),
+                        packed: &result.packed,
+                        spv1: &result.spv1,
+                        merged: &result.merged,
+                        stage_timings: &timing_pairs,
+                    });
+                    handle_refresh_autosaves(data_dir, None, emit);
+                }
+            }
             emit(WorkerEvent::SceneFinished {
                 mode: AppMode::SubjectFocus,
                 result,
@@ -886,6 +902,7 @@ fn handle_reconstruct_full(
     path: &Path,
     splat_limit: usize,
     compute_device: ComputeDevice,
+    autosave_enabled: bool,
     data_dir: &Path,
     emit: &(dyn Fn(WorkerEvent) + Sync),
     cancel: &AtomicBool,
@@ -918,20 +935,22 @@ fn handle_reconstruct_full(
                 .iter()
                 .map(|t| (t.stage.clone(), t.seconds))
                 .collect();
-            let _ = autosave_scene(&AutosaveWriteRequest {
-                autosave_root: &autosaves_dir(data_dir),
-                mode: "full",
-                source_filename: fname,
-                source_path: Some(path),
-                mask: None,
-                packed: &result.packed,
-                spv1: &result.spv1,
-                merged: &result.merged,
-                stage_timings: &timing_pairs,
-            });
-            emit(WorkerEvent::AutosavesListed(list_autosaves(
-                &autosaves_dir(data_dir),
-            )));
+            if autosave_enabled {
+                if let Some(root) = resolve_autosave_dir(&autosaves_dir(data_dir)) {
+                    let _ = autosave_scene(&AutosaveWriteRequest {
+                        autosave_root: &root,
+                        mode: "full",
+                        source_filename: fname,
+                        source_path: Some(path),
+                        mask: None,
+                        packed: &result.packed,
+                        spv1: &result.spv1,
+                        merged: &result.merged,
+                        stage_timings: &timing_pairs,
+                    });
+                    handle_refresh_autosaves(data_dir, None, emit);
+                }
+            }
             emit(WorkerEvent::SceneFinished {
                 mode: AppMode::FullScene,
                 result,
@@ -958,6 +977,257 @@ fn handle_import_scene(path: &Path, emit: &(dyn Fn(WorkerEvent) + Sync)) {
             media_feature_pack_missing: false,
         }),
     }
+}
+
+fn saved_at_sort_key(s: &str) -> (&str, &str) {
+    let bytes = s.as_bytes();
+    if s.is_ascii()
+        && bytes.len() >= 20
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[10] == b'T'
+        && bytes[13] == b':'
+        && bytes[16] == b':'
+        && (s.ends_with('Z') || s.ends_with("+00:00") || s.ends_with("-00:00"))
+    {
+        let date_sec = &s[..19];
+        let rest = &s[19..];
+        let frac = if let Some(after_dot) = rest.strip_prefix('.') {
+            let digits_end = after_dot
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(after_dot.len());
+            after_dot[..digits_end].trim_end_matches('0')
+        } else {
+            ""
+        };
+        return (date_sec, frac);
+    }
+    (s, "")
+}
+
+fn handle_refresh_autosaves(
+    data_dir: &Path,
+    bridge_url: Option<&str>,
+    emit: &(dyn Fn(WorkerEvent) + Sync),
+) {
+    let mut entries = Vec::new();
+    if let Some(root) = resolve_autosave_dir(&autosaves_dir(data_dir)) {
+        for s in list_autosaves(&root) {
+            entries.push(SavedSceneEntry {
+                origin: SavedSceneOrigin::Local(s.path),
+                folder: s.folder,
+                name: s.name,
+                mode: s.mode,
+                saved_at: s.saved_at,
+                splats: s.splats,
+                has_hybrid: s.has_hybrid,
+            });
+        }
+    }
+    if let Some(url) = bridge_url {
+        if let Ok(items) = BridgeClient::new(url).and_then(|c| c.list_server_autosaves()) {
+            for item in items {
+                let name = if item.name.is_empty() {
+                    item.folder.clone()
+                } else {
+                    item.name
+                };
+                let mode = if item.mode.is_empty() {
+                    "full".to_string()
+                } else {
+                    item.mode
+                };
+                entries.push(SavedSceneEntry {
+                    origin: SavedSceneOrigin::Server {
+                        folder: item.folder.clone(),
+                    },
+                    folder: item.folder,
+                    name,
+                    mode,
+                    saved_at: item.saved_at,
+                    splats: item.splats,
+                    has_hybrid: item.has_hybrid,
+                });
+            }
+        }
+    }
+    entries.sort_by(|a, b| {
+        saved_at_sort_key(&b.saved_at)
+            .cmp(&saved_at_sort_key(&a.saved_at))
+            .then_with(|| b.folder.cmp(&a.folder))
+    });
+    emit(WorkerEvent::SavedScenesListed(entries));
+}
+
+fn json_f32_array3(val: Option<&serde_json::Value>) -> Option<[f32; 3]> {
+    let arr = val?.as_array()?;
+    if arr.len() != 3 {
+        return None;
+    }
+    Some([
+        arr[0].as_f64()? as f32,
+        arr[1].as_f64()? as f32,
+        arr[2].as_f64()? as f32,
+    ])
+}
+
+fn handle_load_server_autosave(
+    url: &str,
+    folder: &str,
+    cache_dir: &Path,
+    emit: &(dyn Fn(WorkerEvent) + Sync),
+) {
+    let safe_folder = match validate_autosave_folder_name(folder) {
+        Ok(f) => f.to_string(),
+        Err(e) => {
+            emit(WorkerEvent::TaskFailed {
+                task: ActiveTask::LoadingAutosave,
+                error: e.to_string(),
+                media_feature_pack_missing: false,
+            });
+            return;
+        }
+    };
+    let client = match BridgeClient::new(url) {
+        Ok(c) => c,
+        Err(e) => {
+            emit(WorkerEvent::TaskFailed {
+                task: ActiveTask::LoadingAutosave,
+                error: e.to_string(),
+                media_feature_pack_missing: false,
+            });
+            return;
+        }
+    };
+    let descriptor = match client.load_server_autosave(&safe_folder) {
+        Ok(d) => d,
+        Err(e) => {
+            emit(WorkerEvent::TaskFailed {
+                task: ActiveTask::LoadingAutosave,
+                error: e.to_string(),
+                media_feature_pack_missing: false,
+            });
+            return;
+        }
+    };
+    let Some(scene) = descriptor.get("scene").and_then(|v| v.as_object()) else {
+        emit(WorkerEvent::TaskFailed {
+            task: ActiveTask::LoadingAutosave,
+            error: format!("Server autosave {safe_folder:?} response missing scene descriptor"),
+            media_feature_pack_missing: false,
+        });
+        return;
+    };
+
+    let name = descriptor
+        .get("name")
+        .or_else(|| descriptor.get("source_filename"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&safe_folder)
+        .to_string();
+    let mode = descriptor
+        .get("mode")
+        .or_else(|| scene.get("mode"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("full")
+        .to_string();
+    let saved_at = descriptor
+        .get("saved_at")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+
+    let bundle_root = cache_dir.join(format!("autosave_{safe_folder}"));
+    let mut loaded = LoadedAutosave {
+        folder: safe_folder.clone(),
+        dir: bundle_root.clone(),
+        name,
+        mode,
+        saved_at,
+        source_path: None,
+        mask_path: None,
+        spv1_path: None,
+        splat_path: None,
+        ply_path: None,
+        hybrid_scene_json: None,
+        width: scene
+            .get("width")
+            .and_then(|v| v.as_u64())
+            .and_then(|v| u32::try_from(v).ok()),
+        height: scene
+            .get("height")
+            .and_then(|v| v.as_u64())
+            .and_then(|v| u32::try_from(v).ok()),
+        focal: scene
+            .get("focal")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32),
+        depth: scene
+            .get("depth")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32),
+        focus_center: json_f32_array3(scene.get("focus_center")),
+        orbit_distance: scene
+            .get("orbit_distance")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32),
+        max_tilt_deg: scene
+            .get("max_tilt_deg")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32),
+        ewa_filter: scene
+            .get("ewa_filter")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32),
+        antialiased: scene.get("antialiased").and_then(|v| v.as_bool()),
+        is_lifted: scene.get("is_lifted").and_then(|v| v.as_bool()),
+        default_camera_mode: scene
+            .get("default_camera_mode")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+    };
+
+    let mut spv1 = scene
+        .get("viewer_url")
+        .and_then(|v| v.as_str())
+        .and_then(|u| client.download_bytes(u).ok())
+        .and_then(|b| splat_core::parse_spv1_bytes(&b).ok());
+    if let Some(ref mut s) = spv1 {
+        apply_loaded_autosave_metadata(s, &loaded);
+    }
+
+    let preview_rgb = scene
+        .get("source_url")
+        .or_else(|| descriptor.get("source_url"))
+        .and_then(|v| v.as_str())
+        .and_then(|u| client.download_bytes(u).ok())
+        .and_then(|bytes| read_image_bytes(&bytes).ok())
+        .map(|(rgb, _)| downscale_rgb_preview(&rgb, PREVIEW_MAX_EDGE));
+
+    let hybrid_scene_json = scene
+        .get("hybrid_scene_url")
+        .and_then(|v| v.as_str())
+        .and_then(|u| {
+            let dest = bundle_root.join("hybrid");
+            client.download_hybrid_bundle(u, &dest).ok()
+        });
+
+    let scene_ref = format!("autosave:{safe_folder}");
+    let ai_water_flow_available = hybrid_scene_json
+        .as_ref()
+        .and_then(|_| client.get_effects(&scene_ref).ok())
+        .map(|env| env.ai_water_flow_available);
+    loaded.hybrid_scene_json = hybrid_scene_json;
+
+    emit(WorkerEvent::AutosaveLoaded {
+        loaded: Box::new(loaded),
+        preview_rgb,
+        spv1,
+        bridge_scene_ref: Some(scene_ref),
+        local_autosave_dir: None,
+        ai_water_flow_available,
+    });
 }
 
 fn handle_load_autosave(dir: &Path, emit: &(dyn Fn(WorkerEvent) + Sync)) {
@@ -1001,11 +1271,19 @@ fn handle_load_autosave(dir: &Path, emit: &(dyn Fn(WorkerEvent) + Sync)) {
         loaded: Box::new(loaded),
         preview_rgb,
         spv1,
+        bridge_scene_ref: None,
+        local_autosave_dir: Some(dir.to_path_buf()),
+        ai_water_flow_available: None,
     });
 }
 
 pub(crate) fn apply_loaded_autosave_metadata(spv: &mut Spv1Scene, loaded: &LoadedAutosave) {
     spv.apply_camera_metadata(loaded.width, loaded.height, loaded.focal, loaded.depth);
+    match loaded.default_camera_mode.as_deref() {
+        Some("free") => spv.default_free_camera = true,
+        Some("framed") => spv.default_free_camera = false,
+        _ => {}
+    }
     if let Some(fc) = loaded
         .focus_center
         .filter(|c| c.iter().all(|v| v.is_finite()))
@@ -1582,6 +1860,7 @@ mod tests {
             ewa_filter: None,
             antialiased: None,
             is_lifted: None,
+            default_camera_mode: None,
         }
     }
 
@@ -1622,6 +1901,23 @@ mod tests {
             !spv_full_sh0_wide.is_lifted,
             "full SH0 with ewa_filter > 0.2 must stay is_lifted=false"
         );
+    }
+
+    #[test]
+    fn apply_loaded_autosave_metadata_honors_default_camera_mode() {
+        let mut spv = dummy_spv1(0, 0.1);
+        let mut free = dummy_loaded("full");
+        free.width = Some(800);
+        free.height = Some(600);
+        free.focal = Some(500.0);
+        free.default_camera_mode = Some("free".to_string());
+        apply_loaded_autosave_metadata(&mut spv, &free);
+        assert!(spv.default_free_camera);
+
+        let mut framed = dummy_loaded("full");
+        framed.default_camera_mode = Some("framed".to_string());
+        apply_loaded_autosave_metadata(&mut spv, &framed);
+        assert!(!spv.default_free_camera);
     }
 
     #[test]

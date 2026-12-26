@@ -10,7 +10,8 @@ use splat_bridge::BridgeJobOptions;
 use splat_models::ComputeDevice;
 
 use crate::state::{
-    resolve_export_uses_hybrid, ActiveTask, AppMode, AppState, StageView, WorkerCommand,
+    resolve_export_uses_hybrid, ActiveTask, AppMode, AppState, SavedSceneOrigin, StageView,
+    WorkerCommand,
 };
 use crate::theme::{
     accent_button, dock_label, paint_active_source_bar, seg_track_frame, segmented_option,
@@ -201,7 +202,11 @@ pub fn render_left_dock(
                                 .on_hover_text("Refresh saved scenes")
                                 .clicked()
                             {
-                                worker.send(WorkerCommand::RefreshAutosaves);
+                                worker.send(WorkerCommand::RefreshAutosaves {
+                                    bridge_url: state
+                                        .bridge_ready()
+                                        .then(|| state.bridge_url.clone()),
+                                });
                             }
                         });
                     });
@@ -213,12 +218,14 @@ pub fn render_left_dock(
                                 .color(pal.muted),
                         );
                     } else {
-                        let mut load_dir = None;
+                        let mut load_origin: Option<SavedSceneOrigin> = None;
                         egui::ScrollArea::vertical()
                             .id_salt("autosaves_scroll")
                             .max_height(150.0)
                             .show(ui, |ui| {
                                 for item in &state.autosaves {
+                                    let is_server =
+                                        matches!(item.origin, SavedSceneOrigin::Server { .. });
                                     let resp = EguiFrame::new()
                                         .fill(pal.elevated)
                                         .stroke(Stroke::new(1.0, pal.border))
@@ -232,6 +239,22 @@ pub fn render_left_dock(
                                                             RichText::new(&item.name)
                                                                 .size(11.0)
                                                                 .color(pal.text),
+                                                        );
+                                                        ui.label(
+                                                            RichText::new(if is_server {
+                                                                "Server"
+                                                            } else {
+                                                                "Local"
+                                                            })
+                                                            .size(8.5)
+                                                            .strong()
+                                                            .color(if is_server {
+                                                                egui::Color32::from_rgb(
+                                                                    96, 165, 250,
+                                                                )
+                                                            } else {
+                                                                pal.muted
+                                                            }),
                                                         );
                                                         if item.has_hybrid {
                                                             ui.label(
@@ -262,14 +285,25 @@ pub fn render_left_dock(
                                         })
                                         .response
                                         .interact(egui::Sense::click());
-                                    if resp.clicked() {
-                                        load_dir = Some(item.path.clone());
+                                    if resp.clicked() && idle {
+                                        load_origin = Some(item.origin.clone());
                                     }
                                     ui.add_space(2.0);
                                 }
                             });
-                        if let Some(dir) = load_dir {
-                            actions.open_autosave_dir = Some(dir);
+                        match load_origin {
+                            Some(SavedSceneOrigin::Local(dir)) => {
+                                actions.open_autosave_dir = Some(dir);
+                            }
+                            Some(SavedSceneOrigin::Server { folder }) => {
+                                state.busy_task = Some(ActiveTask::LoadingAutosave);
+                                worker.send(WorkerCommand::LoadServerAutosave {
+                                    url: state.bridge_url.clone(),
+                                    folder,
+                                    cache_dir: worker.data_dir().join("bridge_cache"),
+                                });
+                            }
+                            None => {}
                         }
                     }
 
