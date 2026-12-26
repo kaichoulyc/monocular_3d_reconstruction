@@ -316,3 +316,27 @@ export function cancelVideoSession(sessionId) {
     method: "DELETE",
   }).catch(() => {});
 }
+
+export async function exportSceneToBlender(sceneRef, payload) {
+  const resp = await fetch(
+    `/api/scenes/${encodeURIComponent(sceneRef)}/blender/export`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload || {}),
+    },
+  );
+  return parseJsonResponse(resp);
+}
+
+export function getBlenderScriptUrl(sceneRef) {
+  return `/api/scenes/${encodeURIComponent(sceneRef)}/blender/script`;
+}
+
+export function getBlenderBlendUrl(sceneRef) {
+  return `/api/scenes/${encodeURIComponent(sceneRef)}/blender/blend`;
+}
+
+export function getBlenderGlbUrl(sceneRef) {
+  return `/api/scenes/${encodeURIComponent(sceneRef)}/blender/meshes.glb`;
+}

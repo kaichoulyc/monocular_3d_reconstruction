@@ -21,7 +21,7 @@ Check each file's **Verified against** commit against `HEAD` before relying on i
 | --- | --- |
 | [features/subject-focus.md](features/subject-focus.md) | Subject Focus (`mode="layered"`): BiRefNet matting & fixed-subject edge rerun, Mask Editor (`0..30px` softness), SAM 3 point & concept/instance refinement, halo-free Background Defocus & Focus PNG export, LaMa inpainting/outpainting, MoGe-3, Poisson `1/Z` alignment, native pinhole FG lifting |
 | [features/full-scene-and-gs-refine.md](features/full-scene-and-gs-refine.md) | Full Scene (`mode="full"`) & `tools/gs_refine/`: isolated CUDA subprocess bridge, full-frame MoGe-3, tiled Full-SH 3DGS, parallax-matched tiled Difix3D+, preview turntable |
-| [features/multi-object-and-hybrid-meshes.md](features/multi-object-and-hybrid-meshes.md) | Multi-object extraction (`splat_studio/scene_objects/`), tiled Mask2Former, watertight FlexiCubes `.glb` meshes, `2048×2048` UV PNG baking, Spark + Three.js Hybrid 3D viewer |
+| [features/multi-object-and-hybrid-meshes.md](features/multi-object-and-hybrid-meshes.md) | Multi-object extraction (`splat_studio/scene_objects/`), tiled Mask2Former, watertight FlexiCubes `.glb` meshes, `2048×2048` UV PNG baking, Spark + Three.js Hybrid 3D viewer, Blender export (`blender_export.py`) |
 | [features/viewer-import-and-video.md](features/viewer-import-and-video.md) | SuperSplat-parity WebGL 2 viewer, `SPV1` binary format, off-thread depth sorting, `Framed \| Free 3D` navigation, `.ply`/`.splat`/`.spv1` import, H.264 looping MP4 export |
 | [features/desktop-app.md](features/desktop-app.md) | Standalone native Rust Optical Darkroom desktop app (`desktop/`): SPV1/SH0–3, Free 3D, Defocus, BiRefNet refine, native `wgpu` Hybrid 3D viewer, Flow Brush, C2 camera-path MP4, optional `splat-bridge` HTTP client, DirectML vs. Apple Silicon CPU policies, NSIS & `.dmg` packaging |
 | [features/scene-effects-and-animations.md](features/scene-effects-and-animations.md) | Real-time 3D light animations & editor, hero/instanced 3D lanterns (`lantern_assets.py`), GPU water animations + Flow Brush, and isolated `tools/water_flow` (LTX-Video + RAFT) |
@@ -59,6 +59,9 @@ uv run --no-sync python -m splat_studio.scene_objects ../../photo.jpg -o ../../o
 uv run --no-sync python -m splat_studio.scene_objects ../../photo.jpg -o ../../out_objects_uv --tiled --max-edge 2560 --class-preset vehicles --max-objects 12 --export-meshes --mesh-tex-size 2048 --max-mesh-faces 50000
 uv --directory tools/gs_refine run --no-sync gs-refine ../../photo.jpg --tiled --max-edge 2560 --auto-objects --class-preset vehicles --max-objects 12 --mesh-tex-size 2048 --hybrid-dir ../../out_hybrid -o ../../out_fused.ply
 uv run --no-sync python -m splat_studio.scene_objects.serve ../../out_hybrid --port 8769
+
+# Export/open a hybrid scene in Blender (writes open_in_blender.py; optional --launch, --build-blend, --export-glb)
+uv run --no-sync python -m splat_studio.scene_objects.blender_export ../../out_hybrid --export-glb
 ```
 
 ## Quick Commands (macOS Apple Silicon)

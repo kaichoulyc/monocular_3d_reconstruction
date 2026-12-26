@@ -462,10 +462,12 @@ async def status():
     from splat_studio.layered.sam3_refine import sam3_status
     from splat_studio.layered.sam3d import sam3d_status
     from splat_studio.layered.video import is_ffmpeg_available
+    from splat_studio.scene_objects.blender_export import blender_status
 
     gs_refine_available, gs_refine_detail = gs_refine_status()
     sam3d_available, sam3d_detail = sam3d_status()
     sam3_available, sam3_detail = sam3_status()
+    bl_status = blender_status()
     return {
         "ready": True,
         "backend": "torch",
@@ -481,6 +483,9 @@ async def status():
         "sam3_available": sam3_available,
         "sam3_detail": sam3_detail,
         "ffmpeg_available": is_ffmpeg_available(),
+        "blender_available": bl_status.available,
+        "blender_path": bl_status.executable,
+        "blender_detail": bl_status.detail,
     }
 
 
@@ -582,12 +587,14 @@ def _serve_hybrid_file(base_dir: Path, rel_path: str) -> FileResponse:
         ".jpeg": "image/jpeg",
         ".webp": "image/webp",
         ".ply": "application/octet-stream",
+        ".py": "text/x-python",
+        ".blend": "application/octet-stream",
     }
     suffix = target.suffix.lower()
     media_type = mime_map.get(suffix, "application/octet-stream")
     cache_hdr = (
         "no-cache"
-        if suffix in {".json", ".ply", ".glb"}
+        if suffix in {".json", ".ply", ".glb", ".py", ".blend"}
         else "private, max-age=300"
     )
     return FileResponse(
