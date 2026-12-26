@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `b094fe4 (+ bridge process-tree shutdown)`
+Verified against: `27dc64c (+ MPO JPEG support)`
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -833,3 +833,13 @@ Verified against: `b094fe4 (+ bridge process-tree shutdown)`
   - `cargo fmt --manifest-path desktop/Cargo.toml --all --check`: **passed**.
   - `cargo clippy --workspace --all-targets --manifest-path desktop/Cargo.toml -- -D warnings`: **passed (0 warnings)**.
   - `cargo test --workspace --manifest-path desktop/Cargo.toml`: **`251 passed, 0 failed, 1 ignored`** (including `managed_bridge_shutdown_kills_entire_process_tree_and_blocks_respawn`).
+
+## 2026-12-26 — Accept Camera MPF/MPO JPEGs (`splat_studio/`, `tools/gs_refine/`)
+- **Root cause**: Pillow identifies Nikon/camera `.JPG` files carrying a CIPA MPF APP2 embedded preview block (e.g., `DSC_2525.JPG`, 3 frames, primary `5568×3712` RGB) as `image.format == "MPO"`, which was rejected by `SUPPORTED_FORMATS` with `"Choose a JPEG, PNG, or WebP image."` and unmapped in `autosave.FORMAT_TO_EXT`.
+- **Changes**:
+  - Added `"MPO"` to `SUPPORTED_FORMATS` in `splat_studio/model.py` and `tools/gs_refine/gs_refine/image_io.py`, and `"MPO": ".jpg"` to `FORMAT_TO_EXT` in `splat_studio/autosave.py`.
+  - Added MPO regression tests in `tests/test_windows_compat.py` (`test_read_image_and_autosave_accept_mpo_jpeg`) and `tools/gs_refine/tests/test_config_and_io.py` (`test_load_image_accepts_mpo_jpeg`).
+- **Verification (Windows x64)**:
+  - Root: `ruff format --check`, `ruff check`, `mypy` (3 files) passed; `pytest tests/test_windows_compat.py tests/test_autosave.py -v` **16 passed**.
+  - `tools/gs_refine`: `ruff format --check`, `ruff check`, `mypy` (2 files) passed; `pytest tests/test_config_and_io.py -v` **11 passed**.
+  - Live `DSC_2525.JPG` check: `read_image` returned `(3712, 5568, 3) uint8`, focal `18250.667`, ext `.jpg`; `load_and_prepare_image(..., max_edge=1024)` returned `(680, 1024, 3) uint8`, focal `3356.444`, `orig_hw=(3712, 5568)`.

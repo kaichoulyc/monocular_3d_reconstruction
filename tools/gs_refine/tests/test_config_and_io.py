@@ -136,6 +136,22 @@ def test_load_image_webp_no_upscale_rounds_to_8(tmp_path: Path) -> None:
     assert prepared.orig_hw == (83, 101)
 
 
+def test_load_image_accepts_mpo_jpeg(tmp_path: Path) -> None:
+    """Verify camera MPF/MPO JPEGs load their primary frame as RGB."""
+    mpo_path = tmp_path / "camera.JPG"
+    primary = Image.new("RGB", (96, 64), color=(20, 40, 60))
+    preview = Image.new("RGB", (32, 24), color=(80, 90, 100))
+    primary.save(mpo_path, format="MPO", save_all=True, append_images=[preview])
+
+    with Image.open(mpo_path) as opened:
+        assert opened.format == "MPO"
+
+    prepared = load_and_prepare_image(mpo_path, max_edge=256)
+    assert prepared.rgb.dtype == np.uint8
+    assert prepared.rgb.shape == (64, 96, 3)
+    assert prepared.orig_hw == (64, 96)
+
+
 @pytest.mark.parametrize("bad_focal", [0.0, -35.0, float("nan"), float("inf")])
 def test_load_image_rejects_non_positive_focal_mm(
     tmp_path: Path, bad_focal: float

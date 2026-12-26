@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 from plyfile import PlyData
 
-from splat_studio import model, server
+from splat_studio import autosave, model, server
 from splat_studio.gaussians import Gaussians3D, save_ply, unproject_gaussians
 
 
@@ -74,6 +74,22 @@ def test_read_image_and_pack_scene(tmp_path: Path) -> None:
     )
     assert meta["splats"] == count
     assert splat_path.stat().st_size == count * 32
+
+
+def test_read_image_and_autosave_accept_mpo_jpeg(tmp_path: Path) -> None:
+    """Verify camera MPF/MPO JPEGs load as RGB and map to .jpg."""
+    mpo_path = tmp_path / "camera.JPG"
+    primary = Image.new("RGB", (24, 16), color=(12, 34, 56))
+    preview = Image.new("RGB", (8, 6), color=(90, 80, 70))
+    primary.save(mpo_path, format="MPO", save_all=True, append_images=[preview])
+
+    with Image.open(mpo_path) as opened:
+        assert opened.format == "MPO"
+
+    rgb, focal = model.read_image(mpo_path)
+    assert rgb.shape == (16, 24, 3)
+    assert focal > 0.0
+    assert autosave._probe_image_extension(mpo_path) == ".jpg"
 
 
 def test_export_retained_ply_and_unproject(tmp_path: Path) -> None:

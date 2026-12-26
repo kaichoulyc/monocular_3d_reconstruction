@@ -32,6 +32,7 @@ WINDOWS_RESERVED_NAMES = frozenset(
 SAFE_IMAGE_EXTS = frozenset({".jpg", ".jpeg", ".png", ".webp"})
 FORMAT_TO_EXT: dict[str, str] = {
     "JPEG": ".jpg",
+    "MPO": ".jpg",
     "PNG": ".png",
     "WEBP": ".webp",
 }

@@ -14,7 +14,7 @@ from PIL import Image, ImageOps
 
 from splat_studio.gaussians import Gaussians3D, save_ply, unproject_gaussians
 
-SUPPORTED_FORMATS = {"JPEG", "PNG", "WEBP"}
+SUPPORTED_FORMATS = {"JPEG", "MPO", "PNG", "WEBP"}
 MAX_PIXELS = 32_000_000
 
 

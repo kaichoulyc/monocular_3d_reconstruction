@@ -11,7 +11,7 @@ from PIL import Image, ImageOps
 
 from gs_refine.config import PreparedImage
 
-SUPPORTED_FORMATS = frozenset({"JPEG", "PNG", "WEBP"})
+SUPPORTED_FORMATS = frozenset({"JPEG", "MPO", "PNG", "WEBP"})
 MAX_PIXELS = 32_000_000
 _FALLBACK_FOCAL_MM = 30.0
 _CROP_FACTOR = 8.4
