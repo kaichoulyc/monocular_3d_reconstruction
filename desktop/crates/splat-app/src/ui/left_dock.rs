@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 use egui::{
     Align, Button, CornerRadius, Frame as EguiFrame, Layout, Margin, RichText, Stroke, Vec2,
@@ -461,20 +462,65 @@ pub fn render_left_dock(
                             state.cancelling = true;
                         }
                     } else {
+                        let use_bridge_focus =
+                            state.mode == AppMode::SubjectFocus && state.bridge_ready();
                         let use_bridge_full = state.mode == AppMode::FullScene && gs_ok;
                         let can_gen = state.active_photo_path.is_some()
                             && state.stage != StageView::MaskEditor
-                            && (use_bridge_full || state.models_ready);
-                        let cta_label = if use_bridge_full {
+                            && (use_bridge_focus || use_bridge_full || state.models_ready);
+                        let cta_label = if use_bridge_full || use_bridge_focus {
                             "Generate (CUDA Bridge)"
                         } else {
                             "Generate Scene"
                         };
                         if accent_button(ui, pal, cta_label, can_gen, true).clicked() {
-                            if use_bridge_full {
+                            if use_bridge_focus {
                                 if let Some(photo_path) = state.active_photo_path.clone() {
+                                    let filename = photo_path
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string)
+                                        .unwrap_or_else(|| state.active_photo_name.clone());
+                                    state.error_banner = None;
+                                    state.info_banner = None;
+                                    state.scene_result = None;
+                                    state.imported_spv1 = None;
+                                    state.mask_editor = None;
+                                    state.segment_result = None;
+                                    state.show_no_subject_banner = false;
+                                    state.viewing_photo_in_scene = false;
+                                    state.busy_task = Some(ActiveTask::Segmenting);
+                                    state.current_stage = Some("segment".to_string());
+                                    state.stage_started_at = Some(Instant::now());
+                                    state.progress_pct = Some(5);
+                                    state.last_pipeline_mode = Some(AppMode::SubjectFocus);
+                                    state.last_pipeline_was_bridge_full = false;
+                                    state.stage_timings.clear();
+                                    state.segment_elapsed_s = None;
+                                    state.cancelling = false;
+                                    state.status_message =
+                                        "Segmenting subject (CUDA Bridge)…".to_string();
+                                    worker.send(WorkerCommand::BridgeCreateLayeredJob {
+                                        url: state.bridge_url.clone(),
+                                        photo_path,
+                                        filename,
+                                    });
+                                }
+                            } else if use_bridge_full {
+                                if let Some(photo_path) = state.active_photo_path.clone() {
+                                    state.error_banner = None;
+                                    state.info_banner = None;
                                     state.busy_task = Some(ActiveTask::BridgeJob);
                                     state.progress_pct = Some(5);
+                                    state.last_pipeline_mode = Some(AppMode::FullScene);
+                                    state.last_pipeline_was_bridge_full = true;
+                                    state.stage_started_at = Some(Instant::now());
+                                    state.stage_timings.clear();
+                                    state.cancelling = false;
+                                    state.status_message =
+                                        "Starting full-scene reconstruction (CUDA Bridge)…"
+                                            .to_string();
                                     let cache_dir = worker.data_dir().join("bridge_cache");
                                     worker.send(WorkerCommand::BridgeCreateFullJob {
                                         url: state.bridge_url.clone(),

@@ -10,7 +10,7 @@ use splat_render::{
     ObjectDisplayMode,
 };
 
-use crate::state::{AppState, WorkerCommand};
+use crate::state::{ActiveTask, AppState, WorkerCommand};
 use crate::theme::{card_frame, dock_label, StudioPalette};
 use crate::ui::right_inspector::{outliner_badge, prompt_group_key};
 use crate::ui::video_panel::render_video_panel;
@@ -192,17 +192,21 @@ pub fn render_effects_panel(
     flow_brush_open: &mut bool,
 ) {
     let bridge_ok = state.bridge_ready();
-    let ai_flow_ok = bridge_ok
-        && state
-            .bridge_status
-            .as_ref()
-            .is_some_and(|s| s.ai_water_flow_available);
+    let ai_flow_ok = state.ai_water_flow_available();
     let scene_ref = state.hybrid_ui.bridge_scene_ref.clone();
+    let local_import_dir = state.hybrid_ui.local_autosave_dir.clone();
     let local_scene_dir = state
         .hybrid_ui
         .scene_json_path
         .as_ref()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    let local_hybrid_dir = local_scene_dir.clone();
+    let can_bridge_action = bridge_ok
+        && state.busy_task.is_none()
+        && (scene_ref.is_some() || local_import_dir.is_some());
+    let can_ai_flow = ai_flow_ok
+        && state.busy_task.is_none()
+        && (scene_ref.is_some() || local_import_dir.is_some());
 
     // Playback & Save row
     ui.horizontal(|ui| {
@@ -259,19 +263,19 @@ pub fn render_effects_panel(
                 state.hybrid_ui.selected_light_id = Some(id);
             }
             if ui
-                .add_enabled(
-                    bridge_ok && scene_ref.is_some(),
-                    Button::new("Auto Lights").small(),
-                )
+                .add_enabled(can_bridge_action, Button::new("Auto Lights").small())
                 .on_disabled_hover_text("Requires local Python/CUDA bridge")
                 .clicked()
             {
-                if let Some(sref) = &scene_ref {
-                    worker.send(WorkerCommand::BridgeAutoLights {
-                        url: state.bridge_url.clone(),
-                        scene_ref: sref.clone(),
-                    });
-                }
+                state.busy_task = Some(ActiveTask::BridgeJob);
+                state.progress_pct = None;
+                state.cancelling = false;
+                worker.send(WorkerCommand::BridgeAutoLights {
+                    url: state.bridge_url.clone(),
+                    scene_ref: scene_ref.clone(),
+                    local_import_dir: local_import_dir.clone(),
+                    local_hybrid_dir: local_hybrid_dir.clone(),
+                });
             }
         });
     });
@@ -553,54 +557,57 @@ pub fn render_effects_panel(
     ui.horizontal(|ui| {
         if ui
             .add_enabled(
-                bridge_ok && scene_ref.is_some() && !state.hybrid_ui.prompt_list.is_empty(),
+                can_bridge_action && !state.hybrid_ui.prompt_list.is_empty(),
                 Button::new("Extract Props"),
             )
             .on_disabled_hover_text("Requires local Python/CUDA bridge with SAM 3D")
             .clicked()
         {
-            if let Some(sref) = &scene_ref {
-                worker.send(WorkerCommand::BridgeExtractProps {
-                    url: state.bridge_url.clone(),
-                    scene_ref: sref.clone(),
-                    req: ExtractPropsRequest {
-                        prompts: state.hybrid_ui.prompt_list.clone(),
-                        mode: state.hybrid_ui.prop_mode.clone(),
-                        heroes: state.hybrid_ui.prop_heroes,
-                        max_per_prompt: state.hybrid_ui.prop_max_per_prompt,
-                        cutout_inpaint: state.hybrid_ui.prop_cutout,
-                    },
-                });
-            }
+            state.busy_task = Some(ActiveTask::BridgeJob);
+            state.progress_pct = None;
+            state.cancelling = false;
+            worker.send(WorkerCommand::BridgeExtractProps {
+                url: state.bridge_url.clone(),
+                scene_ref: scene_ref.clone(),
+                local_import_dir: local_import_dir.clone(),
+                local_hybrid_dir: local_hybrid_dir.clone(),
+                req: ExtractPropsRequest {
+                    prompts: state.hybrid_ui.prompt_list.clone(),
+                    mode: state.hybrid_ui.prop_mode.clone(),
+                    heroes: state.hybrid_ui.prop_heroes,
+                    max_per_prompt: state.hybrid_ui.prop_max_per_prompt,
+                    cutout_inpaint: state.hybrid_ui.prop_cutout,
+                },
+            });
         }
         if ui
-            .add_enabled(
-                bridge_ok && scene_ref.is_some(),
-                Button::new("Cutout Street").small(),
-            )
+            .add_enabled(can_bridge_action, Button::new("Cutout Street").small())
             .clicked()
         {
-            if let Some(sref) = &scene_ref {
-                worker.send(WorkerCommand::BridgeCutoutInpaint {
-                    url: state.bridge_url.clone(),
-                    scene_ref: sref.clone(),
-                });
-            }
+            state.busy_task = Some(ActiveTask::BridgeJob);
+            state.progress_pct = None;
+            state.cancelling = false;
+            worker.send(WorkerCommand::BridgeCutoutInpaint {
+                url: state.bridge_url.clone(),
+                scene_ref: scene_ref.clone(),
+                local_import_dir: local_import_dir.clone(),
+                local_hybrid_dir: local_hybrid_dir.clone(),
+            });
         }
         if state.hybrid_ui.street_has_backup
             && ui
-                .add_enabled(
-                    bridge_ok && scene_ref.is_some(),
-                    Button::new("Restore").small(),
-                )
+                .add_enabled(can_bridge_action, Button::new("Restore").small())
                 .clicked()
         {
-            if let Some(sref) = &scene_ref {
-                worker.send(WorkerCommand::BridgeRestoreStreet {
-                    url: state.bridge_url.clone(),
-                    scene_ref: sref.clone(),
-                });
-            }
+            state.busy_task = Some(ActiveTask::BridgeJob);
+            state.progress_pct = None;
+            state.cancelling = false;
+            worker.send(WorkerCommand::BridgeRestoreStreet {
+                url: state.bridge_url.clone(),
+                scene_ref: scene_ref.clone(),
+                local_import_dir: local_import_dir.clone(),
+                local_hybrid_dir: local_hybrid_dir.clone(),
+            });
         }
     });
 
@@ -633,18 +640,26 @@ pub fn render_effects_panel(
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
-                            .add_enabled(bridge_ok && scene_ref.is_some(), Button::new("×").small())
+                            .add_enabled(can_bridge_action, Button::new("×").small())
                             .on_hover_text(format!("Remove all \"{}\" items", group.label))
                             .on_disabled_hover_text("Requires local Python/CUDA bridge")
                             .clicked()
                         {
-                            if let Some(sref) = &scene_ref {
-                                worker.send(WorkerCommand::BridgeRemoveProps {
-                                    url: state.bridge_url.clone(),
-                                    scene_ref: sref.clone(),
-                                    prompt_slug: group.prompt_slug.clone(),
-                                });
-                            }
+                            let prompt = if group.label.trim().is_empty() {
+                                group.prompt_slug.clone()
+                            } else {
+                                group.label.clone()
+                            };
+                            state.busy_task = Some(ActiveTask::BridgeJob);
+                            state.progress_pct = None;
+                            state.cancelling = false;
+                            worker.send(WorkerCommand::BridgeRemoveProps {
+                                url: state.bridge_url.clone(),
+                                scene_ref: scene_ref.clone(),
+                                local_import_dir: local_import_dir.clone(),
+                                local_hybrid_dir: local_hybrid_dir.clone(),
+                                prompt,
+                            });
                         }
                         let mut group_enabled = group.enabled_count > 0;
                         if ui.checkbox(&mut group_enabled, "").changed() {
@@ -696,33 +711,33 @@ pub fn render_effects_panel(
             *flow_brush_open = true;
         }
         if ui
-            .add_enabled(
-                bridge_ok && scene_ref.is_some(),
-                Button::new("Auto Water").small(),
-            )
+            .add_enabled(can_bridge_action, Button::new("Auto Water").small())
             .clicked()
         {
-            if let Some(sref) = &scene_ref {
-                worker.send(WorkerCommand::BridgeAutoWater {
-                    url: state.bridge_url.clone(),
-                    scene_ref: sref.clone(),
-                });
-            }
+            state.busy_task = Some(ActiveTask::BridgeJob);
+            state.progress_pct = None;
+            state.cancelling = false;
+            worker.send(WorkerCommand::BridgeAutoWater {
+                url: state.bridge_url.clone(),
+                scene_ref: scene_ref.clone(),
+                local_import_dir: local_import_dir.clone(),
+                local_hybrid_dir: local_hybrid_dir.clone(),
+            });
         }
         if ui
-            .add_enabled(
-                ai_flow_ok && scene_ref.is_some(),
-                Button::new("AI Flow").small(),
-            )
+            .add_enabled(can_ai_flow, Button::new("AI Flow").small())
             .on_disabled_hover_text("Requires local Python/CUDA bridge with tools/water_flow")
             .clicked()
         {
-            if let Some(sref) = &scene_ref {
-                worker.send(WorkerCommand::BridgeAiWaterFlow {
-                    url: state.bridge_url.clone(),
-                    scene_ref: sref.clone(),
-                });
-            }
+            state.busy_task = Some(ActiveTask::BridgeJob);
+            state.progress_pct = None;
+            state.cancelling = false;
+            worker.send(WorkerCommand::BridgeAiWaterFlow {
+                url: state.bridge_url.clone(),
+                scene_ref: scene_ref.clone(),
+                local_import_dir: local_import_dir.clone(),
+                local_hybrid_dir: local_hybrid_dir.clone(),
+            });
         }
     });
     if state.hybrid_ui.effects.water.enabled {

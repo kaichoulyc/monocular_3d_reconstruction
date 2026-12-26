@@ -2596,3 +2596,137 @@ fn test_autosave_loaded_sets_server_vs_local_bridge_refs_and_reconstruct_layered
         } if source_filename == "portrait_hero.webp" && source_path.as_ref() == Some(&photo_path)
     ));
 }
+
+#[test]
+fn test_bridge_status_checked_exits_model_setup_and_mid_session_failure_keeps_mask() {
+    use splat_bridge::BridgeStatus;
+    use splat_infer::StageTiming;
+
+    let mut state = AppState::new();
+    state.stage = StageView::ModelSetup;
+    state.models_ready = false;
+    state.busy_task = None;
+    assert!(!state.can_toggle_model_setup());
+    assert!(!state.can_run_pipeline());
+
+    let bridge_url = state.bridge_url.clone();
+    state.handle_worker_event(WorkerEvent::BridgeStatusChecked {
+        url: bridge_url,
+        status: Some(BridgeStatus {
+            ready: true,
+            device: Some("cuda".to_string()),
+            gs_refine_available: true,
+            sam3d_available: true,
+            sam3_available: true,
+            sam3_detail: None,
+            ai_water_flow_available: true,
+            ffmpeg_available: true,
+        }),
+    });
+    assert!(state.can_run_pipeline());
+    assert!(state.can_toggle_model_setup());
+    assert!(state.ai_water_flow_available());
+    assert_eq!(state.stage, StageView::Empty);
+
+    // Bridge-first layered segment opens MaskEditor and preserves edited mask on failure.
+    let photo_path = PathBuf::from("bridge_subject.png");
+    state.busy_task = Some(ActiveTask::Segmenting);
+    state.handle_worker_event(WorkerEvent::BridgeLayeredSegmentFinished {
+        job_id: "job_lay_1".to_string(),
+        photo_path: photo_path.clone(),
+        source_rgb: synthetic_rgb(16, 16),
+        mask: GrayImage {
+            width: 16,
+            height: 16,
+            data: vec![0u8; 16 * 16],
+        },
+        no_subject_detected: true,
+        elapsed_s: 0.75,
+    });
+    assert_eq!(state.stage, StageView::MaskEditor);
+    assert_eq!(state.view_tab, ViewTab::Mask);
+    assert_eq!(state.bridge_job_id.as_deref(), Some("job_lay_1"));
+    assert!(state.segment_result.is_none());
+    assert!(state.show_no_subject_banner);
+    assert_eq!(state.busy_task, None);
+    {
+        let ed = state.mask_editor.as_mut().unwrap();
+        ed.set_tool(MaskTool::Add);
+        ed.set_brush_size(2.0);
+        ed.apply_stroke_segment((4.0, 4.0), (8.0, 4.0));
+    }
+
+    // Mid-session bridge failure leaves MaskEditor and painted mask intact.
+    for task in [
+        ActiveTask::BridgeJob,
+        ActiveTask::Reconstructing,
+        ActiveTask::RefiningEdges,
+        ActiveTask::ExportingFocusPng,
+    ] {
+        state.busy_task = Some(task);
+        state.view_tab = ViewTab::Photo;
+        state.handle_worker_event(WorkerEvent::TaskFailed {
+            task,
+            error: "server restarted".to_string(),
+            media_feature_pack_missing: false,
+        });
+        assert_eq!(state.busy_task, None);
+        assert_eq!(state.stage, StageView::MaskEditor);
+        assert_eq!(state.view_tab, ViewTab::Mask);
+        assert_eq!(state.error_banner.as_deref(), Some("server restarted"));
+        assert_eq!(
+            state.mask_editor.as_ref().unwrap().working_alpha()[4 * 16 + 6],
+            255
+        );
+    }
+
+    // BridgeJobFinished clears mask/local_autosave_dir and populates timings + source metadata.
+    state.hybrid_ui.local_autosave_dir = Some(PathBuf::from("/stale/local/autosave"));
+    state.select_photo(photo_path, None, Some((16, 16)), None);
+    state.hybrid_ui.local_autosave_dir = Some(PathBuf::from("/stale/local/autosave"));
+    state.handle_worker_event(WorkerEvent::BridgeJobFinished {
+        job_id: "job_full_2".to_string(),
+        spv1: None,
+        hybrid_scene_json: Some(PathBuf::from("/cache/job_full_2/hybrid/scene.json")),
+        source_name: "bridge_subject.png".to_string(),
+        stage_timings: vec![StageTiming {
+            stage: "predict".to_string(),
+            seconds: 3.2,
+        }],
+        ai_water_flow_available: Some(false),
+        is_full_scene: true,
+    });
+    assert_eq!(state.hybrid_ui.local_autosave_dir, None);
+    assert_eq!(state.hybrid_ui.ai_water_flow_available, Some(false));
+    assert!(!state.ai_water_flow_available());
+    assert!(state.last_pipeline_was_bridge_full);
+    assert!(state.mask_editor.is_none());
+    assert_eq!(state.view_tab, ViewTab::Hybrid);
+    assert_eq!(state.stage, StageView::Viewport3D);
+    assert_eq!(state.stage_timings.len(), 1);
+    assert_eq!(state.stage_timings[0].stage, "predict");
+    let src = state
+        .sources
+        .iter()
+        .find(|s| Some(s.id) == state.selected_source_id)
+        .unwrap();
+    assert_eq!(src.bridge_job_id.as_deref(), Some("job_full_2"));
+    assert_eq!(src.status, "Hybrid");
+
+    // BridgeEffectsMetaLoaded updates ai_water_flow_available override.
+    state.handle_worker_event(WorkerEvent::BridgeEffectsMetaLoaded {
+        ai_water_flow_available: true,
+    });
+    assert!(state.ai_water_flow_available());
+
+    // BridgeEffectsUpdated & BridgeHybridReloadNeeded honor done_busy flag.
+    state.busy_task = Some(ActiveTask::BridgeJob);
+    state.handle_worker_event(WorkerEvent::BridgeEffectsUpdated {
+        effects: Default::default(),
+        done_busy: false,
+    });
+    assert_eq!(state.busy_task, Some(ActiveTask::BridgeJob));
+    state.handle_worker_event(WorkerEvent::BridgeHybridReloadNeeded { done_busy: true });
+    assert_eq!(state.busy_task, None);
+    assert!(state.hybrid_ui.needs_reload);
+}

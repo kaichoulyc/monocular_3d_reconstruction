@@ -149,8 +149,20 @@ impl SplatStudioApp {
     }
 
     fn drain_worker_events(&mut self) {
+        let was_bridge_ready = self.state.bridge_ready();
         while let Some(ev) = self.worker.try_recv() {
             self.state.handle_worker_event(ev);
+        }
+        if !was_bridge_ready && self.state.bridge_ready() {
+            self.worker.send(WorkerCommand::RefreshAutosaves {
+                bridge_url: Some(self.state.bridge_url.clone()),
+            });
+            if let Some(sref) = self.state.hybrid_ui.bridge_scene_ref.clone() {
+                self.worker.send(WorkerCommand::BridgeFetchEffectsMeta {
+                    url: self.state.bridge_url.clone(),
+                    scene_ref: sref,
+                });
+            }
         }
     }
 
@@ -382,13 +394,18 @@ impl eframe::App for SplatStudioApp {
             self.load_sample_photo();
         }
 
-        let ai_flow_ok = self.state.bridge_ready()
-            && self
-                .state
-                .bridge_status
-                .as_ref()
-                .is_some_and(|s| s.ai_water_flow_available)
-            && self.state.hybrid_ui.bridge_scene_ref.is_some();
+        let scene_ref = self.state.hybrid_ui.bridge_scene_ref.clone();
+        let local_import_dir = self.state.hybrid_ui.local_autosave_dir.clone();
+        let local_hybrid_dir = self
+            .state
+            .hybrid_ui
+            .scene_json_path
+            .as_ref()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+        let can_bridge_ref = scene_ref.is_some() || local_import_dir.is_some();
+        let ai_flow_ok = self.state.ai_water_flow_available()
+            && self.state.busy_task.is_none()
+            && can_bridge_ref;
         let fb_actions = show_flow_brush_modal(
             &ctx,
             &pal,
@@ -405,13 +422,7 @@ impl eframe::App for SplatStudioApp {
                         Some("flow_map.png".to_string());
                     self.state.hybrid_ui.effects.water.flow_source = "manual_brush".to_string();
                     self.state.hybrid_ui.effects.water.enabled = true;
-                    if let Some(dir) = self
-                        .state
-                        .hybrid_ui
-                        .scene_json_path
-                        .as_ref()
-                        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-                    {
+                    if let Some(dir) = local_hybrid_dir.clone() {
                         self.worker.send(WorkerCommand::SaveLocalFlowMap {
                             scene_dir: dir.clone(),
                             png_bytes: png_bytes.clone(),
@@ -421,13 +432,15 @@ impl eframe::App for SplatStudioApp {
                             effects: self.state.hybrid_ui.effects.clone(),
                         });
                     }
-                    if self.state.bridge_ready() {
-                        if let Some(sref) = &self.state.hybrid_ui.bridge_scene_ref {
-                            self.worker.send(WorkerCommand::BridgeUploadFlowMap {
-                                url: self.state.bridge_url.clone(),
-                                scene_ref: sref.clone(),
-                                png_bytes,
-                            });
+                    if self.state.bridge_ready() && can_bridge_ref {
+                        self.worker.send(WorkerCommand::BridgeUploadFlowMap {
+                            url: self.state.bridge_url.clone(),
+                            scene_ref: scene_ref.clone(),
+                            local_import_dir: local_import_dir.clone(),
+                            local_hybrid_dir: local_hybrid_dir.clone(),
+                            png_bytes,
+                        });
+                        if let Some(sref) = &scene_ref {
                             self.worker.send(WorkerCommand::BridgeSaveEffects {
                                 url: self.state.bridge_url.clone(),
                                 scene_ref: sref.clone(),
@@ -442,13 +455,16 @@ impl eframe::App for SplatStudioApp {
                 }
             }
         }
-        if fb_actions.trigger_ai_flow {
-            if let Some(sref) = &self.state.hybrid_ui.bridge_scene_ref {
-                self.worker.send(WorkerCommand::BridgeAiWaterFlow {
-                    url: self.state.bridge_url.clone(),
-                    scene_ref: sref.clone(),
-                });
-            }
+        if fb_actions.trigger_ai_flow && can_bridge_ref {
+            self.state.busy_task = Some(ActiveTask::BridgeJob);
+            self.state.progress_pct = None;
+            self.state.cancelling = false;
+            self.worker.send(WorkerCommand::BridgeAiWaterFlow {
+                url: self.state.bridge_url.clone(),
+                scene_ref,
+                local_import_dir,
+                local_hybrid_dir,
+            });
         }
 
         show_shortcuts_dialog(&ctx, &pal, &mut self.state.shortcuts_open);

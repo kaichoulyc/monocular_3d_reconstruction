@@ -11,20 +11,24 @@ use std::time::{Duration, Instant};
 
 const WORKER_DROP_JOIN_TIMEOUT: Duration = Duration::from_millis(500);
 
-use splat_bridge::{BridgeClient, BridgeJobOptions};
+use splat_bridge::{
+    collect_local_autosave_files, hybrid_scene_json_url_for_ref, BridgeClient, BridgeError,
+    BridgeJob, BridgeJobOptions,
+};
 use splat_core::{
     autosave_scene, convert_splat_bytes_to_spv1, export_metric_ply, import_scene_file,
     list_autosaves, load_autosave_folder, read_image, read_image_bytes, render_focus_png_bytes,
     resolve_autosave_dir, validate_autosave_folder_name,
-    validate_image_header as core_validate_image_header, AutosaveWriteRequest, GrayImage,
-    LoadedAutosave, RgbImage, Spv1Scene, DEFAULT_SPV1_LIMIT,
+    validate_image_header as core_validate_image_header, AutosaveWriteRequest, DefocusSettings,
+    GrayImage, LoadedAutosave, MaskSettings, RgbImage, Spv1Scene, DEFAULT_SPV1_LIMIT,
 };
-use splat_infer::{InferError, InferenceEngine};
+use splat_infer::{InferError, InferenceEngine, StageTiming};
 use splat_models::{
     ComputeDevice, DownloadProgress, ModelError, ModelId, ModelState, ModelStore, UserConfig,
 };
 use splat_render::{
-    create_headless_device, CameraPose, HybridRenderSnapshot, HybridRenderer, SplatRenderer,
+    create_headless_device, CameraPose, HybridRenderSnapshot, HybridRenderer, SceneEffects,
+    SplatRenderer,
 };
 use splat_video::{export_camera_path_mp4, export_hybrid_mp4, VideoError};
 
@@ -453,7 +457,67 @@ fn worker_loop(
                 photo_path,
                 opts,
                 cache_dir,
-            } => handle_bridge_full_job(&url, &photo_path, &opts, &cache_dir, &emit, &cancel),
+            } => handle_bridge_full_job(
+                &url,
+                &photo_path,
+                &opts,
+                &cache_dir,
+                &data_dir,
+                &emit,
+                &cancel,
+            ),
+            WorkerCommand::BridgeCreateLayeredJob {
+                url,
+                photo_path,
+                filename,
+            } => handle_bridge_layered_job(&url, &photo_path, &filename, &emit, &cancel),
+            WorkerCommand::BridgeRefineBiRefNet {
+                url,
+                job_id,
+                mask_png,
+            } => handle_bridge_refine_birefnet(&url, &job_id, mask_png, &emit),
+            WorkerCommand::BridgeExportFocusPng {
+                url,
+                job_id,
+                mask_png,
+                settings,
+                out_path,
+            } => {
+                handle_bridge_export_focus_png(&url, &job_id, mask_png, settings, &out_path, &emit)
+            }
+            WorkerCommand::BridgeReconstructLayered {
+                url,
+                job_id,
+                mask_png,
+                settings,
+                cache_dir,
+                source_name,
+            } => handle_bridge_reconstruct_layered(
+                &url,
+                &job_id,
+                mask_png,
+                &settings,
+                &cache_dir,
+                &source_name,
+                &data_dir,
+                &emit,
+                &cancel,
+            ),
+            WorkerCommand::BridgeSwitchJobToFull {
+                url,
+                job_id,
+                opts,
+                cache_dir,
+            } => handle_bridge_switch_job_to_full(
+                &url, &job_id, &opts, &cache_dir, &data_dir, &emit, &cancel,
+            ),
+            WorkerCommand::BridgeFetchEffectsMeta { url, scene_ref } => {
+                if let Ok(env) = BridgeClient::new(&url).and_then(|c| c.get_effects(&scene_ref)) {
+                    emit(WorkerEvent::BridgeEffectsMetaLoaded {
+                        ai_water_flow_available: env.ai_water_flow_available,
+                    });
+                }
+            }
             WorkerCommand::BridgeSamPoints {
                 url,
                 job_id,
@@ -474,36 +538,69 @@ fn worker_loop(
             } => {
                 if let Ok(c) = BridgeClient::new(&url) {
                     match c.save_effects(&scene_ref, &effects) {
-                        Ok(fx) => emit(WorkerEvent::BridgeEffectsUpdated(fx)),
+                        Ok(fx) => emit(WorkerEvent::BridgeEffectsUpdated {
+                            effects: fx,
+                            done_busy: false,
+                        }),
                         Err(e) => emit(WorkerEvent::ConfigSaveFailed(e.to_string())),
                     }
                 }
             }
-            WorkerCommand::BridgeAutoLights { url, scene_ref } => {
-                handle_bridge_fx_action(&url, |c| c.auto_lights(&scene_ref), &emit, false)
-            }
-            WorkerCommand::BridgeAutoWater { url, scene_ref } => {
-                handle_bridge_fx_action(&url, |c| c.auto_water(&scene_ref), &emit, false)
-            }
-            WorkerCommand::BridgeAiWaterFlow { url, scene_ref } => {
-                handle_bridge_fx_action(&url, |c| c.ai_water_flow(&scene_ref), &emit, false)
-            }
+            WorkerCommand::BridgeAutoLights {
+                url,
+                scene_ref,
+                local_import_dir,
+                local_hybrid_dir,
+            } => handle_bridge_auto_lights(
+                &url,
+                scene_ref,
+                local_import_dir,
+                local_hybrid_dir,
+                &emit,
+            ),
+            WorkerCommand::BridgeAutoWater {
+                url,
+                scene_ref,
+                local_import_dir,
+                local_hybrid_dir,
+            } => handle_bridge_hybrid_mutation(
+                &url,
+                scene_ref,
+                local_import_dir,
+                local_hybrid_dir,
+                |c, sref| c.auto_water(sref).map(Some),
+                &emit,
+            ),
+            WorkerCommand::BridgeAiWaterFlow {
+                url,
+                scene_ref,
+                local_import_dir,
+                local_hybrid_dir,
+            } => handle_bridge_hybrid_mutation(
+                &url,
+                scene_ref,
+                local_import_dir,
+                local_hybrid_dir,
+                |c, sref| c.ai_water_flow(sref).map(Some),
+                &emit,
+            ),
             WorkerCommand::BridgeExtractProps {
                 url,
                 scene_ref,
+                local_import_dir,
+                local_hybrid_dir,
                 req,
-            } => {
-                if let Ok(c) = BridgeClient::new(&url) {
-                    match c.extract_props(&scene_ref, &req) {
-                        Ok(_) => emit(WorkerEvent::BridgeHybridReloadNeeded),
-                        Err(e) => emit(WorkerEvent::TaskFailed {
-                            task: ActiveTask::BridgeJob,
-                            error: e.to_string(),
-                            media_feature_pack_missing: false,
-                        }),
-                    }
-                }
-            }
+            } => handle_bridge_hybrid_mutation(
+                &url,
+                scene_ref,
+                local_import_dir,
+                local_hybrid_dir,
+                |c, sref| {
+                    let v = c.extract_props(sref, &req)?;
+                    Ok(parse_optional_effects(&v))
+                },
+                &emit,
+            ),
             WorkerCommand::BridgePatchPropsVisibility {
                 url,
                 scene_ref,
@@ -516,40 +613,64 @@ fn worker_loop(
             WorkerCommand::BridgeRemoveProps {
                 url,
                 scene_ref,
-                prompt_slug,
-            } => {
-                if let Ok(c) = BridgeClient::new(&url) {
-                    match c.remove_props(&scene_ref, Some(&prompt_slug), &[]) {
-                        Ok(_) => emit(WorkerEvent::BridgeHybridReloadNeeded),
-                        Err(e) => emit(WorkerEvent::ConfigSaveFailed(e.to_string())),
-                    }
-                }
-            }
-            WorkerCommand::BridgeCutoutInpaint { url, scene_ref } => {
-                if let Ok(c) = BridgeClient::new(&url) {
-                    match c.cutout_inpaint_props(&scene_ref) {
-                        Ok(_) => emit(WorkerEvent::BridgeHybridReloadNeeded),
-                        Err(e) => emit(WorkerEvent::ConfigSaveFailed(e.to_string())),
-                    }
-                }
-            }
-            WorkerCommand::BridgeRestoreStreet { url, scene_ref } => {
-                if let Ok(c) = BridgeClient::new(&url) {
-                    match c.restore_street(&scene_ref) {
-                        Ok(_) => emit(WorkerEvent::BridgeHybridReloadNeeded),
-                        Err(e) => emit(WorkerEvent::ConfigSaveFailed(e.to_string())),
-                    }
-                }
-            }
+                local_import_dir,
+                local_hybrid_dir,
+                prompt,
+            } => handle_bridge_hybrid_mutation(
+                &url,
+                scene_ref,
+                local_import_dir,
+                local_hybrid_dir,
+                |c, sref| {
+                    let v = c.remove_props(sref, Some(&prompt), &[])?;
+                    Ok(parse_optional_effects(&v))
+                },
+                &emit,
+            ),
+            WorkerCommand::BridgeCutoutInpaint {
+                url,
+                scene_ref,
+                local_import_dir,
+                local_hybrid_dir,
+            } => handle_bridge_hybrid_mutation(
+                &url,
+                scene_ref,
+                local_import_dir,
+                local_hybrid_dir,
+                |c, sref| c.cutout_inpaint_props(sref).map(|_| None),
+                &emit,
+            ),
+            WorkerCommand::BridgeRestoreStreet {
+                url,
+                scene_ref,
+                local_import_dir,
+                local_hybrid_dir,
+            } => handle_bridge_hybrid_mutation(
+                &url,
+                scene_ref,
+                local_import_dir,
+                local_hybrid_dir,
+                |c, sref| c.restore_street(sref).map(|_| None),
+                &emit,
+            ),
             WorkerCommand::BridgeUploadFlowMap {
                 url,
                 scene_ref,
+                local_import_dir,
+                local_hybrid_dir: _,
                 png_bytes,
             } => {
-                if let Ok(c) = BridgeClient::new(&url) {
-                    if let Err(e) = c.upload_flow_map_png(&scene_ref, &png_bytes) {
-                        emit(WorkerEvent::ConfigSaveFailed(e.to_string()));
-                    }
+                let res = BridgeClient::new(&url).and_then(|c| {
+                    let sref = ensure_bridge_scene_ref(
+                        &c,
+                        scene_ref.as_deref(),
+                        local_import_dir.as_deref(),
+                        &emit,
+                    )?;
+                    c.upload_flow_map_png(&sref, &png_bytes)
+                });
+                if let Err(e) = res {
+                    emit(WorkerEvent::ConfigSaveFailed(e.to_string()));
                 }
             }
         }
@@ -1576,11 +1697,245 @@ fn emit_video_result(
     }
 }
 
+fn poll_bridge_job(
+    client: &BridgeClient,
+    job_id: &str,
+    task: ActiveTask,
+    target_phases: &[&str],
+    emit: &(dyn Fn(WorkerEvent) + Sync),
+    cancel: &AtomicBool,
+) -> Option<BridgeJob> {
+    let mut last_stage: Option<String> = None;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = client.delete_job(job_id);
+            emit(WorkerEvent::TaskCancelled(task));
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        if cancel.load(Ordering::Relaxed) {
+            let _ = client.delete_job(job_id);
+            emit(WorkerEvent::TaskCancelled(task));
+            return None;
+        }
+        let job = match client.poll_job(job_id) {
+            Ok(j) => j,
+            Err(e) => {
+                emit(WorkerEvent::TaskFailed {
+                    task,
+                    error: e.to_string(),
+                    media_feature_pack_missing: false,
+                });
+                return None;
+            }
+        };
+        if let Some(current) = job
+            .workflow
+            .as_ref()
+            .and_then(|w| w.get("current"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            if last_stage.as_deref() != Some(current) {
+                last_stage = Some(current.to_string());
+                emit(WorkerEvent::Pipeline(
+                    splat_infer::PipelineEvent::StageStarted(current.to_string()),
+                ));
+            }
+        }
+        if let Some(p) = job.progress {
+            emit(WorkerEvent::Pipeline(splat_infer::PipelineEvent::Progress(
+                p.clamp(0.0, 100.0) as u8,
+            )));
+        }
+        if job.phase == "error" || job.phase == "failed" {
+            emit(WorkerEvent::TaskFailed {
+                task,
+                error: job
+                    .error
+                    .or(job.detail)
+                    .unwrap_or_else(|| "CUDA bridge job failed".to_string()),
+                media_feature_pack_missing: false,
+            });
+            return None;
+        }
+        if target_phases.contains(&job.phase.as_str()) {
+            return Some(job);
+        }
+    }
+}
+
+fn apply_scene_json_camera_meta(
+    spv: &mut Spv1Scene,
+    scene: &serde_json::Map<String, serde_json::Value>,
+) {
+    let width = scene
+        .get("width")
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u32::try_from(v).ok());
+    let height = scene
+        .get("height")
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u32::try_from(v).ok());
+    let focal = scene
+        .get("focal")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32);
+    let depth = scene
+        .get("depth")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32);
+    spv.apply_camera_metadata(width, height, focal, depth);
+    if let Some(fc) =
+        json_f32_array3(scene.get("focus_center")).filter(|c| c.iter().all(|v| v.is_finite()))
+    {
+        spv.focus_center = Some(fc);
+    }
+    if let Some(od) = scene
+        .get("orbit_distance")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .filter(|v| v.is_finite() && *v > 0.05)
+    {
+        spv.orbit_distance = Some(od);
+    }
+    if let Some(mt) = scene
+        .get("max_tilt_deg")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .filter(|v| v.is_finite() && *v > 0.0)
+    {
+        spv.max_tilt_deg = Some(mt);
+    }
+    if let Some(ef) = scene
+        .get("ewa_filter")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .filter(|v| v.is_finite() && *v >= 0.0)
+    {
+        spv.ewa_filter = ef;
+    }
+    if let Some(aa) = scene.get("antialiased").and_then(|v| v.as_bool()) {
+        spv.antialiased = aa;
+    }
+    match scene.get("default_camera_mode").and_then(|v| v.as_str()) {
+        Some("free") => spv.default_free_camera = true,
+        Some("framed") => spv.default_free_camera = false,
+        _ => {}
+    }
+    if let Some(is_lifted) = scene.get("is_lifted").and_then(|v| v.as_bool()) {
+        spv.is_lifted = is_lifted;
+    }
+}
+
+fn parse_workflow_seconds(workflow: Option<&serde_json::Value>) -> Vec<StageTiming> {
+    let Some(map) = workflow
+        .and_then(|w| w.get("seconds"))
+        .and_then(|v| v.as_object())
+    else {
+        return Vec::new();
+    };
+    map.iter()
+        .filter_map(|(stage, val)| {
+            let secs = val.as_f64()? as f32;
+            (secs.is_finite() && secs >= 0.0).then(|| StageTiming {
+                stage: stage.clone(),
+                seconds: secs,
+            })
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_bridge_scene_job(
+    client: &BridgeClient,
+    job: BridgeJob,
+    cache_dir: &Path,
+    source_name: &str,
+    is_full_scene: bool,
+    data_dir: &Path,
+    task: ActiveTask,
+    emit: &(dyn Fn(WorkerEvent) + Sync),
+) {
+    let scene_obj = job.scene.as_ref().and_then(|s| s.as_object());
+    let spv1 = if let Some(url) = scene_obj
+        .and_then(|s| s.get("viewer_url"))
+        .and_then(|u| u.as_str())
+    {
+        let bytes = match client.download_bytes(url) {
+            Ok(b) => b,
+            Err(e) => {
+                emit(WorkerEvent::TaskFailed {
+                    task,
+                    error: format!("Failed to download scene preview: {e}"),
+                    media_feature_pack_missing: false,
+                });
+                return;
+            }
+        };
+        let mut parsed = match splat_core::parse_spv1_bytes(&bytes) {
+            Ok(p) => p,
+            Err(e) => {
+                emit(WorkerEvent::TaskFailed {
+                    task,
+                    error: format!("Failed to parse SPV1 preview: {e}"),
+                    media_feature_pack_missing: false,
+                });
+                return;
+            }
+        };
+        if let Some(scene_map) = scene_obj {
+            apply_scene_json_camera_meta(&mut parsed, scene_map);
+        }
+        Some(parsed)
+    } else {
+        None
+    };
+
+    let (hybrid_scene_json, ai_water_flow_available) = if let Some(url) = scene_obj
+        .and_then(|s| s.get("hybrid_scene_url"))
+        .and_then(|u| u.as_str())
+    {
+        let dest = cache_dir.join(&job.id).join("hybrid");
+        let scene_path = match client.download_hybrid_bundle(url, &dest) {
+            Ok(p) => p,
+            Err(e) => {
+                emit(WorkerEvent::TaskFailed {
+                    task,
+                    error: format!("Failed to download hybrid bundle: {e}"),
+                    media_feature_pack_missing: false,
+                });
+                return;
+            }
+        };
+        let ai_flow = client
+            .get_effects(&job.id)
+            .ok()
+            .map(|env| env.ai_water_flow_available);
+        (Some(scene_path), ai_flow)
+    } else {
+        (None, None)
+    };
+
+    let stage_timings = parse_workflow_seconds(job.workflow.as_ref());
+    emit(WorkerEvent::BridgeJobFinished {
+        job_id: job.id,
+        spv1,
+        hybrid_scene_json,
+        source_name: source_name.to_string(),
+        stage_timings,
+        ai_water_flow_available,
+        is_full_scene,
+    });
+    handle_refresh_autosaves(data_dir, Some(client.base_url()), emit);
+}
+
 fn handle_bridge_full_job(
     url: &str,
     photo_path: &Path,
     opts: &BridgeJobOptions,
     cache_dir: &Path,
+    data_dir: &Path,
     emit: &(dyn Fn(WorkerEvent) + Sync),
     cancel: &AtomicBool,
 ) {
@@ -1606,59 +1961,408 @@ fn handle_bridge_full_job(
             return;
         }
     };
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            emit(WorkerEvent::TaskCancelled(ActiveTask::BridgeJob));
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(750));
-        let job = match client.poll_job(&created.id) {
-            Ok(j) => j,
-            Err(e) => {
-                emit(WorkerEvent::TaskFailed {
-                    task: ActiveTask::BridgeJob,
-                    error: e.to_string(),
-                    media_feature_pack_missing: false,
-                });
-                return;
-            }
-        };
-        if let Some(p) = job.progress {
-            emit(WorkerEvent::Pipeline(splat_infer::PipelineEvent::Progress(
-                p.clamp(0.0, 100.0) as u8,
-            )));
-        }
-        if job.phase == "failed" {
+    if let Some(job) = poll_bridge_job(
+        &client,
+        &created.id,
+        ActiveTask::BridgeJob,
+        &["ready"],
+        emit,
+        cancel,
+    ) {
+        finish_bridge_scene_job(
+            &client,
+            job,
+            cache_dir,
+            &opts.filename,
+            true,
+            data_dir,
+            ActiveTask::BridgeJob,
+            emit,
+        );
+    }
+}
+
+fn handle_bridge_layered_job(
+    url: &str,
+    photo_path: &Path,
+    filename: &str,
+    emit: &(dyn Fn(WorkerEvent) + Sync),
+    cancel: &AtomicBool,
+) {
+    let started = Instant::now();
+    let client = match BridgeClient::new(url) {
+        Ok(c) => c,
+        Err(e) => {
             emit(WorkerEvent::TaskFailed {
-                task: ActiveTask::BridgeJob,
-                error: job
-                    .error
-                    .or(job.detail)
-                    .unwrap_or_else(|| "CUDA bridge job failed".to_string()),
+                task: ActiveTask::Segmenting,
+                error: e.to_string(),
                 media_feature_pack_missing: false,
             });
             return;
         }
-        if job.phase == "ready" {
-            let scene_obj = job.scene.as_ref();
-            let spv1 = scene_obj
-                .and_then(|s| s.get("viewer_url").and_then(|u| u.as_str()))
-                .and_then(|u| client.download_bytes(u).ok())
-                .and_then(|b| splat_core::parse_spv1_bytes(&b).ok());
-            let hybrid_scene_json = scene_obj
-                .and_then(|s| s.get("hybrid_scene_url").and_then(|u| u.as_str()))
-                .and_then(|u| {
-                    let dest = cache_dir.join(&job.id).join("hybrid");
-                    client.download_hybrid_bundle(u, &dest).ok()
-                });
-            emit(WorkerEvent::BridgeJobFinished {
-                job_id: job.id,
-                spv1,
-                hybrid_scene_json,
-                source_name: opts.filename.clone(),
+    };
+    let opts = BridgeJobOptions {
+        mode: "layered".to_string(),
+        filename: filename.to_string(),
+        ..Default::default()
+    };
+    let created = match client.create_job(photo_path, &opts) {
+        Ok(j) => j,
+        Err(e) => {
+            emit(WorkerEvent::TaskFailed {
+                task: ActiveTask::Segmenting,
+                error: e.to_string(),
+                media_feature_pack_missing: false,
             });
             return;
         }
+    };
+    let Some(job) = poll_bridge_job(
+        &client,
+        &created.id,
+        ActiveTask::Segmenting,
+        &["awaiting_mask"],
+        emit,
+        cancel,
+    ) else {
+        return;
+    };
+    let mask_png = match client.fetch_job_mask(&job.id) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            emit(WorkerEvent::TaskFailed {
+                task: ActiveTask::Segmenting,
+                error: e.to_string(),
+                media_feature_pack_missing: false,
+            });
+            return;
+        }
+    };
+    let mask = match decode_gray_png(&mask_png) {
+        Ok(m) => m,
+        Err(e) => {
+            emit(WorkerEvent::TaskFailed {
+                task: ActiveTask::Segmenting,
+                error: e,
+                media_feature_pack_missing: false,
+            });
+            return;
+        }
+    };
+    let (source_rgb, _) = match read_image(photo_path) {
+        Ok(pair) => pair,
+        Err(e) => {
+            emit(WorkerEvent::TaskFailed {
+                task: ActiveTask::Segmenting,
+                error: e.to_string(),
+                media_feature_pack_missing: false,
+            });
+            return;
+        }
+    };
+    let no_subject_detected = job
+        .mask_meta
+        .as_ref()
+        .and_then(|m| m.get("no_subject_detected"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or_else(|| splat_core::is_no_subject(&mask));
+    emit(WorkerEvent::BridgeLayeredSegmentFinished {
+        job_id: job.id,
+        photo_path: photo_path.to_path_buf(),
+        source_rgb,
+        mask,
+        no_subject_detected,
+        elapsed_s: started.elapsed().as_secs_f32(),
+    });
+}
+
+fn handle_bridge_refine_birefnet(
+    url: &str,
+    job_id: &str,
+    mask_png: Vec<u8>,
+    emit: &(dyn Fn(WorkerEvent) + Sync),
+) {
+    let res = BridgeClient::new(url)
+        .and_then(|c| c.refine_birefnet(job_id, Some(mask_png)))
+        .and_then(|png| decode_gray_png(&png).map_err(BridgeError::InvalidResponse));
+    match res {
+        Ok(mask) => emit(WorkerEvent::BiRefNetRefineFinished(mask)),
+        Err(e) => emit(WorkerEvent::TaskFailed {
+            task: ActiveTask::RefiningEdges,
+            error: e.to_string(),
+            media_feature_pack_missing: false,
+        }),
+    }
+}
+
+fn handle_bridge_export_focus_png(
+    url: &str,
+    job_id: &str,
+    mask_png: Vec<u8>,
+    settings: DefocusSettings,
+    out_path: &Path,
+    emit: &(dyn Fn(WorkerEvent) + Sync),
+) {
+    let bytes = match BridgeClient::new(url).and_then(|c| {
+        c.focus_image(
+            job_id,
+            Some(mask_png),
+            settings.strength,
+            settings.edge_grow,
+            settings.edge_feather,
+        )
+    }) {
+        Ok(b) => b,
+        Err(e) => {
+            emit(WorkerEvent::TaskFailed {
+                task: ActiveTask::ExportingFocusPng,
+                error: e.to_string(),
+                media_feature_pack_missing: false,
+            });
+            return;
+        }
+    };
+    match write_bytes_atomic(&bytes, out_path) {
+        Ok(()) => emit(WorkerEvent::ExportFinished {
+            kind: ExportKind::FocusPng,
+            path: out_path.to_path_buf(),
+        }),
+        Err(error) => emit(WorkerEvent::TaskFailed {
+            task: ActiveTask::ExportingFocusPng,
+            error,
+            media_feature_pack_missing: false,
+        }),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_bridge_reconstruct_layered(
+    url: &str,
+    job_id: &str,
+    mask_png: Vec<u8>,
+    settings: &MaskSettings,
+    cache_dir: &Path,
+    source_name: &str,
+    data_dir: &Path,
+    emit: &(dyn Fn(WorkerEvent) + Sync),
+    cancel: &AtomicBool,
+) {
+    let client = match BridgeClient::new(url) {
+        Ok(c) => c,
+        Err(e) => {
+            emit(WorkerEvent::TaskFailed {
+                task: ActiveTask::Reconstructing,
+                error: e.to_string(),
+                media_feature_pack_missing: false,
+            });
+            return;
+        }
+    };
+    if let Err(e) = client.reconstruct_job_layered(
+        job_id,
+        Some(mask_png),
+        settings.edge_grow,
+        settings.edge_feather,
+        settings.inpaint_bg,
+    ) {
+        emit(WorkerEvent::TaskFailed {
+            task: ActiveTask::Reconstructing,
+            error: e.to_string(),
+            media_feature_pack_missing: false,
+        });
+        return;
+    }
+    if let Some(job) = poll_bridge_job(
+        &client,
+        job_id,
+        ActiveTask::Reconstructing,
+        &["ready"],
+        emit,
+        cancel,
+    ) {
+        finish_bridge_scene_job(
+            &client,
+            job,
+            cache_dir,
+            source_name,
+            false,
+            data_dir,
+            ActiveTask::Reconstructing,
+            emit,
+        );
+    }
+}
+
+fn handle_bridge_switch_job_to_full(
+    url: &str,
+    job_id: &str,
+    opts: &BridgeJobOptions,
+    cache_dir: &Path,
+    data_dir: &Path,
+    emit: &(dyn Fn(WorkerEvent) + Sync),
+    cancel: &AtomicBool,
+) {
+    let client = match BridgeClient::new(url) {
+        Ok(c) => c,
+        Err(e) => {
+            emit(WorkerEvent::TaskFailed {
+                task: ActiveTask::BridgeJob,
+                error: e.to_string(),
+                media_feature_pack_missing: false,
+            });
+            return;
+        }
+    };
+    if let Err(e) = client.reconstruct_job_full(job_id, opts) {
+        emit(WorkerEvent::TaskFailed {
+            task: ActiveTask::BridgeJob,
+            error: e.to_string(),
+            media_feature_pack_missing: false,
+        });
+        return;
+    }
+    if let Some(job) = poll_bridge_job(
+        &client,
+        job_id,
+        ActiveTask::BridgeJob,
+        &["ready"],
+        emit,
+        cancel,
+    ) {
+        finish_bridge_scene_job(
+            &client,
+            job,
+            cache_dir,
+            &opts.filename,
+            true,
+            data_dir,
+            ActiveTask::BridgeJob,
+            emit,
+        );
+    }
+}
+
+fn ensure_bridge_scene_ref(
+    client: &BridgeClient,
+    scene_ref: Option<&str>,
+    local_import_dir: Option<&Path>,
+    emit: &(dyn Fn(WorkerEvent) + Sync),
+) -> Result<String, BridgeError> {
+    if let Some(sref) = scene_ref.filter(|s| !s.is_empty()) {
+        return Ok(sref.to_string());
+    }
+    if let Some(dir) = local_import_dir {
+        let files = collect_local_autosave_files(dir)?;
+        let folder_name = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("autosave");
+        let descriptor = client.import_autosave_folder(folder_name, &files)?;
+        let id = descriptor
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                BridgeError::InvalidResponse("autosave import response missing 'id'".to_string())
+            })?
+            .to_string();
+        emit(WorkerEvent::BridgeSceneRefBound(id.clone()));
+        return Ok(id);
+    }
+    Err(BridgeError::InvalidResponse(
+        "no bridge scene_ref or local autosave directory available".to_string(),
+    ))
+}
+
+fn sync_remote_hybrid_cache(
+    client: &BridgeClient,
+    scene_ref: &str,
+    local_hybrid_dir: &Path,
+) -> Result<(), BridgeError> {
+    let url = hybrid_scene_json_url_for_ref(scene_ref)?;
+    client.download_hybrid_bundle(&url, local_hybrid_dir)?;
+    Ok(())
+}
+
+fn parse_optional_effects(value: &serde_json::Value) -> Option<SceneEffects> {
+    value
+        .get("effects")
+        .cloned()
+        .and_then(|fx| serde_json::from_value::<SceneEffects>(fx).ok())
+}
+
+fn handle_bridge_auto_lights(
+    url: &str,
+    scene_ref: Option<String>,
+    local_import_dir: Option<PathBuf>,
+    local_hybrid_dir: Option<PathBuf>,
+    emit: &(dyn Fn(WorkerEvent) + Sync),
+) {
+    let res = (|| -> Result<SceneEffects, String> {
+        let client = BridgeClient::new(url).map_err(|e| e.to_string())?;
+        let sref = ensure_bridge_scene_ref(
+            &client,
+            scene_ref.as_deref(),
+            local_import_dir.as_deref(),
+            emit,
+        )
+        .map_err(|e| e.to_string())?;
+        let fx = client.auto_lights(&sref).map_err(|e| e.to_string())?;
+        if let Some(dir) = local_hybrid_dir {
+            let bytes = serde_json::to_vec_pretty(&fx)
+                .map_err(|e| format!("Failed to serialize effects.json: {e}"))?;
+            write_bytes_atomic(&bytes, &dir.join("effects.json"))?;
+        }
+        Ok(fx)
+    })();
+    match res {
+        Ok(effects) => emit(WorkerEvent::BridgeEffectsUpdated {
+            effects,
+            done_busy: true,
+        }),
+        Err(error) => emit(WorkerEvent::TaskFailed {
+            task: ActiveTask::BridgeJob,
+            error,
+            media_feature_pack_missing: false,
+        }),
+    }
+}
+
+fn handle_bridge_hybrid_mutation(
+    url: &str,
+    scene_ref: Option<String>,
+    local_import_dir: Option<PathBuf>,
+    local_hybrid_dir: Option<PathBuf>,
+    op: impl FnOnce(&BridgeClient, &str) -> Result<Option<SceneEffects>, BridgeError>,
+    emit: &(dyn Fn(WorkerEvent) + Sync),
+) {
+    let res = (|| -> Result<(), BridgeError> {
+        let client = BridgeClient::new(url)?;
+        let sref = ensure_bridge_scene_ref(
+            &client,
+            scene_ref.as_deref(),
+            local_import_dir.as_deref(),
+            emit,
+        )?;
+        if let Some(effects) = op(&client, &sref)? {
+            emit(WorkerEvent::BridgeEffectsUpdated {
+                effects,
+                done_busy: false,
+            });
+        }
+        if let Some(dir) = local_hybrid_dir.as_deref() {
+            sync_remote_hybrid_cache(&client, &sref, dir)?;
+        }
+        Ok(())
+    })();
+    match res {
+        Ok(()) => emit(WorkerEvent::BridgeHybridReloadNeeded { done_busy: true }),
+        Err(e) => emit(WorkerEvent::TaskFailed {
+            task: ActiveTask::BridgeJob,
+            error: e.to_string(),
+            media_feature_pack_missing: false,
+        }),
     }
 }
 
@@ -1720,24 +2424,6 @@ fn handle_bridge_sam_instance(
             error: e.to_string(),
             media_feature_pack_missing: false,
         }),
-    }
-}
-
-fn handle_bridge_fx_action(
-    url: &str,
-    op: impl FnOnce(&BridgeClient) -> Result<splat_render::SceneEffects, splat_bridge::BridgeError>,
-    emit: &(dyn Fn(WorkerEvent) + Sync),
-    reload_hybrid: bool,
-) {
-    let res = BridgeClient::new(url).and_then(|c| op(&c));
-    match res {
-        Ok(fx) => {
-            emit(WorkerEvent::BridgeEffectsUpdated(fx));
-            if reload_hybrid {
-                emit(WorkerEvent::BridgeHybridReloadNeeded);
-            }
-        }
-        Err(e) => emit(WorkerEvent::ConfigSaveFailed(e.to_string())),
     }
 }
 
@@ -1979,6 +2665,413 @@ mod tests {
             .expect("should use fallback when file cannot be read");
         assert_eq!(fb_missing, fallback);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[derive(Debug, Clone)]
+    struct MockHttpReq {
+        method: String,
+        target: String,
+        body: Vec<u8>,
+    }
+
+    fn read_mock_req(stream: &mut std::net::TcpStream) -> Option<MockHttpReq> {
+        use std::io::Read;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            let n = stream.read(&mut chunk).ok()?;
+            if n == 0 {
+                return None;
+            }
+            raw.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+        };
+        let header_text = String::from_utf8_lossy(&raw[..header_end]).to_string();
+        let mut lines = header_text.lines();
+        let mut parts = lines.next()?.split_whitespace();
+        let method = parts.next()?.to_string();
+        let target = parts.next()?.to_string();
+        let mut content_length = 0usize;
+        let mut is_chunked = false;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                let key = k.trim().to_ascii_lowercase();
+                let val = v.trim();
+                if key == "content-length" {
+                    content_length = val.parse().unwrap_or(0);
+                } else if key == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked")
+                {
+                    is_chunked = true;
+                }
+            }
+        }
+        let mut body = raw[header_end + 4..].to_vec();
+        if is_chunked {
+            while !body.ends_with(b"0\r\n\r\n") {
+                let n = stream.read(&mut chunk).ok()?;
+                if n == 0 {
+                    break;
+                }
+                body.extend_from_slice(&chunk[..n]);
+            }
+        } else {
+            while body.len() < content_length {
+                let n = stream.read(&mut chunk).ok()?;
+                if n == 0 {
+                    break;
+                }
+                body.extend_from_slice(&chunk[..n]);
+            }
+            body.truncate(content_length);
+        }
+        Some(MockHttpReq {
+            method,
+            target,
+            body,
+        })
+    }
+
+    fn spawn_mock_bridge(
+        max_reqs: usize,
+        handler: impl Fn(usize, &MockHttpReq) -> (&'static str, &'static str, Vec<u8>) + Send + 'static,
+    ) -> (String, Arc<Mutex<Vec<MockHttpReq>>>, JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let captured_bg = Arc::clone(&captured);
+        let handle = std::thread::spawn(move || {
+            for idx in 0..max_reqs {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let Some(req) = read_mock_req(&mut stream) else {
+                    break;
+                };
+                let (status, ct, body) = handler(idx, &req);
+                captured_bg.lock().unwrap().push(req);
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+        (format!("http://{addr}"), captured, handle)
+    }
+
+    fn encode_test_png_rgb(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
+        use image::ImageEncoder;
+        let mut data = Vec::with_capacity((width * height * 3) as usize);
+        for _ in 0..(width * height) {
+            data.extend_from_slice(&rgb);
+        }
+        let mut out = Vec::new();
+        image::codecs::png::PngEncoder::new(std::io::Cursor::new(&mut out))
+            .write_image(&data, width, height, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        out
+    }
+
+    fn encode_test_png_gray(width: u32, height: u32, val: u8) -> Vec<u8> {
+        use image::ImageEncoder;
+        let data = vec![val; (width * height) as usize];
+        let mut out = Vec::new();
+        image::codecs::png::PngEncoder::new(std::io::Cursor::new(&mut out))
+            .write_image(&data, width, height, image::ExtendedColorType::L8)
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn poll_bridge_job_fails_on_error_and_failed_and_deletes_on_cancel() {
+        for (phase, msg) in [("error", "boom err"), ("failed", "boom fail")] {
+            let body = serde_json::json!({
+                "id": "j1",
+                "phase": phase,
+                "error": msg,
+                "workflow": { "current": "predict_bg" },
+                "progress": 42.0,
+            })
+            .to_string()
+            .into_bytes();
+            let (base, _reqs, srv) = spawn_mock_bridge(1, move |_i, req| {
+                assert_eq!(req.target, "/api/jobs/j1");
+                ("200 OK", "application/json", body.clone())
+            });
+            let client = BridgeClient::new(&base).unwrap();
+            let events = Mutex::new(Vec::new());
+            let cancel = AtomicBool::new(false);
+            let res = poll_bridge_job(
+                &client,
+                "j1",
+                ActiveTask::BridgeJob,
+                &["ready"],
+                &|ev| events.lock().unwrap().push(ev),
+                &cancel,
+            );
+            srv.join().unwrap();
+            assert!(res.is_none());
+            let evs = events.into_inner().unwrap();
+            assert!(evs.iter().any(|e| matches!(
+                e,
+                WorkerEvent::TaskFailed {
+                    task: ActiveTask::BridgeJob,
+                    error,
+                    media_feature_pack_missing: false,
+                } if error == msg
+            )));
+        }
+
+        let (base_c, reqs_c, srv_c) = spawn_mock_bridge(1, |_i, _req| {
+            (
+                "200 OK",
+                "application/json",
+                br#"{"deleted":true}"#.to_vec(),
+            )
+        });
+        let client_c = BridgeClient::new(&base_c).unwrap();
+        let events_c = Mutex::new(Vec::new());
+        let cancel_c = AtomicBool::new(true);
+        let res_c = poll_bridge_job(
+            &client_c,
+            "j_cancel",
+            ActiveTask::Segmenting,
+            &["awaiting_mask"],
+            &|ev| events_c.lock().unwrap().push(ev),
+            &cancel_c,
+        );
+        srv_c.join().unwrap();
+        assert!(res_c.is_none());
+        let reqs = reqs_c.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].method, "DELETE");
+        assert_eq!(reqs[0].target, "/api/jobs/j_cancel");
+        assert!(events_c
+            .into_inner()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, WorkerEvent::TaskCancelled(ActiveTask::Segmenting))));
+    }
+
+    #[test]
+    fn handle_bridge_layered_job_polls_awaiting_mask_and_emits_segment_finished() {
+        let dir =
+            std::env::temp_dir().join(format!("splat_app_bridge_layered_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let photo_path = dir.join("subject.png");
+        fs::write(&photo_path, encode_test_png_rgb(8, 6, [120, 80, 40])).unwrap();
+        let mask_png = encode_test_png_gray(8, 6, 255);
+        let mask_resp = mask_png.clone();
+
+        let poll_count = Arc::new(Mutex::new(0usize));
+        let poll_count_bg = Arc::clone(&poll_count);
+        let (base, reqs, srv) = spawn_mock_bridge(4, move |_i, req| {
+            if req.method == "POST" && req.target.starts_with("/api/jobs?mode=layered") {
+                (
+                    "202 OK",
+                    "application/json",
+                    br#"{"id":"lay1","phase":"queued"}"#.to_vec(),
+                )
+            } else if req.target == "/api/jobs/lay1" {
+                let mut n = poll_count_bg.lock().unwrap();
+                *n += 1;
+                if *n == 1 {
+                    (
+                        "200 OK",
+                        "application/json",
+                        br#"{"id":"lay1","phase":"segmenting","progress":35.0,"workflow":{"current":"segment"}}"#.to_vec(),
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        "application/json",
+                        br#"{"id":"lay1","phase":"awaiting_mask","progress":100.0,"mask_url":"/api/jobs/lay1/mask","mask_meta":{"no_subject_detected":false}}"#.to_vec(),
+                    )
+                }
+            } else if req.target == "/api/jobs/lay1/mask" {
+                ("200 OK", "image/png", mask_resp.clone())
+            } else {
+                ("404 Not Found", "application/json", br#"{}"#.to_vec())
+            }
+        });
+
+        let events = Mutex::new(Vec::new());
+        let cancel = AtomicBool::new(false);
+        handle_bridge_layered_job(
+            &base,
+            &photo_path,
+            "subject.png",
+            &|ev| events.lock().unwrap().push(ev),
+            &cancel,
+        );
+        srv.join().unwrap();
+
+        let reqs_locked = reqs.lock().unwrap();
+        assert_eq!(reqs_locked.len(), 4);
+        assert!(reqs_locked[0].target.starts_with("/api/jobs?mode=layered"));
+        assert_eq!(reqs_locked[3].target, "/api/jobs/lay1/mask");
+
+        let evs = events.into_inner().unwrap();
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            WorkerEvent::BridgeLayeredSegmentFinished {
+                job_id,
+                photo_path: pp,
+                source_rgb,
+                mask,
+                no_subject_detected: false,
+                elapsed_s,
+            } if job_id == "lay1"
+                && pp == &photo_path
+                && (source_rgb.width, source_rgb.height) == (8, 6)
+                && (mask.width, mask.height) == (8, 6)
+                && mask.data.iter().all(|&v| v == 255)
+                && *elapsed_s >= 0.0
+        )));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bridge_extract_props_emits_effects_and_syncs_cache_before_reload() {
+        let dir =
+            std::env::temp_dir().join(format!("splat_app_extract_sync_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let initial_scene = br#"{"street_ply":"street.ply","objects":[]}"#;
+        fs::write(dir.join("scene.json"), initial_scene).unwrap();
+        let updated_scene =
+            br#"{"street_ply":"street.ply","objects":[{"id":"prop_1","label":"lantern"}]}"#
+                .to_vec();
+        let updated_scene_resp = updated_scene.clone();
+
+        let (base, reqs, srv) = spawn_mock_bridge(4, move |_i, req| match req.target.as_str() {
+            "/api/scenes/job42/effects/extract-props" => (
+                "200 OK",
+                "application/json",
+                br#"{"count":1,"effects":{"schema_version":1,"loop_duration_s":7.5,"lights":[]}}"#
+                    .to_vec(),
+            ),
+            "/api/jobs/job42/hybrid/scene.json" => {
+                ("200 OK", "application/json", updated_scene_resp.clone())
+            }
+            "/api/jobs/job42/hybrid/street.ply" => {
+                ("200 OK", "application/octet-stream", b"PLYDATA".to_vec())
+            }
+            _ => ("404 Not Found", "application/json", br#"{}"#.to_vec()),
+        });
+
+        let log = Mutex::new(Vec::new());
+        let dir_emit = dir.clone();
+        let req = splat_bridge::ExtractPropsRequest {
+            prompts: vec!["lantern".to_string()],
+            mode: "unique".to_string(),
+            heroes: 1,
+            max_per_prompt: 4,
+            cutout_inpaint: false,
+        };
+        handle_bridge_hybrid_mutation(
+            &base,
+            Some("job42".to_string()),
+            None,
+            Some(dir.clone()),
+            |client, sref| {
+                let v = client.extract_props(sref, &req)?;
+                Ok(v.get("effects")
+                    .cloned()
+                    .and_then(|fx| serde_json::from_value(fx).ok()))
+            },
+            &|ev| {
+                let mut entries = log.lock().unwrap();
+                match &ev {
+                    WorkerEvent::BridgeEffectsUpdated { effects, done_busy } => {
+                        assert!(!done_busy);
+                        assert!((effects.loop_duration_s - 7.5).abs() < 1e-5);
+                        entries.push("effects".to_string());
+                    }
+                    WorkerEvent::BridgeHybridReloadNeeded { done_busy } => {
+                        assert!(*done_busy);
+                        let on_disk = fs::read(dir_emit.join("scene.json")).unwrap();
+                        assert_eq!(
+                            on_disk, updated_scene,
+                            "remote scene.json must be downloaded before BridgeHybridReloadNeeded"
+                        );
+                        entries.push("reload".to_string());
+                    }
+                    other => entries.push(format!("other:{other:?}")),
+                }
+            },
+        );
+        srv.join().unwrap();
+
+        assert_eq!(*log.lock().unwrap(), vec!["effects", "reload"]);
+        assert!(reqs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.target == "/api/jobs/job42/hybrid/scene.json"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bridge_auto_import_emits_scene_ref_bound_before_rpc() {
+        let dir =
+            std::env::temp_dir().join(format!("splat_app_auto_import_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("metadata.json"), br#"{"mode":"full"}"#).unwrap();
+
+        let (base, reqs, srv) = spawn_mock_bridge(2, |_i, req| {
+            if req.target.starts_with("/api/autosaves/import") {
+                (
+                    "200 OK",
+                    "application/json",
+                    br#"{"id":"imp99","mode":"full"}"#.to_vec(),
+                )
+            } else if req.target == "/api/scenes/imp99/effects/auto-lights" {
+                (
+                    "200 OK",
+                    "application/json",
+                    br#"{"schema_version":1,"loop_duration_s":5.0,"lights":[]}"#.to_vec(),
+                )
+            } else {
+                ("404 Not Found", "application/json", br#"{}"#.to_vec())
+            }
+        });
+
+        let order = Mutex::new(Vec::new());
+        handle_bridge_auto_lights(&base, None, Some(dir.clone()), None, &|ev| {
+            let mut entries = order.lock().unwrap();
+            match ev {
+                WorkerEvent::BridgeSceneRefBound(id) => {
+                    assert_eq!(id, "imp99");
+                    entries.push("bound".to_string());
+                }
+                WorkerEvent::BridgeEffectsUpdated { effects, done_busy } => {
+                    assert!(done_busy);
+                    assert!((effects.loop_duration_s - 5.0).abs() < 1e-5);
+                    entries.push("effects".to_string());
+                }
+                other => entries.push(format!("other:{other:?}")),
+            }
+        });
+        srv.join().unwrap();
+
+        assert_eq!(*order.lock().unwrap(), vec!["bound", "effects"]);
+        let reqs_locked = reqs.lock().unwrap();
+        assert!(reqs_locked[0].target.starts_with("/api/autosaves/import"));
+        let import_body = String::from_utf8_lossy(&reqs_locked[0].body);
+        assert!(import_body.contains("metadata.json"));
+        assert_eq!(
+            reqs_locked[1].target,
+            "/api/scenes/imp99/effects/auto-lights"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
