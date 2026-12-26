@@ -14,8 +14,25 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use splat_core::{PackedScene, RgbImage};
 use splat_render::{
-    max_tilt_angle, CameraMotionData, CameraPose, CameraState, HybridRenderer, SplatRenderer,
+    cv_to_gltf_pos, gltf_to_cv_pos, max_tilt_angle, CameraMotionData, CameraPose, CameraState,
+    HybridRenderer, SplatRenderer,
 };
+
+fn cv_to_gltf_pose(pose: CameraPose) -> CameraPose {
+    CameraPose {
+        position: cv_to_gltf_pos(pose.position),
+        target: cv_to_gltf_pos(pose.target),
+        fov_deg: pose.fov_deg,
+    }
+}
+
+fn gltf_to_cv_pose(pose: CameraPose) -> CameraPose {
+    CameraPose {
+        position: gltf_to_cv_pos(pose.position),
+        target: gltf_to_cv_pos(pose.target),
+        fov_deg: pose.fov_deg,
+    }
+}
 use thiserror::Error;
 
 pub use camera_path::{
@@ -390,7 +407,7 @@ pub fn export_camera_path_mp4(
     let fps = opts.fps.max(1);
     let sampler = CameraMotionSampler::new(
         opts.camera_motion.clone(),
-        home_pose,
+        cv_to_gltf_pose(home_pose),
         opts.duration_sec.max(1) as f32,
     );
     let total_frames = ((sampler.timeline.total_duration_s * fps as f32).round() as u32).max(1);
@@ -421,7 +438,7 @@ pub fn export_camera_path_mp4(
                 return Err(VideoError::Cancelled);
             }
             let t_sec = frame_idx as f32 / fps as f32;
-            let pose = sampler.evaluate_at_time(t_sec);
+            let pose = gltf_to_cv_pose(sampler.evaluate_at_time(t_sec));
             let mut rgba = renderer
                 .render_offscreen_pose_rgba(device, queue, &pose, (width, height))
                 .map_err(|e| VideoError::Encode(e.to_string()))?;
@@ -459,7 +476,7 @@ pub fn export_hybrid_mp4(
     let fps = opts.fps.max(1);
     let sampler = CameraMotionSampler::new(
         opts.camera_motion.clone(),
-        home_pose,
+        cv_to_gltf_pose(home_pose),
         opts.duration_sec.max(1) as f32,
     );
     let total_frames = ((sampler.timeline.total_duration_s * fps as f32).round() as u32).max(1);
@@ -494,7 +511,7 @@ pub fn export_hybrid_mp4(
             }
             let t_sec = frame_idx as f32 / fps as f32;
             hybrid.anim_time_s = t_sec;
-            let pose = sampler.evaluate_at_time(t_sec);
+            let pose = gltf_to_cv_pose(sampler.evaluate_at_time(t_sec));
             let mut rgba = hybrid
                 .render_offscreen_rgba(device, queue, &pose, (width, height))
                 .map_err(|e| VideoError::Encode(e.to_string()))?;

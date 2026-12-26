@@ -336,3 +336,58 @@ fn test_c2_bspline_holds_and_photo_overlay_crossfade() {
     assert_eq!(frame[(4 * 16 + 8) * 4], 100);
     assert_eq!(frame[(4 * 16) * 4], 0);
 }
+
+#[test]
+fn test_preset_motion_stays_bounded_around_home_pose_in_gltf_and_cv() {
+    use splat_render::{cv_to_gltf_pos, gltf_to_cv_pos, CameraMotionData, CameraPose};
+    use splat_video::CameraMotionSampler;
+
+    let home_cv = CameraPose {
+        position: [0.0, 0.0, 0.0],
+        target: [0.0, 0.0, 93.8],
+        fov_deg: 18.6,
+    };
+    let home_gltf = CameraPose {
+        position: cv_to_gltf_pos(home_cv.position),
+        target: cv_to_gltf_pos(home_cv.target),
+        fov_deg: home_cv.fov_deg,
+    };
+
+    for preset in ["subtle_drift", "slow_push", "gentle_arc", "ken_burns"] {
+        let motion = CameraMotionData {
+            mode: "preset".to_string(),
+            preset: preset.to_string(),
+            intensity: 0.5,
+            loop_mode: "ping_pong".to_string(),
+            ..Default::default()
+        };
+        let sampler = CameraMotionSampler::new(motion, home_gltf, 6.0);
+        let dur = sampler.timeline.total_duration_s;
+        let p0 = gltf_to_cv_pos(sampler.evaluate_at_time(0.0).position);
+        let p_end = gltf_to_cv_pos(sampler.evaluate_at_time(dur).position);
+        let close_err =
+            ((p0[0] - p_end[0]).powi(2) + (p0[1] - p_end[1]).powi(2) + (p0[2] - p_end[2]).powi(2))
+                .sqrt();
+        assert!(
+            close_err < 1e-2,
+            "preset {preset} must loop seamlessly: {close_err}"
+        );
+
+        for step in 0..=40 {
+            let t = dur * (step as f32 / 40.0);
+            let eval_g = sampler.evaluate_at_time(t);
+            let pos = gltf_to_cv_pos(eval_g.position);
+            let tgt = gltf_to_cv_pos(eval_g.target);
+            let disp = (pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2]).sqrt();
+            assert!(
+                disp < 25.0,
+                "preset {preset} displaced too far ({disp}m) at t={t}"
+            );
+            assert!((tgt[2] - 93.8).abs() < 1e-3);
+            assert!(
+                tgt[2] - pos[2] > 50.0,
+                "camera must stay in front of target"
+            );
+        }
+    }
+}
