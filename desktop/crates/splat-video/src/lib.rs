@@ -6,16 +6,17 @@ pub mod camera_path;
 #[cfg(target_os = "windows")]
 pub mod mf_writer;
 pub mod orbit;
+pub mod point_cloud_video;
 
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use splat_core::{PackedScene, RgbImage};
+use splat_core::{PackedScene, RgbImage, CANONICAL_STAGE_DEPTH_M};
 use splat_render::{
     cv_to_gltf_pos, gltf_to_cv_pos, max_tilt_angle, CameraMotionData, CameraPose, CameraState,
-    HybridRenderer, SplatRenderer,
+    HybridRenderer, PointCloudFrameParams, PointCloudPreset, PointCloudRenderer, SplatRenderer,
 };
 
 fn cv_to_gltf_pose(pose: CameraPose) -> CameraPose {
@@ -36,13 +37,18 @@ fn gltf_to_cv_pose(pose: CameraPose) -> CameraPose {
 use thiserror::Error;
 
 pub use camera_path::{
-    evaluate_overlay_opacity, evaluate_preset_pose, remap_hold_time_to_camera_u,
-    resolve_motion_timeline, sample_camera_path_positions, ArcLengthSpline, CameraMotionSampler,
-    CameraPreset, MotionTimeline, PathLoopMode,
+    evaluate_bookend_weights, evaluate_overlay_opacity, evaluate_preset_pose,
+    remap_hold_time_to_camera_u, resolve_motion_timeline, sample_camera_path_positions,
+    ArcLengthSpline, BookendWeights, CameraMotionSampler, CameraPreset, MotionTimeline,
+    PathLoopMode,
 };
 #[cfg(target_os = "windows")]
 pub use mf_writer::map_mf_hresult;
 pub use orbit::{export_video_size, loop_orbit_angles, resolve_export_dimensions};
+pub use point_cloud_video::{
+    evaluate_transition_camera_pose, export_point_cloud_mp4, resolve_point_cloud_export_dims,
+    PointCloudAspectMode, PointCloudExportOptions,
+};
 
 #[cfg(target_os = "macos")]
 use avf_writer::AvfH264Writer as PlatformH264Writer;
@@ -312,19 +318,23 @@ impl Default for ExportVideoOptions {
     }
 }
 
+pub(crate) fn compute_target_bitrate(width: u32, height: u32, fps: u32) -> u32 {
+    let px = f64::from(width) * f64::from(height);
+    let base = if px >= 3840.0 * 2000.0 {
+        36_000_000.0
+    } else if px >= 2560.0 * 1400.0 {
+        20_000_000.0
+    } else {
+        12_000_000.0
+    };
+    let fps_scale = (f64::from(fps.max(1)) / 30.0).clamp(0.75, 2.0);
+    ((base * fps_scale).round() as u32).min(MAX_H264_BITRATE_BPS)
+}
+
 impl ExportVideoOptions {
     /// Compute an auto-scaled H.264 bitrate matching output resolution and FPS.
     pub fn target_bitrate(&self, width: u32, height: u32) -> u32 {
-        let px = f64::from(width) * f64::from(height);
-        let base = if px >= 3840.0 * 2000.0 {
-            36_000_000.0
-        } else if px >= 2560.0 * 1400.0 {
-            20_000_000.0
-        } else {
-            12_000_000.0
-        };
-        let fps_scale = (f64::from(self.fps.max(1)) / 30.0).clamp(0.75, 2.0);
-        ((base * fps_scale).round() as u32).min(MAX_H264_BITRATE_BPS)
+        compute_target_bitrate(width, height, self.fps)
     }
 }
 
@@ -485,7 +495,70 @@ pub fn export_camera_path_mp4(
     Ok(())
 }
 
-/// Export an animated Hybrid 3D scene (`.glb` + splats + FX) along a C2 camera path with optional photo fade.
+/// Optional MoGe-3/MoGe-2 point-cloud renderer and style config for Path 1 Hybrid bookends.
+pub struct HybridPointCloudBookend<'a> {
+    pub renderer: &'a mut PointCloudRenderer,
+    pub preset: &'a PointCloudPreset,
+    pub continuous_leak: bool,
+}
+
+fn composite_bookend_layers_rgba(
+    frame_rgba: &mut [u8],
+    pc_rgba: Option<&[u8]>,
+    photo_rgba: Option<&[u8]>,
+    weights: BookendWeights,
+) {
+    let w_photo = weights.photo_alpha.clamp(0.0, 1.0);
+    let w_pc = weights
+        .point_cloud_alpha
+        .clamp(0.0, (1.0 - w_photo).max(0.0));
+    if w_photo <= 1e-4 && w_pc <= 1e-4 {
+        return;
+    }
+
+    let valid_pc = pc_rgba.filter(|buf| buf.len() == frame_rgba.len());
+    let valid_photo = photo_rgba.filter(|buf| buf.len() == frame_rgba.len());
+    match (valid_pc, valid_photo) {
+        (Some(pc), Some(photo)) if w_photo > 1e-4 && w_pc > 1e-4 => {
+            let w_hybrid = (1.0 - w_photo - w_pc).max(0.0);
+            for ((dst, pc_px), ph_px) in frame_rgba
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(pc.as_chunks::<4>().0)
+                .zip(photo.as_chunks::<4>().0)
+            {
+                if ph_px[3] == 0 {
+                    let denom = w_pc + w_hybrid;
+                    let pc_eff = if denom > 1e-4 { w_pc / denom } else { 1.0 };
+                    let hy_eff = 1.0 - pc_eff;
+                    for c in 0..3 {
+                        dst[c] = (f32::from(dst[c]) * hy_eff + f32::from(pc_px[c]) * pc_eff)
+                            .clamp(0.0, 255.0)
+                            .round_ties_even() as u8;
+                    }
+                } else {
+                    for c in 0..3 {
+                        dst[c] = (f32::from(dst[c]) * w_hybrid
+                            + f32::from(pc_px[c]) * w_pc
+                            + f32::from(ph_px[c]) * w_photo)
+                            .clamp(0.0, 255.0)
+                            .round_ties_even() as u8;
+                    }
+                }
+                dst[3] = 255;
+            }
+        }
+        (Some(pc), _) if w_pc > 1e-4 => composite_photo_overlay_rgba(frame_rgba, pc, w_pc),
+        (_, Some(photo)) if w_photo > 1e-4 => {
+            composite_photo_overlay_rgba(frame_rgba, photo, w_photo);
+        }
+        _ => {}
+    }
+}
+
+/// Export an animated Hybrid 3D scene (`.glb` + splats + FX) along a C2 camera path with optional
+/// photo fade (delegates to [`export_hybrid_mp4_with_bookends`] with `bookend = None`).
 #[allow(clippy::too_many_arguments)]
 pub fn export_hybrid_mp4(
     device: &wgpu::Device,
@@ -494,6 +567,28 @@ pub fn export_hybrid_mp4(
     home_pose: CameraPose,
     out_path: &Path,
     opts: &ExportVideoOptions,
+    on_frame: &(dyn Fn(u32, u32) + Sync),
+    cancel: &AtomicBool,
+) -> Result<(), VideoError> {
+    export_hybrid_mp4_with_bookends(
+        device, queue, hybrid, home_pose, out_path, opts, None, on_frame, cancel,
+    )
+}
+
+/// Export an animated Hybrid 3D scene with optional Photo and MoGe-3/MoGe-2 Point-Cloud bookends.
+///
+/// When `bookend` is `Some`, the point-cloud camera FOV is overridden with `hybrid.default_fov_deg`
+/// so projection matches `HybridRenderer` pixel-for-pixel on the cut frame, and non-returning paths
+/// ease cleanly from/to exact Home across active `PointCloud` bookend fade windows.
+#[allow(clippy::too_many_arguments)]
+pub fn export_hybrid_mp4_with_bookends(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    hybrid: &mut HybridRenderer,
+    home_pose: CameraPose,
+    out_path: &Path,
+    opts: &ExportVideoOptions,
+    mut bookend: Option<HybridPointCloudBookend<'_>>,
     on_frame: &(dyn Fn(u32, u32) + Sync),
     cancel: &AtomicBool,
 ) -> Result<(), VideoError> {
@@ -519,6 +614,17 @@ pub fn export_hybrid_mp4(
         .overlay_photo
         .as_ref()
         .map(|p| fit_photo_overlay_rgba(p, width, height));
+    let hybrid_fov = if hybrid.default_fov_deg.is_finite() {
+        hybrid.default_fov_deg.clamp(5.0, 140.0)
+    } else {
+        home_pose.fov_deg.clamp(5.0, 140.0)
+    };
+    let pc_home_pose = CameraPose {
+        position: [0.0, 0.0, 0.0],
+        target: [0.0, 0.0, CANONICAL_STAGE_DEPTH_M],
+        fov_deg: hybrid_fov,
+    };
+    let use_bookends = bookend.is_some();
     let saved_loop = hybrid.effects.loop_duration_s;
     let saved_time = hybrid.anim_time_s;
     hybrid.effects.loop_duration_s = sampler.timeline.total_duration_s.max(0.5);
@@ -540,16 +646,63 @@ pub fn export_hybrid_mp4(
             }
             let t_sec = sampler.sample_frame_time_sec(frame_idx, total_frames, fps);
             hybrid.anim_time_s = t_sec;
-            let pose = gltf_to_cv_pose(sampler.evaluate_at_time(t_sec));
+            let pose = gltf_to_cv_pose(if use_bookends {
+                sampler.evaluate_at_time_with_home_return(t_sec)
+            } else {
+                sampler.evaluate_at_time(t_sec)
+            });
             let mut rgba = hybrid
                 .render_offscreen_rgba(device, queue, &pose, (width, height))
                 .map_err(|e| VideoError::Encode(e.to_string()))?;
-            if let Some(ov) = &overlay_rgba {
+
+            if use_bookends {
+                let weights =
+                    evaluate_bookend_weights(t_sec, &sampler.timeline, &opts.camera_motion);
+                let pc_rgba = if weights.point_cloud_alpha > 1e-4 {
+                    if let Some(bk) = bookend.as_mut() {
+                        let pc_frame = PointCloudFrameParams {
+                            progress: 0.0,
+                            time_s: t_sec,
+                            loop_duration_s: sampler.timeline.total_duration_s.max(0.5),
+                            endpoint_lock_override: Some(!bk.continuous_leak),
+                        };
+                        Some(
+                            bk.renderer
+                                .render_offscreen_rgba(
+                                    device,
+                                    queue,
+                                    &pc_home_pose,
+                                    (width, height),
+                                    bk.preset,
+                                    &pc_frame,
+                                )
+                                .map_err(|e| VideoError::Encode(e.to_string()))?,
+                        )
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                composite_bookend_layers_rgba(
+                    &mut rgba,
+                    pc_rgba.as_deref(),
+                    overlay_rgba.as_deref(),
+                    weights,
+                );
+            } else if let Some(ov) = &overlay_rgba {
                 let alpha = sampler.overlay_opacity_at_time(t_sec);
                 composite_photo_overlay_rgba(&mut rgba, ov, alpha);
             }
+
+            if cancel.load(Ordering::Relaxed) {
+                return Err(VideoError::Cancelled);
+            }
             writer.write_rgba_frame(&rgba)?;
             on_frame(frame_idx + 1, total_frames);
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(VideoError::Cancelled);
         }
         writer.finish()?;
         Ok(())
@@ -582,5 +735,25 @@ mod tests {
             temp_mp4_path(Path::new("/tmp/out/noext")),
             PathBuf::from("/tmp/out/noext.tmp.mp4")
         );
+    }
+
+    #[test]
+    fn test_composite_bookend_layers_avoids_hybrid_bleed_mid_photo_to_cloud() {
+        let mut frame = vec![255, 0, 0, 255, 255, 0, 0, 255]; // red Hybrid base
+        let pc = vec![0, 200, 0, 255, 0, 200, 0, 255]; // green point cloud
+        let photo = vec![0, 0, 200, 255, 0, 0, 0, 0]; // blue photo + transparent margin
+        composite_bookend_layers_rgba(
+            &mut frame,
+            Some(&pc),
+            Some(&photo),
+            BookendWeights {
+                photo_alpha: 0.5,
+                point_cloud_alpha: 0.5,
+            },
+        );
+        // Pixel 0: 50% green PC + 50% blue photo, 0% red Hybrid bleed.
+        assert_eq!(&frame[0..4], &[0, 100, 100, 255]);
+        // Pixel 1 (outside photo): renormalized to 100% green PC, 0% red Hybrid bleed.
+        assert_eq!(&frame[4..8], &[0, 200, 0, 255]);
     }
 }
