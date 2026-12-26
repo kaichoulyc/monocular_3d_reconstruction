@@ -1,8 +1,15 @@
 struct MeshUniforms {
     view_proj: mat4x4<f32>,
     model: mat4x4<f32>,
-    params: vec4<f32>, // x=brightness, y=lit_mode (0=unlit,1=lit), z=alpha, w=0
-    tint: vec4<f32>,
+    params: vec4<f32>,            // x=brightness, y=lit_mode (0=unlit,1=lit), z=alpha_opacity, w=point_light_count
+    tint: vec4<f32>,              // rgb=instance tint (linear), a=1.0
+    normal_mat_c0: vec4<f32>,     // inverse-transpose 3x3 column 0
+    normal_mat_c1: vec4<f32>,     // inverse-transpose 3x3 column 1
+    normal_mat_c2: vec4<f32>,     // inverse-transpose 3x3 column 2
+    base_color_factor: vec4<f32>, // glTF pbrMetallicRoughness.baseColorFactor (linear RGBA)
+    shading_flags: vec4<f32>,     // x=alpha_cutoff (<0 disables discard), y=target_is_srgb, z=is_blend, w=0.0
+    point_lights_pos: array<vec4<f32>, 4>, // xyz=position_cv, w=radius_m
+    point_lights_col: array<vec4<f32>, 4>, // rgb=color_rgb (linear), w=energy
 };
 
 @group(0) @binding(0) var<uniform> m: MeshUniforms;
@@ -13,35 +20,110 @@ struct MeshInput {
     @location(0) pos: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
+    @location(3) color: vec4<f32>,
 };
 
 struct MeshOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) normal: vec3<f32>,
     @location(1) uv: vec2<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) world_pos: vec3<f32>,
 };
+
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    let s = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    let low = s / 12.92;
+    let high = pow((s + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
+    return select(high, low, s <= vec3<f32>(0.04045));
+}
+
+fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
+    let l = max(c, vec3<f32>(0.0));
+    let low = l * 12.92;
+    let high = 1.055 * pow(l, vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055);
+    return select(high, low, l <= vec3<f32>(0.0031308));
+}
 
 @vertex
 fn vs_mesh(in: MeshInput) -> MeshOut {
     var out: MeshOut;
     let world = m.model * vec4<f32>(in.pos, 1.0);
+    let n_mat = mat3x3<f32>(
+        m.normal_mat_c0.xyz,
+        m.normal_mat_c1.xyz,
+        m.normal_mat_c2.xyz,
+    );
     out.clip_pos = m.view_proj * world;
-    out.normal = (m.model * vec4<f32>(in.normal, 0.0)).xyz;
+    out.normal = n_mat * in.normal;
     out.uv = in.uv;
+    out.color = in.color;
+    out.world_pos = world.xyz;
     return out;
 }
 
 @fragment
-fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
+fn fs_mesh(in: MeshOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
     let tex = textureSample(albedo_tex, albedo_samp, in.uv);
-    var rgb = tex.rgb * m.tint.rgb * m.params.x;
+    let alpha = tex.a * m.base_color_factor.a * in.color.a * m.tint.a * m.params.z;
+    if m.shading_flags.x >= 0.0 && alpha < m.shading_flags.x {
+        discard;
+    }
+    let albedo_lin = srgb_to_linear(tex.rgb) * m.base_color_factor.rgb * in.color.rgb * m.tint.rgb;
+    var rgb_lin = albedo_lin * max(m.params.x, 0.0);
     if m.params.y > 0.5 {
-        let n = normalize(in.normal);
+        let raw_n = select(-in.normal, in.normal, is_front);
+        let n_len2 = dot(raw_n, raw_n);
+        let n = select(vec3<f32>(0.0, -1.0, 0.0), raw_n * inverseSqrt(n_len2), n_len2 > 1e-10);
+        // Hemisphere ambient in OpenCV space (-Y sky/up, +Y ground/down).
+        let hemi_t = clamp(0.5 - 0.5 * n.y, 0.0, 1.0);
+        let ambient = mix(vec3<f32>(0.24, 0.22, 0.20), vec3<f32>(0.42, 0.46, 0.52), hemi_t);
+        // Two directional lights (key + fill).
         let key = max(dot(n, normalize(vec3<f32>(0.35, -0.75, -0.55))), 0.0);
         let fill = max(dot(n, normalize(vec3<f32>(-0.5, -0.2, 0.8))), 0.0);
-        rgb *= (0.48 + 0.62 * key + 0.24 * fill);
+        var lighting = ambient + vec3<f32>(0.68, 0.66, 0.62) * key + vec3<f32>(0.22, 0.24, 0.28) * fill;
+        // Up to 4 dynamic point lights from effects.lights with smooth inverse-square falloff.
+        let pt_count = min(u32(m.params.w + 0.5), 4u);
+        for (var i = 0u; i < pt_count; i = i + 1u) {
+            let lp = m.point_lights_pos[i];
+            let lc = m.point_lights_col[i];
+            let to_light = lp.xyz - in.world_pos;
+            let dist2 = dot(to_light, to_light);
+            let eff_r = max(lp.w * 2.0, 0.5);
+            let inv_r2 = 1.0 / (eff_r * eff_r);
+            let dist = sqrt(max(dist2, 1e-6));
+            let ndl = max(dot(n, to_light / dist), 0.0);
+            let atten = 1.0 / (1.0 + dist2 * inv_r2);
+            lighting += lc.rgb * (lc.w * atten * ndl);
+        }
+        rgb_lin *= lighting;
     }
-    return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), m.params.z * tex.a);
+    let clamped = clamp(rgb_lin, vec3<f32>(0.0), vec3<f32>(1.0));
+    let out_rgb = select(linear_to_srgb(clamped), clamped, m.shading_flags.y > 0.5);
+    let out_alpha = select(1.0, clamp(alpha, 0.0, 1.0), m.shading_flags.z > 0.5);
+    return vec4<f32>(out_rgb, out_alpha);
+}
+
+struct WireInput {
+    @location(0) pos: vec3<f32>,
+};
+
+struct WireOut {
+    @builtin(position) clip_pos: vec4<f32>,
+};
+
+@vertex
+fn vs_wire_mesh(in: WireInput) -> WireOut {
+    var out: WireOut;
+    out.clip_pos = m.view_proj * m.model * vec4<f32>(in.pos, 1.0);
+    return out;
+}
+
+@fragment
+fn fs_wire_mesh(_in: WireOut) -> @location(0) vec4<f32> {
+    let wire_srgb = vec3<f32>(0.95, 0.97, 1.0);
+    let rgb = select(wire_srgb, srgb_to_linear(wire_srgb), m.shading_flags.y > 0.5);
+    return vec4<f32>(rgb, 0.65);
 }
 
 struct LineInput {

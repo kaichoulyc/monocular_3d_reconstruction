@@ -32,6 +32,7 @@ struct MeshVertex {
     pos: [f32; 3],
     normal: [f32; 3],
     uv: [f32; 2],
+    color: [f32; 4],
 }
 
 #[repr(C)]
@@ -55,8 +56,76 @@ struct FxVertex {
 struct MeshUniforms {
     view_proj: [[f32; 4]; 4],
     model: [[f32; 4]; 4],
-    params: [f32; 4], // x=brightness, y=lit_mode, z=alpha, w=0
-    tint: [f32; 4],
+    params: [f32; 4], // x=brightness, y=lit_mode, z=alpha_opacity, w=point_light_count
+    tint: [f32; 4],   // rgb=instance tint (linear), a=1.0
+    normal_mat_c0: [f32; 4],
+    normal_mat_c1: [f32; 4],
+    normal_mat_c2: [f32; 4],
+    base_color_factor: [f32; 4],
+    shading_flags: [f32; 4], // x=alpha_cutoff (<0 disables discard), y=target_is_srgb, z=is_blend, w=0
+    point_lights_pos: [[f32; 4]; 4],
+    point_lights_col: [[f32; 4]; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<MeshUniforms>() == 368);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum GlbAlphaMode {
+    Opaque,
+    Mask(f32),
+    Blend,
+}
+
+impl GlbAlphaMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Opaque => "opaque",
+            Self::Mask(_) => "mask",
+            Self::Blend => "blend",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct GlbSamplerKey {
+    wrap_u: wgpu::AddressMode,
+    wrap_v: wgpu::AddressMode,
+    mag_filter: wgpu::FilterMode,
+    min_filter: wgpu::FilterMode,
+    mipmap_filter: wgpu::MipmapFilterMode,
+}
+
+impl Default for GlbSamplerKey {
+    fn default() -> Self {
+        Self {
+            wrap_u: wgpu::AddressMode::ClampToEdge,
+            wrap_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+        }
+    }
+}
+
+/// Lightweight summary of a loaded `.glb` primitive for diagnostics and tests.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GlbPrimitiveSummary {
+    pub vertex_count: usize,
+    pub index_count: usize,
+    pub wire_index_count: usize,
+    pub triangle_count: usize,
+    pub first_normal_cv: [f32; 3],
+    pub base_color_factor: [f32; 4],
+    pub has_texture: bool,
+    pub alpha_mode: &'static str,
+}
+
+/// Lightweight summary of a loaded `.glb` mesh cached in [`HybridRenderer`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct GlbMeshSummary {
+    pub bounds_min: [f32; 3],
+    pub bounds_max: [f32; 3],
+    pub primitives: Vec<GlbPrimitiveSummary>,
 }
 
 #[repr(C)]
@@ -104,31 +173,57 @@ pub struct ProjectedTag {
     pub selected: bool,
 }
 
-struct GpuMesh {
+struct GpuPrimitive {
     vertex_buf: wgpu::Buffer,
     index_buf: wgpu::Buffer,
     index_count: u32,
     wire_buf: wgpu::Buffer,
     wire_count: u32,
     tex_view: wgpu::TextureView,
+    sampler_key: GlbSamplerKey,
+    base_color_factor: [f32; 4],
+    alpha_mode: GlbAlphaMode,
+    has_texture: bool,
+    vertex_count: usize,
+    first_normal_cv: [f32; 3],
+    #[allow(dead_code)] // Consumed by Task 4 Möller–Trumbore ray picker.
+    triangles: Vec<[[f32; 3]; 3]>,
+}
+
+struct GpuMesh {
+    primitives: Vec<GpuPrimitive>,
     bounds_min: [f32; 3],
     bounds_max: [f32; 3],
 }
 
-struct ItemUniformSlot {
+struct ItemPrimSlot {
     uniform_buf: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
-    glb_rel: String,
 }
 
-/// Loaded CPU data for a `.glb` mesh prior to GPU upload.
-struct LoadedGlbAsset {
+struct ItemUniformSlot {
+    glb_rel: String,
+    prims: Vec<ItemPrimSlot>,
+}
+
+/// Loaded CPU data for a single `.glb` mesh primitive prior to GPU upload.
+struct LoadedGlbPrimitive {
     vertices: Vec<MeshVertex>,
     indices: Vec<u32>,
     wire_indices: Vec<u32>,
+    triangles: Vec<[[f32; 3]; 3]>,
     albedo_rgba: Vec<u8>,
     albedo_w: u32,
     albedo_h: u32,
+    sampler_key: GlbSamplerKey,
+    base_color_factor: [f32; 4],
+    alpha_mode: GlbAlphaMode,
+    has_texture: bool,
+}
+
+/// Loaded CPU data for a `.glb` mesh scene graph prior to GPU upload.
+struct LoadedGlbAsset {
+    primitives: Vec<LoadedGlbPrimitive>,
     bounds_min: [f32; 3],
     bounds_max: [f32; 3],
 }
@@ -137,10 +232,12 @@ struct LoadedGlbAsset {
 pub struct HybridRenderer {
     target_format: wgpu::TextureFormat,
     mesh_pipeline: wgpu::RenderPipeline,
+    mesh_blend_pipeline: wgpu::RenderPipeline,
+    wire_mesh_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
     fx_pipeline: wgpu::RenderPipeline,
     mesh_bgl: wgpu::BindGroupLayout,
-    sampler: wgpu::Sampler,
+    sampler_cache: HashMap<GlbSamplerKey, wgpu::Sampler>,
     line_uniform_buf: wgpu::Buffer,
     line_bind_group: wgpu::BindGroup,
     depth_texture: Option<wgpu::Texture>,
@@ -231,6 +328,28 @@ impl HybridRenderer {
             immediate_size: 0,
         });
 
+        let mesh_vb_attrs = [
+            wgpu::VertexAttribute {
+                offset: 0,
+                shader_location: 0,
+                format: wgpu::VertexFormat::Float32x3,
+            },
+            wgpu::VertexAttribute {
+                offset: 12,
+                shader_location: 1,
+                format: wgpu::VertexFormat::Float32x3,
+            },
+            wgpu::VertexAttribute {
+                offset: 24,
+                shader_location: 2,
+                format: wgpu::VertexFormat::Float32x2,
+            },
+            wgpu::VertexAttribute {
+                offset: 32,
+                shader_location: 3,
+                format: wgpu::VertexFormat::Float32x4,
+            },
+        ];
         let mesh_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("hybrid-mesh-pipeline"),
             layout: Some(&mesh_layout),
@@ -241,23 +360,7 @@ impl HybridRenderer {
                 buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<MeshVertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &[
-                        wgpu::VertexAttribute {
-                            offset: 0,
-                            shader_location: 0,
-                            format: wgpu::VertexFormat::Float32x3,
-                        },
-                        wgpu::VertexAttribute {
-                            offset: 12,
-                            shader_location: 1,
-                            format: wgpu::VertexFormat::Float32x3,
-                        },
-                        wgpu::VertexAttribute {
-                            offset: 24,
-                            shader_location: 2,
-                            format: wgpu::VertexFormat::Float32x2,
-                        },
-                    ],
+                    attributes: &mesh_vb_attrs,
                 })],
             },
             primitive: wgpu::PrimitiveState {
@@ -276,6 +379,89 @@ impl HybridRenderer {
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs_mesh"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let mesh_blend_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("hybrid-mesh-blend-pipeline"),
+            layout: Some(&mesh_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_mesh"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<MeshVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &mesh_vb_attrs,
+                })],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_mesh"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let wire_mesh_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("hybrid-wire-mesh-pipeline"),
+            layout: Some(&mesh_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_wire_mesh"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<MeshVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[wgpu::VertexAttribute {
+                        offset: 0,
+                        shader_location: 0,
+                        format: wgpu::VertexFormat::Float32x3,
+                    }],
+                })],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::LineList,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_wire_mesh"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: target_format,
@@ -447,22 +633,20 @@ impl HybridRenderer {
             cache: None,
         });
 
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("hybrid-albedo-sampler"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            ..Default::default()
-        });
+        let default_key = GlbSamplerKey::default();
+        let default_sampler = create_glb_sampler(device, default_key);
+        let mut sampler_cache = HashMap::new();
+        sampler_cache.insert(default_key, default_sampler);
 
         Self {
             target_format,
             mesh_pipeline,
+            mesh_blend_pipeline,
+            wire_mesh_pipeline,
             line_pipeline,
             fx_pipeline,
             mesh_bgl,
-            sampler,
+            sampler_cache,
             line_uniform_buf,
             line_bind_group,
             depth_texture: None,
@@ -702,6 +886,29 @@ impl HybridRenderer {
         self.mesh_cache.len()
     }
 
+    /// Return a lightweight summary of the loaded `.glb` mesh cached under `rel`.
+    pub fn glb_mesh_summary(&self, rel: &str) -> Option<GlbMeshSummary> {
+        let mesh = self.mesh_cache.get(rel)?;
+        Some(GlbMeshSummary {
+            bounds_min: mesh.bounds_min,
+            bounds_max: mesh.bounds_max,
+            primitives: mesh
+                .primitives
+                .iter()
+                .map(|p| GlbPrimitiveSummary {
+                    vertex_count: p.vertex_count,
+                    index_count: p.index_count as usize,
+                    wire_index_count: p.wire_count as usize,
+                    triangle_count: p.triangles.len(),
+                    first_normal_cv: p.first_normal_cv,
+                    base_color_factor: p.base_color_factor,
+                    has_texture: p.has_texture,
+                    alpha_mode: p.alpha_mode.as_str(),
+                })
+                .collect(),
+        })
+    }
+
     /// Return the number of per-object fallback splat layers currently cached on CPU/GPU.
     pub fn loaded_object_splat_count(&self) -> usize {
         self.object_spv1_cache.len()
@@ -781,7 +988,7 @@ impl HybridRenderer {
         if !self.mesh_cache.contains_key(rel) {
             let path = resolve_safe_rel(base_dir, rel)?;
             let loaded = load_glb_asset(&path)?;
-            let gpu = upload_glb_mesh(device, queue, self.target_format, &loaded);
+            let gpu = upload_glb_mesh(device, queue, &mut self.sampler_cache, &loaded);
             self.mesh_cache.insert(rel.to_string(), gpu);
         }
         self.mesh_cache.get(rel)
@@ -1016,8 +1223,13 @@ impl HybridRenderer {
             None
         };
 
-        // Ensure per-item uniform buffers & update transforms so instanced `.glb` meshes never clobber each other.
+        // Ensure per-item, per-primitive uniform buffers & update transforms so instanced `.glb` meshes never clobber each other.
         let lit_mode = if self.shading == HybridShading::Lit {
+            1.0
+        } else {
+            0.0
+        };
+        let target_is_srgb = if self.target_format.is_srgb() {
             1.0
         } else {
             0.0
@@ -1034,60 +1246,103 @@ impl HybridRenderer {
                 let Some(rel) = item.glb_rel.as_deref() else {
                     continue;
                 };
-                if !self.mesh_cache.contains_key(rel) {
+                let Some(mesh) = self.mesh_cache.get(rel) else {
                     continue;
-                }
+                };
                 let needs_slot = self
                     .item_uniforms
                     .get(&item.id)
-                    .is_none_or(|s| s.glb_rel != rel);
+                    .is_none_or(|s| s.glb_rel != rel || s.prims.len() != mesh.primitives.len());
                 if needs_slot {
-                    let mesh = &self.mesh_cache[rel];
-                    let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("hybrid-item-uniform"),
-                        size: std::mem::size_of::<MeshUniforms>() as u64,
-                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
-                    });
-                    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("hybrid-item-bg"),
-                        layout: &self.mesh_bgl,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: uniform_buf.as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: wgpu::BindingResource::TextureView(&mesh.tex_view),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 2,
-                                resource: wgpu::BindingResource::Sampler(&self.sampler),
-                            },
-                        ],
-                    });
+                    let mut prims = Vec::with_capacity(mesh.primitives.len());
+                    for prim in &mesh.primitives {
+                        let sampler = self
+                            .sampler_cache
+                            .entry(prim.sampler_key)
+                            .or_insert_with(|| create_glb_sampler(device, prim.sampler_key));
+                        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("hybrid-item-uniform"),
+                            size: std::mem::size_of::<MeshUniforms>() as u64,
+                            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                            mapped_at_creation: false,
+                        });
+                        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("hybrid-item-bg"),
+                            layout: &self.mesh_bgl,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: uniform_buf.as_entire_binding(),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: wgpu::BindingResource::TextureView(&prim.tex_view),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 2,
+                                    resource: wgpu::BindingResource::Sampler(sampler),
+                                },
+                            ],
+                        });
+                        prims.push(ItemPrimSlot {
+                            uniform_buf,
+                            bind_group,
+                        });
+                    }
                     self.item_uniforms.insert(
                         item.id.clone(),
                         ItemUniformSlot {
-                            uniform_buf,
-                            bind_group,
                             glb_rel: rel.to_string(),
+                            prims,
                         },
                     );
                 }
                 let model = self.item_model_matrix(item, phase_rad);
-                let u = MeshUniforms {
-                    view_proj: vp.to_cols_array_2d(),
-                    model: model.to_cols_array_2d(),
-                    params: [self.brightness, lit_mode, 1.0, 0.0],
-                    tint: [1.0, 1.0, 1.0, 1.0],
-                };
-                queue.write_buffer(
-                    &self.item_uniforms[&item.id].uniform_buf,
-                    0,
-                    bytemuck::bytes_of(&u),
+                let normal_mat = inverse_transpose_3x3(model);
+                let tint = item
+                    .tint_rgb
+                    .map(|c| {
+                        [
+                            srgb_ch_to_linear(c[0]),
+                            srgb_ch_to_linear(c[1]),
+                            srgb_ch_to_linear(c[2]),
+                            1.0,
+                        ]
+                    })
+                    .unwrap_or([1.0, 1.0, 1.0, 1.0]);
+                let item_center = Vec3::new(
+                    0.5 * (item.bounds_min[0] + item.bounds_max[0]),
+                    0.5 * (item.bounds_min[1] + item.bounds_max[1]),
+                    0.5 * (item.bounds_min[2] + item.bounds_max[2]),
                 );
+                let (pt_count, pt_pos, pt_col) = select_item_point_lights(
+                    &self.effects.lights,
+                    item_center,
+                    phase_rad,
+                    self.effects.light_boost,
+                );
+                let slot = &self.item_uniforms[&item.id];
+                for (prim, prim_slot) in mesh.primitives.iter().zip(slot.prims.iter()) {
+                    let (alpha_cutoff, is_blend) = match prim.alpha_mode {
+                        GlbAlphaMode::Opaque => (-1.0, 0.0),
+                        GlbAlphaMode::Mask(c) => (c, 0.0),
+                        GlbAlphaMode::Blend => (-1.0, 1.0),
+                    };
+                    let u = MeshUniforms {
+                        view_proj: vp.to_cols_array_2d(),
+                        model: model.to_cols_array_2d(),
+                        params: [self.brightness, lit_mode, 1.0, pt_count as f32],
+                        tint,
+                        normal_mat_c0: normal_mat.x_axis.extend(0.0).to_array(),
+                        normal_mat_c1: normal_mat.y_axis.extend(0.0).to_array(),
+                        normal_mat_c2: normal_mat.z_axis.extend(0.0).to_array(),
+                        base_color_factor: prim.base_color_factor,
+                        shading_flags: [alpha_cutoff, target_is_srgb, is_blend, 0.0],
+                        point_lights_pos: pt_pos,
+                        point_lights_col: pt_col,
+                    };
+                    queue.write_buffer(&prim_slot.uniform_buf, 0, bytemuck::bytes_of(&u));
+                }
                 draw_list.push((item.id.clone(), rel.to_string()));
             }
         }
@@ -1122,17 +1377,43 @@ impl HybridRenderer {
                 multiview_mask: None,
             });
 
-            // 1. Opaque `.glb` meshes (each instance uses its own uniform buffer & bind group)
-            if !draw_list.is_empty() {
+            // 1. Opaque & masked `.glb` primitives (skipped when wireframe mode replaces solid fill)
+            if !self.wireframe && !draw_list.is_empty() {
                 pass.set_pipeline(&self.mesh_pipeline);
                 for (item_id, rel) in &draw_list {
                     if let (Some(mesh), Some(slot)) =
                         (self.mesh_cache.get(rel), self.item_uniforms.get(item_id))
                     {
-                        pass.set_bind_group(0, &slot.bind_group, &[]);
-                        pass.set_vertex_buffer(0, mesh.vertex_buf.slice(..));
-                        pass.set_index_buffer(mesh.index_buf.slice(..), wgpu::IndexFormat::Uint32);
-                        pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                        for (prim, prim_slot) in mesh.primitives.iter().zip(slot.prims.iter()) {
+                            if prim.alpha_mode != GlbAlphaMode::Blend && prim.index_count > 0 {
+                                pass.set_bind_group(0, &prim_slot.bind_group, &[]);
+                                pass.set_vertex_buffer(0, prim.vertex_buf.slice(..));
+                                pass.set_index_buffer(
+                                    prim.index_buf.slice(..),
+                                    wgpu::IndexFormat::Uint32,
+                                );
+                                pass.draw_indexed(0..prim.index_count, 0, 0..1);
+                            }
+                        }
+                    }
+                }
+                // 1b. Alpha-blended `.glb` primitives (no depth write, after opaque/masked meshes)
+                pass.set_pipeline(&self.mesh_blend_pipeline);
+                for (item_id, rel) in &draw_list {
+                    if let (Some(mesh), Some(slot)) =
+                        (self.mesh_cache.get(rel), self.item_uniforms.get(item_id))
+                    {
+                        for (prim, prim_slot) in mesh.primitives.iter().zip(slot.prims.iter()) {
+                            if prim.alpha_mode == GlbAlphaMode::Blend && prim.index_count > 0 {
+                                pass.set_bind_group(0, &prim_slot.bind_group, &[]);
+                                pass.set_vertex_buffer(0, prim.vertex_buf.slice(..));
+                                pass.set_index_buffer(
+                                    prim.index_buf.slice(..),
+                                    wgpu::IndexFormat::Uint32,
+                                );
+                                pass.draw_indexed(0..prim.index_count, 0, 0..1);
+                            }
+                        }
                     }
                 }
             }
@@ -1155,7 +1436,7 @@ impl HybridRenderer {
                 HybridViewMode::Meshes => {}
             }
 
-            // 3. Wireframe, selection boxes, camera path, light rays & halos
+            // 3. Selection boxes, camera path overlays & transformed per-item wireframes
             if let Some(buf) = &line_buf {
                 pass.set_pipeline(&self.line_pipeline);
                 pass.set_bind_group(0, &self.line_bind_group, &[]);
@@ -1163,13 +1444,21 @@ impl HybridRenderer {
                 pass.draw(0..line_verts.len() as u32, 0..1);
             }
             if self.wireframe && !draw_list.is_empty() {
-                pass.set_pipeline(&self.line_pipeline);
-                pass.set_bind_group(0, &self.line_bind_group, &[]);
-                for (_, rel) in &draw_list {
-                    if let Some(mesh) = self.mesh_cache.get(rel) {
-                        if mesh.wire_count > 0 {
-                            pass.set_vertex_buffer(0, mesh.wire_buf.slice(..));
-                            pass.draw(0..mesh.wire_count, 0..1);
+                pass.set_pipeline(&self.wire_mesh_pipeline);
+                for (item_id, rel) in &draw_list {
+                    if let (Some(mesh), Some(slot)) =
+                        (self.mesh_cache.get(rel), self.item_uniforms.get(item_id))
+                    {
+                        for (prim, prim_slot) in mesh.primitives.iter().zip(slot.prims.iter()) {
+                            if prim.wire_count > 0 {
+                                pass.set_bind_group(0, &prim_slot.bind_group, &[]);
+                                pass.set_vertex_buffer(0, prim.vertex_buf.slice(..));
+                                pass.set_index_buffer(
+                                    prim.wire_buf.slice(..),
+                                    wgpu::IndexFormat::Uint32,
+                                );
+                                pass.draw_indexed(0..prim.wire_count, 0, 0..1);
+                            }
                         }
                     }
                 }
@@ -1958,78 +2247,387 @@ fn item_from_instance(i: &HybridInstanceMeta) -> HybridItemState {
     }
 }
 
-fn load_glb_asset(path: &Path) -> Option<LoadedGlbAsset> {
-    let (doc, buffers, images) = gltf::import(path).ok()?;
-    let mut vertices = Vec::new();
-    let mut indices = Vec::new();
-    let mut wire_indices = Vec::new();
-    let mut lo = [f32::INFINITY; 3];
-    let mut hi = [f32::NEG_INFINITY; 3];
-    let mut albedo_rgba = vec![220u8, 220u8, 220u8, 255u8];
-    let mut albedo_w = 1u32;
-    let mut albedo_h = 1u32;
-
-    if let Some(img) = images.first() {
-        let rgba = gltf_image_to_rgba(img);
-        if !rgba.is_empty() && img.width > 0 && img.height > 0 {
-            albedo_rgba = rgba;
-            albedo_w = img.width;
-            albedo_h = img.height;
-        }
+fn srgb_ch_to_linear(c: f32) -> f32 {
+    let s = c.clamp(0.0, 1.0);
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
     }
+}
 
-    for mesh in doc.meshes() {
-        for prim in mesh.primitives() {
-            let reader = prim.reader(|buffer| Some(&buffers[buffer.index()]));
-            let Some(pos_iter) = reader.read_positions() else {
+fn inverse_transpose_3x3(model: Mat4) -> Mat3 {
+    let m3 = Mat3::from_mat4(model);
+    let det = m3.determinant();
+    if det.is_finite() && det.abs() > 1e-8 {
+        m3.inverse().transpose()
+    } else {
+        Mat3::IDENTITY
+    }
+}
+
+fn select_item_point_lights(
+    lights: &[LightEmitter],
+    item_center: Vec3,
+    phase_rad: f32,
+    light_boost: f32,
+) -> (usize, [[f32; 4]; 4], [[f32; 4]; 4]) {
+    let boost = light_boost.clamp(0.1, 3.0);
+    let mut active: Vec<(f32, [f32; 4], [f32; 4])> = Vec::new();
+    for l in lights {
+        if !l.enabled {
+            continue;
+        }
+        let speed = l.speed.max(1.0).round().max(1.0);
+        let factor = eval_light_factor(l, phase_rad * speed + l.phase);
+        if factor <= 0.001 {
+            continue;
+        }
+        let pos = Vec3::from_array(l.position_cv);
+        let dist2 = (pos - item_center).length_squared();
+        active.push((
+            dist2,
+            [
+                l.position_cv[0],
+                l.position_cv[1],
+                l.position_cv[2],
+                l.radius_m.max(0.25),
+            ],
+            [
+                srgb_ch_to_linear(l.color_rgb[0]),
+                srgb_ch_to_linear(l.color_rgb[1]),
+                srgb_ch_to_linear(l.color_rgb[2]),
+                factor * boost,
+            ],
+        ));
+    }
+    active.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut positions = [[0.0; 4]; 4];
+    let mut colors = [[0.0; 4]; 4];
+    let count = active.len().min(4);
+    for (i, (_, p, c)) in active.into_iter().take(4).enumerate() {
+        positions[i] = p;
+        colors[i] = c;
+    }
+    (count, positions, colors)
+}
+
+fn gltf_sampler_key(sampler: &gltf::texture::Sampler<'_>) -> GlbSamplerKey {
+    let map_wrap = |w: gltf::texture::WrappingMode| match w {
+        gltf::texture::WrappingMode::ClampToEdge => wgpu::AddressMode::ClampToEdge,
+        gltf::texture::WrappingMode::MirroredRepeat => wgpu::AddressMode::MirrorRepeat,
+        gltf::texture::WrappingMode::Repeat => wgpu::AddressMode::Repeat,
+    };
+    let mag_filter = match sampler.mag_filter() {
+        Some(gltf::texture::MagFilter::Nearest) => wgpu::FilterMode::Nearest,
+        _ => wgpu::FilterMode::Linear,
+    };
+    let (min_filter, mipmap_filter) = match sampler.min_filter() {
+        Some(gltf::texture::MinFilter::Nearest) => {
+            (wgpu::FilterMode::Nearest, wgpu::MipmapFilterMode::Nearest)
+        }
+        Some(gltf::texture::MinFilter::Linear) => {
+            (wgpu::FilterMode::Linear, wgpu::MipmapFilterMode::Nearest)
+        }
+        Some(gltf::texture::MinFilter::NearestMipmapNearest) => {
+            (wgpu::FilterMode::Nearest, wgpu::MipmapFilterMode::Nearest)
+        }
+        Some(gltf::texture::MinFilter::LinearMipmapNearest) => {
+            (wgpu::FilterMode::Linear, wgpu::MipmapFilterMode::Nearest)
+        }
+        Some(gltf::texture::MinFilter::NearestMipmapLinear) => {
+            (wgpu::FilterMode::Nearest, wgpu::MipmapFilterMode::Linear)
+        }
+        _ => (wgpu::FilterMode::Linear, wgpu::MipmapFilterMode::Linear),
+    };
+    GlbSamplerKey {
+        wrap_u: map_wrap(sampler.wrap_s()),
+        wrap_v: map_wrap(sampler.wrap_t()),
+        mag_filter,
+        min_filter,
+        mipmap_filter,
+    }
+}
+
+fn create_glb_sampler(device: &wgpu::Device, key: GlbSamplerKey) -> wgpu::Sampler {
+    let anisotropy_clamp = if key.mag_filter == wgpu::FilterMode::Linear
+        && key.min_filter == wgpu::FilterMode::Linear
+        && key.mipmap_filter == wgpu::MipmapFilterMode::Linear
+    {
+        4
+    } else {
+        1
+    };
+    device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("hybrid-albedo-sampler"),
+        mag_filter: key.mag_filter,
+        min_filter: key.min_filter,
+        mipmap_filter: key.mipmap_filter,
+        address_mode_u: key.wrap_u,
+        address_mode_v: key.wrap_v,
+        anisotropy_clamp,
+        ..Default::default()
+    })
+}
+
+fn generate_mip_chain(base_rgba: &[u8], w: u32, h: u32) -> Vec<(Vec<u8>, u32, u32)> {
+    let mut levels = vec![(base_rgba.to_vec(), w, h)];
+    let (mut cur_w, mut cur_h) = (w, h);
+    while cur_w > 1 || cur_h > 1 {
+        let next_w = (cur_w / 2).max(1);
+        let next_h = (cur_h / 2).max(1);
+        let prev = &levels.last().expect("at least base level").0;
+        let mut next = vec![0u8; (next_w * next_h * 4) as usize];
+        for y in 0..next_h {
+            for x in 0..next_w {
+                let sx0 = (x * 2).min(cur_w - 1);
+                let sx1 = (sx0 + 1).min(cur_w - 1);
+                let sy0 = (y * 2).min(cur_h - 1);
+                let sy1 = (sy0 + 1).min(cur_h - 1);
+                let samples = [
+                    (sy0 * cur_w + sx0) as usize * 4,
+                    (sy0 * cur_w + sx1) as usize * 4,
+                    (sy1 * cur_w + sx0) as usize * 4,
+                    (sy1 * cur_w + sx1) as usize * 4,
+                ];
+                let dst = (y * next_w + x) as usize * 4;
+                for c in 0..4 {
+                    let sum: u32 = samples.iter().map(|&off| u32::from(prev[off + c])).sum();
+                    next[dst + c] = ((sum + 2) / 4) as u8;
+                }
+            }
+        }
+        levels.push((next, next_w, next_h));
+        cur_w = next_w;
+        cur_h = next_h;
+    }
+    levels
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_gltf_mesh(
+    mesh: &gltf::Mesh<'_>,
+    world_gltf: Mat4,
+    buffers: &[gltf::buffer::Data],
+    images: &[gltf::image::Data],
+    decoded_images: &mut HashMap<usize, (Vec<u8>, u32, u32, bool)>,
+    out_primitives: &mut Vec<LoadedGlbPrimitive>,
+    lo: &mut [f32; 3],
+    hi: &mut [f32; 3],
+) {
+    let c = Mat4::from_diagonal(Vec4::new(1.0, -1.0, -1.0, 1.0));
+    let world_cv = c * world_gltf * c;
+    let normal_mat_cv = inverse_transpose_3x3(world_cv);
+
+    for prim in mesh.primitives() {
+        if prim.mode() != gltf::mesh::Mode::Triangles {
+            continue;
+        }
+        let reader = prim.reader(|buffer| buffers.get(buffer.index()).map(|b| b.0.as_slice()));
+        let Some(pos_iter) = reader.read_positions() else {
+            continue;
+        };
+        let positions: Vec<[f32; 3]> = pos_iter.collect();
+        if positions.is_empty() {
+            continue;
+        }
+        let normals: Vec<[f32; 3]> = reader
+            .read_normals()
+            .map(|it| it.collect())
+            .unwrap_or_else(|| vec![[0.0, 1.0, 0.0]; positions.len()]);
+        let uvs: Vec<[f32; 2]> = reader
+            .read_tex_coords(0)
+            .map(|tc| tc.into_f32().collect())
+            .unwrap_or_else(|| vec![[0.0, 0.0]; positions.len()]);
+        let colors: Vec<[f32; 4]> = reader
+            .read_colors(0)
+            .map(|col| col.into_rgba_f32().collect())
+            .unwrap_or_else(|| vec![[1.0, 1.0, 1.0, 1.0]; positions.len()]);
+
+        let mut vertices = Vec::with_capacity(positions.len());
+        for (((p_gltf, n_gltf), uv), color) in
+            positions.into_iter().zip(normals).zip(uvs).zip(colors)
+        {
+            // Convert glTF Y-up -> OpenCV (+X, -Y, -Z); world_cv = C * M_gltf * C with det(C) = +1.
+            let p_cv_local = Vec3::from_array(gltf_to_cv_pos(p_gltf));
+            let p_cv = world_cv.transform_point3(p_cv_local).to_array();
+            let n_cv_local = Vec3::from_array(gltf_to_cv_pos(n_gltf));
+            let n_cv = (normal_mat_cv * n_cv_local)
+                .normalize_or(Vec3::NEG_Y)
+                .to_array();
+            for axis in 0..3 {
+                lo[axis] = lo[axis].min(p_cv[axis]);
+                hi[axis] = hi[axis].max(p_cv[axis]);
+            }
+            vertices.push(MeshVertex {
+                pos: p_cv,
+                normal: n_cv,
+                uv,
+                color,
+            });
+        }
+
+        let raw_indices: Vec<u32> = if let Some(ind_iter) = reader.read_indices() {
+            ind_iter.into_u32().collect()
+        } else {
+            (0..vertices.len() as u32).collect()
+        };
+        let mut indices = Vec::with_capacity(raw_indices.len());
+        let mut wire_indices = Vec::with_capacity(raw_indices.len() * 2);
+        let mut triangles = Vec::with_capacity(raw_indices.len() / 3);
+        for tri in raw_indices.as_chunks::<3>().0 {
+            let (i0, i1, i2) = (tri[0], tri[1], tri[2]);
+            let (Some(v0), Some(v1), Some(v2)) = (
+                vertices.get(i0 as usize),
+                vertices.get(i1 as usize),
+                vertices.get(i2 as usize),
+            ) else {
                 continue;
             };
-            let base = vertices.len() as u32;
-            let positions: Vec<[f32; 3]> = pos_iter.collect();
-            let normals: Vec<[f32; 3]> = reader
-                .read_normals()
-                .map(|it| it.collect())
-                .unwrap_or_else(|| vec![[0.0, -1.0, 0.0]; positions.len()]);
-            let uvs: Vec<[f32; 2]> = reader
-                .read_tex_coords(0)
-                .map(|c| c.into_f32().collect())
-                .unwrap_or_else(|| vec![[0.0, 0.0]; positions.len()]);
+            indices.extend_from_slice(&[i0, i1, i2]);
+            wire_indices.extend_from_slice(&[i0, i1, i1, i2, i2, i0]);
+            triangles.push([v0.pos, v1.pos, v2.pos]);
+        }
+        if indices.is_empty() {
+            continue;
+        }
 
-            for ((p_gltf, n_gltf), uv) in positions.into_iter().zip(normals).zip(uvs) {
-                // Convert glTF Y-up (+X, +Y, -Z) to OpenCV (+X, -Y, +Z); det=+1 preserves winding.
-                let p = gltf_to_cv_pos(p_gltf);
-                let n = gltf_to_cv_pos(n_gltf);
-                for c in 0..3 {
-                    lo[c] = lo[c].min(p[c]);
-                    hi[c] = hi[c].max(p[c]);
-                }
-                vertices.push(MeshVertex {
-                    pos: p,
-                    normal: n,
-                    uv,
-                });
+        let mat = prim.material();
+        let pbr = mat.pbr_metallic_roughness();
+        let base_color_factor = pbr.base_color_factor();
+        let alpha_mode = match mat.alpha_mode() {
+            gltf::material::AlphaMode::Opaque => GlbAlphaMode::Opaque,
+            gltf::material::AlphaMode::Mask => {
+                GlbAlphaMode::Mask(mat.alpha_cutoff().unwrap_or(0.5))
             }
-            if let Some(ind_iter) = reader.read_indices() {
-                let raw: Vec<u32> = ind_iter.into_u32().map(|i| base + i).collect();
-                for tri in raw.as_chunks::<3>().0 {
-                    indices.extend_from_slice(tri);
-                    wire_indices
-                        .extend_from_slice(&[tri[0], tri[1], tri[1], tri[2], tri[2], tri[0]]);
+            gltf::material::AlphaMode::Blend => GlbAlphaMode::Blend,
+        };
+        let (albedo_rgba, albedo_w, albedo_h, sampler_key, has_texture) =
+            if let Some(info) = pbr.base_color_texture() {
+                let tex = info.texture();
+                let img_idx = tex.source().index();
+                let s_key = gltf_sampler_key(&tex.sampler());
+                if let Some(img) = images.get(img_idx) {
+                    let decoded = decoded_images.entry(img_idx).or_insert_with(|| {
+                        let rgba = gltf_image_to_rgba(img);
+                        if !rgba.is_empty() && img.width > 0 && img.height > 0 {
+                            (rgba, img.width, img.height, true)
+                        } else {
+                            (vec![255, 255, 255, 255], 1, 1, false)
+                        }
+                    });
+                    (decoded.0.clone(), decoded.1, decoded.2, s_key, decoded.3)
+                } else {
+                    (vec![255, 255, 255, 255], 1, 1, s_key, false)
                 }
-            }
+            } else {
+                (
+                    vec![255, 255, 255, 255],
+                    1,
+                    1,
+                    GlbSamplerKey::default(),
+                    false,
+                )
+            };
+
+        out_primitives.push(LoadedGlbPrimitive {
+            vertices,
+            indices,
+            wire_indices,
+            triangles,
+            albedo_rgba,
+            albedo_w,
+            albedo_h,
+            sampler_key,
+            base_color_factor,
+            alpha_mode,
+            has_texture,
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_gltf_node(
+    node: &gltf::Node<'_>,
+    parent_gltf: Mat4,
+    buffers: &[gltf::buffer::Data],
+    images: &[gltf::image::Data],
+    decoded_images: &mut HashMap<usize, (Vec<u8>, u32, u32, bool)>,
+    out_primitives: &mut Vec<LoadedGlbPrimitive>,
+    lo: &mut [f32; 3],
+    hi: &mut [f32; 3],
+) {
+    let local = Mat4::from_cols_array_2d(&node.transform().matrix());
+    let world_gltf = parent_gltf * local;
+    if let Some(mesh) = node.mesh() {
+        append_gltf_mesh(
+            &mesh,
+            world_gltf,
+            buffers,
+            images,
+            decoded_images,
+            out_primitives,
+            lo,
+            hi,
+        );
+    }
+    for child in node.children() {
+        walk_gltf_node(
+            &child,
+            world_gltf,
+            buffers,
+            images,
+            decoded_images,
+            out_primitives,
+            lo,
+            hi,
+        );
+    }
+}
+
+fn load_glb_asset(path: &Path) -> Option<LoadedGlbAsset> {
+    let (doc, buffers, images) = gltf::import(path).ok()?;
+    let mut primitives = Vec::new();
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
+    let mut decoded_images: HashMap<usize, (Vec<u8>, u32, u32, bool)> = HashMap::new();
+
+    let mut has_scene = false;
+    if let Some(scene) = doc.default_scene().or_else(|| doc.scenes().next()) {
+        has_scene = true;
+        for node in scene.nodes() {
+            walk_gltf_node(
+                &node,
+                Mat4::IDENTITY,
+                &buffers,
+                &images,
+                &mut decoded_images,
+                &mut primitives,
+                &mut lo,
+                &mut hi,
+            );
+        }
+    }
+    if !has_scene {
+        for mesh in doc.meshes() {
+            append_gltf_mesh(
+                &mesh,
+                Mat4::IDENTITY,
+                &buffers,
+                &images,
+                &mut decoded_images,
+                &mut primitives,
+                &mut lo,
+                &mut hi,
+            );
         }
     }
 
-    if vertices.is_empty() || indices.is_empty() {
+    if primitives.is_empty() {
         return None;
     }
     Some(LoadedGlbAsset {
-        vertices,
-        indices,
-        wire_indices,
-        albedo_rgba,
-        albedo_w,
-        albedo_h,
+        primitives,
         bounds_min: lo,
         bounds_max: hi,
     })
@@ -2080,94 +2678,93 @@ fn gltf_image_to_rgba(img: &gltf::image::Data) -> Vec<u8> {
 fn upload_glb_mesh(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    target_format: wgpu::TextureFormat,
+    sampler_cache: &mut HashMap<GlbSamplerKey, wgpu::Sampler>,
     asset: &LoadedGlbAsset,
 ) -> GpuMesh {
-    let vertex_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("hybrid-mesh-vb"),
-        contents: bytemuck::cast_slice(&asset.vertices),
-        usage: wgpu::BufferUsages::VERTEX,
-    });
-    let index_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("hybrid-mesh-ib"),
-        contents: bytemuck::cast_slice(&asset.indices),
-        usage: wgpu::BufferUsages::INDEX,
-    });
+    let mut primitives = Vec::with_capacity(asset.primitives.len());
+    for prim in &asset.primitives {
+        sampler_cache
+            .entry(prim.sampler_key)
+            .or_insert_with(|| create_glb_sampler(device, prim.sampler_key));
 
-    // Expand wireframe edges into LineVertex list (avoids needing POLYGON_MODE_LINE).
-    let wire_verts: Vec<LineVertex> = asset
-        .wire_indices
-        .iter()
-        .take(60_000)
-        .filter_map(|&idx| {
-            asset.vertices.get(idx as usize).map(|v| LineVertex {
-                pos: v.pos,
-                color: [1.0, 1.0, 1.0, 0.35],
-            })
-        })
-        .collect();
-    let wire_count = wire_verts.len() as u32;
-    let wire_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("hybrid-mesh-wire"),
-        contents: if wire_verts.is_empty() {
-            bytemuck::bytes_of(&LineVertex {
-                pos: [0.0; 3],
-                color: [0.0; 4],
-            })
-        } else {
-            bytemuck::cast_slice(&wire_verts)
-        },
-        usage: wgpu::BufferUsages::VERTEX,
-    });
+        let vertex_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("hybrid-mesh-vb"),
+            contents: bytemuck::cast_slice(&prim.vertices),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let index_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("hybrid-mesh-ib"),
+            contents: bytemuck::cast_slice(&prim.indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        let wire_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("hybrid-mesh-wire-ib"),
+            contents: if prim.wire_indices.is_empty() {
+                bytemuck::cast_slice(&[0u32, 0u32])
+            } else {
+                bytemuck::cast_slice(&prim.wire_indices)
+            },
+            usage: wgpu::BufferUsages::INDEX,
+        });
 
-    // Match target sRGB-ness so unlit `.glb` textures render at full photo brightness on Bgra8Unorm.
-    let albedo_format = if target_format.is_srgb() {
-        wgpu::TextureFormat::Rgba8UnormSrgb
-    } else {
-        wgpu::TextureFormat::Rgba8Unorm
-    };
-    let tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("hybrid-albedo"),
-        size: wgpu::Extent3d {
-            width: asset.albedo_w,
-            height: asset.albedo_h,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: albedo_format,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
-    queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
-            texture: &tex,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        &asset.albedo_rgba,
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(asset.albedo_w * 4),
-            rows_per_image: Some(asset.albedo_h),
-        },
-        wgpu::Extent3d {
-            width: asset.albedo_w,
-            height: asset.albedo_h,
-            depth_or_array_layers: 1,
-        },
-    );
-    let tex_view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        // Always upload raw sRGB bytes as Rgba8Unorm; hybrid_mesh.wgsl decodes sRGB -> linear once.
+        let mips = generate_mip_chain(&prim.albedo_rgba, prim.albedo_w, prim.albedo_h);
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("hybrid-albedo"),
+            size: wgpu::Extent3d {
+                width: prim.albedo_w,
+                height: prim.albedo_h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: mips.len() as u32,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        for (mip_level, (bytes, mw, mh)) in mips.iter().enumerate() {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: mip_level as u32,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytes,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(mw * 4),
+                    rows_per_image: Some(*mh),
+                },
+                wgpu::Extent3d {
+                    width: *mw,
+                    height: *mh,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        let tex_view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        primitives.push(GpuPrimitive {
+            vertex_buf,
+            index_buf,
+            index_count: prim.indices.len() as u32,
+            wire_buf,
+            wire_count: prim.wire_indices.len() as u32,
+            tex_view,
+            sampler_key: prim.sampler_key,
+            base_color_factor: prim.base_color_factor,
+            alpha_mode: prim.alpha_mode,
+            has_texture: prim.has_texture,
+            vertex_count: prim.vertices.len(),
+            first_normal_cv: prim.vertices.first().map_or([0.0, -1.0, 0.0], |v| v.normal),
+            triangles: prim.triangles.clone(),
+        });
+    }
 
     GpuMesh {
-        vertex_buf,
-        index_buf,
-        index_count: asset.indices.len() as u32,
-        wire_buf,
-        wire_count,
-        tex_view,
+        primitives,
         bounds_min: asset.bounds_min,
         bounds_max: asset.bounds_max,
     }

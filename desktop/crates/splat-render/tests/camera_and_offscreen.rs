@@ -411,10 +411,10 @@ fn build_minimal_glb_bytes(positions_gltf: &[[f32; 3]]) -> Vec<u8> {
         idx_offset
     );
     let mut json_bytes = json.into_bytes();
-    while json_bytes.len() % 4 != 0 {
+    while !json_bytes.len().is_multiple_of(4) {
         json_bytes.push(b' ');
     }
-    while bin.len() % 4 != 0 {
+    while !bin.len().is_multiple_of(4) {
         bin.push(0);
     }
     let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
@@ -1293,6 +1293,506 @@ fn test_hybrid_unified_compositor_closer_street_occludes_farther_object() {
     assert!(
         center[0] > 180 && center[1] < 60 && center[2] < 60,
         "closer red street splat should occlude farther green object splat, got {center:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+fn pack_glb_bytes(json: &str, mut bin: Vec<u8>) -> Vec<u8> {
+    let mut json_bytes = json.as_bytes().to_vec();
+    while !json_bytes.len().is_multiple_of(4) {
+        json_bytes.push(b' ');
+    }
+    while !bin.len().is_multiple_of(4) {
+        bin.push(0);
+    }
+    let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(b"glTF");
+    out.extend_from_slice(&2u32.to_le_bytes());
+    out.extend_from_slice(&(total_len as u32).to_le_bytes());
+    out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"JSON");
+    out.extend_from_slice(&json_bytes);
+    out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"BIN\0");
+    out.extend_from_slice(&bin);
+    out
+}
+
+fn push_bin_aligned(bin: &mut Vec<u8>, bytes: &[u8]) -> (usize, usize) {
+    while !bin.len().is_multiple_of(4) {
+        bin.push(0);
+    }
+    let offset = bin.len();
+    bin.extend_from_slice(bytes);
+    (offset, bytes.len())
+}
+
+fn push_vec3s(bin: &mut Vec<u8>, vals: &[[f32; 3]]) -> (usize, usize) {
+    let mut raw = Vec::with_capacity(vals.len() * 12);
+    for v in vals {
+        for c in v {
+            raw.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    push_bin_aligned(bin, &raw)
+}
+
+fn push_vec2s(bin: &mut Vec<u8>, vals: &[[f32; 2]]) -> (usize, usize) {
+    let mut raw = Vec::with_capacity(vals.len() * 8);
+    for v in vals {
+        for c in v {
+            raw.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    push_bin_aligned(bin, &raw)
+}
+
+fn push_vec4s(bin: &mut Vec<u8>, vals: &[[f32; 4]]) -> (usize, usize) {
+    let mut raw = Vec::with_capacity(vals.len() * 16);
+    for v in vals {
+        for c in v {
+            raw.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    push_bin_aligned(bin, &raw)
+}
+
+fn push_u32s(bin: &mut Vec<u8>, vals: &[u32]) -> (usize, usize) {
+    let mut raw = Vec::with_capacity(vals.len() * 4);
+    for v in vals {
+        raw.extend_from_slice(&v.to_le_bytes());
+    }
+    push_bin_aligned(bin, &raw)
+}
+
+fn encode_1x1_png_rgba(rgba: [u8; 4]) -> Vec<u8> {
+    let mut img = image::RgbaImage::new(1, 1);
+    img.put_pixel(0, 0, image::Rgba(rgba));
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut cursor, image::ImageFormat::Png)
+        .expect("encode 1x1 PNG");
+    cursor.into_inner()
+}
+
+fn build_multi_prim_glb_bytes() -> Vec<u8> {
+    let mut bin = Vec::new();
+    // Primitive 0: left triangle (indexed, textured pure red, baseColorFactor=[1, 0.5, 0.5, 1], no NORMAL)
+    let p0_pos = [[-2.0, -1.0, 0.0], [-0.5, -1.0, 0.0], [-1.25, 1.0, 0.0]];
+    let p0_uv = [[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]];
+    let p0_idx = [0u32, 1, 2];
+    // Primitive 1: right triangle (non-indexed, COLOR_0 blue, no texture, no NORMAL)
+    let p1_pos = [[0.5, -1.0, 0.0], [2.0, -1.0, 0.0], [1.25, 1.0, 0.0]];
+    let p1_col = [[0.0, 0.0, 1.0, 1.0]; 3];
+    let png = encode_1x1_png_rgba([255, 255, 0, 255]);
+
+    let (o_p0, l_p0) = push_vec3s(&mut bin, &p0_pos);
+    let (o_uv, l_uv) = push_vec2s(&mut bin, &p0_uv);
+    let (o_i0, l_i0) = push_u32s(&mut bin, &p0_idx);
+    let (o_p1, l_p1) = push_vec3s(&mut bin, &p1_pos);
+    let (o_c1, l_c1) = push_vec4s(&mut bin, &p1_col);
+    let (o_img, l_img) = push_bin_aligned(&mut bin, &png);
+
+    let json = format!(
+        r#"{{
+            "asset": {{"version": "2.0"}},
+            "buffers": [{{"byteLength": {}}}],
+            "bufferViews": [
+                {{"buffer": 0, "byteOffset": {o_p0}, "byteLength": {l_p0}}},
+                {{"buffer": 0, "byteOffset": {o_uv}, "byteLength": {l_uv}}},
+                {{"buffer": 0, "byteOffset": {o_i0}, "byteLength": {l_i0}}},
+                {{"buffer": 0, "byteOffset": {o_p1}, "byteLength": {l_p1}}},
+                {{"buffer": 0, "byteOffset": {o_c1}, "byteLength": {l_c1}}},
+                {{"buffer": 0, "byteOffset": {o_img}, "byteLength": {l_img}}}
+            ],
+            "accessors": [
+                {{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [-2,-1,0], "max": [-0.5,1,0]}},
+                {{"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC2"}},
+                {{"bufferView": 2, "componentType": 5125, "count": 3, "type": "SCALAR"}},
+                {{"bufferView": 3, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0.5,-1,0], "max": [2,1,0]}},
+                {{"bufferView": 4, "componentType": 5126, "count": 3, "type": "VEC4"}}
+            ],
+            "images": [{{"bufferView": 5, "mimeType": "image/png"}}],
+            "samplers": [{{"wrapS": 10497, "wrapT": 33648, "magFilter": 9729, "minFilter": 9987}}],
+            "textures": [{{"source": 0, "sampler": 0}}],
+            "materials": [
+                {{"pbrMetallicRoughness": {{"baseColorTexture": {{"index": 0}}, "baseColorFactor": [1.0, 0.0, 0.5, 1.0]}}}},
+                {{"pbrMetallicRoughness": {{"baseColorFactor": [1.0, 1.0, 1.0, 1.0]}}}}
+            ],
+            "meshes": [{{
+                "primitives": [
+                    {{"attributes": {{"POSITION": 0, "TEXCOORD_0": 1}}, "indices": 2, "material": 0}},
+                    {{"attributes": {{"POSITION": 3, "COLOR_0": 4}}, "material": 1}}
+                ]
+            }}],
+            "nodes": [
+                {{"translation": [2.0, 3.0, -10.0], "children": [1]}},
+                {{"mesh": 0}}
+            ],
+            "scenes": [{{"nodes": [0]}}],
+            "scene": 0
+        }}"#,
+        bin.len()
+    );
+    pack_glb_bytes(&json, bin)
+}
+
+fn build_quad_glb_bytes(
+    z_gltf: f32,
+    half_extent: f32,
+    base_color: [f32; 4],
+    alpha_mode: &str,
+) -> Vec<u8> {
+    let mut bin = Vec::new();
+    let e = half_extent;
+    let pos = [
+        [-e, -e, z_gltf],
+        [e, -e, z_gltf],
+        [e, e, z_gltf],
+        [-e, e, z_gltf],
+    ];
+    let nrm = [[0.0, 0.0, 1.0]; 4];
+    let idx = [0u32, 1, 2, 0, 2, 3];
+    let (o_p, l_p) = push_vec3s(&mut bin, &pos);
+    let (o_n, l_n) = push_vec3s(&mut bin, &nrm);
+    let (o_i, l_i) = push_u32s(&mut bin, &idx);
+    let json = format!(
+        r#"{{
+            "asset": {{"version": "2.0"}},
+            "buffers": [{{"byteLength": {}}}],
+            "bufferViews": [
+                {{"buffer": 0, "byteOffset": {o_p}, "byteLength": {l_p}}},
+                {{"buffer": 0, "byteOffset": {o_n}, "byteLength": {l_n}}},
+                {{"buffer": 0, "byteOffset": {o_i}, "byteLength": {l_i}}}
+            ],
+            "accessors": [
+                {{"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3", "min": [{}, {}, {z_gltf}], "max": [{}, {}, {z_gltf}]}},
+                {{"bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC3"}},
+                {{"bufferView": 2, "componentType": 5125, "count": 6, "type": "SCALAR"}}
+            ],
+            "materials": [{{
+                "alphaMode": "{alpha_mode}",
+                "pbrMetallicRoughness": {{"baseColorFactor": [{}, {}, {}, {}]}}
+            }}],
+            "meshes": [{{"primitives": [{{"attributes": {{"POSITION": 0, "NORMAL": 1}}, "indices": 2, "material": 0}}]}}],
+            "nodes": [{{"mesh": 0}}],
+            "scenes": [{{"nodes": [0]}}],
+            "scene": 0
+        }}"#,
+        bin.len(),
+        -e,
+        -e,
+        e,
+        e,
+        base_color[0],
+        base_color[1],
+        base_color[2],
+        base_color[3]
+    );
+    pack_glb_bytes(&json, bin)
+}
+
+#[test]
+fn test_glb_loader_preserves_node_trs_multi_primitive_materials_and_non_indexed() {
+    use splat_render::{CameraPose, HybridRenderer, HybridShading};
+
+    let tmp_dir = std::env::temp_dir().join("splat_render_multi_prim_glb_test");
+    let obj_dir = tmp_dir.join("objects");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&obj_dir).unwrap();
+    std::fs::write(obj_dir.join("multi.glb"), build_multi_prim_glb_bytes()).unwrap();
+
+    let manifest_path = tmp_dir.join("scene.json");
+    std::fs::write(
+        &manifest_path,
+        r#"{
+            "schema_version": 1,
+            "camera": { "fov_y_deg": 45.0, "focal_px": 500.0, "image_hw": [128, 128], "pivot_depth_m": 10.0 },
+            "objects": [{
+                "id": "multi_obj",
+                "label": "prop",
+                "glb_file": "objects/multi.glb",
+                "depth_m": 10.0,
+                "display": "mesh"
+            }]
+        }"#,
+    )
+    .unwrap();
+
+    let (device, queue) = headless_device_queue();
+    let mut hybrid = HybridRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    hybrid.clear_color = wgpu::Color::BLACK;
+    hybrid.shading = HybridShading::Unlit;
+    hybrid
+        .load_scene_json(&device, &queue, &manifest_path)
+        .expect("load multi-primitive GLB scene");
+
+    let summary = hybrid
+        .glb_mesh_summary("objects/multi.glb")
+        .expect("mesh summary present");
+    assert_eq!(summary.primitives.len(), 2);
+    // Parent node translation [2, 3, -10] glTF -> [2, -3, 10] OpenCV; child x in [-2, 2], y in [-1, 1]
+    assert_eq!(summary.bounds_min, [0.0, -4.0, 10.0]);
+    assert_eq!(summary.bounds_max, [4.0, -2.0, 10.0]);
+
+    let p0 = &summary.primitives[0];
+    assert_eq!(p0.vertex_count, 3);
+    assert_eq!(p0.index_count, 3);
+    assert_eq!(p0.wire_index_count, 6);
+    assert_eq!(p0.triangle_count, 1);
+    assert!(p0.has_texture);
+    assert_eq!(p0.base_color_factor, [1.0, 0.0, 0.5, 1.0]);
+    assert_eq!(p0.first_normal_cv, [0.0, -1.0, 0.0]);
+
+    let p1 = &summary.primitives[1];
+    assert_eq!(p1.vertex_count, 3);
+    assert_eq!(p1.index_count, 3);
+    assert_eq!(p1.wire_index_count, 6);
+    assert_eq!(p1.triangle_count, 1);
+    assert!(!p1.has_texture);
+    assert_eq!(p1.first_normal_cv, [0.0, -1.0, 0.0]);
+
+    // Render straight at the translated mesh center [2.0, -3.0, 10.0] and confirm both primitives render distinctly.
+    let pose = CameraPose {
+        position: [2.0, -3.0, 2.0],
+        target: [2.0, -3.0, 10.0],
+        fov_deg: 45.0,
+    };
+    let rgba = hybrid
+        .render_offscreen_rgba(&device, &queue, &pose, (128, 128))
+        .expect("render multi-prim GLB");
+    let red_px = &rgba[((64 * 128) + 40) * 4..((64 * 128) + 40) * 4 + 4];
+    let blue_px = &rgba[((64 * 128) + 88) * 4..((64 * 128) + 88) * 4 + 4];
+    assert!(
+        red_px[0] > 180 && red_px[1] < 20 && red_px[2] < 20,
+        "expected prim 0 textured red triangle on left, got {red_px:?}"
+    );
+    assert!(
+        blue_px[2] > 180 && blue_px[0] < 20 && blue_px[1] < 20,
+        "expected prim 1 COLOR_0 blue triangle on right, got {blue_px:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_hybrid_wireframe_renders_at_transformed_instance_pose_without_selection() {
+    use splat_render::{CameraPose, HybridRenderer};
+
+    let tmp_dir = std::env::temp_dir().join("splat_render_transformed_wireframe_test");
+    let obj_dir = tmp_dir.join("objects");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&obj_dir).unwrap();
+    let glb = build_quad_glb_bytes(0.0, 1.0, [0.8, 0.8, 0.8, 1.0], "OPAQUE");
+    std::fs::write(obj_dir.join("inst.glb"), glb).unwrap();
+
+    let manifest_path = tmp_dir.join("scene.json");
+    std::fs::write(
+        &manifest_path,
+        r#"{
+            "schema_version": 1,
+            "instances": [{
+                "id": "inst_off_origin",
+                "label": "box",
+                "hero_glb": "objects/inst.glb",
+                "position_cv": [3.0, 0.0, 8.0],
+                "scale": [1.0, 1.0, 1.0],
+                "depth_m": 8.0,
+                "display": "mesh"
+            }]
+        }"#,
+    )
+    .unwrap();
+
+    let (device, queue) = headless_device_queue();
+    let mut hybrid = HybridRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    hybrid.clear_color = wgpu::Color::BLACK;
+    hybrid.wireframe = true;
+    hybrid.selected_id = None;
+    hybrid.effects.lights.clear();
+    hybrid
+        .load_scene_json(&device, &queue, &manifest_path)
+        .expect("load instanced wireframe scene");
+
+    let pose = CameraPose {
+        position: [0.0, 0.0, 0.0],
+        target: [0.0, 0.0, 8.0],
+        fov_deg: 60.0,
+    };
+    let rgba = hybrid
+        .render_offscreen_rgba(&device, &queue, &pose, (128, 128))
+        .expect("render wireframe");
+
+    let count_lit_in = |x0: usize, x1: usize, y0: usize, y1: usize| -> usize {
+        let mut count = 0;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let off = (y * 128 + x) * 4;
+                if rgba[off] > 40 || rgba[off + 1] > 40 || rgba[off + 2] > 40 {
+                    count += 1;
+                }
+            }
+        }
+        count
+    };
+    let right_lit = count_lit_in(82, 126, 36, 92);
+    let origin_lit = count_lit_in(50, 78, 48, 80);
+    assert!(
+        right_lit > 20,
+        "expected wireframe pixels at translated instance region, got {right_lit}"
+    );
+    assert_eq!(
+        origin_lit, 0,
+        "wireframe must not render at world origin when instance is translated"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_hybrid_lit_mode_responds_to_dynamic_point_light() {
+    use splat_render::{CameraPose, HybridRenderer, HybridShading, HybridViewMode, LightEmitter};
+
+    let tmp_dir = std::env::temp_dir().join("splat_render_lit_point_light_test");
+    let obj_dir = tmp_dir.join("objects");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&obj_dir).unwrap();
+    let glb = build_quad_glb_bytes(-10.0, 3.0, [0.2, 0.2, 0.2, 1.0], "OPAQUE");
+    std::fs::write(obj_dir.join("wall.glb"), glb).unwrap();
+
+    let manifest_path = tmp_dir.join("scene.json");
+    std::fs::write(
+        &manifest_path,
+        r#"{
+            "schema_version": 1,
+            "objects": [{
+                "id": "wall_0",
+                "label": "wall",
+                "glb_file": "objects/wall.glb",
+                "depth_m": 10.0,
+                "display": "mesh"
+            }]
+        }"#,
+    )
+    .unwrap();
+
+    let (device, queue) = headless_device_queue();
+    let mut hybrid = HybridRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    hybrid.clear_color = wgpu::Color::BLACK;
+    hybrid.view_mode = HybridViewMode::Meshes;
+    hybrid.shading = HybridShading::Lit;
+    hybrid
+        .load_scene_json(&device, &queue, &manifest_path)
+        .expect("load lit wall scene");
+
+    let pose = CameraPose {
+        position: [0.0, 0.0, 0.0],
+        target: [0.0, 0.0, 10.0],
+        fov_deg: 45.0,
+    };
+    let unlit_rgba = hybrid
+        .render_offscreen_rgba(&device, &queue, &pose, (128, 128))
+        .expect("render baseline lit mesh with no dynamic lights");
+
+    // Place a bright warm point light off to the right edge so its halo billboard never overlaps center pixel (64, 64).
+    hybrid.effects.lights.push(LightEmitter {
+        id: "warm_pt".to_string(),
+        kind: "lantern".to_string(),
+        preset: "lantern_flicker".to_string(),
+        position_cv: [4.0, 0.0, 8.5],
+        color_rgb: [1.0, 0.15, 0.05],
+        radius_m: 2.0,
+        intensity: 4.0,
+        amplitude: 0.0,
+        speed: 1.0,
+        phase: 0.0,
+        halo_size: 0.5,
+        cone: false,
+        cone_length_m: 0.0,
+        cone_angle_rad: 0.2,
+        cone_yaw_deg: 0.0,
+        cone_pitch_deg: 0.0,
+        ray_intensity: 0.0,
+        ray_speed: 1.0,
+        enabled: true,
+        source_label: "test".to_string(),
+    });
+    let lit_rgba = hybrid
+        .render_offscreen_rgba(&device, &queue, &pose, (128, 128))
+        .expect("render lit mesh with dynamic point light");
+
+    let c = (64 * 128 + 64) * 4;
+    let base_px = &unlit_rgba[c..c + 4];
+    let lit_px = &lit_rgba[c..c + 4];
+    assert!(
+        lit_px[0] > base_px[0].saturating_add(30),
+        "expected dynamic warm point light to strictly brighten red channel: base={base_px:?} lit={lit_px:?}"
+    );
+    assert!(
+        lit_px[0] > lit_px[2].saturating_add(20),
+        "expected warm light red boost to exceed blue channel: lit={lit_px:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_hybrid_blended_mesh_does_not_occlude_opaque_mesh_behind() {
+    use splat_render::{CameraPose, HybridRenderer, HybridShading, HybridViewMode};
+
+    let tmp_dir = std::env::temp_dir().join("splat_render_blend_depth_test");
+    let obj_dir = tmp_dir.join("objects");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&obj_dir).unwrap();
+    // Front semi-transparent red mesh at z_gltf=-8 (OpenCV z=8), back opaque green mesh at z_gltf=-12 (OpenCV z=12).
+    std::fs::write(
+        obj_dir.join("front.glb"),
+        build_quad_glb_bytes(-8.0, 2.5, [1.0, 0.0, 0.0, 0.2], "BLEND"),
+    )
+    .unwrap();
+    std::fs::write(
+        obj_dir.join("back.glb"),
+        build_quad_glb_bytes(-12.0, 4.0, [0.0, 1.0, 0.0, 1.0], "OPAQUE"),
+    )
+    .unwrap();
+
+    let manifest_path = tmp_dir.join("scene.json");
+    // Deliberately list the blended front mesh BEFORE the opaque back mesh to verify separate blend pass ordering.
+    std::fs::write(
+        &manifest_path,
+        r#"{
+            "schema_version": 1,
+            "objects": [
+                { "id": "front_glass", "label": "glass", "glb_file": "objects/front.glb", "depth_m": 8.0, "display": "mesh" },
+                { "id": "back_wall", "label": "wall", "glb_file": "objects/back.glb", "depth_m": 12.0, "display": "mesh" }
+            ]
+        }"#,
+    )
+    .unwrap();
+
+    let (device, queue) = headless_device_queue();
+    let mut hybrid = HybridRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    hybrid.clear_color = wgpu::Color::BLACK;
+    hybrid.view_mode = HybridViewMode::Meshes;
+    hybrid.shading = HybridShading::Unlit;
+    hybrid
+        .load_scene_json(&device, &queue, &manifest_path)
+        .expect("load blended + opaque scene");
+
+    let pose = CameraPose {
+        position: [0.0, 0.0, 0.0],
+        target: [0.0, 0.0, 10.0],
+        fov_deg: 45.0,
+    };
+    let rgba = hybrid
+        .render_offscreen_rgba(&device, &queue, &pose, (128, 128))
+        .expect("render blend depth scene");
+    let c = (64 * 128 + 64) * 4;
+    let center = &rgba[c..c + 4];
+    assert!(
+        center[1] > 180 && center[0] > 35 && center[0] < 160,
+        "expected opaque green to shine through alpha=0.2 red glass, got {center:?}"
     );
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
