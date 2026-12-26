@@ -1,6 +1,6 @@
 # Standing Decisions
 
-Verified against: `54443f8`
+Verified against: `247d8d4`
 
 1. **Pure MoGe-2 + Self-Contained Gaussian Math (`Splat Studio`)**:
    - All Apple ML-SHARP checkpoints/sources (`third_party/ml-sharp/`), RK3588/RKNN NPU tooling (`tools/`, `rknn*.py`, `Dockerfile.compiler`, `run.sh`), and `push_bg_behind` ("move background to back") options were removed.
@@ -140,3 +140,10 @@ Verified against: `54443f8`
     - **Preserved:** `bridge_launcher.rs` auto-start + Win32 Job Object (`KILL_ON_JOB_CLOSE`) / Unix process-group shutdown, `splat_studio/scene_objects/blender_export.py`, `tools/gs_refine/`, `tools/water_flow/`, all `/api/*` endpoints used by `splat-bridge`, and mutually exclusive `cu128`/`cpu` extras in `pyproject.toml`.
     - **Protocol & rendering cleanup:** `splat-render` and `splat-video` operate purely on `Spv1Scene` (`92687a8`); `GET /` serves `{"service": "splat-studio", "status": "ok"}`; `GET /api/status` and `BridgeStatus` drop `example` and `ffmpeg_available` (`560f9cf`, `92687a8`); disabling the Python bridge resets the top-bar device badge to `Offline` (`54443f8`).
     - **Supersedes:** Earlier decisions governing `run.ps1`/`run.bat`, Web UI (`#5`, `#17`), `splat-models`/`splat-infer`/ONNX/NSIS/`.dmg` (`#8`), and `mp4-muxer`/WebCodecs (`#23` web transport — C2 smoothing/holds/fade math remains in `splat-video/src/camera_path.rs`).
+
+## Standalone Interactive 3D Point-Cloud Globe (`globe/`, `splat_studio/globe_export/`)
+
+26. **Isolated Static Three.js Point-Cloud Globe & Offline Packer CLI (`32d9337`..`247d8d4`)**:
+    - **Decision:** Keep the interactive 3D point-cloud globe showcase strictly isolated in `globe/` (static Vite + TypeScript + Three.js + GLSL) and `splat_studio/globe_export/` (offline Python CLI) without touching `desktop/` or reviving the retired `frontend/`/`web/` Studio UIs.
+    - **Formats & Caching:** Define compact `GLP1` v1 (56B header + 12B quantized point) for web delivery, self-contained `MGP1` v1 (64B header + 20B OpenCV metric point) for cross-run caching via direct `MoGe3Model.infer`, `.pack_state.json` invalidation on LOD/`max_edge` changes, and committed `EDOT` v1 (`earth_dots.bin`, 35,000 Natural Earth 110m dots generated offline from `world-atlas` + `topojson-client`).
+    - **Runtime & Video Export:** Use `BASE_URL`-relative paths (`base: "./"`), cap resident full clouds at LRU `3`, freeze/dim lower levels while higher levels are active, reserve `photo.hybrid` for future streaming, and gate hidden `?director=1` deterministic WebCodecs H.264 + `mp4-muxer` (WebM fallback) export behind `import.meta.env.VITE_ENABLE_DIRECTOR !== "false"`. Canvas-only capture explicitly excludes DOM overlays (pills/titles).

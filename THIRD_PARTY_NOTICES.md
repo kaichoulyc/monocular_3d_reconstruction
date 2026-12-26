@@ -19,6 +19,11 @@ Splat Studio's own source code is licensed under the [MIT License](LICENSE). Thi
 | **RAFT** (`torchvision.models.optical_flow.raft_large`) | `tools/water_flow/` | [`pytorch/vision`](https://github.com/pytorch/vision) | BSD-3-Clause | — |
 | **xatlas**, **fast-simplification**, **trimesh** | `splat_studio/scene_objects/` (mesh baking) | [`jpcy/xatlas`](https://github.com/jpcy/xatlas), [`pyvista/fast-simplification`](https://github.com/pyvista/fast-simplification), [`mikedh/trimesh`](https://github.com/mikedh/trimesh) | MIT | — |
 | **gltf** (Rust), **half** (Rust) | `desktop/` (`splat-render`, `splat-core`) | [`gltf-rs/gltf`](https://github.com/gltf-rs/gltf), [`VoidStarKat/half-rs`](https://github.com/VoidStarKat/half-rs) | MIT / Apache-2.0 | — |
+| **Natural Earth 110m Land** (`globe/public/data/earth_dots.bin`) | `globe/` | [`nvkelso/natural-earth-vector`](https://github.com/nvkelso/natural-earth-vector) / [`naturalearthdata.com`](https://www.naturalearthdata.com/about/terms-of-use/) | Public Domain | — |
+| **three** (`0.172.0`) | `globe/` | [`mrdoob/three.js`](https://github.com/mrdoob/three.js) | MIT | — |
+| **mp4-muxer** (`5.2.2`) | `globe/` | [`Vanilagy/mp4-muxer`](https://github.com/Vanilagy/mp4-muxer) | MIT (deprecated upstream; see note below) | — |
+| **world-atlas** (`2.0.2`) | `globe/` (build-time offline generator only) | [`topojson/world-atlas`](https://github.com/topojson/world-atlas) | ISC | — |
+| **topojson-client** (`3.1.0`) | `globe/` (build-time offline generator only) | [`topojson/topojson-client`](https://github.com/topojson/topojson-client) | ISC | — |
 
 ---
 
@@ -54,6 +59,13 @@ Splat Studio's own source code is licensed under the [MIT License](LICENSE). Thi
 - **gsplat** ([`nerfstudio-project/gsplat`](https://github.com/nerfstudio-project/gsplat)): Apache License 2.0.
 - **MIT Python Libraries:** **xatlas**, **fast-simplification**, and **trimesh** (`splat_studio/scene_objects/`).
 - **Desktop Rust Crates (MIT / Apache-2.0):** **gltf** ([`gltf-rs/gltf`](https://github.com/gltf-rs/gltf), `.glb` mesh import for the native `wgpu` Hybrid 3D viewer) and **half** ([`VoidStarKat/half-rs`](https://github.com/VoidStarKat/half-rs), IEEE FP16 packing for `SPV1` scenes).
+
+### 8. Point-Cloud Globe Web App (`globe/`)
+- **Natural Earth 110m Land** ([`nvkelso/natural-earth-vector`](https://github.com/nvkelso/natural-earth-vector)): **Public Domain**. Pre-baked offline into `globe/public/data/earth_dots.bin` (`EDOT` v1, 35,000 dots, `420,016` bytes) via `globe/scripts/generate-earth-dots.mjs`.
+- **three** (`0.172.0`, [`mrdoob/three.js`](https://github.com/mrdoob/three.js)): **MIT License**.
+- **mp4-muxer** (`5.2.2`, [`Vanilagy/mp4-muxer`](https://github.com/Vanilagy/mp4-muxer)): **MIT License**. *Advisory:* upstream `mp4-muxer` is deprecated and unmaintained in favor of [Mediabunny](https://mediabunny.dev/); it remains used for WebCodecs H.264 MP4 muxing inside the optional hidden `?director=1` exporter (and is omitted when built with `VITE_ENABLE_DIRECTOR=false`).
+- **world-atlas** (`2.0.2`, [`topojson/world-atlas`](https://github.com/topojson/world-atlas)) & **topojson-client** (`3.1.0`, [`topojson/topojson-client`](https://github.com/topojson/topojson-client)): **ISC License** (build-time `devDependencies` used solely by the offline dot-generation script, not bundled into `globe/dist/`).
+- **Web Build Tooling (`devDependencies`):** `vite` (`6.4.6`, MIT), `typescript` (`5.9.3`, Apache-2.0), and `vitest` (`2.1.9`, MIT).
 
 ---
 

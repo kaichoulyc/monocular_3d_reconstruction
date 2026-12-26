@@ -1,6 +1,6 @@
 # Tools & Architecture
 
-Verified against: `54443f8`
+Verified against: `247d8d4`
 
 ## Headless Backend Server (`splat_studio/server.py`)
 
@@ -81,5 +81,11 @@ Verified against: `54443f8`
 
 - **Package & environment**: `pyproject.toml` configures `splat-studio` with `uv` (`>=3.11,<3.13`), mutually exclusive `cu128` and `cpu` extras, and `dev` group (`ruff`, `mypy`, `pytest`, `httpx`).
 - **Quality gates**: `Makefile` defines `setup`, `fmt`, `fmt-check`, `lint`, `mypy`, `typecheck`, `test`, `test-e2e`, `quality`, and `ci` targeting `tests` and `splat_studio`.
-- **Tests**: `tests/conftest.py`, `tests/test_autosave.py`, `tests/test_blender_export.py`, `tests/test_docs_sync_hook.py`, `tests/test_gs_refine_bridge.py`, `tests/test_lantern_assets.py`, `tests/test_layered_*.py`, `tests/test_light_fx.py`, `tests/test_mesh_uv_bake.py`, `tests/test_moge3_refiner.py`, `tests/test_prop_inpaint.py`, `tests/test_sam3*.py`, `tests/test_scene_*.py`, `tests/test_viewer_pack.py`, `tests/test_water_fx.py`, `tests/test_windows_compat.py` (`pytest -v`; `SPLAT_RUN_E2E=1` for `test_layered_e2e.py`).
+- **Tests**: `tests/conftest.py`, `tests/test_autosave.py`, `tests/test_blender_export.py`, `tests/test_docs_sync_hook.py`, `tests/test_globe_export_cli.py`, `tests/test_globe_glp1.py`, `tests/test_gs_refine_bridge.py`, `tests/test_lantern_assets.py`, `tests/test_layered_*.py`, `tests/test_light_fx.py`, `tests/test_mesh_uv_bake.py`, `tests/test_moge3_refiner.py`, `tests/test_prop_inpaint.py`, `tests/test_sam3*.py`, `tests/test_scene_*.py`, `tests/test_viewer_pack.py`, `tests/test_water_fx.py`, `tests/test_windows_compat.py` (`pytest -v`; `SPLAT_RUN_E2E=1` for `test_layered_e2e.py`).
 - **Doc-sync hook**: `.agents/hooks.json` + `.agents/scripts/check_docs_sync.py` enforce `docs/kb/`, `README.md`, or `THIRD_PARTY_NOTICES.md` updates alongside changes in `splat_studio/`, `tests/`, `desktop/`, `tools/`, `pyproject.toml`, or `Makefile` (with `DOCS_SYNC_SKIP=1` for purely internal refactors).
+
+## Point-Cloud Globe Packer CLI & Static Web App (`splat_studio/globe_export/`, `globe/`)
+
+- **Offline Packer (`splat_studio/globe_export/`)**: `config.py` (`places.yaml`, `1..12` photos/place), `exif_gps.py` (EXIF GPS S/W negation, safe rational decoding, focal/FOV extraction), `glp1.py` (`MGP1` 64B+20B cache format, `GLP1` 56B+12B quantized web format, `k = 3.0 / center_depth_m` OpenCV → Three.js Y-up normalization), `packer.py` (cache-first direct `MoGe3Model.infer`, `.pack_state.json` LOD/`max_edge` invalidation), `demo.py` (fast CPU synthetic 6-place/120-cloud generator), and `__main__.py` (`python -m splat_studio.globe_export`).
+- **Static Web App (`globe/`)**: Vite 6 + TypeScript 5 + Three.js (`0.172.0`) + GLSL + `mp4-muxer` (`5.2.2`, deprecated upstream) built with `base: "./"` and `BASE_URL`-relative fetches. Renders committed `public/data/earth_dots.bin` (`EDOT` v1, 35,000 Natural Earth 110m land dots, `420,016` bytes, regenerated offline by `scripts/generate-earth-dots.mjs` using `world-atlas` + `topojson-client`), screen-space regional clustering (`56px`, relaxed at zoom `<= 1.42`), `BeaconOverlay` de-overlap, GLSL-ES-safe `ContainerLayer` orbital-merge shader and `FullCloudLayer` (LRU limit `3`), and hidden `?director=1` deterministic WebCodecs H.264 MP4 export (WebM fallback; excluded from build when `VITE_ENABLE_DIRECTOR=false`).
+- **Isolation**: Completely separate from `desktop/` (never revives retired `frontend/` or `web/`). See [features/point-cloud-globe.md](features/point-cloud-globe.md).

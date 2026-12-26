@@ -1,6 +1,6 @@
 # System Knowledge Base
 
-Verified against: `54443f8`
+Verified against: `247d8d4`
 
 This knowledge base documents the architecture, tooling, standing decisions, and verified run history for **Splat Studio**, tracked in [`kaichoulyc/monocular_gausian_splatting`](https://github.com/kaichoulyc/monocular_gausian_splatting).
 
@@ -24,6 +24,7 @@ Check each file's **Verified against** commit against `HEAD` before relying on i
 | [features/viewer-import-and-video.md](features/viewer-import-and-video.md) | Native Rust `wgpu` viewer (`splat-render`), `SPV1` binary format, async 65k-bucket log-depth sorting, `Framed \| Free 3D` navigation, `.ply`/`.splat`/`.spv1` import, native H.264 MP4 export (`splat-video`) |
 | [features/desktop-app.md](features/desktop-app.md) | Native Rust Optical Darkroom desktop app (`desktop/`, 5 crates): `bridge_launcher.rs` auto-start & Job Object cleanup, zero ONNX/`ModelSetup`, `SPV1`/SH0–3, Free 3D, Defocus, BiRefNet refine, native `wgpu` Hybrid 3D viewer, Flow Brush, C2 camera-path MP4 |
 | [features/scene-effects-and-animations.md](features/scene-effects-and-animations.md) | Real-time 3D light animations & editor, hero/instanced 3D lanterns (`lantern_assets.py`), non-destructive prop cutout/inpainting, GPU water animations + Flow Brush, and isolated `tools/water_flow` (LTX-Video + RAFT) |
+| [features/point-cloud-globe.md](features/point-cloud-globe.md) | Standalone static 3D point-cloud globe (`globe/`) + `splat_studio.globe_export` CLI: `GLP1`/`MGP1`/`EDOT` binary codecs, Natural Earth 110m dots, screen-space clustering (`56px`), 3-level Globe ↔ Container ↔ Full Cloud orbital-merge shaders, and hidden `?director=1` WebCodecs MP4 export |
 
 ## Quick Commands (Windows)
 
@@ -52,6 +53,10 @@ uv --directory tools/gs_refine run --no-sync gs-refine ../../photo.jpg --tiled -
 
 # Export/open a hybrid scene in Blender 3.6–5.3 (writes open_in_blender.py; optional --launch, --build-blend, --export-glb)
 uv run --no-sync python -m splat_studio.scene_objects.blender_export ../../out_hybrid --export-glb
+
+# Pack synthetic demo or real places.yaml point-cloud globe data into globe/public/data
+uv run --no-sync python -m splat_studio.globe_export --demo -o globe/public/data
+npm --prefix globe run dev
 ```
 
 ## Quick Commands (macOS Apple Silicon)
@@ -87,6 +92,11 @@ cargo clippy --workspace --all-targets --manifest-path desktop/Cargo.toml -- -D 
 cargo test --workspace --manifest-path desktop/Cargo.toml
 # Note: on Windows, parallel wgpu/DX12 runs in splat-render can occasionally hit a transient
 # 0xc0000005 access violation; re-run with `-- --test-threads=1` if encountered.
+
+# Standalone 3D point-cloud globe web app
+npm --prefix globe run typecheck
+npm --prefix globe run test
+npm --prefix globe run build
 ```
 
 Where `make` is available, `make quality` runs the root Python `ruff`, `mypy`, and `pytest` gates across `tests` and `splat_studio`.

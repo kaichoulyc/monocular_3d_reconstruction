@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `54443f8`
+Verified against: `247d8d4`
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -866,3 +866,12 @@ Verified against: `54443f8`
   - **Auto-start & clean shutdown (`SPLAT_STUDIO_ROOT=C:\Users\Ruste\projects\gausian_splatting`):** Port `8765` free before launch; app launched (`PID 21844`, `MainWindowTitle: 'Splat Studio'`, no `ModelSetup` screen), auto-started the Python backend in `2s` (`PID 25736` listening on `127.0.0.1:8765`). `CloseMainWindow()` returned `True`, `WaitForExit(5000)` returned `True`, port `8765` listeners after: `0`, uvicorn processes after: `0`. (Note: that run pointed at the main repo checkout on `f47d2eb`, so its `GET /` returned legacy HTML and `/api/status` included `ffmpeg_available`/`example`.)
   - **Worktree headless backend check (`splat_studio.server:app` from worktree via main venv Python, `PYTHONPATH=<worktree>`):** Ready after `1s`; `GET /` returned `{"service":"splat-studio","status":"ok"}`; `GET /api/status` returned `ready: true`, `device: "cuda"`, `sam3d_available: true`, `sam3_available: true`, `ffmpeg_available` absent (`False`), `example` absent (`False`). Launched `splat-studio.exe` against the live worktree backend (`Title='Splat Studio'`, alive after `3s`), closed cleanly via `CloseMainWindow()` (`WaitForExit(5000): True`), stopped test server, port `8765` listeners after: `0`, uvicorn processes after: `0`.
   - **Manual GUI click-checks left for user:** Interactive photo upload → Focus/Mask Editor/SAM 3/Defocus → Reconstruct 3D → Hybrid 3D object picking/Flow Brush/MP4 export inside the desktop window.
+
+## 2026-12-26 (`32d9337`..`247d8d4`) — Interactive 3D Point-Cloud Globe Web App & Packer CLI
+- **Commits**: `32d9337` (`globe/` Vite Three.js scaffold, `GLP1`/`EDOT` loaders, LRU cache, Natural Earth dots), `4f2ec01` (`MGP1`/`GLP1` codecs, normalization, disk cache), `649112c` (geo math, screen-space clustering, `CameraRig`, `EarthLayer`), `5d2d601` (merged `ContainerLayer` orbital-merge shader + `FullCloudLayer`), `0d68dcf` (GLSL-ES-safe `smoothstep`/`pow` fixes), `8735e21` (`EarthLayer` tests), `b653b57` (`places.yaml`, EXIF GPS, direct `MoGe3Model.infer`, `--demo` CLI), `2252614` (`.pack_state.json` LOD/`max_edge` invalidation), `7932b5b` (3-level `GlobeApp` state machine + overlays), `c9aab2c` (stale-async guards, pill clamping), `98592e0` (hidden `?director=1` Director mode + WebCodecs MP4 export), `247d8d4` (preview retry loop fix, frame-0 Earth brightness pop fix, canvas-only pill toggle note).
+- **Docs sync**: Created `docs/kb/features/point-cloud-globe.md` and updated `docs/kb/{README,tools,decisions,run-history}.md` (`Verified against: 247d8d4`), `README.md`, and `THIRD_PARTY_NOTICES.md` (Natural Earth 110m Public Domain, `three` 0.172.0 MIT, `mp4-muxer` 5.2.2 MIT with upstream deprecation advisory, `world-atlas` 2.0.2 & `topojson-client` 3.1.0 ISC build-time only).
+- **Full Verification Gates (Windows x64)**:
+  - **Root Python (`splat_studio`, `tests`, `UV_PROJECT_ENVIRONMENT` = main repo `.venv`):** `ruff format --check` **passed** (`76` files), `ruff check` **passed**, `mypy` **passed** (`76` source files), `pytest -v` **`198 passed, 1 skipped`** (`23.51s`; skipped `test_layered_e2e.py`).
+  - **Web (`globe/`):** `npm --prefix globe run typecheck` **passed**, `npm --prefix globe run test` **passed** (`5` test files, `56 passed`, `642ms`), `npm --prefix globe run build` **passed** (`25` modules, `1.12s`, `DirectorPanel` chunk `47.65 kB`; Vite advisory on `index` chunk > 500 kB due to `three`).
+  - **Web without Director (`VITE_ENABLE_DIRECTOR=false npm --prefix globe run build`):** **passed** (`20` modules, `984ms`, `DirectorPanel` chunk omitted).
+  - **Isolation check (`git diff --name-only ebc9bcd..HEAD`):** `165` changed files, **`0` changes inside `desktop/`, `frontend/`, or `web/`**.

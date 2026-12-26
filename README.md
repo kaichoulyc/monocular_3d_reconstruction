@@ -17,6 +17,7 @@ The native Rust desktop app auto-starts the local Python backend on loopback (`1
 - **Subject Mask Editor, SAM 3 & Background Defocus Export:** Brush refinement (`Add`/`Erase`, `Undo`/`Reset`), `Overlay`/`Cutout`/`Defocus` modes, `Edge grow` (`-10..+10px`), `Edge softness` (`0..30px`), **Refine Edges (BiRefNet)**, gated **SAM 3** (`facebook/sam3`) two-step **Select, then Act** workflow (multi-point **Pick**/**Trim** pins or text/concept instance chips → **Add to Subject** / **Remove from Subject** / **Replace Subject**), real-time halo-free **Background defocus** (`0–100%`), and full-resolution **Export Focus PNG** (`<name>-focus.png`).
 - **High-Resolution Tiled Full-SH 3DGS & Multi-Object Reconstruction:** Isolated CUDA `gs-refine` pipeline (`Fast 1024px`, `High 2560px`, `Full Frame`) with full-frame **MoGe-3**, shifted-intrinsics tiled `gsplat` crop fitting, parallax-matched tiled **Difix3D+**, global + overlapping tiled **Mask2Former** detection (`Vehicles | Street | All`), and stage-batched **SAM 3D Objects**.
 - **Watertight UV-Mapped FlexiCubes Meshes, Native `wgpu` Hybrid 3D & Blender Export:** Decodes watertight **FlexiCubes** `.glb` meshes with `xatlas` `2048×2048` lossless PNG textures (`KHR_materials_unlit`) and per-object fallback `_splat.ply` files. Explore natively in the `wgpu` **Hybrid 3D** tab (`Hybrid | Meshes Only | Street Splats | Fused Splats`, `Unlit Photo | Lit PBR`, wireframe `W`, brightness, raycast picking & hover wireframes, smooth fly-to `F`, 3D Axis Gizmo, **Photo Overlay** `0–100%` / `C`, **Scene Outliner**, per-object `Mesh | Splat | Off` toggles, front-anchored `Length` slider `0.5×–2.5×`). Export optionally to **Blender 3.6–5.3** via `splat_studio.scene_objects.blender_export` (`open_in_blender.py`, headless `.blend`, GUI launch, or combined `hybrid_meshes.glb`, with KIRI 3DGS auto-detection and zero-addon Geometry Nodes point-splat fallback).
+- **Interactive 3D Point-Cloud Globe Showcase (`globe/`):** Standalone static Three.js + GLSL web app (built separately from `desktop/`) featuring a 35,000-dot Natural Earth 110m globe (`earth_dots.bin`), zoomable screen-space regional clustering (`56px`), a 3-level experience (**Globe ↔ Hybrid Glass Location Container with orbital swirl → pin collapse ↔ Full 3D Point Cloud** with LRU-3 caching), offline Python packer CLI (`python -m splat_studio.globe_export` supporting `places.yaml` with EXIF GPS/focal + `MoGe-3` or CPU `--demo`), and a hidden `?director=1` deterministic WebCodecs H.264 MP4 export (`VITE_ENABLE_DIRECTOR=false` removes Director code at build time).
 - **Scene Effects, Multi-Item 3D Props, Cutout/Inpainting & Water Animations:** **3D Light-Source Animation** (SAM 3 + luminance peak detection, volumetric headlight ray cones + crossed axial blades, global/per-light **Ray Speed** `0.00×–4.00×` / `Paused`, lantern glow pulsing, click-to-place editing), **Multi-Item Prompt-to-3D Props** (`Unique 3D` or `Instanced Hero`, additive merging, **Wind Sway** with `Auto | All | None` target chips, non-destructive LaMa + MoGe-3 **Cut out & Inpaint** with **Restore Street** rollback), **GPU Water Animation & 2D Flow Brush** (`Calm Lake`, `Rippling River`, dual-phase `Waterfall Cascade`), and optional isolated **AI Water Flow (`tools/water_flow/`: `Lightricks/LTX-Video` + `torchvision` RAFT)**.
 - **SuperSplat-Parity `wgpu` Viewer, Splat Import & C2 Camera-Path MP4 Export:**
   - Compact `SPV1` streaming format (`GET /api/jobs/{id}/viewer`, default `2,500,000` splat limit) preserving metric XYZ, smallest-3 quaternions, FP16 log-scales, SH degrees `0..3`, Mip-Splatting EWA anti-aliasing, async 65k-bucket log-depth sorting, and **`Framed` | `Free 3D`** navigation (`WASD`/`QE`).
@@ -104,6 +105,8 @@ Pretrained weights downloaded on demand:
 | `splat_studio/layered/` | BiRefNet matting, LaMa inpainting/outpainting, pure-PyTorch MoGe-3/MoGe-2 lifting, depth alignment, SAM 3, SAM 3D Objects & FlexiCubes mesh decoding, `gs-refine` bridge |
 | `splat_studio/scene_objects/` | Global + tiled Mask2Former segmentation, stage-batched SAM 3D extraction, occlusion-aware alignment (`align.py`), Objects Bundle CLI, 20-view 3DGS renderer, `xatlas` UV PNG mesh baking, prop cutout/inpainting, Blender exporter (`blender_export.py`) |
 | `splat_studio/scene_effects/` | Scene effects schema (`effects.json`), light detection, water segmentation/flow, AI water flow bridge, FastAPI `/api/scenes/{ref}/effects*` and `/props/*` routes |
+| `splat_studio/globe_export/` | Offline packer CLI (`places.yaml` + `--demo`) writing `MGP1` cache clouds, quantized `GLP1` web binaries, and `manifest.json` |
+| `globe/` | Standalone static Vite + TypeScript + Three.js 3D point-cloud globe showcase (`?director=1` video export) |
 | `desktop/` | Native Rust **Optical Darkroom** workspace (5 crates: `splat-core`, `splat-render`, `splat-video`, `splat-bridge`, `splat-app`) |
 | `tools/gs_refine/` | Standalone isolated Python 3.10 CLI (`gs-refine`) for full-SH 3DGS optimization |
 | `tools/water_flow/` | Optional isolated Python 3.12 subproject (`LTX-Video` + `RAFT`) for AI water flow extraction |
@@ -112,7 +115,7 @@ Pretrained weights downloaded on demand:
 | `tests/` | Python (`pytest`) verification suite |
 | `LICENSE`, `THIRD_PARTY_NOTICES.md`, `docs/licenses/` | Repository MIT license, third-party model licenses, dataset notices, and BibTeX citations |
 
-## Standalone CLIs (`tools/gs_refine/`, `blender_export.py`)
+## Standalone CLIs (`tools/gs_refine/`, `blender_export.py`, `globe_export`)
 
 ```powershell
 # Sync isolated Python 3.10 CUDA environment for full-SH 3DGS refinement
@@ -126,6 +129,11 @@ uv --directory tools/gs_refine run --no-sync gs-refine ../../photo.jpg --tiled -
 
 # Export/open a hybrid scene in Blender 3.6–5.3 (writes open_in_blender.py; optional --launch, --build-blend, --export-glb)
 uv run --no-sync python -m splat_studio.scene_objects.blender_export ../../out_hybrid --export-glb
+
+# Point-cloud globe: generate CPU demo bundle (or pass places.yaml) and run/build static web app
+uv run --no-sync python -m splat_studio.globe_export --demo -o globe/public/data
+npm --prefix globe run dev
+npm --prefix globe run build
 ```
 
 Note that `uv --directory tools/gs_refine` runs with `tools/gs_refine/` as its working directory, so relative paths like `../../assets/example.webp` resolve relative to `tools/gs_refine/` (or pass absolute paths). Requires a CUDA GPU and `models/big-lama.pt`.
@@ -151,6 +159,11 @@ cargo clippy --workspace --all-targets --manifest-path desktop/Cargo.toml -- -D 
 cargo test --workspace --manifest-path desktop/Cargo.toml
 # Note: on Windows, parallel wgpu/DX12 tests in splat-render can occasionally hit a transient
 # 0xc0000005 access violation; re-run with `-- --test-threads=1` if encountered.
+
+# Standalone 3D point-cloud globe web app
+npm --prefix globe run typecheck
+npm --prefix globe run test
+npm --prefix globe run build
 ```
 
 Where `make` is installed, `make quality` runs root Python formatting, lint, strict type checks, and tests.
@@ -174,6 +187,9 @@ Splat Studio's source code is licensed under the [MIT License](LICENSE). Third-p
 | **RAFT** (`torchvision`) | `tools/water_flow/` | [`pytorch/vision`](https://github.com/pytorch/vision) | BSD-3-Clause | — |
 | **xatlas**, **fast-simplification**, **trimesh** | Mesh baking (`splat_studio/scene_objects/`) | [`jpcy/xatlas`](https://github.com/jpcy/xatlas), [`pyvista/fast-simplification`](https://github.com/pyvista/fast-simplification), [`mikedh/trimesh`](https://github.com/mikedh/trimesh) | MIT | — |
 | **gltf** (Rust), **half** (Rust) | `desktop/` (`splat-render`, `splat-core`) | [`gltf-rs/gltf`](https://github.com/gltf-rs/gltf), [`VoidStarKat/half-rs`](https://github.com/VoidStarKat/half-rs) | MIT / Apache-2.0 | — |
+| **Natural Earth 110m Land** (`earth_dots.bin`) | `globe/` | [`nvkelso/natural-earth-vector`](https://github.com/nvkelso/natural-earth-vector) | Public Domain | See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) |
+| **three**, **mp4-muxer** (JS) | `globe/` | [`mrdoob/three.js`](https://github.com/mrdoob/three.js), [`Vanilagy/mp4-muxer`](https://github.com/Vanilagy/mp4-muxer) | MIT (`mp4-muxer` deprecated upstream in favor of Mediabunny) | See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) |
+| **world-atlas**, **topojson-client** (JS, build-time) | `globe/scripts/generate-earth-dots.mjs` | [`topojson/world-atlas`](https://github.com/topojson/world-atlas), [`topojson/topojson-client`](https://github.com/topojson/topojson-client) | ISC (offline dot generation only) | See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) |
 
 **Waymo Open Dataset Attribution (MoGe-2 & MoGe-3):**
 
