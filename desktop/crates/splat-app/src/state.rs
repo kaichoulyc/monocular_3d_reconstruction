@@ -10,8 +10,9 @@ use std::time::Instant;
 
 use splat_bridge::{BridgeJobOptions, BridgeStatus, ExtractPropsRequest, SamTextInstance};
 use splat_core::{
-    compute_coverage, is_no_subject, saved_at_sort_key, DefocusSettings, Gaussians3D, GrayImage,
-    LoadedAutosave, MaskSettings, PackedScene, RgbImage, Spv1Scene,
+    compute_coverage, is_no_subject, normalize_point_cloud, pair_point_clouds, saved_at_sort_key,
+    DefocusSettings, Gaussians3D, GrayImage, LoadedAutosave, MaskSettings, MorphTarget,
+    PackedScene, PairedPointClouds, PointCloudData, RgbImage, Spv1Scene, CANONICAL_STAGE_DEPTH_M,
 };
 use splat_infer::{ExecutionDevice, PipelineEvent, SceneResult, SegmentResult, StageTiming};
 use splat_models::{
@@ -19,10 +20,11 @@ use splat_models::{
     UserConfig, DEFAULT_PYTHON_BRIDGE_URL,
 };
 use splat_render::{
-    CameraMode, CameraPose, CameraState, FreeCameraState, HybridItemState, HybridRenderSnapshot,
-    HybridShading, HybridViewMode, ObjectDisplayMode, SceneEffects,
+    builtin_point_cloud_presets, CameraMode, CameraPose, CameraState, FreeCameraState,
+    HybridItemState, HybridRenderSnapshot, HybridShading, HybridViewMode, ObjectDisplayMode,
+    PointCloudPreset, SceneEffects,
 };
-use splat_video::ExportVideoOptions;
+use splat_video::{ExportVideoOptions, PointCloudAspectMode, PointCloudExportOptions};
 
 use crate::mask_canvas::{downscale_rgb_preview, union_masks, MaskEditorState};
 
@@ -31,6 +33,13 @@ pub const DEFAULT_SPLAT_LIMIT: usize = 1_000_000;
 
 /// Maximum edge length in pixels for sidebar/viewport photo preview thumbnails.
 pub const PREVIEW_MAX_EDGE: u32 = 1400;
+
+/// Default long-edge resolution for single-pass MoGe-3 / MoGe-2 point-cloud extraction.
+pub const DEFAULT_POINT_CLOUD_EXTRACT_EDGE: u32 = 1024;
+
+/// Slot index constants for the Path 2 two-photo point-cloud transition studio.
+pub const POINT_CLOUD_SLOT_A: u8 = 0;
+pub const POINT_CLOUD_SLOT_B: u8 = 1;
 
 /// Built-in sample image (`web/assets/example.webp`) embedded directly into the desktop binary.
 pub const EXAMPLE_WEBP_BYTES: &[u8] = include_bytes!("../../../../web/assets/example.webp");
@@ -54,7 +63,7 @@ pub enum StageView {
     Viewport3D,
 }
 
-/// Unified Optical Darkroom viewport tab (`1`–`4`).
+/// Unified Optical Darkroom viewport tab (`1`–`5`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ViewTab {
     #[default]
@@ -62,6 +71,7 @@ pub enum ViewTab {
     Mask,
     Scene,
     Hybrid,
+    PointCloud,
 }
 
 /// Source entry kind in the LeftDock multi-source list.
@@ -189,6 +199,171 @@ impl Default for HybridUiState {
     }
 }
 
+/// One loaded or loading photo slot in the Path 2 Point Cloud transition studio.
+#[derive(Debug, Clone, Default)]
+pub struct PointCloudSlot {
+    pub label: String,
+    pub source_path: Option<PathBuf>,
+    pub cloud: Option<Arc<PointCloudData>>,
+    pub model_tag: Option<u32>,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
+/// Persistent UI state for the Path 2 Point Cloud presentation and transition studio.
+#[derive(Debug, Clone)]
+pub struct PointCloudUiState {
+    pub slot_a: PointCloudSlot,
+    pub slot_b: PointCloudSlot,
+    pub paired: Option<Arc<PairedPointClouds>>,
+    pub pair_revision: u64,
+    pub preset: PointCloudPreset,
+    pub saved_presets: Vec<PointCloudPreset>,
+    pub playing: bool,
+    pub progress: f32,
+    pub time_s: f32,
+    pub duration_s: f32,
+    pub start_hold_s: f32,
+    pub end_hold_s: f32,
+    pub fps: u32,
+    pub max_edge: u32,
+    pub aspect_mode: PointCloudAspectMode,
+    pub camera: FreeCameraState,
+    pub camera_override: bool,
+}
+
+impl Default for PointCloudUiState {
+    fn default() -> Self {
+        Self {
+            slot_a: PointCloudSlot {
+                label: "Photo A".to_string(),
+                ..Default::default()
+            },
+            slot_b: PointCloudSlot {
+                label: "Photo B".to_string(),
+                ..Default::default()
+            },
+            paired: None,
+            pair_revision: 0,
+            preset: PointCloudPreset::default(),
+            saved_presets: builtin_point_cloud_presets(),
+            playing: false,
+            progress: 0.0,
+            time_s: 0.0,
+            duration_s: 4.0,
+            start_hold_s: 0.0,
+            end_hold_s: 0.0,
+            fps: 30,
+            max_edge: 1920,
+            aspect_mode: PointCloudAspectMode::MatchA,
+            camera: FreeCameraState {
+                target: [0.0, 0.0, CANONICAL_STAGE_DEPTH_M],
+                distance: CANONICAL_STAGE_DEPTH_M,
+                yaw: 0.0,
+                pitch: 0.0,
+                fov_deg: 45.0,
+            },
+            camera_override: false,
+        }
+    }
+}
+
+fn ensure_normalized_cloud(cloud: &PointCloudData) -> Result<PointCloudData, String> {
+    if (cloud.center_depth_m - CANONICAL_STAGE_DEPTH_M).abs() <= 1e-4 {
+        return Ok(cloud.clone());
+    }
+    normalize_point_cloud(cloud).map_err(|e| e.to_string())
+}
+
+impl PointCloudUiState {
+    /// Return a mutable reference to slot A (`0`) or slot B (`1`).
+    pub fn slot_mut(&mut self, slot_index: u8) -> Option<&mut PointCloudSlot> {
+        match slot_index {
+            POINT_CLOUD_SLOT_A => Some(&mut self.slot_a),
+            POINT_CLOUD_SLOT_B => Some(&mut self.slot_b),
+            _ => None,
+        }
+    }
+
+    /// Normalize and pair slot A (with optional slot B, or A→A for single-cloud mode).
+    pub fn recompute_paired_clouds(&mut self) -> Result<(), String> {
+        let Some(cloud_a) = self.slot_a.cloud.as_deref() else {
+            if self.paired.is_some() {
+                self.paired = None;
+                self.pair_revision = self.pair_revision.wrapping_add(1);
+            }
+            return Ok(());
+        };
+        let result = (|| -> Result<PairedPointClouds, String> {
+            let norm_a = ensure_normalized_cloud(cloud_a)?;
+            let norm_b = match self.slot_b.cloud.as_deref() {
+                Some(cloud_b) => ensure_normalized_cloud(cloud_b)?,
+                None => norm_a.clone(),
+            };
+            pair_point_clouds(
+                &norm_a,
+                &MorphTarget::Cloud(norm_b),
+                self.preset.pairing,
+                self.preset.point_budget,
+            )
+            .map_err(|e| e.to_string())
+        })();
+        match result {
+            Ok(paired) => {
+                self.paired = Some(Arc::new(paired));
+                self.pair_revision = self.pair_revision.wrapping_add(1);
+                Ok(())
+            }
+            Err(err) => {
+                self.paired = None;
+                self.pair_revision = self.pair_revision.wrapping_add(1);
+                self.slot_a.error = Some(err.clone());
+                Err(err)
+            }
+        }
+    }
+
+    /// Return a non-fatal reminder when Photo A and Photo B aspect ratios differ by > 2%.
+    pub fn aspect_mismatch_warning(&self) -> Option<String> {
+        let (Some(a), Some(b)) = (self.slot_a.cloud.as_deref(), self.slot_b.cloud.as_deref())
+        else {
+            return None;
+        };
+        if a.width == 0 || a.height == 0 || b.width == 0 || b.height == 0 {
+            return None;
+        }
+        let ar_a = f64::from(a.width) / f64::from(a.height);
+        let ar_b = f64::from(b.width) / f64::from(b.height);
+        let rel_diff = (ar_a - ar_b).abs() / ar_a.max(ar_b);
+        if rel_diff <= 0.02 {
+            return None;
+        }
+        Some(format!(
+            "Aspect ratios differ by {:.1}% (A: {}×{}, B: {}×{}) — match the target clip's aspect ratio in your NLE or export settings.",
+            rel_diff * 100.0,
+            a.width,
+            a.height,
+            b.width,
+            b.height,
+        ))
+    }
+
+    /// Resolve a preset by name across saved/built-in presets, falling back to active or default.
+    pub fn resolve_preset_by_name(&self, name: &str) -> PointCloudPreset {
+        if let Some(found) = self
+            .saved_presets
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(name))
+        {
+            return found.clone();
+        }
+        if self.preset.name.eq_ignore_ascii_case(name) {
+            return self.preset.clone();
+        }
+        PointCloudPreset::default()
+    }
+}
+
 /// Long-running background job currently executing on the worker thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTask {
@@ -289,8 +464,26 @@ pub enum WorkerCommand {
         snapshot: Box<HybridRenderSnapshot>,
         home_pose: Option<CameraPose>,
         photo_path: Option<PathBuf>,
+        point_cloud_preset: Option<PointCloudPreset>,
+        source_photo_path: Option<PathBuf>,
         out_path: PathBuf,
         opts: ExportVideoOptions,
+    },
+    ExtractPointCloudSlot {
+        slot_index: u8,
+        path: PathBuf,
+        max_edge: u32,
+        bridge_url: Option<String>,
+        compute_device: ComputeDevice,
+    },
+    LoadPointCloudPresets,
+    SavePointCloudPreset(PointCloudPreset),
+    DeletePointCloudPreset(String),
+    ExportPointCloudMp4 {
+        paired: Arc<PairedPointClouds>,
+        has_slot_b: bool,
+        out_path: PathBuf,
+        opts: PointCloudExportOptions,
     },
     ProbePythonBridge {
         url: String,
@@ -543,6 +736,17 @@ pub enum WorkerEvent {
         done_busy: bool,
     },
     LocalFlowMapSaved,
+    PointCloudSlotReady {
+        slot_index: u8,
+        source_path: PathBuf,
+        cloud: Arc<PointCloudData>,
+        model_tag: u32,
+    },
+    PointCloudSlotFailed {
+        slot_index: u8,
+        error: String,
+    },
+    PointCloudPresetsLoaded(Vec<PointCloudPreset>),
     TaskCancelled(ActiveTask),
     TaskFailed {
         task: ActiveTask,
@@ -609,6 +813,7 @@ pub struct AppState {
     pub full_export_meshes: bool,
     pub full_object_preset: String,
     pub hybrid_ui: HybridUiState,
+    pub point_cloud_ui: PointCloudUiState,
     pub video_options: ExportVideoOptions,
     pub video_source_hybrid: bool,
     pub camera_preview_active: bool,
@@ -706,6 +911,7 @@ impl AppState {
             full_export_meshes: true,
             full_object_preset: "vehicles".to_string(),
             hybrid_ui: HybridUiState::default(),
+            point_cloud_ui: PointCloudUiState::default(),
             video_options: ExportVideoOptions::default(),
             video_source_hybrid: false,
             camera_preview_active: false,
@@ -1007,6 +1213,7 @@ impl AppState {
             ViewTab::Mask => self.has_mask(),
             ViewTab::Scene => self.has_scene(),
             ViewTab::Hybrid => self.has_hybrid(),
+            ViewTab::PointCloud => true,
         };
         if !allowed {
             return false;
@@ -1027,7 +1234,7 @@ impl AppState {
                     }
                 }
                 ViewTab::Mask => StageView::MaskEditor,
-                ViewTab::Scene | ViewTab::Hybrid => StageView::Viewport3D,
+                ViewTab::Scene | ViewTab::Hybrid | ViewTab::PointCloud => StageView::Viewport3D,
             };
         }
         true
@@ -2157,6 +2364,45 @@ impl AppState {
             WorkerEvent::LocalFlowMapSaved => {
                 self.hybrid_ui.flow_map_rev = self.hybrid_ui.flow_map_rev.wrapping_add(1);
             }
+            WorkerEvent::PointCloudSlotReady {
+                slot_index,
+                source_path,
+                cloud,
+                model_tag,
+            } => {
+                if let Some(slot) = self.point_cloud_ui.slot_mut(slot_index) {
+                    slot.source_path = Some(source_path);
+                    slot.cloud = Some(cloud);
+                    slot.model_tag = Some(model_tag);
+                    slot.loading = false;
+                    slot.error = None;
+                }
+                let pair_err = self.point_cloud_ui.recompute_paired_clouds().err();
+                let engine_lbl = if model_tag == 3 {
+                    "MoGe-3 CUDA"
+                } else {
+                    "MoGe-2 Local"
+                };
+                let slot_lbl = if slot_index == POINT_CLOUD_SLOT_B {
+                    "B"
+                } else {
+                    "A"
+                };
+                self.status_message = match pair_err {
+                    Some(err) => format!("Point cloud pairing failed: {err}"),
+                    None => format!("Point cloud {slot_lbl} ready ({engine_lbl})."),
+                };
+            }
+            WorkerEvent::PointCloudSlotFailed { slot_index, error } => {
+                if let Some(slot) = self.point_cloud_ui.slot_mut(slot_index) {
+                    slot.loading = false;
+                    slot.error = Some(error.clone());
+                }
+                self.status_message = format!("Point cloud extraction failed: {error}");
+            }
+            WorkerEvent::PointCloudPresetsLoaded(presets) => {
+                self.point_cloud_ui.saved_presets = presets;
+            }
             WorkerEvent::TaskCancelled(task) => {
                 self.busy_task = None;
                 self.biref_busy = false;
@@ -2541,5 +2787,194 @@ mod tests {
         state.hybrid_ui.flow_map_rev = u64::MAX;
         state.handle_worker_event(WorkerEvent::LocalFlowMapSaved);
         assert_eq!(state.hybrid_ui.flow_map_rev, 0);
+    }
+
+    fn make_test_cloud(
+        width: u32,
+        height: u32,
+        center_depth_m: f32,
+        model_tag: u32,
+    ) -> PointCloudData {
+        PointCloudData {
+            width,
+            height,
+            focal_px: width.max(height) as f32,
+            center_depth_m,
+            model_tag,
+            flags: 0,
+            points: vec![
+                splat_core::PointCloudPoint {
+                    pos: [0.0, 0.0, center_depth_m],
+                    rgb: [120, 140, 160],
+                    edge_weight: 10,
+                    normal: [0, 0, -127],
+                },
+                splat_core::PointCloudPoint {
+                    pos: [0.5, -0.25, center_depth_m * 1.5],
+                    rgb: [200, 180, 160],
+                    edge_weight: 200,
+                    normal: [0, 0, -127],
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn test_view_tab_point_cloud_switching_and_reset_preserves_presets() {
+        let mut state = AppState::new();
+        assert!(state.switch_view_tab(ViewTab::PointCloud));
+        assert_eq!(state.view_tab, ViewTab::PointCloud);
+
+        let custom_preset = PointCloudPreset {
+            name: "Studio Custom".to_string(),
+            point_budget: 8,
+            ..Default::default()
+        };
+        state.point_cloud_ui.preset = custom_preset.clone();
+        state.point_cloud_ui.saved_presets = vec![custom_preset.clone()];
+        state.point_cloud_ui.duration_s = 7.5;
+        state.point_cloud_ui.fps = 60;
+        state.point_cloud_ui.aspect_mode = PointCloudAspectMode::Ratio16x9;
+        state.point_cloud_ui.slot_a = PointCloudSlot {
+            label: "Photo A".to_string(),
+            source_path: Some(PathBuf::from("a.jpg")),
+            cloud: Some(Arc::new(make_test_cloud(1280, 720, 4.0, 3))),
+            model_tag: Some(3),
+            loading: false,
+            error: None,
+        };
+        state
+            .point_cloud_ui
+            .recompute_paired_clouds()
+            .expect("single-cloud pairing should succeed");
+        let rev_before = state.point_cloud_ui.pair_revision;
+        assert!(state.point_cloud_ui.paired.is_some());
+
+        state.reset_scene_state();
+
+        assert_eq!(state.point_cloud_ui.preset.name, "Studio Custom");
+        assert_eq!(state.point_cloud_ui.saved_presets, vec![custom_preset]);
+        assert!((state.point_cloud_ui.duration_s - 7.5).abs() < 1e-6);
+        assert_eq!(state.point_cloud_ui.fps, 60);
+        assert_eq!(
+            state.point_cloud_ui.aspect_mode,
+            PointCloudAspectMode::Ratio16x9
+        );
+        assert_eq!(
+            state.point_cloud_ui.slot_a.source_path,
+            Some(PathBuf::from("a.jpg"))
+        );
+        assert_eq!(state.point_cloud_ui.slot_a.model_tag, Some(3));
+        assert_eq!(state.point_cloud_ui.pair_revision, rev_before);
+        assert!(state.point_cloud_ui.paired.is_some());
+
+        // Worker preset & slot events update state cleanly.
+        let loaded_preset = PointCloudPreset {
+            name: "Loaded".to_string(),
+            ..Default::default()
+        };
+        state.handle_worker_event(WorkerEvent::PointCloudPresetsLoaded(vec![
+            loaded_preset.clone()
+        ]));
+        assert_eq!(state.point_cloud_ui.saved_presets, vec![loaded_preset]);
+
+        state.point_cloud_ui.slot_b.loading = true;
+        state.handle_worker_event(WorkerEvent::PointCloudSlotFailed {
+            slot_index: 1,
+            error: "boom".to_string(),
+        });
+        assert!(!state.point_cloud_ui.slot_b.loading);
+        assert_eq!(state.point_cloud_ui.slot_b.error.as_deref(), Some("boom"));
+
+        state.handle_worker_event(WorkerEvent::PointCloudSlotReady {
+            slot_index: 1,
+            source_path: PathBuf::from("b.jpg"),
+            cloud: Arc::new(make_test_cloud(640, 480, 2.0, 2)),
+            model_tag: 2,
+        });
+        assert_eq!(state.point_cloud_ui.slot_b.model_tag, Some(2));
+        assert!(state.point_cloud_ui.slot_b.error.is_none());
+        assert!(state.point_cloud_ui.pair_revision > rev_before);
+    }
+
+    #[test]
+    fn test_recompute_paired_clouds_supports_single_cloud_and_ab_pair() {
+        let mut ui_state = PointCloudUiState::default();
+        ui_state.preset.point_budget = 6;
+        assert!(ui_state.recompute_paired_clouds().is_ok());
+        assert!(ui_state.paired.is_none());
+
+        // Single cloud A (unnormalized center_depth_m = 6.0).
+        ui_state.slot_a.cloud = Some(Arc::new(make_test_cloud(800, 600, 6.0, 3)));
+        ui_state
+            .recompute_paired_clouds()
+            .expect("single cloud A should pair");
+        let rev_single = ui_state.pair_revision;
+        assert!(rev_single > 0);
+        let single = ui_state.paired.as_ref().expect("single pair present");
+        assert_eq!(single.count, 6);
+        assert_eq!(single.width_a, 800);
+        assert_eq!(single.height_a, 600);
+        assert_eq!(single.width_b, 800);
+        assert_eq!(single.height_b, 600);
+        // SpatialGrid reorders by Morton code, so check all normalized depths (6.0 -> 3.0, 9.0 -> 4.5).
+        assert!(single
+            .a_pos_edge
+            .iter()
+            .any(|p| (p[2] - splat_core::CANONICAL_STAGE_DEPTH_M).abs() < 1e-4));
+        assert!(single
+            .a_pos_edge
+            .iter()
+            .all(|p| (p[2] - 3.0).abs() < 1e-4 || (p[2] - 4.5).abs() < 1e-4));
+
+        // A -> B pair (distinct dims and unnormalized depth = 12.0).
+        ui_state.slot_b.cloud = Some(Arc::new(make_test_cloud(640, 360, 12.0, 2)));
+        ui_state
+            .recompute_paired_clouds()
+            .expect("A->B clouds should pair");
+        assert!(ui_state.pair_revision > rev_single);
+        let ab = ui_state.paired.as_ref().expect("A->B pair present");
+        assert_eq!(ab.count, 6);
+        assert_eq!(ab.width_a, 800);
+        assert_eq!(ab.width_b, 640);
+        assert_eq!(ab.height_b, 360);
+        assert!(ab
+            .b_pos_edge
+            .iter()
+            .any(|p| (p[2] - splat_core::CANONICAL_STAGE_DEPTH_M).abs() < 1e-4));
+        assert!(ab
+            .b_pos_edge
+            .iter()
+            .all(|p| (p[2] - 3.0).abs() < 1e-4 || (p[2] - 4.5).abs() < 1e-4));
+
+        // Clearing A clears paired output and bumps revision.
+        let rev_ab = ui_state.pair_revision;
+        ui_state.slot_a.cloud = None;
+        assert!(ui_state.recompute_paired_clouds().is_ok());
+        assert!(ui_state.paired.is_none());
+        assert!(ui_state.pair_revision > rev_ab);
+    }
+
+    #[test]
+    fn test_aspect_mismatch_warning_triggers_above_2_percent() {
+        let mut ui_state = PointCloudUiState::default();
+        ui_state.slot_a.cloud = Some(Arc::new(make_test_cloud(1000, 1000, 3.0, 3)));
+        assert!(ui_state.aspect_mismatch_warning().is_none());
+
+        ui_state.slot_b.cloud = Some(Arc::new(make_test_cloud(1010, 1000, 3.0, 3)));
+        assert!(ui_state.aspect_mismatch_warning().is_none());
+
+        ui_state.slot_b.cloud = Some(Arc::new(make_test_cloud(1020, 1000, 3.0, 3)));
+        assert!(ui_state.aspect_mismatch_warning().is_none());
+
+        ui_state.slot_b.cloud = Some(Arc::new(make_test_cloud(1030, 1000, 3.0, 3)));
+        let warn = ui_state
+            .aspect_mismatch_warning()
+            .expect("should warn when aspect ratio differs by > 2%");
+        assert!(warn.contains("aspect") || warn.contains("Aspect"));
+
+        // Symmetry check: swapping A and B still warns.
+        std::mem::swap(&mut ui_state.slot_a, &mut ui_state.slot_b);
+        assert!(ui_state.aspect_mismatch_warning().is_some());
     }
 }

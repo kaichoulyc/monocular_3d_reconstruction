@@ -90,6 +90,8 @@ impl SplatStudioApp {
             apply_optical_darkroom_theme(&cc.egui_ctx, state.theme, state.accent);
         }
         state.busy_task = Some(ActiveTask::CheckingModels);
+        // Queue preset loading before model checks so active_cancel stays bound to CheckOrDownloadModels.
+        worker.send(WorkerCommand::LoadPointCloudPresets);
         worker.send(WorkerCommand::CheckOrDownloadModels {
             skip_auto_download_if_bridge_ready: true,
         });

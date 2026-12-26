@@ -19,20 +19,26 @@ use splat_bridge::{
 };
 use splat_core::{
     autosave_scene, convert_splat_bytes_to_spv1, export_metric_ply, import_scene_file,
-    list_autosaves, load_autosave_folder, read_image, read_image_bytes, render_focus_png_bytes,
-    resolve_autosave_dir, saved_at_sort_key, validate_autosave_folder_name,
-    validate_image_header as core_validate_image_header, AutosaveWriteRequest, DefocusSettings,
-    GrayImage, LoadedAutosave, MaskSettings, RgbImage, Spv1Scene, DEFAULT_SPV1_LIMIT,
+    list_autosaves, load_autosave_folder, lookup_cached_mgp1, normalize_point_cloud,
+    pair_point_clouds, point_cloud_cache_hash, read_image, read_image_bytes,
+    render_focus_png_bytes, resolve_autosave_dir, saved_at_sort_key, validate_autosave_folder_name,
+    validate_image_header as core_validate_image_header, write_mgp1_atomic, AutosaveWriteRequest,
+    DefocusSettings, GrayImage, LoadedAutosave, MaskSettings, MorphTarget, PointCloudData,
+    RgbImage, Spv1Scene, DEFAULT_SPV1_LIMIT,
 };
 use splat_infer::{InferError, InferenceEngine, StageTiming};
 use splat_models::{
     ComputeDevice, DownloadProgress, ModelError, ModelId, ModelState, ModelStore, UserConfig,
 };
 use splat_render::{
-    create_headless_device, CameraPose, HybridRenderSnapshot, HybridRenderer, SceneEffects,
+    create_headless_device, CameraPose, HybridRenderSnapshot, HybridRenderer, IntroTransitionMode,
+    OutroTransitionMode, PointCloudPreset, PointCloudPresetStore, PointCloudRenderer, SceneEffects,
     SplatRenderer,
 };
-use splat_video::{export_camera_path_mp4, export_hybrid_mp4, VideoError};
+use splat_video::{
+    export_camera_path_mp4, export_hybrid_mp4_with_bookends, export_point_cloud_mp4,
+    HybridPointCloudBookend, PointCloudExportOptions, VideoError,
+};
 
 use crate::bridge_launcher::{
     parse_local_bridge_target, read_log_tail, resolve_backend_launch_spec,
@@ -41,8 +47,18 @@ use crate::bridge_launcher::{
 use crate::mask_canvas::downscale_rgb_preview;
 use crate::state::{
     ActiveTask, AppMode, ExportKind, SavedSceneEntry, SavedSceneOrigin, WorkerCommand, WorkerEvent,
-    DEFAULT_SPLAT_LIMIT, EXAMPLE_WEBP_BYTES, PREVIEW_MAX_EDGE,
+    DEFAULT_POINT_CLOUD_EXTRACT_EDGE, DEFAULT_SPLAT_LIMIT, EXAMPLE_WEBP_BYTES, PREVIEW_MAX_EDGE,
 };
+
+const POINTCLOUD_MIN_EDGE: u32 = 256;
+const POINTCLOUD_MAX_EDGE: u32 = 1536;
+const AUTOSAVE_SOURCE_CANDIDATES: &[&str] = &[
+    "source.jpg",
+    "source.jpeg",
+    "source.png",
+    "source.webp",
+    "source.img",
+];
 
 /// Fast header-only validation rejecting unsupported formats and >32 MP photos before queuing.
 pub fn validate_image_header(path: &Path) -> Result<(u32, u32), String> {
@@ -145,6 +161,14 @@ fn resolve_data_dir() -> PathBuf {
 
 fn autosaves_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("autosaves")
+}
+
+fn point_cloud_cache_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("point_clouds")
+}
+
+fn point_cloud_presets_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("point_cloud_presets")
 }
 
 fn dev_installer_candidate_dirs() -> Vec<PathBuf> {
@@ -481,16 +505,73 @@ fn worker_loop(
                 snapshot,
                 home_pose,
                 photo_path,
+                point_cloud_preset,
+                source_photo_path,
                 out_path,
                 opts,
             } => handle_export_hybrid_mp4(
                 gpu.as_ref(),
+                &data_dir,
                 &scene_json_path,
                 &snapshot,
                 home_pose,
                 photo_path.as_deref(),
+                point_cloud_preset,
+                source_photo_path.as_deref(),
                 &out_path,
                 opts,
+                &emit,
+                &cancel,
+            ),
+            WorkerCommand::ExtractPointCloudSlot {
+                slot_index,
+                path,
+                max_edge,
+                bridge_url,
+                compute_device,
+            } => handle_extract_point_cloud_slot(
+                slot_index,
+                &path,
+                max_edge,
+                bridge_url.as_deref(),
+                compute_device,
+                &data_dir,
+                &emit,
+                &cancel,
+            ),
+            WorkerCommand::LoadPointCloudPresets => {
+                let presets = PointCloudPresetStore::list_all(&point_cloud_presets_dir(&data_dir));
+                emit(WorkerEvent::PointCloudPresetsLoaded(presets));
+            }
+            WorkerCommand::SavePointCloudPreset(preset) => {
+                let dir = point_cloud_presets_dir(&data_dir);
+                match PointCloudPresetStore::save_preset(&dir, &preset) {
+                    Ok(_) => emit(WorkerEvent::PointCloudPresetsLoaded(
+                        PointCloudPresetStore::list_all(&dir),
+                    )),
+                    Err(e) => emit(WorkerEvent::ConfigSaveFailed(e.to_string())),
+                }
+            }
+            WorkerCommand::DeletePointCloudPreset(name) => {
+                let dir = point_cloud_presets_dir(&data_dir);
+                match PointCloudPresetStore::delete_preset(&dir, &name) {
+                    Ok(()) => emit(WorkerEvent::PointCloudPresetsLoaded(
+                        PointCloudPresetStore::list_all(&dir),
+                    )),
+                    Err(e) => emit(WorkerEvent::ConfigSaveFailed(e.to_string())),
+                }
+            }
+            WorkerCommand::ExportPointCloudMp4 {
+                paired,
+                has_slot_b,
+                out_path,
+                opts,
+            } => handle_export_point_cloud_mp4(
+                gpu.as_ref(),
+                &paired,
+                has_slot_b,
+                &out_path,
+                &opts,
                 &emit,
                 &cancel,
             ),
@@ -2004,13 +2085,365 @@ fn handle_export_camera_path_mp4(
     );
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedPointCloudSource {
+    pub image_bytes: Vec<u8>,
+    pub filename: String,
+    pub warning: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvePointCloudParams<'a> {
+    pub cache_dir: &'a Path,
+    pub image_bytes: &'a [u8],
+    pub filename: &'a str,
+    pub max_edge: u32,
+    pub bridge_url: Option<&'a str>,
+    pub compute_device: ComputeDevice,
+}
+
+#[derive(Debug)]
+pub(crate) enum PointCloudExtractError {
+    Cancelled,
+    Failed(String),
+}
+
+fn find_autosave_source_photo(autosave_dir: &Path) -> Option<PathBuf> {
+    AUTOSAVE_SOURCE_CANDIDATES
+        .iter()
+        .map(|name| autosave_dir.join(name))
+        .find(|p| p.is_file())
+}
+
+fn encode_rgb_png_bytes(rgb: &RgbImage) -> Result<Vec<u8>, String> {
+    use image::ImageEncoder;
+    let expected = (rgb.width as usize)
+        .checked_mul(rgb.height as usize)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or_else(|| "preview image dimensions overflowed".to_string())?;
+    if rgb.width == 0 || rgb.height == 0 || rgb.data.len() < expected {
+        return Err("preview image buffer is empty or truncated".to_string());
+    }
+    let mut out = Vec::new();
+    image::codecs::png::PngEncoder::new(std::io::Cursor::new(&mut out))
+        .write_image(
+            &rgb.data[..expected],
+            rgb.width,
+            rgb.height,
+            image::ExtendedColorType::Rgb8,
+        )
+        .map_err(|e| format!("failed to encode preview photo PNG: {e}"))?;
+    Ok(out)
+}
+
+fn resolve_autosave_source_from_scene_json(scene_json_path: &Path) -> Option<PathBuf> {
+    let scene_dir = scene_json_path.parent()?;
+    if let Some(found) = find_autosave_source_photo(scene_dir) {
+        return Some(found);
+    }
+    if scene_dir.file_name().and_then(|n| n.to_str()) == Some("hybrid") {
+        if let Some(parent) = scene_dir.parent() {
+            return find_autosave_source_photo(parent);
+        }
+    }
+    None
+}
+
+/// Resolve raw image bytes for Path 1 point-cloud extraction:
+/// explicit `source_photo_path` → autosave `source.*` → `fallback_rgb` (with non-fatal warning).
+pub(crate) fn resolve_point_cloud_source(
+    source_photo_path: Option<&Path>,
+    scene_json_path: &Path,
+    fallback_rgb: Option<&RgbImage>,
+) -> Result<ResolvedPointCloudSource, String> {
+    if let Some(path) = source_photo_path.filter(|p| p.is_file()) {
+        match fs::read(path) {
+            Ok(image_bytes) => {
+                let filename = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("photo.jpg")
+                    .to_string();
+                return Ok(ResolvedPointCloudSource {
+                    image_bytes,
+                    filename,
+                    warning: None,
+                });
+            }
+            Err(err) => {
+                eprintln!(
+                    "[point-cloud] failed to read source photo {}: {err}",
+                    path.display()
+                );
+            }
+        }
+    }
+    if let Some(path) = resolve_autosave_source_from_scene_json(scene_json_path) {
+        if let Ok(image_bytes) = fs::read(&path) {
+            let filename = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("source.jpg")
+                .to_string();
+            return Ok(ResolvedPointCloudSource {
+                image_bytes,
+                filename,
+                warning: None,
+            });
+        }
+    }
+    if let Some(rgb) = fallback_rgb {
+        let image_bytes = encode_rgb_png_bytes(rgb)?;
+        let warning =
+            "Source photo unavailable; extracted point cloud from preview image.".to_string();
+        return Ok(ResolvedPointCloudSource {
+            image_bytes,
+            filename: "preview.png".to_string(),
+            warning: Some(warning),
+        });
+    }
+    Err("No source photo available for point-cloud bookend extraction.".to_string())
+}
+
+fn cache_and_return_normalized(
+    cache_dir: &Path,
+    hash16: &str,
+    max_edge: u32,
+    raw: &PointCloudData,
+) -> Result<PointCloudData, PointCloudExtractError> {
+    let normalized =
+        normalize_point_cloud(raw).map_err(|e| PointCloudExtractError::Failed(e.to_string()))?;
+    if let Err(err) = write_mgp1_atomic(cache_dir, hash16, max_edge, &normalized) {
+        eprintln!("[point-cloud] failed to write MGP1 cache: {err}");
+    }
+    Ok(normalized)
+}
+
+/// Resolve a normalized point cloud using `m3`-first disk cache lookup, optional
+/// Python/CUDA MoGe-3 bridge extraction, and offline local ONNX MoGe-2 fallback.
+pub(crate) fn resolve_or_extract_point_cloud(
+    params: &ResolvePointCloudParams<'_>,
+    cancel: &AtomicBool,
+) -> Result<PointCloudData, PointCloudExtractError> {
+    let max_edge = params
+        .max_edge
+        .clamp(POINTCLOUD_MIN_EDGE, POINTCLOUD_MAX_EDGE);
+    let hash16 = point_cloud_cache_hash(params.image_bytes);
+    if let Some(cached) = lookup_cached_mgp1(params.cache_dir, &hash16, max_edge) {
+        if let Ok(normalized) = normalize_point_cloud(&cached) {
+            return Ok(normalized);
+        }
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(PointCloudExtractError::Cancelled);
+    }
+
+    let mut bridge_error: Option<String> = None;
+    if let Some(url) = params.bridge_url.map(str::trim).filter(|u| !u.is_empty()) {
+        if let Ok(client) = BridgeClient::new(url) {
+            if client.check_status().is_ok_and(|s| s.ready) {
+                match client.extract_moge3_point_cloud(
+                    params.image_bytes.to_vec(),
+                    params.filename,
+                    max_edge,
+                ) {
+                    Ok(raw) => {
+                        return cache_and_return_normalized(
+                            params.cache_dir,
+                            &hash16,
+                            max_edge,
+                            &raw,
+                        );
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "[point-cloud] MoGe-3 bridge extraction failed, falling back to local MoGe-2: {err}"
+                        );
+                        bridge_error = Some(err.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err(PointCloudExtractError::Cancelled);
+    }
+    let (rgb, focal_px) = read_image_bytes(params.image_bytes)
+        .map_err(|e| PointCloudExtractError::Failed(format!("Failed to decode photo: {e}")))?;
+    let store = open_store().map_err(PointCloudExtractError::Failed)?;
+    let engine = InferenceEngine::new(store).with_compute_device(params.compute_device);
+    match engine.extract_moge2_point_cloud(&rgb, focal_px, max_edge, cancel) {
+        Ok(raw) => cache_and_return_normalized(params.cache_dir, &hash16, max_edge, &raw),
+        Err(InferError::Cancelled) => Err(PointCloudExtractError::Cancelled),
+        Err(err) => {
+            let msg = match bridge_error {
+                Some(b_err) => {
+                    format!("MoGe-3 bridge failed ({b_err}) and local MoGe-2 failed: {err}")
+                }
+                None => format!("Local MoGe-2 extraction failed: {err}"),
+            };
+            Err(PointCloudExtractError::Failed(msg))
+        }
+    }
+}
+
+fn resolve_point_cloud_preset_for_export(
+    data_dir: &Path,
+    preset_name: &str,
+    supplied: Option<PointCloudPreset>,
+) -> PointCloudPreset {
+    if let Some(p) = supplied {
+        if p.name.eq_ignore_ascii_case(preset_name) {
+            return p;
+        }
+        return PointCloudPresetStore::list_all(&point_cloud_presets_dir(data_dir))
+            .into_iter()
+            .find(|cand| cand.name.eq_ignore_ascii_case(preset_name))
+            .unwrap_or(p);
+    }
+    PointCloudPresetStore::list_all(&point_cloud_presets_dir(data_dir))
+        .into_iter()
+        .find(|cand| cand.name.eq_ignore_ascii_case(preset_name))
+        .unwrap_or_default()
+}
+
+fn vertical_fov_deg_from_focal(height: u32, focal_px: f32) -> f32 {
+    if height == 0 || !focal_px.is_finite() || focal_px <= 0.0 {
+        return 45.0;
+    }
+    (2.0 * (height as f32 * 0.5 / focal_px).atan())
+        .to_degrees()
+        .clamp(5.0, 140.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_extract_point_cloud_slot(
+    slot_index: u8,
+    path: &Path,
+    max_edge: u32,
+    bridge_url: Option<&str>,
+    compute_device: ComputeDevice,
+    data_dir: &Path,
+    emit: &(dyn Fn(WorkerEvent) + Sync),
+    cancel: &AtomicBool,
+) {
+    let image_bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            emit(WorkerEvent::PointCloudSlotFailed {
+                slot_index,
+                error: format!("Failed to read {}: {err}", path.display()),
+            });
+            return;
+        }
+    };
+    let filename = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("photo.jpg");
+    let cache_dir = point_cloud_cache_dir(data_dir);
+    match resolve_or_extract_point_cloud(
+        &ResolvePointCloudParams {
+            cache_dir: &cache_dir,
+            image_bytes: &image_bytes,
+            filename,
+            max_edge,
+            bridge_url,
+            compute_device,
+        },
+        cancel,
+    ) {
+        Ok(cloud) => {
+            let model_tag = cloud.model_tag;
+            emit(WorkerEvent::PointCloudSlotReady {
+                slot_index,
+                source_path: path.to_path_buf(),
+                cloud: Arc::new(cloud),
+                model_tag,
+            });
+        }
+        Err(PointCloudExtractError::Cancelled) => emit(WorkerEvent::PointCloudSlotFailed {
+            slot_index,
+            error: "Point-cloud extraction cancelled.".to_string(),
+        }),
+        Err(PointCloudExtractError::Failed(error)) => {
+            emit(WorkerEvent::PointCloudSlotFailed { slot_index, error });
+        }
+    }
+}
+
+fn handle_export_point_cloud_mp4(
+    gpu: Option<&(wgpu::Device, wgpu::Queue)>,
+    paired: &splat_core::PairedPointClouds,
+    has_slot_b: bool,
+    out_path: &Path,
+    opts: &PointCloudExportOptions,
+    emit: &(dyn Fn(WorkerEvent) + Sync),
+    cancel: &AtomicBool,
+) {
+    let owned_gpu;
+    let (device, queue) = match gpu {
+        Some((d, q)) => (d, q),
+        None => match create_headless_device() {
+            Ok(pair) => {
+                owned_gpu = pair;
+                (&owned_gpu.0, &owned_gpu.1)
+            }
+            Err(err) => {
+                emit(WorkerEvent::TaskFailed {
+                    task: ActiveTask::ExportingMp4,
+                    error: format!("No wgpu device available: {err}"),
+                    media_feature_pack_missing: false,
+                });
+                return;
+            }
+        },
+    };
+    let mut renderer = PointCloudRenderer::new(device, wgpu::TextureFormat::Rgba8Unorm);
+    renderer.upload_pair(device, queue, paired);
+    let dims_a = (paired.width_a, paired.height_a);
+    let dims_b = has_slot_b.then_some((paired.width_b, paired.height_b));
+    let fov_a = vertical_fov_deg_from_focal(paired.height_a, paired.focal_a);
+    let fov_b = if has_slot_b {
+        vertical_fov_deg_from_focal(paired.height_b, paired.focal_b)
+    } else {
+        fov_a
+    };
+    emit_video_result(
+        export_point_cloud_mp4(
+            device,
+            queue,
+            &mut renderer,
+            dims_a,
+            dims_b,
+            fov_a,
+            fov_b,
+            out_path,
+            opts,
+            &|done, total| {
+                emit(WorkerEvent::VideoProgress {
+                    done_frames: done,
+                    total_frames: total,
+                });
+            },
+            cancel,
+        ),
+        out_path,
+        emit,
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_export_hybrid_mp4(
     gpu: Option<&(wgpu::Device, wgpu::Queue)>,
+    data_dir: &Path,
     scene_json_path: &Path,
     snapshot: &HybridRenderSnapshot,
     home_pose: Option<CameraPose>,
     photo_path: Option<&Path>,
+    point_cloud_preset: Option<PointCloudPreset>,
+    source_photo_path: Option<&Path>,
     out_path: &Path,
     mut opts: splat_video::ExportVideoOptions,
     emit: &(dyn Fn(WorkerEvent) + Sync),
@@ -2048,20 +2481,128 @@ fn handle_export_hybrid_mp4(
         opts.camera_motion = hybrid.effects.camera_motion.clone();
     }
     let home_pose = home_pose.unwrap_or_else(|| hybrid.home_camera_pose());
+    let intro_mode = opts.camera_motion.overlay_transition.effective_intro_mode();
+    let outro_mode = opts.camera_motion.overlay_transition.effective_outro_mode();
+    let needs_pc_bookend = matches!(
+        intro_mode,
+        IntroTransitionMode::PointCloud | IntroTransitionMode::PhotoToPointCloud
+    ) || outro_mode == OutroTransitionMode::PointCloud;
+    let photo_overlay_needed = matches!(
+        intro_mode,
+        IntroTransitionMode::Photo | IntroTransitionMode::PhotoToPointCloud
+    ) || outro_mode == OutroTransitionMode::Photo;
+    let pc_fallback_rgb = needs_pc_bookend
+        .then(|| opts.overlay_photo.clone())
+        .flatten();
     let fallback = opts.overlay_photo.take();
     opts.overlay_photo = load_full_res_overlay_photo(
-        photo_path,
+        source_photo_path.or(photo_path),
         fallback,
-        opts.camera_motion.overlay_transition.enabled,
+        photo_overlay_needed,
     );
+
+    let mut pc_renderer_storage: Option<PointCloudRenderer> = None;
+    let mut pc_preset_storage: Option<PointCloudPreset> = None;
+    let continuous_leak = opts
+        .camera_motion
+        .overlay_transition
+        .point_cloud_continuous_leak;
+
+    if needs_pc_bookend {
+        let preset_name = opts
+            .camera_motion
+            .overlay_transition
+            .point_cloud_preset
+            .clone();
+        let preset =
+            resolve_point_cloud_preset_for_export(data_dir, &preset_name, point_cloud_preset);
+        let source = match resolve_point_cloud_source(
+            source_photo_path.or(photo_path),
+            scene_json_path,
+            pc_fallback_rgb.as_ref(),
+        ) {
+            Ok(s) => s,
+            Err(error) => {
+                emit(WorkerEvent::TaskFailed {
+                    task: ActiveTask::ExportingMp4,
+                    error,
+                    media_feature_pack_missing: false,
+                });
+                return;
+            }
+        };
+        if let Some(warning) = &source.warning {
+            eprintln!("[point-cloud] {warning}");
+        }
+        let cfg = UserConfig::load(data_dir).unwrap_or_default();
+        let bridge_url = cfg
+            .python_bridge_enabled
+            .then_some(cfg.python_bridge_url.as_str());
+        let cache_dir = point_cloud_cache_dir(data_dir);
+        let cloud = match resolve_or_extract_point_cloud(
+            &ResolvePointCloudParams {
+                cache_dir: &cache_dir,
+                image_bytes: &source.image_bytes,
+                filename: &source.filename,
+                max_edge: DEFAULT_POINT_CLOUD_EXTRACT_EDGE,
+                bridge_url,
+                compute_device: cfg.compute_device,
+            },
+            cancel,
+        ) {
+            Ok(c) => c,
+            Err(PointCloudExtractError::Cancelled) => {
+                emit(WorkerEvent::TaskCancelled(ActiveTask::ExportingMp4));
+                return;
+            }
+            Err(PointCloudExtractError::Failed(error)) => {
+                emit(WorkerEvent::TaskFailed {
+                    task: ActiveTask::ExportingMp4,
+                    error,
+                    media_feature_pack_missing: false,
+                });
+                return;
+            }
+        };
+        let paired = match pair_point_clouds(
+            &cloud,
+            &MorphTarget::Cloud(cloud.clone()),
+            preset.pairing,
+            preset.point_budget,
+        ) {
+            Ok(p) => p,
+            Err(err) => {
+                emit(WorkerEvent::TaskFailed {
+                    task: ActiveTask::ExportingMp4,
+                    error: format!("Failed to pair bookend point cloud: {err}"),
+                    media_feature_pack_missing: false,
+                });
+                return;
+            }
+        };
+        let mut pc_renderer = PointCloudRenderer::new(device, wgpu::TextureFormat::Rgba8Unorm);
+        pc_renderer.upload_pair(device, queue, &paired);
+        pc_renderer_storage = Some(pc_renderer);
+        pc_preset_storage = Some(preset);
+    }
+
+    let bookend = match (pc_renderer_storage.as_mut(), pc_preset_storage.as_ref()) {
+        (Some(renderer), Some(preset)) => Some(HybridPointCloudBookend {
+            renderer,
+            preset,
+            continuous_leak,
+        }),
+        _ => None,
+    };
     emit_video_result(
-        export_hybrid_mp4(
+        export_hybrid_mp4_with_bookends(
             device,
             queue,
             &mut hybrid,
             home_pose,
             out_path,
             &opts,
+            bookend,
             &|done, total| {
                 emit(WorkerEvent::VideoProgress {
                     done_frames: done,
@@ -3853,5 +4394,135 @@ mod tests {
         )));
 
         let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    fn make_worker_test_cloud(model_tag: u32, center_depth_m: f32) -> splat_core::PointCloudData {
+        splat_core::PointCloudData {
+            width: 32,
+            height: 24,
+            focal_px: 32.0,
+            center_depth_m,
+            model_tag,
+            flags: 0,
+            points: vec![splat_core::PointCloudPoint {
+                pos: [0.0, 0.0, center_depth_m],
+                rgb: [100, 150, 200],
+                edge_weight: 64,
+                normal: [0, 0, -127],
+            }],
+        }
+    }
+
+    #[test]
+    fn test_resolve_point_cloud_source_prefers_m3_cache_offline_and_falls_back_to_autosave_source()
+    {
+        let root = std::env::temp_dir().join(format!(
+            "splat_app_pc_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pc_cache = root.join("point_clouds");
+        let autosave_dir = root.join("autosave_scene");
+        let hybrid_dir = autosave_dir.join("hybrid");
+        fs::create_dir_all(&pc_cache).unwrap();
+        fs::create_dir_all(&hybrid_dir).unwrap();
+        let scene_json = hybrid_dir.join("scene.json");
+        fs::write(&scene_json, b"{}").unwrap();
+
+        let img_bytes = encode_test_png_rgb(8, 6, [12, 34, 56]);
+        let hash16 = splat_core::point_cloud_cache_hash(&img_bytes);
+        let max_edge = 1024;
+        splat_core::write_mgp1_atomic(
+            &pc_cache,
+            &hash16,
+            max_edge,
+            &make_worker_test_cloud(2, 3.0),
+        )
+        .unwrap();
+        splat_core::write_mgp1_atomic(
+            &pc_cache,
+            &hash16,
+            max_edge,
+            &make_worker_test_cloud(3, 3.0),
+        )
+        .unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let offline_cloud = resolve_or_extract_point_cloud(
+            &ResolvePointCloudParams {
+                cache_dir: &pc_cache,
+                image_bytes: &img_bytes,
+                filename: "photo.png",
+                max_edge,
+                bridge_url: None,
+                compute_device: ComputeDevice::Cpu,
+            },
+            &cancel,
+        )
+        .expect("offline lookup should hit cached m3 file");
+        assert_eq!(offline_cloud.model_tag, 3);
+
+        // Cache miss with ready mock bridge writes normalized m3 cache file.
+        let miss_bytes = encode_test_png_rgb(6, 4, [90, 80, 70]);
+        let miss_hash = splat_core::point_cloud_cache_hash(&miss_bytes);
+        let mgp_bytes = splat_core::serialize_mgp1_bytes(&make_worker_test_cloud(3, 6.0)).unwrap();
+        let (base_url, _reqs, srv) = spawn_mock_bridge(2, move |_idx, req| {
+            if req.target == "/api/status" {
+                (
+                    "200 OK",
+                    "application/json",
+                    br#"{"ready":true,"device":"cuda"}"#.to_vec(),
+                )
+            } else {
+                ("200 OK", "application/octet-stream", mgp_bytes.clone())
+            }
+        });
+        let bridged = resolve_or_extract_point_cloud(
+            &ResolvePointCloudParams {
+                cache_dir: &pc_cache,
+                image_bytes: &miss_bytes,
+                filename: "miss.png",
+                max_edge,
+                bridge_url: Some(&base_url),
+                compute_device: ComputeDevice::Cpu,
+            },
+            &cancel,
+        )
+        .expect("mock bridge should extract m3 cloud");
+        srv.join().unwrap();
+        assert_eq!(bridged.model_tag, 3);
+        assert!((bridged.center_depth_m - splat_core::CANONICAL_STAGE_DEPTH_M).abs() < 1e-4);
+        assert!((bridged.points[0].pos[2] - splat_core::CANONICAL_STAGE_DEPTH_M).abs() < 1e-4);
+        let expected_cache = pc_cache.join(format!("{miss_hash}_m3_e{max_edge}.mgp1"));
+        assert!(expected_cache.is_file());
+
+        // Source resolution: missing source_photo_path -> autosave source.png (no warning).
+        let autosave_source = autosave_dir.join("source.png");
+        fs::write(&autosave_source, &img_bytes).unwrap();
+        let resolved_autosave = resolve_point_cloud_source(None, &scene_json, None)
+            .expect("should resolve autosave source.png");
+        assert_eq!(resolved_autosave.image_bytes, img_bytes);
+        assert!(resolved_autosave.warning.is_none());
+
+        // Remove autosave source.* -> falls back to preview_photo with non-fatal warning.
+        fs::remove_file(&autosave_source).unwrap();
+        let preview = RgbImage {
+            width: 4,
+            height: 4,
+            data: vec![128; 4 * 4 * 3],
+        };
+        let resolved_preview = resolve_point_cloud_source(None, &scene_json, Some(&preview))
+            .expect("should fall back to preview_photo");
+        assert!(!resolved_preview.image_bytes.is_empty());
+        assert!(resolved_preview.warning.is_some());
+        let (decoded, _) = read_image_bytes(&resolved_preview.image_bytes).unwrap();
+        assert_eq!((decoded.width, decoded.height), (4, 4));
+
+        // Neither source path, nor autosave source.*, nor preview -> Err.
+        assert!(resolve_point_cloud_source(None, &scene_json, None).is_err());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -6,11 +6,13 @@ use std::path::PathBuf;
 use egui::{Align, Button, CornerRadius, Frame as EguiFrame, Layout, Margin, RichText, Stroke};
 use splat_render::{
     cv_to_gltf_pos, framed_to_free, free_orbit_camera_pose, gltf_to_cv_pos, CameraKeyframeData,
-    CameraMode, CameraPose,
+    CameraMode, CameraPose, IntroTransitionMode, OutroTransitionMode,
 };
 use splat_video::{resolve_motion_timeline, CameraMotionSampler};
 
-use crate::state::{resolve_export_uses_hybrid, ActiveTask, AppState, WorkerCommand};
+use crate::state::{
+    is_supported_image_path, resolve_export_uses_hybrid, ActiveTask, AppState, WorkerCommand,
+};
 use crate::theme::{
     accent_button, card_frame, dock_label, seg_track_frame, segmented_option, StudioPalette,
 };
@@ -167,7 +169,18 @@ pub fn build_mp4_export_command(state: &AppState, out_path: PathBuf) -> Option<W
     let photo_path = has_photo.then(|| state.active_photo_path.clone()).flatten();
     // On a cold Hybrid export (needs_reload), the new scene's effects.json may enable overlay fade
     // even when stale previous-scene state has it disabled; worker filters by loaded enabled flag.
-    let overlay_wanted = opts.camera_motion.overlay_transition.enabled
+    let ov = &opts.camera_motion.overlay_transition;
+    let overlay_wanted = ov.enabled
+        || matches!(
+            ov.effective_intro_mode(),
+            IntroTransitionMode::Photo
+                | IntroTransitionMode::PointCloud
+                | IntroTransitionMode::PhotoToPointCloud
+        )
+        || matches!(
+            ov.effective_outro_mode(),
+            OutroTransitionMode::Photo | OutroTransitionMode::PointCloud
+        )
         || (uses_hybrid && state.hybrid_ui.needs_reload);
     opts.overlay_photo = if has_photo && overlay_wanted {
         state.preview_photo.clone()
@@ -177,11 +190,25 @@ pub fn build_mp4_export_command(state: &AppState, out_path: PathBuf) -> Option<W
     if uses_hybrid {
         let hyb_path = state.hybrid_ui.scene_json_path.clone()?;
         let home_pose = (!state.hybrid_ui.needs_reload).then(|| home_camera_pose_cv(state, true));
+        let point_cloud_preset = Some(
+            state
+                .point_cloud_ui
+                .resolve_preset_by_name(&ov.point_cloud_preset),
+        );
+        let source_photo_path = photo_path.clone().or_else(|| {
+            state
+                .active_photo_path
+                .as_deref()
+                .filter(|p| is_supported_image_path(p))
+                .map(PathBuf::from)
+        });
         Some(WorkerCommand::ExportHybridMp4 {
             scene_json_path: hyb_path,
             snapshot: Box::new(state.hybrid_render_snapshot()),
             home_pose,
             photo_path,
+            point_cloud_preset,
+            source_photo_path,
             out_path,
             opts,
         })

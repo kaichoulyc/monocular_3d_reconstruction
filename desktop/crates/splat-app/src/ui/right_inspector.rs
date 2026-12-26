@@ -227,6 +227,7 @@ pub fn render_right_inspector(
                     ViewTab::Hybrid => {
                         actions = render_hybrid_inspector(ui, pal, state, worker, flow_brush_open);
                     }
+                    ViewTab::PointCloud => {}
                 });
         });
 

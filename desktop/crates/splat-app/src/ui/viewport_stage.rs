@@ -608,6 +608,7 @@ pub fn render_viewport_stage(
                 ViewTab::Hybrid => {
                     render_hybrid_stage(ui, pal, state, res, wgpu_rs);
                 }
+                ViewTab::PointCloud => {}
             }
 
             // Top-left frosted optical telemetry pill
@@ -1624,6 +1625,7 @@ fn render_telemetry_pill(
             CameraMode::Free3D => "3D SPLAT · FREE 3D",
         },
         ViewTab::Hybrid => "HYBRID 3D",
+        ViewTab::PointCloud => "POINT CLOUD",
     };
     egui::Area::new(egui::Id::unique("stage_telemetry_pill"))
         .constrain_to(stage_rect)
@@ -2053,7 +2055,7 @@ fn render_bottom_hud(
                             }
                             render_fullscreen_button(ui, pal);
                         }
-                        ViewTab::Photo | ViewTab::Mask => {
+                        ViewTab::Photo | ViewTab::Mask | ViewTab::PointCloud => {
                             if ui.small_button("Reset View (R)").clicked() {
                                 state.stop_camera_preview(false);
                                 state.camera = CameraState::default();
