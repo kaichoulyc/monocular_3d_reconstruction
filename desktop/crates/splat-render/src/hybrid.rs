@@ -3762,7 +3762,78 @@ fn upload_glb_mesh(
 mod tests {
     use super::*;
     use crate::renderer::create_headless_device;
-    use splat_core::{export_metric_ply, Gaussians3D};
+
+    fn linear_to_srgb_f32(v: f32) -> f32 {
+        let c = v.clamp(0.0, 1.0);
+        if c <= 0.0031308 {
+            12.92 * c
+        } else {
+            1.055 * c.powf(1.0 / 2.4) - 0.055
+        }
+    }
+
+    fn write_test_3dgs_ply(
+        means: &[[f32; 3]],
+        scales: &[[f32; 3]],
+        colors_lin: &[[f32; 3]],
+        opacities: &[f32],
+        cam: (u32, u32, f32),
+        path: &Path,
+    ) {
+        let (width, height, focal) = cam;
+        let sx = f64::from(width.max(1)) / (2.0 * f64::from(focal.max(1.0)));
+        let sy = f64::from(height.max(1)) / (2.0 * f64::from(focal.max(1.0)));
+        let sh_c0 = (1.0_f64 / (4.0 * std::f64::consts::PI)).sqrt() as f32;
+        let count = means.len();
+        let header = format!(
+            "ply\n\
+             format binary_little_endian 1.0\n\
+             element vertex {count}\n\
+             property float x\n\
+             property float y\n\
+             property float z\n\
+             property float f_dc_0\n\
+             property float f_dc_1\n\
+             property float f_dc_2\n\
+             property float opacity\n\
+             property float scale_0\n\
+             property float scale_1\n\
+             property float scale_2\n\
+             property float rot_0\n\
+             property float rot_1\n\
+             property float rot_2\n\
+             property float rot_3\n\
+             end_header\n"
+        );
+        let mut bytes = Vec::with_capacity(header.len() + count * 14 * 4);
+        bytes.extend_from_slice(header.as_bytes());
+        for i in 0..count {
+            let p = means[i];
+            let s = scales[i];
+            let c = colors_lin[i];
+            let a = opacities[i].clamp(1e-5, 1.0 - 1e-4);
+            let vals = [
+                (f64::from(p[0]) * sx) as f32,
+                (f64::from(p[1]) * sy) as f32,
+                p[2],
+                (linear_to_srgb_f32(c[0]) - 0.5) / sh_c0,
+                (linear_to_srgb_f32(c[1]) - 0.5) / sh_c0,
+                (linear_to_srgb_f32(c[2]) - 0.5) / sh_c0,
+                (a / (1.0 - a)).ln(),
+                (f64::from(s[0].max(1e-6)) * sx).ln() as f32,
+                (f64::from(s[1].max(1e-6)) * sy).ln() as f32,
+                s[2].max(1e-6).ln(),
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+            ];
+            for v in vals {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        fs::write(path, bytes).unwrap();
+    }
 
     fn pack_glb(json: &str, mut bin: Vec<u8>) -> Vec<u8> {
         let mut jb = json.as_bytes().to_vec();
@@ -3923,22 +3994,22 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp_dir);
         fs::create_dir_all(&obj_dir).unwrap();
 
-        let street = Gaussians3D {
-            means: vec![[0.0, 0.0, 4.0]],
-            scales: vec![[2.0, 2.0, 0.1]],
-            quats: vec![[1.0, 0.0, 0.0, 0.0]],
-            colors_lin: vec![[0.0, 1.0, 0.0]],
-            opacities: vec![0.99],
-        };
-        export_metric_ply(&street, 128.0, 128, 128, &tmp_dir.join("street.ply")).unwrap();
-        let obj = Gaussians3D {
-            means: vec![[0.0, 0.0, 6.0]],
-            scales: vec![[1.0, 1.0, 0.1]],
-            quats: vec![[1.0, 0.0, 0.0, 0.0]],
-            colors_lin: vec![[1.0, 0.0, 0.0]],
-            opacities: vec![0.99],
-        };
-        export_metric_ply(&obj, 128.0, 128, 128, &obj_dir.join("obj.ply")).unwrap();
+        write_test_3dgs_ply(
+            &[[0.0, 0.0, 4.0]],
+            &[[2.0, 2.0, 0.1]],
+            &[[0.0, 1.0, 0.0]],
+            &[0.99],
+            (128, 128, 128.0),
+            &tmp_dir.join("street.ply"),
+        );
+        write_test_3dgs_ply(
+            &[[0.0, 0.0, 6.0]],
+            &[[1.0, 1.0, 0.1]],
+            &[[1.0, 0.0, 0.0]],
+            &[0.99],
+            (128, 128, 128.0),
+            &obj_dir.join("obj.ply"),
+        );
 
         let manifest_path = tmp_dir.join("scene.json");
         fs::write(

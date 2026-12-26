@@ -12,7 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use splat_core::{PackedScene, RgbImage};
+use splat_core::{RgbImage, Spv1Scene};
 use splat_render::{
     cv_to_gltf_pos, gltf_to_cv_pos, max_tilt_angle, CameraMotionData, CameraPose, CameraState,
     HybridRenderer, SplatRenderer,
@@ -208,7 +208,7 @@ pub fn export_loop_mp4(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     renderer: &SplatRenderer,
-    scene: &PackedScene,
+    scene: &Spv1Scene,
     out_path: &Path,
     cfg: &VideoConfig,
     on_frame: &(dyn Fn(u32, u32) + Sync),
@@ -236,9 +236,9 @@ pub fn export_loop_mp4(
     }
 
     let fallback_renderer;
-    let active_renderer = if renderer.splat_count() == 0 && scene.splat_count > 0 {
+    let active_renderer = if renderer.splat_count() == 0 && scene.count > 0 {
         let mut tmp = SplatRenderer::new(device, wgpu::TextureFormat::Rgba8Unorm);
-        tmp.upload_scene(device, queue, scene);
+        tmp.upload_spv1(device, queue, scene);
         fallback_renderer = tmp;
         &fallback_renderer
     } else {

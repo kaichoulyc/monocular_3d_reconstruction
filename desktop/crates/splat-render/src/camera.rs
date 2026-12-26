@@ -4,7 +4,7 @@ use std::f32::consts::PI;
 
 use glam::Mat3;
 
-pub use splat_core::center_depth;
+pub use splat_core::center_depth_metric as center_depth;
 
 /// Maximum camera tilt angle in radians (`PI / 20`, i.e. 9 degrees).
 pub const MAX_TILT: f32 = PI / 20.0;

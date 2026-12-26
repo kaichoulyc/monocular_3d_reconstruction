@@ -68,8 +68,6 @@ pub struct BridgeStatus {
     pub sam3_detail: Option<String>,
     #[serde(default)]
     pub ai_water_flow_available: bool,
-    #[serde(default)]
-    pub ffmpeg_available: bool,
 }
 
 /// Options forwarded to `POST /api/jobs` for CUDA/PyTorch `Full Scene` reconstruction.
@@ -1009,7 +1007,7 @@ mod tests {
             "/api/status" => (
                 "200 OK",
                 "application/json",
-                br#"{"ready":true,"device":"cuda","gs_refine_available":true,"sam3d_available":true,"sam3_available":true,"ai_water_flow_available":false,"ffmpeg_available":true}"#.to_vec(),
+                br#"{"ready":true,"device":"cuda","gs_refine_available":true,"sam3d_available":true,"sam3_available":true,"ai_water_flow_available":false}"#.to_vec(),
             ),
             "/api/jobs/abc123/sam-points" => (
                 "200 OK",
@@ -1027,7 +1025,7 @@ mod tests {
 
         let client = BridgeClient::new(&base).unwrap();
         let st = client.check_status().unwrap();
-        assert!(st.ready && st.gs_refine_available && st.sam3_available && st.ffmpeg_available);
+        assert!(st.ready && st.gs_refine_available && st.sam3_available);
         assert_eq!(st.device.as_deref(), Some("cuda"));
 
         let mask = client
@@ -1612,5 +1610,34 @@ mod tests {
             offline.check_status(),
             Err(BridgeError::Offline(_))
         ));
+    }
+
+    #[test]
+    fn test_parse_headless_bridge_status() {
+        let json = r#"{
+            "ready": true,
+            "backend": "torch",
+            "device": "cuda",
+            "detail": null,
+            "max_bytes": 52428800,
+            "max_import_bytes": 2147483648,
+            "gs_refine_available": true,
+            "gs_refine_detail": "ok",
+            "sam3d_available": false,
+            "sam3d_detail": "not installed",
+            "sam3_available": true,
+            "sam3_detail": "ok",
+            "blender_available": false,
+            "blender_path": null,
+            "blender_detail": "not found"
+        }"#;
+        let st: BridgeStatus = serde_json::from_str(json).expect("parse headless /api/status");
+        assert!(st.ready);
+        assert_eq!(st.device.as_deref(), Some("cuda"));
+        assert!(st.gs_refine_available);
+        assert!(!st.sam3d_available);
+        assert!(st.sam3_available);
+        assert_eq!(st.sam3_detail.as_deref(), Some("ok"));
+        assert!(!st.ai_water_flow_available);
     }
 }
