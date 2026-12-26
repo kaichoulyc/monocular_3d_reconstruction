@@ -22,7 +22,7 @@ use splat_render::{
     CameraMode, CameraPose, CameraState, FreeCameraState, HybridItemState, HybridRenderSnapshot,
     HybridShading, HybridViewMode, ObjectDisplayMode, SceneEffects,
 };
-use splat_video::{ExportVideoOptions, VideoConfig};
+use splat_video::ExportVideoOptions;
 
 use crate::mask_canvas::{downscale_rgb_preview, MaskEditorState};
 
@@ -238,11 +238,6 @@ pub enum WorkerCommand {
         height: u32,
         focal: f32,
         out_path: PathBuf,
-    },
-    ExportMp4 {
-        scene: Arc<PackedScene>,
-        out_path: PathBuf,
-        config: VideoConfig,
     },
     ExportCameraPathMp4 {
         spv1: Arc<Spv1Scene>,
@@ -484,6 +479,7 @@ pub struct AppState {
     pub camera_preview_active: bool,
     pub camera_preview_started_at: Option<f64>,
     pub camera_preview_time_s: Option<f32>,
+    pub camera_preview_prev_playing: Option<bool>,
     pub show_path_overlay: bool,
     pub bridge_enabled: bool,
     pub bridge_url: String,
@@ -574,6 +570,7 @@ impl AppState {
             camera_preview_active: false,
             camera_preview_started_at: None,
             camera_preview_time_s: None,
+            camera_preview_prev_playing: None,
             show_path_overlay: true,
             bridge_enabled: true,
             bridge_url: DEFAULT_PYTHON_BRIDGE_URL.to_string(),
@@ -655,7 +652,7 @@ impl AppState {
             brightness: self.hybrid_ui.brightness,
             accent_rgb: pal.accent_rgb_f32(),
             clear_color: pal.wgpu_clear_color(false),
-            effects: self.hybrid_ui.effects.clone(),
+            effects: (!self.hybrid_ui.needs_reload).then(|| self.hybrid_ui.effects.clone()),
             item_overrides,
         }
     }
@@ -717,6 +714,9 @@ impl AppState {
         self.camera_preview_active = false;
         self.camera_preview_started_at = None;
         self.camera_preview_time_s = None;
+        if let Some(prev) = self.camera_preview_prev_playing.take() {
+            self.hybrid_ui.playing = prev;
+        }
         if !was_active {
             return;
         }

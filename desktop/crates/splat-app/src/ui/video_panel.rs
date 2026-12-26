@@ -1,6 +1,8 @@
 //! C2 Camera Motion & Video Export panel matching `frontend/src/components/studio/CameraMotionPanel.jsx`
 //! and `VideoExportPanel.jsx`.
 
+use std::path::PathBuf;
+
 use egui::{Align, Button, CornerRadius, Frame as EguiFrame, Layout, Margin, RichText, Stroke};
 use splat_render::{
     cv_to_gltf_pos, framed_to_free, free_orbit_camera_pose, gltf_to_cv_pos, CameraKeyframeData,
@@ -117,6 +119,122 @@ pub fn can_save_local_effects(state: &AppState) -> bool {
     state.hybrid_ui.scene_json_path.is_some() && !state.hybrid_ui.needs_reload
 }
 
+/// Render the shared `Export Source` (`Hybrid 3D | 3D Splat`) toggle when both sources exist.
+pub fn render_export_source_toggle(
+    ui: &mut egui::Ui,
+    pal: &StudioPalette,
+    state: &mut AppState,
+    idle: bool,
+) {
+    if !(state.has_hybrid() && state.active_spv1().is_some()) {
+        return;
+    }
+    dock_label(ui, pal, "Export Source");
+    ui.add_space(2.0);
+    seg_track_frame(pal).show(ui, |ui| {
+        ui.columns(2, |cols| {
+            segmented_option(
+                &mut cols[0],
+                pal,
+                &mut state.video_source_hybrid,
+                true,
+                "Hybrid 3D",
+                idle,
+            );
+            segmented_option(
+                &mut cols[1],
+                pal,
+                &mut state.video_source_hybrid,
+                false,
+                "3D Splat",
+                idle,
+            );
+        });
+    });
+    ui.add_space(4.0);
+}
+
+/// Build the MP4 export [`WorkerCommand`] for the active export source.
+///
+/// Gates `photo_path` and `opts.overlay_photo` on `state.preview_photo.is_some()` so imported
+/// `.ply`/`.splat` paths are never passed to `read_image()`, while still forwarding
+/// `preview_photo` alongside `photo_path` so worker fallback works when the disk file fails.
+pub fn build_mp4_export_command(state: &AppState, out_path: PathBuf) -> Option<WorkerCommand> {
+    let uses_hybrid = resolve_export_uses_hybrid(state);
+    let mut opts = state.video_options.clone();
+    opts.camera_motion = state.hybrid_ui.effects.camera_motion.clone();
+    let has_photo = state.preview_photo.is_some();
+    let photo_path = has_photo.then(|| state.active_photo_path.clone()).flatten();
+    // On a cold Hybrid export (needs_reload), the new scene's effects.json may enable overlay fade
+    // even when stale previous-scene state has it disabled; worker filters by loaded enabled flag.
+    let overlay_wanted = opts.camera_motion.overlay_transition.enabled
+        || (uses_hybrid && state.hybrid_ui.needs_reload);
+    opts.overlay_photo = if has_photo && overlay_wanted {
+        state.preview_photo.clone()
+    } else {
+        None
+    };
+    if uses_hybrid {
+        let hyb_path = state.hybrid_ui.scene_json_path.clone()?;
+        let home_pose = (!state.hybrid_ui.needs_reload).then(|| home_camera_pose_cv(state, true));
+        Some(WorkerCommand::ExportHybridMp4 {
+            scene_json_path: hyb_path,
+            snapshot: Box::new(state.hybrid_render_snapshot()),
+            home_pose,
+            photo_path,
+            out_path,
+            opts,
+        })
+    } else {
+        let spv1 = state.active_spv1()?;
+        let home_pose = home_camera_pose_cv(state, false);
+        Some(WorkerCommand::ExportCameraPathMp4 {
+            spv1,
+            home_pose,
+            photo_path,
+            out_path,
+            opts,
+        })
+    }
+}
+
+/// Prompt for an MP4 save path and dispatch the active source export when idle.
+///
+/// Sets `busy_task = Some(ActiveTask::ExportingMp4)` and `progress_pct = Some(0)` strictly
+/// when a command is actually dispatched to the worker.
+pub fn dispatch_mp4_export(state: &mut AppState, worker: &mut WorkerHandle, file_suffix: &str) {
+    if state.busy_task.is_some() {
+        return;
+    }
+    let uses_hybrid = resolve_export_uses_hybrid(state);
+    let has_source = if uses_hybrid {
+        state.has_hybrid()
+    } else {
+        state.active_spv1().is_some()
+    };
+    if !has_source {
+        return;
+    }
+    let stem = state
+        .active_photo_path
+        .as_ref()
+        .and_then(|p| p.file_stem())
+        .and_then(|s| s.to_str())
+        .unwrap_or("scene");
+    let Some(out) = rfd::FileDialog::new()
+        .set_file_name(format!("{stem}{file_suffix}"))
+        .add_filter("MP4 Video", &["mp4"])
+        .save_file()
+    else {
+        return;
+    };
+    if let Some(cmd) = build_mp4_export_command(state, out) {
+        state.busy_task = Some(ActiveTask::ExportingMp4);
+        state.progress_pct = Some(0);
+        worker.send(cmd);
+    }
+}
+
 /// Render the embedded Camera Motion & MP4 Export controls.
 pub fn render_video_panel(
     ui: &mut egui::Ui,
@@ -127,7 +245,7 @@ pub fn render_video_panel(
 ) {
     let mut fx_dirty = false;
     let mut discrete_fx_dirty = false;
-    let has_photo = state.has_photo();
+    let has_photo = state.preview_photo.is_some();
     let local_scene_dir = can_save_local_effects(state)
         .then(|| {
             state
@@ -427,7 +545,7 @@ pub fn render_video_panel(
         fx_dirty = true;
         discrete_fx_dirty = true;
     }
-    if ov.enabled {
+    if has_photo && ov.enabled {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Intro").size(11.0).color(pal.muted));
             if ui
@@ -518,6 +636,9 @@ pub fn render_video_panel(
                 state.camera_preview_started_at = Some(now_s);
                 state.camera_preview_time_s = Some(0.0);
                 if is_hybrid {
+                    if state.camera_preview_prev_playing.is_none() {
+                        state.camera_preview_prev_playing = Some(state.hybrid_ui.playing);
+                    }
                     state.hybrid_ui.playing = true;
                 } else if state.camera_mode == CameraMode::Framed {
                     state.camera_mode = CameraMode::Free3D;
@@ -539,12 +660,13 @@ pub fn render_video_panel(
         state.camera_preview_time_s = Some(t);
         let p_cv = pose_gltf_to_cv(sampler.evaluate_at_time(t));
         jump_free_camera_to(state, p_cv.position, p_cv.target, p_cv.fov_deg);
-        if state
-            .hybrid_ui
-            .effects
-            .camera_motion
-            .overlay_transition
-            .enabled
+        if has_photo
+            && state
+                .hybrid_ui
+                .effects
+                .camera_motion
+                .overlay_transition
+                .enabled
         {
             state.compare_opacity = sampler.overlay_opacity_at_time(t);
         }
@@ -590,31 +712,7 @@ pub fn render_video_panel(
         }
     });
 
-    if state.has_hybrid() && state.active_spv1().is_some() {
-        let idle = state.busy_task.is_none();
-        ui.label(RichText::new("Export Source").size(11.0).color(pal.muted));
-        seg_track_frame(pal).show(ui, |ui| {
-            ui.columns(2, |cols| {
-                segmented_option(
-                    &mut cols[0],
-                    pal,
-                    &mut state.video_source_hybrid,
-                    true,
-                    "Hybrid 3D",
-                    idle,
-                );
-                segmented_option(
-                    &mut cols[1],
-                    pal,
-                    &mut state.video_source_hybrid,
-                    false,
-                    "3D Splat",
-                    idle,
-                );
-            });
-        });
-        ui.add_space(4.0);
-    }
+    render_export_source_toggle(ui, pal, state, state.busy_task.is_none());
 
     let uses_hybrid = resolve_export_uses_hybrid(state);
     ui.add_space(6.0);
@@ -625,66 +723,32 @@ pub fn render_video_panel(
             state.active_spv1().is_some()
         };
     if accent_button(ui, pal, "Export MP4", can_export, true).clicked() {
-        let stem = state
-            .active_photo_path
-            .as_ref()
-            .and_then(|p| p.file_stem())
-            .and_then(|s| s.to_str())
-            .unwrap_or("scene");
-        if let Some(out) = rfd::FileDialog::new()
-            .set_file_name(format!("{stem}-motion.mp4"))
-            .add_filter("MP4 Video", &["mp4"])
-            .save_file()
-        {
-            let mut opts = state.video_options.clone();
-            opts.camera_motion = state.hybrid_ui.effects.camera_motion.clone();
-            let photo_path = state.active_photo_path.clone();
-            opts.overlay_photo =
-                if opts.camera_motion.overlay_transition.enabled && photo_path.is_none() {
-                    state.preview_photo.clone()
-                } else {
-                    None
-                };
-            if uses_hybrid {
-                if let Some(hyb_path) = state.hybrid_ui.scene_json_path.clone() {
-                    let home_pose =
-                        (!state.hybrid_ui.needs_reload).then(|| home_camera_pose_cv(state, true));
-                    state.busy_task = Some(ActiveTask::ExportingMp4);
-                    state.progress_pct = Some(0);
-                    worker.send(WorkerCommand::ExportHybridMp4 {
-                        scene_json_path: hyb_path,
-                        snapshot: Box::new(state.hybrid_render_snapshot()),
-                        home_pose,
-                        photo_path,
-                        out_path: out,
-                        opts,
-                    });
-                }
-            } else if let Some(spv1) = state.active_spv1() {
-                let home_pose = home_camera_pose_cv(state, false);
-                state.busy_task = Some(ActiveTask::ExportingMp4);
-                state.progress_pct = Some(0);
-                worker.send(WorkerCommand::ExportCameraPathMp4 {
-                    spv1,
-                    home_pose,
-                    photo_path,
-                    out_path: out,
-                    opts,
-                });
-            }
-        }
+        dispatch_mp4_export(state, worker, "-motion.mp4");
     }
 
     if fx_dirty {
         state.hybrid_ui.effects.loop_duration_s = state.video_options.duration_sec.max(1) as f32;
         state.hybrid_ui.effects_dirty = true;
     }
-    if discrete_fx_dirty {
+    let pointer_down = ui.input(|i| i.pointer.any_down());
+    let should_flush_effects =
+        discrete_fx_dirty || (state.hybrid_ui.effects_dirty && !pointer_down);
+    if should_flush_effects && !state.hybrid_ui.needs_reload {
         if let Some(dir) = local_scene_dir {
             worker.send(WorkerCommand::SaveLocalEffects {
                 scene_dir: dir,
                 effects: state.hybrid_ui.effects.clone(),
             });
         }
+        if can_save_local_effects(state) && state.bridge_ready() {
+            if let Some(sref) = &state.hybrid_ui.bridge_scene_ref {
+                worker.send(WorkerCommand::BridgeSaveEffects {
+                    url: state.bridge_url.clone(),
+                    scene_ref: sref.clone(),
+                    effects: state.hybrid_ui.effects.clone(),
+                });
+            }
+        }
+        state.hybrid_ui.effects_dirty = false;
     }
 }

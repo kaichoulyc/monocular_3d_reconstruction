@@ -251,6 +251,7 @@ impl SplatStudioApp {
                 self.state.undo_mask_edit();
             }
             if i.key_pressed(Key::R) {
+                self.state.stop_camera_preview(false);
                 self.state.camera = CameraState::default();
                 self.state.free_camera = self.state.home_free_camera();
                 self.viewport_res.fly_anim = None;
@@ -270,6 +271,7 @@ impl SplatStudioApp {
                 }
                 if i.key_pressed(Key::F) {
                     if let Some(id) = self.state.hybrid_ui.selected_id.clone() {
+                        self.state.stop_camera_preview(false);
                         self.viewport_res.fly_to_item(&self.state, &id);
                     }
                 }
@@ -359,6 +361,7 @@ impl eframe::App for SplatStudioApp {
             }
         }
         if let Some(item_id) = insp_actions.fly_to_item {
+            self.state.stop_camera_preview(false);
             self.viewport_res.fly_to_item(&self.state, &item_id);
         }
 

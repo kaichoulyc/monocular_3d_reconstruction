@@ -16,7 +16,7 @@ use crate::theme::{
     accent_button, dock_label, paint_active_source_bar, seg_track_frame, segmented_option,
     StudioPalette,
 };
-use crate::ui::video_panel::home_camera_pose_cv;
+use crate::ui::video_panel::{dispatch_mp4_export, render_export_source_toggle};
 use crate::worker::WorkerHandle;
 
 pub struct LeftDockActions {
@@ -522,33 +522,10 @@ pub fn render_left_dock(
                             }
                         }
 
-                        let both_sources = state.has_hybrid() && state.active_spv1().is_some();
-                        if both_sources {
-                            ui.add_space(4.0);
-                            dock_label(ui, pal, "Export Source");
-                            ui.add_space(2.0);
-                            seg_track_frame(pal).show(ui, |ui| {
-                                ui.columns(2, |cols| {
-                                    segmented_option(
-                                        &mut cols[0],
-                                        pal,
-                                        &mut state.video_source_hybrid,
-                                        true,
-                                        "Hybrid 3D",
-                                        idle,
-                                    );
-                                    segmented_option(
-                                        &mut cols[1],
-                                        pal,
-                                        &mut state.video_source_hybrid,
-                                        false,
-                                        "3D Splat",
-                                        idle,
-                                    );
-                                });
-                            });
+                        if state.has_hybrid() && state.active_spv1().is_some() {
                             ui.add_space(4.0);
                         }
+                        render_export_source_toggle(ui, pal, state, idle);
 
                         let uses_hybrid = resolve_export_uses_hybrid(state);
                         let can_export = idle
@@ -569,51 +546,7 @@ pub fn render_left_dock(
                             )
                             .clicked()
                         {
-                            if let Some(out) = rfd::FileDialog::new()
-                                .set_file_name(format!("{stem}-loop.mp4"))
-                                .add_filter("MP4 Video", &["mp4"])
-                                .save_file()
-                            {
-                                let mut opts = state.video_options.clone();
-                                opts.camera_motion = state.hybrid_ui.effects.camera_motion.clone();
-                                let photo_path = state.active_photo_path.clone();
-                                opts.overlay_photo =
-                                    if opts.camera_motion.overlay_transition.enabled
-                                        && photo_path.is_none()
-                                    {
-                                        state.preview_photo.clone()
-                                    } else {
-                                        None
-                                    };
-                                if uses_hybrid {
-                                    if let Some(hyb_path) = state.hybrid_ui.scene_json_path.clone()
-                                    {
-                                        let home_pose = (!state.hybrid_ui.needs_reload)
-                                            .then(|| home_camera_pose_cv(state, true));
-                                        state.busy_task = Some(ActiveTask::ExportingMp4);
-                                        state.progress_pct = Some(0);
-                                        worker.send(WorkerCommand::ExportHybridMp4 {
-                                            scene_json_path: hyb_path,
-                                            snapshot: Box::new(state.hybrid_render_snapshot()),
-                                            home_pose,
-                                            photo_path,
-                                            out_path: out,
-                                            opts,
-                                        });
-                                    }
-                                } else if let Some(spv) = state.active_spv1() {
-                                    let home_pose = home_camera_pose_cv(state, false);
-                                    state.busy_task = Some(ActiveTask::ExportingMp4);
-                                    state.progress_pct = Some(0);
-                                    worker.send(WorkerCommand::ExportCameraPathMp4 {
-                                        spv1: spv,
-                                        home_pose,
-                                        photo_path,
-                                        out_path: out,
-                                        opts,
-                                    });
-                                }
-                            }
+                            dispatch_mp4_export(state, worker, "-loop.mp4");
                         }
                     }
                 });

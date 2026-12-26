@@ -215,11 +215,13 @@ pub fn render_effects_panel(
             state.hybrid_ui.playing = !state.hybrid_ui.playing;
         }
         if ui.button("Save Effects").clicked() {
+            let mut dispatched = false;
             if let Some(dir) = &local_scene_dir {
                 worker.send(WorkerCommand::SaveLocalEffects {
                     scene_dir: dir.clone(),
                     effects: state.hybrid_ui.effects.clone(),
                 });
+                dispatched = true;
             }
             if bridge_ok {
                 if let Some(sref) = &scene_ref {
@@ -228,7 +230,11 @@ pub fn render_effects_panel(
                         scene_ref: sref.clone(),
                         effects: state.hybrid_ui.effects.clone(),
                     });
+                    dispatched = true;
                 }
+            }
+            if dispatched {
+                state.hybrid_ui.effects_dirty = false;
             }
         }
     });

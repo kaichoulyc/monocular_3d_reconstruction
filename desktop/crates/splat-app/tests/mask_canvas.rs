@@ -1810,21 +1810,136 @@ fn test_video_keyframe_capture_and_jump_in_framed_and_world_space_modes() {
     assert_eq!(hybrid_home.target, [0.0, 0.0, 25.0]);
     assert_eq!(hybrid_home.fov_deg, 60.0);
 
-    // Carry-over #2: cold Hybrid export with needs_reload omits stale item_overrides.
+    // Carry-over #2: cold Hybrid export with needs_reload omits stale item_overrides and effects.
     state
         .hybrid_ui
         .items
         .push(make_hybrid_item("stale_0", "car", true, false));
     state.hybrid_ui.needs_reload = true;
+    let cold_snap = state.hybrid_render_snapshot();
     assert!(
-        state.hybrid_render_snapshot().item_overrides.is_empty(),
+        cold_snap.item_overrides.is_empty(),
         "needs_reload must guard item_overrides against stale IDs"
     );
+    assert!(
+        cold_snap.effects.is_none(),
+        "needs_reload must guard effects against overwriting newly loaded effects.json"
+    );
     state.hybrid_ui.needs_reload = false;
-    assert!(state
-        .hybrid_render_snapshot()
-        .item_overrides
-        .contains_key("stale_0"));
+    let warm_snap = state.hybrid_render_snapshot();
+    assert!(warm_snap.item_overrides.contains_key("stale_0"));
+    assert!(warm_snap.effects.is_some());
+}
+
+#[test]
+fn test_camera_preview_prev_playing_save_and_restore() {
+    let mut state = AppState::new();
+    assert_eq!(state.camera_preview_prev_playing, None);
+
+    // Paused before preview -> restored to false when stopped.
+    state.hybrid_ui.playing = false;
+    state.camera_preview_prev_playing = Some(state.hybrid_ui.playing);
+    state.hybrid_ui.playing = true;
+    state.camera_preview_active = true;
+    state.stop_camera_preview(false);
+    assert!(!state.hybrid_ui.playing);
+    assert_eq!(state.camera_preview_prev_playing, None);
+
+    // Playing before preview -> restored to true when stopped.
+    state.hybrid_ui.playing = true;
+    state.camera_preview_prev_playing = Some(state.hybrid_ui.playing);
+    state.camera_preview_active = true;
+    state.stop_camera_preview(false);
+    assert!(state.hybrid_ui.playing);
+    assert_eq!(state.camera_preview_prev_playing, None);
+}
+
+#[test]
+fn test_build_mp4_export_command_overlay_fallback_and_ply_gate() {
+    use splat_app::ui::video_panel::build_mp4_export_command;
+
+    let mut state = AppState::new();
+    let g = Gaussians3D {
+        means: vec![[0.0, 0.0, 4.0]],
+        scales: vec![[0.1, 0.1, 0.1]],
+        quats: vec![[1.0, 0.0, 0.0, 0.0]],
+        colors_lin: vec![[0.5, 0.5, 0.5]],
+        opacities: vec![0.9],
+    };
+    let spv =
+        splat_core::pack_gaussians_to_spv1(&g, 640, 480, 500.0, splat_core::DEFAULT_SPV1_LIMIT)
+            .unwrap();
+    state.imported_spv1 = Some(Arc::new(spv));
+    state
+        .hybrid_ui
+        .effects
+        .camera_motion
+        .overlay_transition
+        .enabled = true;
+
+    // 1. Photo loaded + active_photo_path set: sends BOTH photo_path AND fallback overlay_photo.
+    state.preview_photo = Some(synthetic_rgb(16, 12));
+    state.active_photo_path = Some(PathBuf::from("photo.jpg"));
+    match build_mp4_export_command(&state, PathBuf::from("out.mp4"))
+        .expect("should build spv1 export")
+    {
+        WorkerCommand::ExportCameraPathMp4 {
+            photo_path, opts, ..
+        } => {
+            assert_eq!(photo_path, Some(PathBuf::from("photo.jpg")));
+            assert!(
+                opts.overlay_photo.is_some(),
+                "must pass preview_photo fallback even when photo_path is Some"
+            );
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    // 2. Imported .ply/.splat (preview_photo is None): neither photo_path nor overlay_photo sent.
+    state.preview_photo = None;
+    state.active_photo_path = Some(PathBuf::from("imported.ply"));
+    match build_mp4_export_command(&state, PathBuf::from("out.mp4"))
+        .expect("should build spv1 export")
+    {
+        WorkerCommand::ExportCameraPathMp4 {
+            photo_path, opts, ..
+        } => {
+            assert_eq!(photo_path, None);
+            assert!(opts.overlay_photo.is_none());
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    // 3. Cold Hybrid export (needs_reload = true) forwards snapshot.effects = None and fallback
+    // overlay_photo even when stale previous-scene overlay_transition.enabled is false.
+    state.hybrid_ui.scene_json_path = Some(PathBuf::from("hybrid/scene.json"));
+    state.hybrid_ui.needs_reload = true;
+    state.video_source_hybrid = true;
+    state
+        .hybrid_ui
+        .effects
+        .camera_motion
+        .overlay_transition
+        .enabled = false;
+    state.preview_photo = Some(synthetic_rgb(16, 12));
+    state.active_photo_path = Some(PathBuf::from("new_scene.jpg"));
+    match build_mp4_export_command(&state, PathBuf::from("out.mp4"))
+        .expect("should build hybrid export")
+    {
+        WorkerCommand::ExportHybridMp4 {
+            snapshot,
+            home_pose,
+            photo_path,
+            opts,
+            ..
+        } => {
+            assert!(snapshot.effects.is_none());
+            assert!(home_pose.is_none());
+            assert_eq!(photo_path, Some(PathBuf::from("new_scene.jpg")));
+            assert!(opts.overlay_photo.is_some());
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
 }
 
 #[test]

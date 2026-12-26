@@ -3480,7 +3480,7 @@ fn test_hybrid_apply_render_snapshot_preserves_display_mode_shading_wireframe_an
         brightness: 1.6,
         accent_rgb: [0.2, 0.8, 0.9],
         clear_color,
-        effects: effects.clone(),
+        effects: Some(effects.clone()),
         item_overrides,
     };
 
@@ -3517,6 +3517,79 @@ fn test_hybrid_apply_render_snapshot_preserves_display_mode_shading_wireframe_an
         .render_offscreen_rgba(&device, &queue, &pose, (128, 128))
         .expect("direct offscreen render");
     assert_eq!(snap_rgba, direct_rgba);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_hybrid_apply_render_snapshot_preserves_loaded_effects_when_none() {
+    use std::collections::HashMap;
+
+    use splat_render::{HybridRenderSnapshot, HybridRenderer, HybridShading, HybridViewMode};
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "splat_render_snapshot_none_effects_test_{}",
+        std::process::id()
+    ));
+    let obj_dir = tmp_dir.join("objects");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&obj_dir).unwrap();
+
+    let glb_a =
+        build_minimal_glb_bytes(&[[-1.0, -1.0, -10.0], [1.0, -1.0, -10.0], [0.0, 1.0, -10.0]]);
+    std::fs::write(obj_dir.join("obj_0.glb"), glb_a).unwrap();
+
+    let manifest_path = tmp_dir.join("scene.json");
+    std::fs::write(
+        &manifest_path,
+        r#"{
+            "schema_version": 1,
+            "camera": { "fov_y_deg": 45.0, "focal_px": 800.0, "image_hw": [128, 128], "pivot_depth_m": 10.0 },
+            "objects": [
+                { "id": "obj_0", "label": "car", "glb_file": "objects/obj_0.glb", "depth_m": 10.0, "display": "mesh" }
+            ]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        tmp_dir.join("effects.json"),
+        r#"{
+            "light_boost": 1.9,
+            "wind_sway": 0.65,
+            "camera_motion": {
+                "mode": "preset",
+                "preset": "slow_push",
+                "intensity": 0.75
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let (device, queue) = headless_device_queue();
+    let mut hyb = HybridRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    hyb.load_scene_json(&device, &queue, &manifest_path)
+        .expect("load scene with effects.json");
+
+    let snapshot = HybridRenderSnapshot {
+        view_mode: HybridViewMode::Meshes,
+        shading: HybridShading::Lit,
+        wireframe: true,
+        brightness: 1.4,
+        accent_rgb: [0.1, 0.7, 0.9],
+        clear_color: wgpu::Color::BLACK,
+        effects: None,
+        item_overrides: HashMap::new(),
+    };
+    hyb.apply_render_snapshot(&device, &queue, &snapshot);
+
+    assert_eq!(hyb.view_mode, HybridViewMode::Meshes);
+    assert_eq!(hyb.shading, HybridShading::Lit);
+    assert!(hyb.wireframe);
+    assert!((hyb.brightness - 1.4).abs() < 1e-6);
+    assert!((hyb.effects.light_boost - 1.9).abs() < 1e-6);
+    assert!((hyb.effects.wind_sway - 0.65).abs() < 1e-6);
+    assert_eq!(hyb.effects.camera_motion.preset, "slow_push");
+    assert!((hyb.effects.camera_motion.intensity - 0.75).abs() < 1e-6);
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

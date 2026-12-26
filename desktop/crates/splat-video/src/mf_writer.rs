@@ -330,6 +330,8 @@ impl MfH264Writer {
         };
         if let Err(err) = write_res {
             if self.frame_index == 0 && self.hw_enabled {
+                drop(sample);
+                drop(buffer);
                 drop(self.writer.take());
                 let _ = fs::remove_file(&self.tmp_path);
                 self.hw_enabled = false;

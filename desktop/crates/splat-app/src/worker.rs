@@ -25,7 +25,7 @@ use splat_models::{
 use splat_render::{
     create_headless_device, CameraPose, HybridRenderSnapshot, HybridRenderer, SplatRenderer,
 };
-use splat_video::{export_camera_path_mp4, export_hybrid_mp4, export_loop_mp4, VideoError};
+use splat_video::{export_camera_path_mp4, export_hybrid_mp4, VideoError};
 
 use crate::mask_canvas::downscale_rgb_preview;
 use crate::state::{
@@ -383,11 +383,6 @@ fn worker_loop(
                 focal,
                 out_path,
             } => handle_export_ply(&merged, width, height, focal, &out_path, &emit),
-            WorkerCommand::ExportMp4 {
-                scene,
-                out_path,
-                config,
-            } => handle_export_mp4(gpu.as_ref(), &scene, &out_path, &config, &emit, &cancel),
             WorkerCommand::ExportCameraPathMp4 {
                 spv1,
                 home_pose,
@@ -1127,55 +1122,6 @@ fn handle_export_ply(
     }
 }
 
-fn handle_export_mp4(
-    gpu: Option<&(wgpu::Device, wgpu::Queue)>,
-    scene: &splat_core::PackedScene,
-    out_path: &Path,
-    config: &splat_video::VideoConfig,
-    emit: &(dyn Fn(WorkerEvent) + Sync),
-    cancel: &AtomicBool,
-) {
-    let owned_gpu;
-    let (device, queue) = match gpu {
-        Some((d, q)) => (d, q),
-        None => match create_headless_device() {
-            Ok(pair) => {
-                owned_gpu = pair;
-                (&owned_gpu.0, &owned_gpu.1)
-            }
-            Err(err) => {
-                emit(WorkerEvent::TaskFailed {
-                    task: ActiveTask::ExportingMp4,
-                    error: format!("No wgpu device available: {err}"),
-                    media_feature_pack_missing: false,
-                });
-                return;
-            }
-        },
-    };
-    let mut renderer = SplatRenderer::new(device, wgpu::TextureFormat::Rgba8Unorm);
-    renderer.upload_scene(device, queue, scene);
-    emit_video_result(
-        export_loop_mp4(
-            device,
-            queue,
-            &renderer,
-            scene,
-            out_path,
-            config,
-            &|done, total| {
-                emit(WorkerEvent::VideoProgress {
-                    done_frames: done,
-                    total_frames: total,
-                });
-            },
-            cancel,
-        ),
-        out_path,
-        emit,
-    );
-}
-
 fn load_full_res_overlay_photo(
     photo_path: Option<&Path>,
     fallback: Option<RgbImage>,
@@ -1297,6 +1243,9 @@ fn handle_export_hybrid_mp4(
         return;
     }
     hybrid.apply_render_snapshot(device, queue, snapshot);
+    if snapshot.effects.is_none() {
+        opts.camera_motion = hybrid.effects.camera_motion.clone();
+    }
     let home_pose = home_pose.unwrap_or_else(|| hybrid.home_camera_pose());
     let fallback = opts.overlay_photo.take();
     opts.overlay_photo = load_full_res_overlay_photo(

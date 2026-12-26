@@ -495,6 +495,7 @@ impl ViewportResources {
                     );
                     state.hybrid_ui.items = hyb.items.clone();
                     state.hybrid_ui.effects = hyb.effects.clone();
+                    state.hybrid_ui.effects_dirty = false;
                     state.hybrid_ui.street_has_backup = hyb.street_has_backup;
                     state.hybrid_ui.has_fused_ply = hyb.fused_ply_rel.is_some();
                     if !state.hybrid_ui.has_fused_ply
@@ -854,6 +855,7 @@ pub(crate) fn apply_hybrid_scene_reload_reset(
         hybrid_ui.selected_light_id = None;
         hybrid_ui.placing_light = false;
         hybrid_ui.hovered_id = None;
+        hybrid_ui.effects_dirty = false;
     }
 }
 
@@ -1067,6 +1069,7 @@ fn render_splat_stage(
     };
 
     if resp.double_clicked_by(PointerButton::Primary) {
+        state.stop_camera_preview(false);
         match state.camera_mode {
             CameraMode::Framed => state.camera = CameraState::default(),
             CameraMode::Free3D => {
@@ -1664,7 +1667,7 @@ fn render_axis_gizmo_3d(
     ui: &mut egui::Ui,
     pal: &StudioPalette,
     stage_rect: Rect,
-    state: &AppState,
+    state: &mut AppState,
     res: &mut ViewportResources,
 ) {
     let axes = project_axis_gizmo_axes(state.free_camera.yaw, state.free_camera.pitch);
@@ -1738,6 +1741,7 @@ fn render_axis_gizmo_3d(
 
                 if resp.clicked() {
                     if let Some(preset) = resp.interact_pointer_pos().and_then(hit_preset) {
+                        state.stop_camera_preview(false);
                         let fov = state.free_camera.fov_deg;
                         let mut next = apply_axis_preset(
                             preset,
@@ -1759,6 +1763,7 @@ fn render_axis_gizmo_3d(
 }
 
 pub(crate) fn switch_splat_camera_mode(state: &mut AppState, target: CameraMode) {
+    state.stop_camera_preview(false);
     if target == state.camera_mode {
         return;
     }
@@ -1945,6 +1950,7 @@ fn render_bottom_hud(
                                 }
                             };
                             if ui.small_button("−").on_hover_text("Zoom out (-)").clicked() {
+                                state.stop_camera_preview(false);
                                 apply_hud_zoom(state, 1.0 / 1.1);
                             }
                             if ui
@@ -1960,9 +1966,11 @@ fn render_bottom_hud(
                                 .on_hover_text("Reset zoom to 100%")
                                 .clicked()
                             {
+                                state.stop_camera_preview(false);
                                 reset_hud_zoom(state);
                             }
                             if ui.small_button("+").on_hover_text("Zoom in (+)").clicked() {
+                                state.stop_camera_preview(false);
                                 apply_hud_zoom(state, 1.1);
                             }
 
@@ -1976,6 +1984,7 @@ fn render_bottom_hud(
                                 .on_hover_text("Reset view (R)")
                                 .clicked()
                             {
+                                state.stop_camera_preview(false);
                                 state.camera = CameraState::default();
                                 state.free_camera = state.home_free_camera();
                                 res.fly_anim = None;
@@ -1998,6 +2007,7 @@ fn render_bottom_hud(
                                 .clicked()
                             {
                                 if let Some(id) = selected_id {
+                                    state.stop_camera_preview(false);
                                     res.fly_to_item(state, &id);
                                 }
                             }
@@ -2006,6 +2016,7 @@ fn render_bottom_hud(
                                 .on_hover_text("Reset view (R)")
                                 .clicked()
                             {
+                                state.stop_camera_preview(false);
                                 state.camera = CameraState::default();
                                 state.free_camera = state.home_free_camera();
                                 res.fly_anim = None;
@@ -2014,6 +2025,7 @@ fn render_bottom_hud(
                         }
                         ViewTab::Photo | ViewTab::Mask => {
                             if ui.small_button("Reset View (R)").clicked() {
+                                state.stop_camera_preview(false);
                                 state.camera = CameraState::default();
                                 state.free_camera = state.home_free_camera();
                                 res.fly_anim = None;
@@ -2193,6 +2205,7 @@ mod tests {
             class_filter: "lantern".into(),
             selected_id: Some("obj_1".into()),
             hovered_id: Some("obj_2".into()),
+            effects_dirty: true,
             ..Default::default()
         };
 
@@ -2204,20 +2217,24 @@ mod tests {
         assert_eq!(ui.class_filter, "lantern");
         assert_eq!(ui.selected_id.as_deref(), Some("obj_1"));
         assert_eq!(ui.hovered_id.as_deref(), Some("obj_2"));
+        assert!(ui.effects_dirty);
 
-        // Different-scene reload resets filter, selection, and hover.
+        // Different-scene reload resets filter, selection, hover, and effects_dirty.
         apply_hybrid_scene_reload_reset(&mut ui, Some(scene_a), Some(scene_b));
         assert_eq!(ui.class_filter, "all");
         assert_eq!(ui.selected_id, None);
         assert_eq!(ui.hovered_id, None);
+        assert!(!ui.effects_dirty);
 
         // First load (None -> Some) also resets any stale state.
         ui.class_filter = "car".into();
         ui.selected_id = Some("stale".into());
         ui.hovered_id = Some("stale_h".into());
+        ui.effects_dirty = true;
         apply_hybrid_scene_reload_reset(&mut ui, None, Some(scene_a));
         assert_eq!(ui.class_filter, "all");
         assert_eq!(ui.selected_id, None);
         assert_eq!(ui.hovered_id, None);
+        assert!(!ui.effects_dirty);
     }
 }

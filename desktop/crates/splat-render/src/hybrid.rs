@@ -413,7 +413,7 @@ pub struct HybridRenderSnapshot {
     pub brightness: f32,
     pub accent_rgb: [f32; 3],
     pub clear_color: wgpu::Color,
-    pub effects: SceneEffects,
+    pub effects: Option<SceneEffects>,
     pub item_overrides: HashMap<String, (ObjectDisplayMode, f32)>,
 }
 
@@ -1213,7 +1213,9 @@ impl HybridRenderer {
         self.brightness = snapshot.brightness;
         self.accent_rgb = snapshot.accent_rgb;
         self.clear_color = snapshot.clear_color;
-        self.effects = snapshot.effects.clone();
+        if let Some(fx) = &snapshot.effects {
+            self.effects = fx.clone();
+        }
 
         let mut need_splat_load = Vec::new();
         for item in &mut self.items {
