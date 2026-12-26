@@ -345,7 +345,9 @@ fn summarize_dir(dir: &Path) -> Option<AutosaveSummary> {
     let has_spv1 = dir.join("scene.spv1").is_file();
     let has_splat = dir.join("scene.splat").is_file();
     let has_ply = dir.join("scene.ply").is_file();
-    if !(has_spv1 || has_splat || has_ply) {
+    let has_hybrid =
+        dir.join("hybrid").join("scene.json").is_file() || dir.join("scene.json").is_file();
+    if !(has_spv1 || has_splat || has_ply || has_hybrid) {
         return None;
     }
     let folder = dir.file_name()?.to_str()?.to_string();
@@ -384,7 +386,7 @@ fn summarize_dir(dir: &Path) -> Option<AutosaveSummary> {
         has_splat,
         has_spv1,
         has_ply,
-        has_hybrid: dir.join("hybrid").join("scene.json").is_file(),
+        has_hybrid,
     })
 }
 
@@ -421,14 +423,16 @@ pub fn load_autosave_folder(dir: &Path) -> Result<LoadedAutosave, CoreError> {
     let spv1_path = Some(dir.join("scene.spv1")).filter(|p| p.is_file());
     let splat_path = Some(dir.join("scene.splat")).filter(|p| p.is_file());
     let ply_path = Some(dir.join("scene.ply")).filter(|p| p.is_file());
-    let hybrid_scene_json = Some(dir.join("hybrid").join("scene.json")).filter(|p| p.is_file());
+    let hybrid_scene_json = Some(dir.join("hybrid").join("scene.json"))
+        .filter(|p| p.is_file())
+        .or_else(|| Some(dir.join("scene.json")).filter(|p| p.is_file()));
     if spv1_path.is_none()
         && splat_path.is_none()
         && ply_path.is_none()
         && hybrid_scene_json.is_none()
     {
         return Err(CoreError::InvalidInput(
-            "folder does not contain scene.spv1, scene.splat, scene.ply, or hybrid/scene.json"
+            "folder does not contain scene.spv1, scene.splat, scene.ply, hybrid/scene.json, or scene.json"
                 .into(),
         ));
     }
@@ -588,6 +592,32 @@ mod tests {
         assert_eq!(legacy_loaded.ewa_filter, None);
         assert_eq!(legacy_loaded.antialiased, None);
         assert_eq!(legacy_loaded.is_lifted, None);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_standalone_hybrid_dir_discovered_and_loaded() {
+        let root = std::env::temp_dir().join(format!("splat_standalone_hybrid_{}", Uuid::new_v4()));
+        let hybrid_dir = root.join("my_hybrid_scene");
+        fs::create_dir_all(&hybrid_dir).unwrap();
+        fs::write(
+            hybrid_dir.join("scene.json"),
+            r#"{"schema_version":1,"objects":[],"instances":[]}"#,
+        )
+        .unwrap();
+
+        let listed = list_autosaves(&root);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].folder, "my_hybrid_scene");
+        assert!(listed[0].has_hybrid);
+        assert!(!listed[0].has_spv1 && !listed[0].has_splat && !listed[0].has_ply);
+
+        let loaded = load_autosave_folder(&hybrid_dir).unwrap();
+        assert_eq!(
+            loaded.hybrid_scene_json,
+            Some(hybrid_dir.join("scene.json"))
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

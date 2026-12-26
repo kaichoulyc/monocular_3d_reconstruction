@@ -17,10 +17,10 @@ pub use camera::{
 };
 pub use hybrid::{HybridItemState, HybridRenderer, ProjectedTag};
 pub use hybrid_types::{
-    cv_to_gltf_pos, gltf_to_cv_pos, CameraKeyframeData, CameraMotionData, HybridInstanceMeta,
-    HybridObjectMeta, HybridSceneManifest, HybridShading, HybridViewMode, LightEmitter, MistEffect,
-    ObjectDisplayMode, OverlayTransitionData, SceneEffects, WaterEffect, DEFAULT_LOOP_DURATION_S,
-    EFFECTS_SCHEMA_VERSION,
+    cv_to_gltf_pos, gltf_to_cv_pos, resolve_initial_display, CameraKeyframeData, CameraMotionData,
+    HybridInstanceMeta, HybridObjectMeta, HybridSceneManifest, HybridShading, HybridViewMode,
+    LightEmitter, MistEffect, ObjectDisplayMode, OverlayTransitionData, SceneEffects, WaterEffect,
+    DEFAULT_LOOP_DURATION_S, EFFECTS_SCHEMA_VERSION,
 };
 pub use renderer::{
     create_headless_device, opencv_look_at_rot, RenderError, SplatFxLight, SplatRenderer,

@@ -293,8 +293,11 @@ fn test_hybrid_renderer_offscreen_and_raycast_pick() {
         bounds_min: [-1.0, -1.0, 9.0],
         bounds_max: [1.0, 1.0, 11.0],
         base_pos: [0.0; 3],
-        base_scale: 1.0,
+        base_scale: [1.0, 1.0, 1.0],
         yaw_deg: 0.0,
+        tint_rgb: None,
+        sway_amp: None,
+        sway_phase: None,
         glb_rel: None,
         splat_rel: None,
     });
@@ -387,7 +390,7 @@ fn test_hybrid_manifest_parses_nested_camera_and_aliases() {
     assert!(hybrid.items[0].has_mesh);
     assert!(hybrid.items[0].has_splat);
     assert_eq!(hybrid.items[1].base_pos, [1.5, -2.5, 15.0]);
-    assert!((hybrid.items[1].base_scale - 1.2).abs() < 1e-4);
+    assert_eq!(hybrid.items[1].base_scale, [1.2, 1.2, 1.2]);
 }
 
 fn build_minimal_glb_bytes(positions_gltf: &[[f32; 3]]) -> Vec<u8> {
@@ -1014,4 +1017,134 @@ fn test_fly_move_free_camera_scales_with_dt() {
     let start = c.target;
     fly_move_free_camera(&mut c, 1.0, 1.0, 1.0, 0.0);
     assert_eq!(c.target, start);
+}
+
+#[test]
+fn test_hybrid_manifest_preserves_anisotropic_scale_visible_tint_and_sway() {
+    use splat_render::{resolve_initial_display, HybridSceneManifest, ObjectDisplayMode};
+
+    let json = r#"{
+        "street_rev": 3,
+        "objects": [{
+            "id": "obj_0",
+            "label": "car",
+            "visible": false,
+            "cutout": true,
+            "pivot": "top",
+            "sway_amp": 0.12,
+            "sway_phase": 1.5,
+            "tint_rgb": [1.0, 0.8, 0.6]
+        }],
+        "instances": [
+            {
+                "id": "inst_0",
+                "label": "lantern",
+                "scale": [1.2, 2.4, 0.8],
+                "visible": true,
+                "tint_rgb": [1.0, 0.6, 0.2],
+                "sway_amp": 0.2,
+                "sway_phase": 0.7
+            },
+            {
+                "id": "inst_1",
+                "label": "pole",
+                "scale": 1.5,
+                "display": "splat"
+            }
+        ]
+    }"#;
+    let m: HybridSceneManifest = serde_json::from_str(json).unwrap();
+    assert_eq!(m.street_rev, Some(3));
+    assert_eq!(
+        resolve_initial_display(m.objects[0].display.as_deref(), m.objects[0].visible),
+        ObjectDisplayMode::Off
+    );
+    assert!(m.objects[0].cutout_applied);
+    assert_eq!(m.objects[0].pivot.as_deref(), Some("top"));
+    assert_eq!(m.objects[0].sway_amp, Some(0.12));
+    assert_eq!(m.objects[0].sway_phase, Some(1.5));
+    assert_eq!(m.objects[0].tint_rgb, Some([1.0, 0.8, 0.6]));
+    assert_eq!(m.instances[0].scale, [1.2, 2.4, 0.8]);
+    assert_eq!(m.instances[0].tint_rgb, Some([1.0, 0.6, 0.2]));
+    assert_eq!(m.instances[0].sway_amp, Some(0.2));
+    assert_eq!(m.instances[0].sway_phase, Some(0.7));
+    assert_eq!(m.instances[1].scale, [1.5, 1.5, 1.5]);
+    assert_eq!(
+        resolve_initial_display(m.instances[1].display.as_deref(), m.instances[1].visible),
+        ObjectDisplayMode::Splat
+    );
+}
+
+#[test]
+fn test_hybrid_load_scene_json_propagates_anisotropic_bounds_and_metadata() {
+    use splat_render::{HybridRenderer, ObjectDisplayMode};
+
+    let tmp_dir = std::env::temp_dir().join("splat_render_aniso_bounds_test");
+    let obj_dir = tmp_dir.join("objects");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&obj_dir).unwrap();
+
+    // glTF Y-up triangle in [-1, 1] x [-1, 1] x [-2, 0] -> OpenCV [-1, 1] x [-1, 1] x [0, 2]
+    let glb_bytes =
+        build_minimal_glb_bytes(&[[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [0.0, 1.0, -2.0]]);
+    std::fs::write(obj_dir.join("inst.glb"), glb_bytes).unwrap();
+
+    let manifest_path = tmp_dir.join("scene.json");
+    std::fs::write(
+        &manifest_path,
+        r#"{
+            "street_rev": 7,
+            "objects": [{
+                "id": "obj_0",
+                "label": "banner",
+                "visible": false,
+                "cutout": true,
+                "pivot": "top",
+                "sway_amp": 0.12,
+                "sway_phase": 1.5,
+                "tint_rgb": [1.0, 0.8, 0.6]
+            }],
+            "instances": [{
+                "id": "inst_0",
+                "label": "lantern",
+                "hero_glb": "objects/inst.glb",
+                "position_cv": [1.0, 2.0, 10.0],
+                "scale": [1.5, 2.0, 3.0],
+                "visible": true,
+                "tint_rgb": [1.0, 0.6, 0.2],
+                "sway_amp": 0.25,
+                "sway_phase": 0.9,
+                "cutout": true
+            }]
+        }"#,
+    )
+    .unwrap();
+
+    let (device, queue) = headless_device_queue();
+    let mut hybrid = HybridRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    hybrid
+        .load_scene_json(&device, &queue, &manifest_path)
+        .expect("load anisotropic scene.json");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    assert_eq!(hybrid.items.len(), 2);
+    let obj = &hybrid.items[0];
+    assert_eq!(obj.display, ObjectDisplayMode::Off);
+    assert!(obj.cutout_applied);
+    assert_eq!(obj.pivot, "top");
+    assert_eq!(obj.sway_amp, Some(0.12));
+    assert_eq!(obj.sway_phase, Some(1.5));
+    assert_eq!(obj.tint_rgb, Some([1.0, 0.8, 0.6]));
+
+    let inst = &hybrid.items[1];
+    assert_eq!(inst.display, ObjectDisplayMode::Mesh);
+    assert!(inst.cutout_applied);
+    assert_eq!(inst.base_scale, [1.5, 2.0, 3.0]);
+    assert_eq!(inst.tint_rgb, Some([1.0, 0.6, 0.2]));
+    assert_eq!(inst.sway_amp, Some(0.25));
+    assert_eq!(inst.sway_phase, Some(0.9));
+    // OpenCV mesh bounds: x in [-1, 1], y in [-1, 1], z in [0, 2]
+    // Scaled by [1.5, 2.0, 3.0] and offset by [1.0, 2.0, 10.0]:
+    assert_eq!(inst.bounds_min, [1.0 - 1.5, 2.0 - 2.0, 10.0]);
+    assert_eq!(inst.bounds_max, [1.0 + 1.5, 2.0 + 2.0, 10.0 + 6.0]);
 }

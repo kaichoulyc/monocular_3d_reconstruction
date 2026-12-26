@@ -16,8 +16,9 @@ use wgpu::util::DeviceExt;
 
 use crate::camera::{CameraPose, FreeCameraState, BG_CLEAR_COLOR};
 use crate::hybrid_types::{
-    gltf_to_cv_pos, HybridInstanceMeta, HybridObjectMeta, HybridSceneManifest, HybridShading,
-    HybridViewMode, LightEmitter, ObjectDisplayMode, SceneEffects,
+    gltf_to_cv_pos, resolve_initial_display, HybridInstanceMeta, HybridObjectMeta,
+    HybridSceneManifest, HybridShading, HybridViewMode, LightEmitter, ObjectDisplayMode,
+    SceneEffects,
 };
 use crate::renderer::{RenderError, SplatFxLight, SplatRenderer};
 
@@ -83,8 +84,11 @@ pub struct HybridItemState {
     pub bounds_min: [f32; 3],
     pub bounds_max: [f32; 3],
     pub base_pos: [f32; 3],
-    pub base_scale: f32,
+    pub base_scale: [f32; 3],
     pub yaw_deg: f32,
+    pub tint_rgb: Option<[f32; 3]>,
+    pub sway_amp: Option<f32>,
+    pub sway_phase: Option<f32>,
     pub glb_rel: Option<String>,
     pub splat_rel: Option<String>,
 }
@@ -604,17 +608,21 @@ impl HybridRenderer {
             let mut item = item_from_instance(inst);
             if let Some(glb_rel) = &inst.glb {
                 if let Some(mesh) = self.ensure_glb_loaded(device, queue, &base_dir, glb_rel) {
-                    let s = item.base_scale.max(0.01);
+                    let s = [
+                        item.base_scale[0].max(0.01),
+                        item.base_scale[1].max(0.01),
+                        item.base_scale[2].max(0.01),
+                    ];
                     let pos = item.base_pos;
                     item.bounds_min = [
-                        pos[0] + mesh.bounds_min[0] * s,
-                        pos[1] + mesh.bounds_min[1] * s,
-                        pos[2] + mesh.bounds_min[2] * s,
+                        pos[0] + mesh.bounds_min[0] * s[0],
+                        pos[1] + mesh.bounds_min[1] * s[1],
+                        pos[2] + mesh.bounds_min[2] * s[2],
                     ];
                     item.bounds_max = [
-                        pos[0] + mesh.bounds_max[0] * s,
-                        pos[1] + mesh.bounds_max[1] * s,
-                        pos[2] + mesh.bounds_max[2] * s,
+                        pos[0] + mesh.bounds_max[0] * s[0],
+                        pos[1] + mesh.bounds_max[1] * s[1],
+                        pos[2] + mesh.bounds_max[2] * s[2],
                     ];
                 }
             }
@@ -1186,7 +1194,11 @@ impl HybridRenderer {
         let mut mat = Mat4::IDENTITY;
         if item.is_instance {
             let rot_y = Mat4::from_rotation_y(item.yaw_deg.to_radians());
-            let scale = Mat4::from_scale(Vec3::splat(item.base_scale.max(0.01)));
+            let scale = Mat4::from_scale(Vec3::new(
+                item.base_scale[0].max(0.01),
+                item.base_scale[1].max(0.01),
+                item.base_scale[2].max(0.01),
+            ));
             let trans = Mat4::from_translation(Vec3::from_array(item.base_pos));
             mat = trans * rot_y * scale;
         } else if (item.length_factor - 1.0).abs() > 1e-3 {
@@ -1785,14 +1797,6 @@ fn resolve_safe_rel(base_dir: &Path, rel: &str) -> Option<PathBuf> {
     Some(base_dir.join(clean))
 }
 
-fn parse_display(s: &str) -> ObjectDisplayMode {
-    match s.to_ascii_lowercase().as_str() {
-        "splat" => ObjectDisplayMode::Splat,
-        "off" => ObjectDisplayMode::Off,
-        _ => ObjectDisplayMode::Mesh,
-    }
-}
-
 fn item_from_object(o: &HybridObjectMeta) -> HybridItemState {
     HybridItemState {
         id: o.id.clone(),
@@ -1801,19 +1805,22 @@ fn item_from_object(o: &HybridObjectMeta) -> HybridItemState {
         prompt_slug: o.prompt_slug.clone(),
         is_instance: false,
         depth_m: o.depth_m,
-        display: parse_display(&o.display),
+        display: resolve_initial_display(o.display.as_deref(), o.visible),
         has_mesh: o.glb.is_some(),
         has_splat: o.splat_ply.is_some(),
         cutout_applied: o.cutout_applied,
         length_factor: 1.0,
-        pivot: "bottom".to_string(),
+        pivot: o.pivot.clone().unwrap_or_else(|| "bottom".to_string()),
         axis_long: o.axis_long.unwrap_or([0.0, 0.0, 1.0]),
         z_front: o.z_front.unwrap_or(o.depth_m),
         bounds_min: [-0.5, -0.5, o.depth_m - 0.5],
         bounds_max: [0.5, 0.5, o.depth_m + 0.5],
         base_pos: [0.0, 0.0, 0.0],
-        base_scale: 1.0,
+        base_scale: [1.0, 1.0, 1.0],
         yaw_deg: 0.0,
+        tint_rgb: o.tint_rgb,
+        sway_amp: o.sway_amp,
+        sway_phase: o.sway_phase,
         glb_rel: o.glb.clone(),
         splat_rel: o.splat_ply.clone(),
     }
@@ -1835,7 +1842,7 @@ fn item_from_instance(i: &HybridInstanceMeta) -> HybridItemState {
         prompt_slug: i.prompt_slug.clone(),
         is_instance: true,
         depth_m: i.depth_m,
-        display: parse_display(&i.display),
+        display: resolve_initial_display(i.display.as_deref(), i.visible),
         has_mesh: i.glb.is_some(),
         has_splat: i.splat_ply.is_some(),
         cutout_applied: i.cutout_applied,
@@ -1848,6 +1855,9 @@ fn item_from_instance(i: &HybridInstanceMeta) -> HybridItemState {
         base_pos: p,
         base_scale: i.scale,
         yaw_deg,
+        tint_rgb: i.tint_rgb,
+        sway_amp: i.sway_amp,
+        sway_phase: i.sway_phase,
         glb_rel: i.glb.clone(),
         splat_rel: i.splat_ply.clone(),
     }
