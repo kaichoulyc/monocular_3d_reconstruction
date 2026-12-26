@@ -183,6 +183,50 @@ fn sync_proxy_brush_region(
     }
 }
 
+/// Combine multiple masks via pixelwise maximum at `(width, height)`, resizing mismatched inputs.
+pub fn union_masks(masks: &[&GrayImage], width: u32, height: u32) -> GrayImage {
+    let n = (width as usize) * (height as usize);
+    if n == 0 {
+        return GrayImage {
+            width,
+            height,
+            data: Vec::new(),
+        };
+    }
+    let mut out = vec![0u8; n];
+    let mut resized = Vec::new();
+    for mask in masks {
+        let expected = (mask.width as usize) * (mask.height as usize);
+        if expected == 0 || mask.data.len() < expected {
+            continue;
+        }
+        let src = if mask.width == width && mask.height == height {
+            &mask.data[..n]
+        } else {
+            resized.resize(n, 0);
+            downsample_alpha_into(
+                &mask.data,
+                mask.width,
+                mask.height,
+                &mut resized,
+                width,
+                height,
+            );
+            &resized[..n]
+        };
+        for (dst, &s) in out.iter_mut().zip(src.iter()) {
+            if s > *dst {
+                *dst = s;
+            }
+        }
+    }
+    GrayImage {
+        width,
+        height,
+        data: out,
+    }
+}
+
 /// Apply a circular brush dab (`255` for `Add`, `0` for `Erase`) onto a row-major 8-bit alpha slice.
 pub fn apply_brush_stroke(
     alpha: &mut [u8],
@@ -595,6 +639,47 @@ impl MaskEditorState {
         popped
     }
 
+    /// Return the index of the closest SAM pin within `radius_px`, or `None`.
+    pub fn find_sam_point_near(&self, x: f32, y: f32, radius_px: f32) -> Option<usize> {
+        if !x.is_finite() || !y.is_finite() || !radius_px.is_finite() || radius_px < 0.0 {
+            return None;
+        }
+        let r2 = radius_px * radius_px;
+        let mut best: Option<(usize, f32)> = None;
+        for (i, sp) in self.sam_points.iter().enumerate() {
+            let dx = sp.x - x;
+            let dy = sp.y - y;
+            let d2 = dx * dx + dy * dy;
+            if d2 <= r2 && best.is_none_or(|(_, best_d2)| d2 < best_d2) {
+                best = Some((i, d2));
+            }
+        }
+        best.map(|(i, _)| i)
+    }
+
+    /// Remove the SAM pin at `idx`, clearing preview and hover state if no pins remain.
+    pub fn remove_sam_point(&mut self, idx: usize) -> bool {
+        if idx >= self.sam_points.len() {
+            return false;
+        }
+        self.sam_points.remove(idx);
+        if self.sam_points.is_empty() {
+            self.sam_preview_alpha = None;
+            self.sam_hover_action = None;
+        }
+        self.invalidate_cache();
+        true
+    }
+
+    /// Clear only the active SAM selection preview and hover action, keeping placed pins intact.
+    pub fn clear_sam_preview(&mut self) {
+        if self.sam_preview_alpha.is_some() || self.sam_hover_action.is_some() {
+            self.sam_preview_alpha = None;
+            self.sam_hover_action = None;
+            self.invalidate_cache();
+        }
+    }
+
     pub fn has_sam_preview(&self) -> bool {
         self.sam_preview_alpha.is_some()
     }
@@ -804,10 +889,16 @@ impl MaskEditorState {
         true
     }
 
-    /// Restore the initial BiRefNet mask and clear undo history.
+    /// Restore the initial BiRefNet mask, clear undo/SAM state, and reset edge/defocus controls.
     pub fn reset(&mut self) {
         self.working_alpha = self.initial_alpha.clone();
         self.undo_stack.clear();
+        self.sam_points.clear();
+        self.sam_preview_alpha = None;
+        self.sam_hover_action = None;
+        self.edge_grow = 0;
+        self.edge_feather = 1;
+        self.defocus_strength = 0.5;
         self.dirty = false;
         self.drawing = false;
         self.last_pt = None;
@@ -836,11 +927,6 @@ impl MaskEditorState {
                 return self.cached_rgba.as_deref().unwrap_or(&[]);
             }
             let (proxy_grow, proxy_feather) = self.scaled_preview_edge_params();
-            let proxy_src = self.proxy_alpha.as_deref().unwrap_or(&self.working_alpha);
-            let mut display_alpha = apply_edge_preview(proxy_src, w, h, proxy_grow, proxy_feather);
-            let mut out = vec![0u8; n * 4];
-
-            // Preview active SAM 3 hover action live on the mask.
             let sam_proxy = self.sam_preview_alpha.as_ref().map(|full| {
                 if (w, h) == (self.source_width, self.source_height) {
                     full.clone()
@@ -857,24 +943,34 @@ impl MaskEditorState {
                     p
                 }
             });
+            let mut base_alpha = self
+                .proxy_alpha
+                .as_deref()
+                .unwrap_or(&self.working_alpha)
+                .to_vec();
+
+            // Apply active SAM 3 hover action before edge grow/feather preview so edits match commit.
             if let (Some(action), Some(sel)) = (self.sam_hover_action, sam_proxy.as_deref()) {
                 match action {
                     SamApplyAction::Add => {
-                        for (dst, &s) in display_alpha.iter_mut().zip(sel.iter()) {
+                        for (dst, &s) in base_alpha.iter_mut().zip(sel.iter()) {
                             *dst = (*dst).max(s);
                         }
                     }
                     SamApplyAction::Remove => {
-                        for (dst, &s) in display_alpha.iter_mut().zip(sel.iter()) {
+                        for (dst, &s) in base_alpha.iter_mut().zip(sel.iter()) {
                             let inv = 255u8.saturating_sub(s);
                             *dst = ((u16::from(*dst) * u16::from(inv)) / 255) as u8;
                         }
                     }
                     SamApplyAction::Replace => {
-                        display_alpha.copy_from_slice(sel);
+                        base_alpha.copy_from_slice(sel);
                     }
                 }
             }
+
+            let display_alpha = apply_edge_preview(&base_alpha, w, h, proxy_grow, proxy_feather);
+            let mut out = vec![0u8; n * 4];
 
             match self.view {
                 MaskView::Defocus => {
@@ -883,35 +979,75 @@ impl MaskEditorState {
                         downscale_rgb_preview(&self.preview_photo, MAX_DEFOCUS_PREVIEW_EDGE);
                     let mut small_mask = vec![0u8; (dw as usize) * (dh as usize)];
                     downsample_alpha_into(&display_alpha, w, h, &mut small_mask, dw, dh);
-                    let blurred = splat_core::apply_background_defocus(
+                    let small_alpha_f32: Vec<f32> = small_mask
+                        .into_iter()
+                        .map(|v| f32::from(v) / 255.0)
+                        .collect();
+                    let blurred_bg = splat_core::compute_defocused_background(
                         &small_rgb,
-                        &GrayImage {
-                            width: dw,
-                            height: dh,
-                            data: small_mask,
-                        },
-                        &splat_core::DefocusSettings::new(self.defocus_strength, 0, 0),
+                        &small_alpha_f32,
+                        self.defocus_strength,
                     );
-                    for y in 0..h as usize {
-                        let sy =
-                            ((y * dh as usize) / h as usize).min(dh.saturating_sub(1) as usize);
-                        for x in 0..w as usize {
-                            let sx =
-                                ((x * dw as usize) / w as usize).min(dw.saturating_sub(1) as usize);
-                            let i = y * w as usize + x;
+                    let wu = w as usize;
+                    let hu = h as usize;
+                    let dw_u = dw as usize;
+                    let dh_u = dh as usize;
+                    let sx_scale = dw as f64 / w as f64;
+                    let sy_scale = dh as f64 / h as f64;
+                    let max_sx = dw_u.saturating_sub(1);
+                    let max_sy = dh_u.saturating_sub(1);
+                    let mut x_coords = Vec::with_capacity(wu);
+                    for x in 0..wu {
+                        let sx = ((x as f64 + 0.5) * sx_scale - 0.5).clamp(0.0, max_sx as f64);
+                        let ix = sx.floor() as usize;
+                        let fx = (sx - ix as f64) as f32;
+                        x_coords.push((ix.min(max_sx), (ix + 1).min(max_sx), fx));
+                    }
+                    for y in 0..hu {
+                        let sy = ((y as f64 + 0.5) * sy_scale - 0.5).clamp(0.0, max_sy as f64);
+                        let iy = sy.floor() as usize;
+                        let fy = (sy - iy as f64) as f32;
+                        let wy0 = 1.0 - fy;
+                        let y0 = iy.min(max_sy) * dw_u;
+                        let y1 = (iy + 1).min(max_sy) * dw_u;
+                        let row_off = y * wu;
+                        for (x, &(x0, x1, fx)) in x_coords.iter().enumerate() {
+                            let wx0 = 1.0 - fx;
+                            let p00 = (y0 + x0) * 3;
+                            let p01 = (y0 + x1) * 3;
+                            let p10 = (y1 + x0) * 3;
+                            let p11 = (y1 + x1) * 3;
+                            let bg_r = (f32::from(blurred_bg.data[p00]) * wx0
+                                + f32::from(blurred_bg.data[p01]) * fx)
+                                * wy0
+                                + (f32::from(blurred_bg.data[p10]) * wx0
+                                    + f32::from(blurred_bg.data[p11]) * fx)
+                                    * fy;
+                            let bg_g = (f32::from(blurred_bg.data[p00 + 1]) * wx0
+                                + f32::from(blurred_bg.data[p01 + 1]) * fx)
+                                * wy0
+                                + (f32::from(blurred_bg.data[p10 + 1]) * wx0
+                                    + f32::from(blurred_bg.data[p11 + 1]) * fx)
+                                    * fy;
+                            let bg_b = (f32::from(blurred_bg.data[p00 + 2]) * wx0
+                                + f32::from(blurred_bg.data[p01 + 2]) * fx)
+                                * wy0
+                                + (f32::from(blurred_bg.data[p10 + 2]) * wx0
+                                    + f32::from(blurred_bg.data[p11 + 2]) * fx)
+                                    * fy;
+                            let i = row_off + x;
                             let a = f32::from(display_alpha[i]) / 255.0;
                             let inv = 1.0 - a;
                             let rgb_off = i * 3;
-                            let bg_off = (sy * dw as usize + sx) * 3;
                             let rgba_off = i * 4;
-                            out[rgba_off] = (f32::from(src[rgb_off]) * a
-                                + f32::from(blurred.data[bg_off]) * inv)
+                            out[rgba_off] = (f32::from(src[rgb_off]) * a + bg_r * inv)
+                                .clamp(0.0, 255.0)
                                 .round() as u8;
-                            out[rgba_off + 1] = (f32::from(src[rgb_off + 1]) * a
-                                + f32::from(blurred.data[bg_off + 1]) * inv)
+                            out[rgba_off + 1] = (f32::from(src[rgb_off + 1]) * a + bg_g * inv)
+                                .clamp(0.0, 255.0)
                                 .round() as u8;
-                            out[rgba_off + 2] = (f32::from(src[rgb_off + 2]) * a
-                                + f32::from(blurred.data[bg_off + 2]) * inv)
+                            out[rgba_off + 2] = (f32::from(src[rgb_off + 2]) * a + bg_b * inv)
+                                .clamp(0.0, 255.0)
                                 .round() as u8;
                             out[rgba_off + 3] = 255;
                         }

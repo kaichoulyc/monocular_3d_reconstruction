@@ -15,13 +15,14 @@ pub mod ply_import;
 pub mod spv1;
 
 pub use autosave::{
-    autosave_scene, build_autosave_folder_name, list_autosaves, load_autosave_folder,
-    sanitize_filename_stem, validate_autosave_folder_name, AutosaveSummary, AutosaveWriteRequest,
-    LoadedAutosave,
+    autosave_scene, build_autosave_folder_name, format_unix_iso8601_utc, list_autosaves,
+    load_autosave_folder, resolve_autosave_dir, sanitize_filename_stem, saved_at_sort_key,
+    validate_autosave_folder_name, AutosaveSummary, AutosaveWriteRequest, LoadedAutosave,
 };
 pub use bg_align::{align_moge_background, extrapolate_border_inv_depth};
 pub use defocus::{
-    apply_background_defocus, compute_defocus_sigma, render_focus_png_bytes, DefocusSettings,
+    apply_background_defocus, compute_defocus_sigma, compute_defocused_background,
+    render_focus_png_bytes, DefocusSettings,
 };
 pub use image_io::{
     read_image, read_image_bytes, validate_image_header, CoreError, GrayImage, RgbImage,

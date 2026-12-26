@@ -3,6 +3,7 @@
 //! viewfinder corner ticks, optical telemetry pill, Axis Gizmo, bottom glass HUD, and drag-and-drop overlay.
 
 use std::f32::consts::PI;
+use std::path::Path;
 use std::sync::Arc;
 
 use egui::{
@@ -11,20 +12,210 @@ use egui::{
 };
 use splat_core::Spv1Scene;
 use splat_render::{
-    apply_axis_preset, clamp_dpr, clamp_pan, clamp_tilt, compute_fly_to_pose, fit_scale,
-    free_orbit_camera_pose, zoom_around_point, AxisPreset, CameraMode, CameraPose, CameraState,
-    FreeCameraState, HybridRenderer, SplatRenderer, MAX_FREE_PITCH, MAX_ZOOM, MIN_ZOOM,
+    apply_axis_preset, clamp_dpr, clamp_pan, clamp_scene_tilt, clamp_zoom, compute_fly_to_pose,
+    fit_scale, framed_to_free, free_orbit_camera_pose, free_to_framed, pan_free_camera,
+    world_to_camera_matrix, wrap_angle_delta, zoom_around_point, AxisPreset, CameraMode,
+    CameraPose, CameraState, FreeCameraState, HybridRenderer, SplatRenderer, MAX_FREE_PITCH,
+    MAX_ZOOM, MIN_ZOOM,
 };
 
 use crate::mask_canvas::{MaskInteractionMode, MaskTool, MaskView};
 use crate::state::{AppState, StageView, ViewTab, WorkerCommand};
 use crate::theme::{glass_pill_frame, paint_viewfinder_ticks, stroke_inside, StudioPalette};
 use crate::ui::model_setup::render_model_setup;
+use crate::ui::telemetry_bar::{format_splat_count, hybrid_telemetry_parts};
 use crate::worker::WorkerHandle;
+
+/// Project the 6 OpenCV cardinal axis directions into camera space, sorted by ascending `z`
+/// (`-Z` faces the viewer in OpenCV, so draw in reverse for painter's order).
+pub fn project_axis_gizmo_axes(yaw: f32, pitch: f32) -> [(AxisPreset, [f32; 3]); 6] {
+    let cols = world_to_camera_matrix(yaw, pitch).to_cols_array_2d();
+    let mut axes = [
+        (AxisPreset::Right, [1.0_f32, 0.0, 0.0]),
+        (AxisPreset::Left, [-1.0, 0.0, 0.0]),
+        (AxisPreset::Bottom, [0.0, 1.0, 0.0]),
+        (AxisPreset::Top, [0.0, -1.0, 0.0]),
+        (AxisPreset::Front, [0.0, 0.0, -1.0]),
+        (AxisPreset::Back, [0.0, 0.0, 1.0]),
+    ];
+    for (_, dir) in &mut axes {
+        let [x, y, z] = *dir;
+        *dir = [
+            cols[0][0] * x + cols[1][0] * y + cols[2][0] * z,
+            cols[0][1] * x + cols[1][1] * y + cols[2][1] * z,
+            cols[0][2] * x + cols[1][2] * y + cols[2][2] * z,
+        ];
+    }
+    axes.sort_by(|a, b| a.1[2].total_cmp(&b.1[2]));
+    axes
+}
+
+fn project_cv_point(
+    p: [f32; 3],
+    cam_rot: [[f32; 3]; 3],
+    cam_pos: [f32; 3],
+    focal_px: f32,
+    draw_rect: Rect,
+) -> Option<Pos2> {
+    if !focal_px.is_finite() || focal_px <= 0.0 {
+        return None;
+    }
+    let dx = p[0] - cam_pos[0];
+    let dy = p[1] - cam_pos[1];
+    let dz = p[2] - cam_pos[2];
+    let cx = cam_rot[0][0] * dx + cam_rot[1][0] * dy + cam_rot[2][0] * dz;
+    let cy = cam_rot[0][1] * dx + cam_rot[1][1] * dy + cam_rot[2][1] * dz;
+    let cz = cam_rot[0][2] * dx + cam_rot[1][2] * dy + cam_rot[2][2] * dz;
+    if !cx.is_finite() || !cy.is_finite() || !cz.is_finite() || cz <= 0.05 {
+        return None;
+    }
+    let inv_z = 1.0 / cz;
+    let center = draw_rect.center();
+    Some(Pos2::new(
+        center.x + cx * inv_z * focal_px,
+        center.y + cy * inv_z * focal_px,
+    ))
+}
+
+/// Project OpenCV world-space points (`+X` right, `+Y` down, `+Z` forward) onto `draw_rect`,
+/// skipping points behind the camera (`z <= 0.05`).
+///
+/// `cam_rot` is the column-major world-to-camera matrix (`Mat3::to_cols_array_2d()`).
+pub fn project_splat_path_overlay(
+    points_cv: &[[f32; 3]],
+    cam_rot: [[f32; 3]; 3],
+    cam_pos: [f32; 3],
+    focal_px: f32,
+    draw_rect: egui::Rect,
+) -> Vec<egui::Pos2> {
+    points_cv
+        .iter()
+        .filter_map(|&p| project_cv_point(p, cam_rot, cam_pos, focal_px, draw_rect))
+        .collect()
+}
+
+fn render_splat_path_overlay(
+    painter: &egui::Painter,
+    pal: &StudioPalette,
+    state: &AppState,
+    focus_center: [f32; 3],
+    scene_dims: (u32, u32, f32),
+    draw_rect: Rect,
+) {
+    let motion = &state.hybrid_ui.effects.camera_motion;
+    if !state.show_path_overlay || motion.mode != "custom_path" || motion.keyframes.len() < 2 {
+        return;
+    }
+    let (sw, sh, focal) = scene_dims;
+    let fit = fit_scale(
+        sw,
+        sh,
+        draw_rect.width().max(1.0) as u32,
+        draw_rect.height().max(1.0) as u32,
+    );
+    let (rot, cam_pos, focal_px, proj_rect) = match state.camera_mode {
+        CameraMode::Framed => {
+            let (r, pos, _) = splat_render::framed_camera_pose(
+                focus_center,
+                state.camera.yaw,
+                state.camera.pitch,
+            );
+            let f_px = focal.max(1.0) * fit * state.camera.zoom;
+            let shifted = draw_rect.translate(Vec2::new(
+                state.camera.pan[0] * draw_rect.width(),
+                state.camera.pan[1] * draw_rect.height(),
+            ));
+            (r, pos, f_px, shifted)
+        }
+        CameraMode::Free3D => {
+            let (r, pos, _) = free_orbit_camera_pose(&state.free_camera);
+            let base_half_tan = (0.5 * sh.max(1) as f32) / focal.max(1.0);
+            let free_half_tan = (0.5 * state.free_camera.fov_deg.clamp(5.0, 140.0).to_radians())
+                .tan()
+                .max(1e-4);
+            let f_px = focal.max(1.0) * fit * (base_half_tan / free_half_tan);
+            (r, pos, f_px, draw_rect)
+        }
+    };
+    let cam_rot = rot.to_cols_array_2d();
+    let home_cv = crate::ui::video_panel::home_camera_pose_cv(state, false);
+    let home_gltf = CameraPose {
+        position: splat_render::cv_to_gltf_pos(home_cv.position),
+        target: splat_render::cv_to_gltf_pos(home_cv.target),
+        fov_deg: home_cv.fov_deg,
+    };
+    let clipped = painter.with_clip_rect(draw_rect);
+    let line_stroke = Stroke::new(2.0, pal.accent.gamma_multiply(0.9));
+    let samples_gltf = splat_video::sample_camera_path_positions(motion, &home_gltf, 64);
+    let mut run = Vec::with_capacity(samples_gltf.len());
+    for pt_gltf in samples_gltf {
+        let pt_cv = splat_render::gltf_to_cv_pos(pt_gltf);
+        if let Some(pos) = project_cv_point(pt_cv, cam_rot, cam_pos, focal_px, proj_rect) {
+            run.push(pos);
+        } else if run.len() >= 2 {
+            clipped.add(egui::Shape::line(std::mem::take(&mut run), line_stroke));
+        } else {
+            run.clear();
+        }
+    }
+    if run.len() >= 2 {
+        clipped.add(egui::Shape::line(run, line_stroke));
+    }
+
+    for (idx, kf) in motion.keyframes.iter().enumerate() {
+        let kf_cv = splat_render::gltf_to_cv_pos(kf.position);
+        if let Some(pos) = project_cv_point(kf_cv, cam_rot, cam_pos, focal_px, proj_rect) {
+            clipped.circle_filled(pos, 7.5, pal.panel.gamma_multiply(0.92));
+            clipped.circle_stroke(pos, 7.5, Stroke::new(1.5, pal.accent));
+            clipped.text(
+                pos,
+                egui::Align2::CENTER_CENTER,
+                format!("{}", idx + 1),
+                egui::FontId::monospace(8.5),
+                pal.text,
+            );
+        }
+    }
+}
+
+/// Contain-fit a `(scene_w, scene_h)` frame centered inside `viewport`.
+pub fn framed_photo_rect(viewport: Rect, scene_w: u32, scene_h: u32) -> Rect {
+    let sw = scene_w.max(1) as f32;
+    let sh = scene_h.max(1) as f32;
+    let vw = viewport.width().max(1.0);
+    let vh = viewport.height().max(1.0);
+    let scale = (vw / sw).min(vh / sh);
+    Rect::from_center_size(viewport.center(), Vec2::new(sw * scale, sh * scale))
+}
+
+/// Compute the photo compare overlay rect aligned to the active viewport projection.
+pub fn compare_overlay_rect(
+    viewport: Rect,
+    photo_w: u32,
+    photo_h: u32,
+    mode: CameraMode,
+    cam: &CameraState,
+    is_hybrid: bool,
+) -> Rect {
+    if is_hybrid {
+        let vh = viewport.height().max(1.0);
+        let aspect = photo_w.max(1) as f32 / photo_h.max(1) as f32;
+        return Rect::from_center_size(viewport.center(), Vec2::new(vh * aspect, vh));
+    }
+    let base = framed_photo_rect(viewport, photo_w, photo_h);
+    if mode == CameraMode::Framed {
+        let zoom = clamp_zoom(cam.zoom);
+        let center =
+            base.center() + Vec2::new(cam.pan[0] * base.width(), cam.pan[1] * base.height());
+        return Rect::from_center_size(center, base.size() * zoom);
+    }
+    base
+}
 
 pub struct SplatGpuResource {
     pub renderer: SplatRenderer,
     pub uploaded_scene_id: Option<u64>,
+    pub sort_wake_cb: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 struct SplatViewportCallback {
@@ -36,6 +227,7 @@ struct SplatViewportCallback {
     scene_id: u64,
     target_format: wgpu::TextureFormat,
     clear_color: wgpu::Color,
+    sort_wake_cb: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl egui_wgpu::CallbackTrait for SplatViewportCallback {
@@ -51,9 +243,22 @@ impl egui_wgpu::CallbackTrait for SplatViewportCallback {
             callback_resources.insert(SplatGpuResource {
                 renderer: SplatRenderer::new(device, self.target_format),
                 uploaded_scene_id: None,
+                sort_wake_cb: None,
             });
         }
         if let Some(resource) = callback_resources.get_mut::<SplatGpuResource>() {
+            if let Some(cb) = &self.sort_wake_cb {
+                let needs_set = resource
+                    .sort_wake_cb
+                    .as_ref()
+                    .is_none_or(|cur| !Arc::ptr_eq(cur, cb));
+                if needs_set {
+                    resource
+                        .renderer
+                        .set_sort_wake_callback(Some(Arc::clone(cb)));
+                    resource.sort_wake_cb = Some(Arc::clone(cb));
+                }
+            }
             resource.renderer.set_clear_color(self.clear_color);
             if let Some(spv) = &self.spv1 {
                 if resource.uploaded_scene_id != Some(self.scene_id) {
@@ -71,8 +276,16 @@ impl egui_wgpu::CallbackTrait for SplatViewportCallback {
                 let size = (vp.width_px.max(1) as u32, vp.height_px.max(1) as u32);
                 match self.camera_mode {
                     CameraMode::Framed => {
+                        let focus_center = spv
+                            .focus_center
+                            .filter(|c| c.iter().all(|v| v.is_finite()))
+                            .unwrap_or([0.0, 0.0, spv.center_depth.max(0.05)]);
+                        let orbit_distance = spv
+                            .orbit_distance
+                            .filter(|d| d.is_finite() && *d > 0.05)
+                            .unwrap_or(spv.center_depth.max(1.0));
                         let (_, pos, dir) = splat_render::framed_camera_pose(
-                            [0.0, 0.0, spv.center_depth.max(0.05)],
+                            focus_center,
                             self.camera.yaw,
                             self.camera.pitch,
                         );
@@ -81,7 +294,7 @@ impl egui_wgpu::CallbackTrait for SplatViewportCallback {
                             queue,
                             dir,
                             pos,
-                            spv.center_depth.max(1.0),
+                            orbit_distance,
                         );
                         resource
                             .renderer
@@ -155,6 +368,8 @@ pub struct ViewportResources {
     pub hybrid_tex_id: Option<egui::TextureId>,
     pub hybrid_tex_size: (u32, u32),
     pub fly_anim: Option<(FreeCameraState, f64)>,
+    pub egui_ctx: Option<egui::Context>,
+    pub sort_wake_cb: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl ViewportResources {
@@ -170,7 +385,25 @@ impl ViewportResources {
             hybrid_tex_id: None,
             hybrid_tex_size: (0, 0),
             fly_anim: None,
+            egui_ctx: None,
+            sort_wake_cb: None,
         }
+    }
+
+    pub fn set_egui_ctx(&mut self, ctx: &egui::Context) {
+        if self.egui_ctx.is_none() {
+            self.egui_ctx = Some(ctx.clone());
+            let wake_ctx = ctx.clone();
+            let cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || wake_ctx.request_repaint());
+            self.sort_wake_cb = Some(Arc::clone(&cb));
+            if let Some(hyb) = &mut self.hybrid {
+                hyb.set_sort_wake_callback(Some(cb));
+            }
+        }
+    }
+
+    fn sort_wake_callback(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        self.sort_wake_cb.as_ref().map(Arc::clone)
     }
 
     pub fn sync_preview_texture(&mut self, ctx: &egui::Context, state: &AppState) {
@@ -221,12 +454,8 @@ impl ViewportResources {
             return;
         };
         let (_, cur_pos, _) = free_orbit_camera_pose(&state.free_camera);
-        let pose = compute_fly_to_pose(
-            item.bounds_min,
-            item.bounds_max,
-            cur_pos,
-            state.free_camera.fov_deg,
-        );
+        let (bounds_min, bounds_max) = hyb.item_world_bounds(item);
+        let pose = compute_fly_to_pose(bounds_min, bounds_max, cur_pos, state.free_camera.fov_deg);
         let dx = pose.target[0] - pose.position[0];
         let dy = pose.target[1] - pose.position[1];
         let dz = pose.target[2] - pose.position[2];
@@ -253,10 +482,27 @@ impl ViewportResources {
         if state.hybrid_ui.needs_reload {
             if let Some(path) = state.hybrid_ui.scene_json_path.clone() {
                 let mut hyb = HybridRenderer::new(&rs.device, rs.target_format);
+                hyb.set_sort_wake_callback(self.sort_wake_callback());
                 if hyb.load_scene_json(&rs.device, &rs.queue, &path).is_ok() {
+                    let prev_scene_dir = self
+                        .hybrid
+                        .as_ref()
+                        .and_then(|cur| cur.scene_dir.as_deref());
+                    apply_hybrid_scene_reload_reset(
+                        &mut state.hybrid_ui,
+                        prev_scene_dir,
+                        hyb.scene_dir.as_deref(),
+                    );
                     state.hybrid_ui.items = hyb.items.clone();
                     state.hybrid_ui.effects = hyb.effects.clone();
+                    state.hybrid_ui.effects_dirty = false;
                     state.hybrid_ui.street_has_backup = hyb.street_has_backup;
+                    state.hybrid_ui.has_fused_ply = hyb.fused_ply_rel.is_some();
+                    if !state.hybrid_ui.has_fused_ply
+                        && state.hybrid_ui.view_mode == splat_render::HybridViewMode::Fused
+                    {
+                        state.hybrid_ui.view_mode = splat_render::HybridViewMode::Hybrid;
+                    }
                     state.hybrid_ui.home_fov_deg = hyb.default_fov_deg;
                     state.hybrid_ui.home_pivot_depth_m = hyb.pivot_depth_m;
                     state.free_camera = hyb.home_free_camera();
@@ -274,10 +520,12 @@ impl ViewportResources {
             hyb.wireframe = state.hybrid_ui.wireframe;
             hyb.brightness = state.hybrid_ui.brightness;
             hyb.accent_rgb = pal.accent_rgb_f32();
-            hyb.clear_color = pal.wgpu_clear_color();
+            hyb.clear_color = pal.wgpu_clear_color(rs.target_format.is_srgb());
             hyb.selected_id = state.hybrid_ui.selected_id.clone();
+            hyb.selected_light_id = state.hybrid_ui.selected_light_id.clone();
             hyb.hovered_id = state.hybrid_ui.hovered_id.clone();
             hyb.effects = state.hybrid_ui.effects.clone();
+            hyb.flow_map_rev = state.hybrid_ui.flow_map_rev;
             let mut need_splat_load = Vec::new();
             for st_item in &state.hybrid_ui.items {
                 if let Some(h_item) = hyb.items.iter_mut().find(|i| i.id == st_item.id) {
@@ -316,26 +564,14 @@ pub fn render_viewport_stage(
     wgpu_rs: Option<&egui_wgpu::RenderState>,
 ) -> ViewportStageActions {
     let mut actions = ViewportStageActions::default();
+    res.set_egui_ctx(ui.ctx());
     // Advance smooth fly-to animation if active.
     if let Some((goal, _)) = res.fly_anim {
-        let dt = ui.input(|i| i.stable_dt).clamp(0.001, 0.1);
-        let alpha = (dt * 7.5).clamp(0.0, 1.0);
-        let fc = &mut state.free_camera;
-        for k in 0..3 {
-            fc.target[k] += (goal.target[k] - fc.target[k]) * alpha;
-        }
-        fc.distance += (goal.distance - fc.distance) * alpha;
-        fc.yaw += (goal.yaw - fc.yaw) * alpha;
-        fc.pitch += (goal.pitch - fc.pitch) * alpha;
-        fc.fov_deg += (goal.fov_deg - fc.fov_deg) * alpha;
-        let err = (goal.distance - fc.distance).abs()
-            + (goal.yaw - fc.yaw).abs()
-            + (goal.pitch - fc.pitch).abs();
-        if err < 0.005 {
-            *fc = goal;
-            res.fly_anim = None;
-        } else {
+        let dt = ui.input(|i| i.stable_dt);
+        if step_fly_anim(&mut state.free_camera, goal, dt) {
             ui.ctx().request_repaint();
+        } else {
+            res.fly_anim = None;
         }
     }
 
@@ -375,13 +611,13 @@ pub fn render_viewport_stage(
             }
 
             // Top-left frosted optical telemetry pill
-            render_telemetry_pill(ui, pal, stage_rect, state);
+            render_telemetry_pill(ui, pal, stage_rect, state, res);
 
-            // Top-right Axis Gizmo for Free 3D / Hybrid
+            // Top-right 3D Axis Gizmo for Free 3D / Hybrid
             if state.view_tab == ViewTab::Hybrid
                 || (state.view_tab == ViewTab::Scene && state.camera_mode == CameraMode::Free3D)
             {
-                render_axis_gizmo(ui, pal, stage_rect, state);
+                render_axis_gizmo_3d(ui, pal, stage_rect, state, res);
             }
 
             // Bottom floating glass HUD pill
@@ -559,6 +795,12 @@ fn render_mask_stage(
         } else if resp.drag_stopped() {
             editor.end_stroke();
             stroke_ended = true;
+        } else if resp.clicked_by(PointerButton::Primary) {
+            if let Some(p) = resp.interact_pointer_pos() {
+                let (x, y) = to_img(p);
+                editor.apply_stroke_segment((x, y), (x, y));
+                stroke_ended = true;
+            }
         }
         if let Some(p) = resp.hover_pos() {
             let r_px = (editor.brush_size() * 0.5) * (draw_rect.width() / img_w);
@@ -570,41 +812,271 @@ fn render_mask_stage(
                 .circle_stroke(p, r_px.max(2.0), Stroke::new(1.5, col));
         }
     } else {
-        // SAM 3 point-click prompting
+        // SAM 3 point-click prompting (left-click pin/toggle-remove, right-click trim).
+        let hit_radius_img = 10.0 * (img_w / draw_rect.width().max(1.0));
+        let mut pins_changed = false;
         if resp.clicked_by(PointerButton::Primary) {
             if let Some(p) = resp.interact_pointer_pos() {
                 let (x, y) = to_img(p);
-                let label = editor.sam_click_label();
-                editor.add_sam_point(x, y, label);
-                if let Some(job_id) = state.bridge_job_id.clone() {
-                    let pts: Vec<(f32, f32, i32)> = editor
-                        .sam_points()
-                        .iter()
-                        .map(|sp| (sp.x, sp.y, sp.label))
-                        .collect();
-                    state.sam_busy = true;
-                    worker.send(WorkerCommand::BridgeSamPoints {
-                        url: state.bridge_url.clone(),
-                        job_id,
-                        points: pts,
-                    });
+                if let Some(idx) = editor.find_sam_point_near(x, y, hit_radius_img) {
+                    pins_changed = editor.remove_sam_point(idx);
+                } else {
+                    editor.add_sam_point(x, y, editor.sam_click_label());
+                    pins_changed = true;
                 }
+            }
+        }
+        if resp.clicked_by(PointerButton::Secondary) {
+            if let Some(p) = resp.interact_pointer_pos() {
+                let (x, y) = to_img(p);
+                editor.add_sam_point(x, y, 0);
+                pins_changed = true;
+            }
+        }
+        if pins_changed {
+            if editor.sam_points().is_empty() {
+                editor.clear_sam();
+            } else if let Some(job_id) = state.bridge_job_id.clone() {
+                let points: Vec<(f32, f32, i32)> = editor
+                    .sam_points()
+                    .iter()
+                    .map(|sp| (sp.x, sp.y, sp.label))
+                    .collect();
+                state.sam_busy = true;
+                worker.send(WorkerCommand::BridgeSamPoints {
+                    url: state.bridge_url.clone(),
+                    job_id,
+                    points,
+                });
             }
         }
         for sp in editor.sam_points() {
             let c = to_screen(sp.x, sp.y);
-            let col = if sp.label == 1 {
-                pal.signal_ok
+            let (col, glyph) = if sp.label == 1 {
+                (pal.signal_ok, "+")
             } else {
-                pal.signal_err
+                (pal.signal_err, "−")
             };
-            ui.painter().circle_filled(c, 5.0, col);
+            ui.painter().circle_filled(c, 7.0, col);
             ui.painter()
-                .circle_stroke(c, 5.0, Stroke::new(1.5, Color32::WHITE));
+                .circle_stroke(c, 7.0, Stroke::new(1.5, Color32::WHITE));
+            ui.painter().text(
+                c,
+                egui::Align2::CENTER_CENTER,
+                glyph,
+                egui::FontId::proportional(11.0),
+                Color32::WHITE,
+            );
         }
     }
     if stroke_ended {
         state.update_no_subject_from_editor();
+    }
+}
+
+pub(crate) fn apply_hybrid_scene_reload_reset(
+    hybrid_ui: &mut crate::state::HybridUiState,
+    prev_scene_dir: Option<&Path>,
+    next_scene_dir: Option<&Path>,
+) {
+    if prev_scene_dir != next_scene_dir {
+        hybrid_ui.class_filter = "all".into();
+        hybrid_ui.selected_id = None;
+        hybrid_ui.selected_light_id = None;
+        hybrid_ui.placing_light = false;
+        hybrid_ui.hovered_id = None;
+        hybrid_ui.effects_dirty = false;
+    }
+}
+
+pub(crate) fn step_fly_anim(fc: &mut FreeCameraState, goal: FreeCameraState, dt: f32) -> bool {
+    let dt = dt.clamp(0.001, 0.1);
+    let alpha = (dt * 7.5).clamp(0.0, 1.0);
+    for k in 0..3 {
+        fc.target[k] += (goal.target[k] - fc.target[k]) * alpha;
+    }
+    fc.distance += (goal.distance - fc.distance) * alpha;
+    let yaw_delta = wrap_angle_delta(fc.yaw, goal.yaw);
+    fc.yaw += yaw_delta * alpha;
+    fc.pitch += (goal.pitch - fc.pitch) * alpha;
+    fc.fov_deg += (goal.fov_deg - fc.fov_deg) * alpha;
+    let target_err = ((goal.target[0] - fc.target[0]).powi(2)
+        + (goal.target[1] - fc.target[1]).powi(2)
+        + (goal.target[2] - fc.target[2]).powi(2))
+    .sqrt();
+    let rem_yaw = wrap_angle_delta(fc.yaw, goal.yaw).abs();
+    let err = target_err
+        + (goal.distance - fc.distance).abs()
+        + rem_yaw
+        + (goal.pitch - fc.pitch).abs()
+        + (goal.fov_deg - fc.fov_deg).abs();
+    if err < 0.005 {
+        *fc = goal;
+        false
+    } else {
+        true
+    }
+}
+
+pub(crate) fn is_hybrid_fly_input(modifiers: egui::Modifiers, secondary_down: bool) -> bool {
+    (modifiers.shift || secondary_down) && !modifiers.ctrl && !modifiers.command && !modifiers.alt
+}
+
+pub(crate) fn apply_free_fly_delta(
+    free: &mut FreeCameraState,
+    res: &mut ViewportResources,
+    fwd: f32,
+    right: f32,
+    up: f32,
+    dt: f32,
+) -> bool {
+    if fwd == 0.0 && right == 0.0 && up == 0.0 {
+        return false;
+    }
+    res.fly_anim = None;
+    let prev_target = free.target;
+    splat_render::fly_move_free_camera(free, fwd, right, up, dt);
+    let delta = [
+        free.target[0] - prev_target[0],
+        free.target[1] - prev_target[1],
+        free.target[2] - prev_target[2],
+    ];
+    if let Some(ViewportDrag::PanFree { start_target, .. }) = &mut res.drag {
+        for k in 0..3 {
+            start_target[k] += delta[k];
+        }
+    }
+    true
+}
+
+fn handle_free_fly_keys(
+    ui: &egui::Ui,
+    free: &mut FreeCameraState,
+    res: &mut ViewportResources,
+    require_fly_gate: bool,
+) -> bool {
+    if ui.ctx().egui_wants_keyboard_input() {
+        return false;
+    }
+    let (fwd, right, up, dt) = ui.input(|i| {
+        if require_fly_gate && !is_hybrid_fly_input(i.modifiers, i.pointer.secondary_down()) {
+            return (0.0_f32, 0.0_f32, 0.0_f32, i.stable_dt);
+        }
+        let mut fwd = 0.0_f32;
+        let mut right = 0.0_f32;
+        let mut up = 0.0_f32;
+        if i.key_down(egui::Key::W) {
+            fwd += 1.0;
+        }
+        if i.key_down(egui::Key::S) {
+            fwd -= 1.0;
+        }
+        if i.key_down(egui::Key::D) {
+            right += 1.0;
+        }
+        if i.key_down(egui::Key::A) {
+            right -= 1.0;
+        }
+        if i.key_down(egui::Key::E) {
+            up += 1.0;
+        }
+        if i.key_down(egui::Key::Q) {
+            up -= 1.0;
+        }
+        (fwd, right, up, i.stable_dt)
+    });
+    let moved = apply_free_fly_delta(free, res, fwd, right, up, dt);
+    if moved {
+        ui.ctx().request_repaint();
+    }
+    moved
+}
+
+fn handle_splat_keyboard(
+    ui: &egui::Ui,
+    state: &mut AppState,
+    res: &mut ViewportResources,
+    scene_dims: (u32, u32, f32, Option<f32>),
+) {
+    if ui.ctx().egui_wants_keyboard_input() {
+        return;
+    }
+    let (sw, sh, focal, max_tilt_deg) = scene_dims;
+    let step = PI / 90.0;
+    let (dyaw, dpitch, zoom_factor, reset_home) = ui.input(|i| {
+        let mut dyaw = 0.0_f32;
+        let mut dpitch = 0.0_f32;
+        if i.key_pressed(egui::Key::ArrowLeft) {
+            dyaw -= step;
+        }
+        if i.key_pressed(egui::Key::ArrowRight) {
+            dyaw += step;
+        }
+        if i.key_pressed(egui::Key::ArrowUp) {
+            dpitch -= step;
+        }
+        if i.key_pressed(egui::Key::ArrowDown) {
+            dpitch += step;
+        }
+        let mut zoom = 1.0_f32;
+        if i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals) {
+            zoom *= 1.1;
+        }
+        if i.key_pressed(egui::Key::Minus) {
+            zoom /= 1.1;
+        }
+        (dyaw, dpitch, zoom, i.key_pressed(egui::Key::Home))
+    });
+    if reset_home {
+        state.stop_camera_preview(false);
+        state.camera = CameraState::default();
+        state.free_camera = state.home_free_camera();
+        res.fly_anim = None;
+        return;
+    }
+    if dyaw != 0.0 || dpitch != 0.0 {
+        state.stop_camera_preview(false);
+        res.fly_anim = None;
+        match state.camera_mode {
+            CameraMode::Framed => {
+                let (y, p) = clamp_scene_tilt(
+                    state.camera.yaw + dyaw,
+                    state.camera.pitch + dpitch,
+                    sw,
+                    sh,
+                    focal,
+                    max_tilt_deg,
+                );
+                state.camera.yaw = y;
+                state.camera.pitch = p;
+            }
+            CameraMode::Free3D => {
+                state.free_camera.yaw += dyaw;
+                state.free_camera.pitch =
+                    (state.free_camera.pitch + dpitch).clamp(-MAX_FREE_PITCH, MAX_FREE_PITCH);
+            }
+        }
+    }
+    if (zoom_factor - 1.0).abs() > 1e-4 {
+        state.stop_camera_preview(false);
+        res.fly_anim = None;
+        match state.camera_mode {
+            CameraMode::Framed => {
+                let (z, p) =
+                    zoom_around_point(state.camera.pan, state.camera.zoom, zoom_factor, [0.0, 0.0]);
+                state.camera.zoom = z.clamp(MIN_ZOOM, MAX_ZOOM);
+                state.camera.pan = p;
+            }
+            CameraMode::Free3D => {
+                state.free_camera.distance =
+                    (state.free_camera.distance / zoom_factor).clamp(0.05, 2000.0);
+            }
+        }
+    }
+    if state.camera_mode == CameraMode::Free3D
+        && handle_free_fly_keys(ui, &mut state.free_camera, res, false)
+    {
+        state.stop_camera_preview(false);
     }
 }
 
@@ -617,10 +1089,31 @@ fn render_splat_stage(
     let rect = ui.available_rect_before_wrap();
     let resp = ui.allocate_rect(rect, Sense::click_and_drag());
     let spv = state.active_spv1();
+    let (sw, sh, focal, max_tilt_deg) = spv
+        .as_ref()
+        .map(|s| (s.width, s.height, s.focal, s.max_tilt_deg))
+        .unwrap_or((1280, 720, 1000.0, None));
+    let draw_rect = match state.camera_mode {
+        CameraMode::Framed => framed_photo_rect(rect, sw, sh),
+        CameraMode::Free3D => rect,
+    };
+
+    if resp.double_clicked_by(PointerButton::Primary) {
+        state.stop_camera_preview(false);
+        match state.camera_mode {
+            CameraMode::Framed => state.camera = CameraState::default(),
+            CameraMode::Free3D => {
+                res.fly_anim = Some((state.home_free_camera(), 0.0));
+                ui.ctx().request_repaint();
+            }
+        }
+    }
 
     // Pointer interactions
     if resp.drag_started_by(PointerButton::Primary) {
         if let Some(origin) = resp.interact_pointer_pos() {
+            state.stop_camera_preview(false);
+            res.fly_anim = None;
             let shift = ui.input(|i| i.modifiers.shift);
             res.drag = Some(match (state.camera_mode, shift) {
                 (CameraMode::Framed, false) => ViewportDrag::Tilt {
@@ -647,6 +1140,8 @@ fn render_splat_stage(
         || resp.drag_started_by(PointerButton::Middle)
     {
         if let Some(origin) = resp.interact_pointer_pos() {
+            state.stop_camera_preview(false);
+            res.fly_anim = None;
             res.drag = Some(match state.camera_mode {
                 CameraMode::Framed => ViewportDrag::PanFramed {
                     origin_pos: origin,
@@ -669,13 +1164,16 @@ fn render_splat_stage(
                 } => {
                     let dx = pos.x - origin_pos.x;
                     let dy = pos.y - origin_pos.y;
-                    let raw_yaw = start_yaw - (dx / rect.width().max(1.0)) * PI * 0.45;
-                    let raw_pitch = start_pitch - (dy / rect.height().max(1.0)) * PI * 0.45;
-                    let (sw, sh, focal) = spv
-                        .as_ref()
-                        .map(|s| (s.width, s.height, s.focal))
-                        .unwrap_or((1280, 720, 1000.0));
-                    let (y, p) = clamp_tilt(raw_yaw, raw_pitch, sw, sh, focal);
+                    let fit = fit_scale(
+                        sw,
+                        sh,
+                        draw_rect.width().max(1.0) as u32,
+                        draw_rect.height().max(1.0) as u32,
+                    );
+                    let eff_focal = (focal.max(1.0) * fit * state.camera.zoom).max(1.0);
+                    let raw_yaw = start_yaw - dx.atan2(eff_focal);
+                    let raw_pitch = start_pitch - dy.atan2(eff_focal);
+                    let (y, p) = clamp_scene_tilt(raw_yaw, raw_pitch, sw, sh, focal, max_tilt_deg);
                     state.camera.yaw = y;
                     state.camera.pitch = p;
                 }
@@ -688,14 +1186,14 @@ fn render_splat_stage(
                     let dy = pos.y - origin_pos.y;
                     state.free_camera.yaw = start_yaw - dx * 0.0055;
                     state.free_camera.pitch =
-                        (start_pitch + dy * 0.0055).clamp(-MAX_FREE_PITCH, MAX_FREE_PITCH);
+                        (start_pitch - dy * 0.0055).clamp(-MAX_FREE_PITCH, MAX_FREE_PITCH);
                 }
                 ViewportDrag::PanFramed {
                     origin_pos,
                     start_pan,
                 } => {
-                    let dx = (pos.x - origin_pos.x) / rect.width().max(1.0);
-                    let dy = (pos.y - origin_pos.y) / rect.height().max(1.0);
+                    let dx = (pos.x - origin_pos.x) / draw_rect.width().max(1.0);
+                    let dy = (pos.y - origin_pos.y) / draw_rect.height().max(1.0);
                     state.camera.pan =
                         clamp_pan([start_pan[0] + dx, start_pan[1] + dy], state.camera.zoom);
                 }
@@ -703,11 +1201,25 @@ fn render_splat_stage(
                     origin_pos,
                     start_target,
                 } => {
-                    let pan_scale = state.free_camera.distance.max(0.5) * 0.0015;
-                    let dx = (pos.x - origin_pos.x) * pan_scale;
-                    let dy = (pos.y - origin_pos.y) * pan_scale;
-                    state.free_camera.target =
-                        [start_target[0] - dx, start_target[1] - dy, start_target[2]];
+                    let fit = fit_scale(
+                        sw,
+                        sh,
+                        draw_rect.width().max(1.0) as u32,
+                        draw_rect.height().max(1.0) as u32,
+                    );
+                    let base_half_tan = (0.5 * sh.max(1) as f32) / focal.max(1.0);
+                    let free_half_tan = (0.5 * state.free_camera.fov_deg.clamp(5.0, 140.0))
+                        .to_radians()
+                        .tan()
+                        .max(1e-4);
+                    let focal_px = focal.max(1.0) * fit * (base_half_tan / free_half_tan);
+                    state.free_camera.target = start_target;
+                    pan_free_camera(
+                        &mut state.free_camera,
+                        pos.x - origin_pos.x,
+                        pos.y - origin_pos.y,
+                        focal_px,
+                    );
                 }
             }
         }
@@ -719,6 +1231,8 @@ fn render_splat_stage(
     if resp.hovered() {
         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
         if scroll.abs() > 0.1 {
+            state.stop_camera_preview(false);
+            res.fly_anim = None;
             let factor = (scroll * 0.002).exp();
             match state.camera_mode {
                 CameraMode::Framed => {
@@ -726,8 +1240,8 @@ fn render_splat_stage(
                         .hover_pos()
                         .map(|p| {
                             [
-                                ((p.x - rect.left()) / rect.width().max(1.0)) - 0.5,
-                                ((p.y - rect.top()) / rect.height().max(1.0)) - 0.5,
+                                ((p.x - draw_rect.left()) / draw_rect.width().max(1.0)) - 0.5,
+                                ((p.y - draw_rect.top()) / draw_rect.height().max(1.0)) - 0.5,
                             ]
                         })
                         .unwrap_or([0.0, 0.0]);
@@ -744,48 +1258,44 @@ fn render_splat_stage(
         }
     }
 
-    if state.camera_mode == CameraMode::Free3D && !ui.ctx().egui_wants_keyboard_input() {
-        let (mut fwd, mut right, mut up) = (0.0, 0.0, 0.0);
-        ui.input(|i| {
-            if i.key_down(egui::Key::W) {
-                fwd += 1.0;
-            }
-            if i.key_down(egui::Key::S) {
-                fwd -= 1.0;
-            }
-            if i.key_down(egui::Key::D) {
-                right += 1.0;
-            }
-            if i.key_down(egui::Key::A) {
-                right -= 1.0;
-            }
-            if i.key_down(egui::Key::E) {
-                up += 1.0;
-            }
-            if i.key_down(egui::Key::Q) {
-                up -= 1.0;
-            }
-        });
-        if fwd != 0.0 || right != 0.0 || up != 0.0 {
-            splat_render::fly_move_free_camera(&mut state.free_camera, fwd, right, up);
-            ui.ctx().request_repaint();
-        }
-    }
+    handle_splat_keyboard(ui, state, res, (sw, sh, focal, max_tilt_deg));
+
+    let focus_center = spv
+        .as_ref()
+        .and_then(|s| s.focus_center.filter(|c| c.iter().all(|v| v.is_finite())))
+        .unwrap_or([
+            0.0,
+            0.0,
+            spv.as_ref()
+                .map(|s| s.center_depth.max(0.05))
+                .unwrap_or(2.0),
+        ]);
 
     let cb = SplatViewportCallback {
-        rect,
+        rect: draw_rect,
         camera_mode: state.camera_mode,
         camera: state.camera,
         free_camera: state.free_camera,
         spv1: spv,
         scene_id: state.scene_id,
         target_format: res.target_format,
-        clear_color: pal.wgpu_clear_color(),
+        clear_color: pal.wgpu_clear_color(res.target_format.is_srgb()),
+        sort_wake_cb: res.sort_wake_callback(),
     };
     ui.painter().add(egui::PaintCallback {
-        rect,
+        rect: draw_rect,
         callback: Arc::new(cb),
     });
+
+    // C2 custom camera path spline overlay + numbered keyframe markers
+    render_splat_path_overlay(
+        ui.painter(),
+        pal,
+        state,
+        focus_center,
+        (sw, sh, focal),
+        draw_rect,
+    );
 
     // Original photo compare overlay (C shortcut or slider)
     if state.compare_opacity > 0.01 {
@@ -798,14 +1308,15 @@ fn render_splat_stage(
                 (state.compare_opacity.clamp(0.0, 1.0) * 255.0) as u8,
             );
             let ts = tex.resolution_vec2();
-            let fit = fit_scale(
+            let dr = compare_overlay_rect(
+                draw_rect,
                 ts.x as u32,
                 ts.y as u32,
-                rect.width() as u32,
-                rect.height() as u32,
+                state.camera_mode,
+                &state.camera,
+                false,
             );
-            let dr = Rect::from_center_size(rect.center(), ts * fit);
-            ui.painter().image(
+            ui.painter().with_clip_rect(draw_rect).image(
                 tex.id(),
                 dr,
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
@@ -839,6 +1350,8 @@ fn render_hybrid_stage(
     // Orbit / pan / zoom controls
     if resp.drag_started_by(PointerButton::Primary) {
         if let Some(origin) = resp.interact_pointer_pos() {
+            state.stop_camera_preview(false);
+            res.fly_anim = None;
             res.drag = Some(if ui.input(|i| i.modifiers.shift) {
                 ViewportDrag::PanFree {
                     origin_pos: origin,
@@ -852,8 +1365,12 @@ fn render_hybrid_stage(
                 }
             });
         }
-    } else if resp.drag_started_by(PointerButton::Secondary) {
+    } else if resp.drag_started_by(PointerButton::Secondary)
+        || resp.drag_started_by(PointerButton::Middle)
+    {
         if let Some(origin) = resp.interact_pointer_pos() {
+            state.stop_camera_preview(false);
+            res.fly_anim = None;
             res.drag = Some(ViewportDrag::PanFree {
                 origin_pos: origin,
                 start_target: state.free_camera.target,
@@ -869,19 +1386,22 @@ fn render_hybrid_stage(
                     start_pitch,
                 } => {
                     state.free_camera.yaw = start_yaw - (pos.x - origin_pos.x) * 0.0055;
-                    state.free_camera.pitch = (start_pitch + (pos.y - origin_pos.y) * 0.0055)
+                    state.free_camera.pitch = (start_pitch - (pos.y - origin_pos.y) * 0.0055)
                         .clamp(-MAX_FREE_PITCH, MAX_FREE_PITCH);
                 }
                 ViewportDrag::PanFree {
                     origin_pos,
                     start_target,
                 } => {
-                    let s = state.free_camera.distance.max(0.5) * 0.0015;
-                    state.free_camera.target = [
-                        start_target[0] - (pos.x - origin_pos.x) * s,
-                        start_target[1] - (pos.y - origin_pos.y) * s,
-                        start_target[2],
-                    ];
+                    let half_fov = (0.5 * state.free_camera.fov_deg.clamp(5.0, 140.0)).to_radians();
+                    let focal_px = (0.5 * rect.height().max(1.0)) / half_fov.tan().max(1e-4);
+                    state.free_camera.target = start_target;
+                    pan_free_camera(
+                        &mut state.free_camera,
+                        pos.x - origin_pos.x,
+                        pos.y - origin_pos.y,
+                        focal_px,
+                    );
                 }
                 _ => {}
             }
@@ -893,9 +1413,14 @@ fn render_hybrid_stage(
     if resp.hovered() {
         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
         if scroll.abs() > 0.1 {
+            state.stop_camera_preview(false);
+            res.fly_anim = None;
             let factor = (scroll * 0.002).exp();
             state.free_camera.distance = (state.free_camera.distance / factor).clamp(0.05, 2000.0);
         }
+    }
+    if handle_free_fly_keys(ui, &mut state.free_camera, res, true) {
+        state.stop_camera_preview(false);
     }
 
     let dpr = clamp_dpr(ui.ctx().pixels_per_point());
@@ -909,7 +1434,14 @@ fn render_hybrid_stage(
     };
 
     if let Some(hyb) = &mut res.hybrid {
-        if state.hybrid_ui.playing {
+        if let Some(t) = state
+            .camera_preview_active
+            .then_some(state.camera_preview_time_s)
+            .flatten()
+        {
+            hyb.anim_time_s = t;
+            ui.ctx().request_repaint();
+        } else if state.hybrid_ui.playing {
             let dt = ui.input(|i| i.stable_dt).clamp(0.0, 0.1);
             hyb.anim_time_s += dt;
             ui.ctx().request_repaint();
@@ -930,8 +1462,32 @@ fn render_hybrid_stage(
             hyb.camera_path_points.clear();
         }
 
-        // Hover & click raycast picking
-        if let Some(hp) = resp.hover_pos() {
+        // Hover & click raycast picking (or 3D click-to-place light when placing_light is armed).
+        if state.hybrid_ui.placing_light && resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+            state.hybrid_ui.hovered_id = None;
+            hyb.hovered_id = None;
+            if resp.clicked_by(PointerButton::Primary) {
+                if let Some(cp) = resp.interact_pointer_pos().or_else(|| resp.hover_pos()) {
+                    let cursor_px = ((cp.x - rect.left()) * dpr, (cp.y - rect.top()) * dpr);
+                    if let Some(pos_cv) = hyb.pick_world_point(&pose, (px_w, px_h), cursor_px) {
+                        let id = crate::ui::effects_panel::next_light_id(
+                            &state.hybrid_ui.effects.lights,
+                        );
+                        let light = crate::ui::effects_panel::make_default_light(
+                            id.clone(),
+                            &state.hybrid_ui.place_light_kind,
+                            pos_cv,
+                        );
+                        state.hybrid_ui.effects.lights.push(light);
+                        state.hybrid_ui.selected_light_id = Some(id.clone());
+                        hyb.selected_light_id = Some(id);
+                        hyb.effects = state.hybrid_ui.effects.clone();
+                        state.hybrid_ui.placing_light = false;
+                    }
+                }
+            }
+        } else if let Some(hp) = resp.hover_pos().filter(|_| resp.hovered()) {
             let nxy = [
                 (hp.x - rect.left()) / rect.width().max(1.0),
                 (hp.y - rect.top()) / rect.height().max(1.0),
@@ -943,11 +1499,24 @@ fn render_hybrid_stage(
                 state.hybrid_ui.selected_id = hyb.hovered_id.clone();
                 hyb.selected_id = state.hybrid_ui.selected_id.clone();
             }
+        } else {
+            state.hybrid_ui.hovered_id = None;
+            hyb.hovered_id = None;
         }
 
         if let Ok(view) =
             hyb.render_to_color_view(&rs.device, &rs.queue, &pose, (px_w, px_h), false)
         {
+            let dt = ui.input(|i| i.stable_dt);
+            if dt.is_finite() && dt > 1e-4 {
+                let inst_fps = (1.0 / dt).clamp(0.0, 1000.0);
+                state.hybrid_ui.fps =
+                    if state.hybrid_ui.fps > 0.0 && state.hybrid_ui.fps.is_finite() {
+                        0.85 * state.hybrid_ui.fps + 0.15 * inst_fps
+                    } else {
+                        inst_fps
+                    };
+            }
             match (res.hybrid_tex_id, res.hybrid_tex_size == (px_w, px_h)) {
                 (Some(id), true) => {
                     ui.painter().image(
@@ -1018,14 +1587,15 @@ fn render_hybrid_stage(
                 (state.compare_opacity.clamp(0.0, 1.0) * 255.0) as u8,
             );
             let ts = tex.resolution_vec2();
-            let fit = fit_scale(
+            let dr = compare_overlay_rect(
+                rect,
                 ts.x as u32,
                 ts.y as u32,
-                rect.width() as u32,
-                rect.height() as u32,
+                state.camera_mode,
+                &state.camera,
+                true,
             );
-            let dr = Rect::from_center_size(rect.center(), ts * fit);
-            ui.painter().image(
+            ui.painter().with_clip_rect(rect).image(
                 tex.id(),
                 dr,
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
@@ -1040,6 +1610,7 @@ fn render_telemetry_pill(
     pal: &StudioPalette,
     stage_rect: Rect,
     state: &AppState,
+    res: &ViewportResources,
 ) {
     let view_lbl = match state.view_tab {
         ViewTab::Photo => "PHOTO",
@@ -1054,9 +1625,9 @@ fn render_telemetry_pill(
         },
         ViewTab::Hybrid => "HYBRID 3D",
     };
-    let pos = stage_rect.left_top() + Vec2::new(18.0, 18.0);
     egui::Area::new(egui::Id::unique("stage_telemetry_pill"))
-        .fixed_pos(pos)
+        .constrain_to(stage_rect)
+        .anchor(egui::Align2::LEFT_TOP, egui::vec2(18.0, 18.0))
         .show(ui.ctx(), |ui| {
             glass_pill_frame(pal, 14, 10, 4).show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -1067,61 +1638,293 @@ fn render_telemetry_pill(
                             .strong()
                             .color(pal.accent),
                     );
-                    if let Some((w, h)) = state.active_photo_dims {
-                        ui.label(
-                            RichText::new(format!("{w}×{h}"))
-                                .monospace()
-                                .size(10.0)
-                                .color(pal.muted),
-                        );
-                    }
-                    if let Some(spv) = state.active_spv1() {
-                        ui.label(
-                            RichText::new(format!("{} splats", spv.count))
-                                .monospace()
-                                .size(10.0)
-                                .color(pal.muted),
-                        );
+                    if state.view_tab == ViewTab::Hybrid {
+                        let splat_count = res
+                            .hybrid
+                            .as_ref()
+                            .map(|h| h.street_splat_count())
+                            .unwrap_or(0);
+                        for seg in hybrid_telemetry_parts(
+                            state.free_camera.fov_deg,
+                            splat_count,
+                            state.hybrid_ui.items.len(),
+                            state.hybrid_ui.fps,
+                        ) {
+                            ui.label(RichText::new("·").size(10.0).color(pal.border_strong));
+                            ui.label(RichText::new(seg).monospace().size(10.0).color(pal.muted));
+                        }
+                    } else {
+                        if let Some((w, h)) = state.active_photo_dims {
+                            ui.label(
+                                RichText::new(format!("{w}×{h}"))
+                                    .monospace()
+                                    .size(10.0)
+                                    .color(pal.muted),
+                            );
+                        }
+                        if let Some(spv) = state.active_spv1() {
+                            ui.label(
+                                RichText::new(format_splat_count(spv.count as u32))
+                                    .monospace()
+                                    .size(10.0)
+                                    .color(pal.muted),
+                            );
+                        }
                     }
                 });
             });
         });
 }
 
-fn render_axis_gizmo(
+fn axis_preset_style(preset: AxisPreset) -> (Color32, &'static str, &'static str, bool) {
+    match preset {
+        AxisPreset::Right => (Color32::from_rgb(239, 68, 68), "X", "Right (+X)", true),
+        AxisPreset::Left => (Color32::from_rgb(239, 68, 68), "-X", "Left (-X)", false),
+        AxisPreset::Top => (Color32::from_rgb(34, 197, 94), "Y", "Top (-Y up)", true),
+        AxisPreset::Bottom => (
+            Color32::from_rgb(34, 197, 94),
+            "-Y",
+            "Bottom (+Y down)",
+            false,
+        ),
+        AxisPreset::Front => (Color32::from_rgb(59, 130, 246), "Z", "Front (-Z)", true),
+        AxisPreset::Back => (Color32::from_rgb(59, 130, 246), "-Z", "Back (+Z)", false),
+        AxisPreset::Home => (Color32::WHITE, "H", "Home", true),
+    }
+}
+
+fn render_axis_gizmo_3d(
     ui: &mut egui::Ui,
     pal: &StudioPalette,
     stage_rect: Rect,
     state: &mut AppState,
+    res: &mut ViewportResources,
 ) {
-    let pos = stage_rect.right_top() + Vec2::new(-18.0 - 110.0, 18.0);
+    let axes = project_axis_gizmo_axes(state.free_camera.yaw, state.free_camera.pitch);
     egui::Area::new(egui::Id::unique("stage_axis_gizmo"))
-        .fixed_pos(pos)
+        .constrain_to(stage_rect)
+        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16.0, 16.0))
         .show(ui.ctx(), |ui| {
-            glass_pill_frame(pal, 8, 6, 4).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    for (preset, lbl) in [
-                        (AxisPreset::Front, "F"),
-                        (AxisPreset::Right, "R"),
-                        (AxisPreset::Top, "T"),
-                        (AxisPreset::Back, "B"),
-                        (AxisPreset::Left, "L"),
-                    ] {
-                        if ui.small_button(lbl).on_hover_text("Snap view").clicked() {
-                            let fov = state.free_camera.fov_deg;
-                            let mut next = apply_axis_preset(
-                                preset,
-                                state.free_camera.target,
-                                state.free_camera.distance,
-                            );
-                            next.fov_deg = fov;
-                            state.free_camera = next;
+            glass_pill_frame(pal, 10, 6, 6).show(ui, |ui| {
+                let side = 64.0;
+                let radius = 21.0;
+                let (gizmo_rect, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
+                let center = gizmo_rect.center();
+                let cap_pos = |dir: [f32; 3]| {
+                    Pos2::new(center.x + dir[0] * radius, center.y + dir[1] * radius)
+                };
+
+                // Hit-test front-to-back (ascending OpenCV z: smallest z is closest to viewer).
+                let hit_preset = |pt: Pos2| -> Option<AxisPreset> {
+                    axes.iter().find_map(|&(preset, dir)| {
+                        let (_, _, _, primary) = axis_preset_style(preset);
+                        let cap_r = if primary { 6.5 } else { 5.0 };
+                        (pt.distance(cap_pos(dir)) <= cap_r + 3.0).then_some(preset)
+                    })
+                };
+                let hovered = resp.hover_pos().and_then(hit_preset);
+                if hovered.is_some() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+
+                // Draw back-to-front (descending OpenCV z: farthest away drawn first).
+                let painter = ui.painter();
+                for &(preset, dir) in axes.iter().rev() {
+                    let (base_col, label, _, primary) = axis_preset_style(preset);
+                    let is_hovered = hovered == Some(preset);
+                    let front_facing = dir[2] <= 0.0;
+                    let alpha = if is_hovered {
+                        1.0
+                    } else if primary {
+                        if front_facing {
+                            0.95
+                        } else {
+                            0.55
                         }
+                    } else if front_facing {
+                        0.68
+                    } else {
+                        0.38
+                    };
+                    let col = base_col.gamma_multiply(alpha);
+                    let end = cap_pos(dir);
+                    let line_w = if primary || is_hovered { 1.75 } else { 1.2 };
+                    let cap_r =
+                        if primary { 6.5 } else { 5.0 } + if is_hovered { 1.0 } else { 0.0 };
+
+                    painter.line_segment([center, end], Stroke::new(line_w, col));
+                    if primary || is_hovered {
+                        painter.circle_filled(end, cap_r, col);
+                        painter.text(
+                            end,
+                            egui::Align2::CENTER_CENTER,
+                            label,
+                            egui::FontId::proportional(if primary { 8.0 } else { 6.8 }),
+                            Color32::WHITE,
+                        );
+                    } else {
+                        painter.circle_filled(end, cap_r, pal.panel.gamma_multiply(0.85));
+                        painter.circle_stroke(end, cap_r, Stroke::new(1.25, col));
                     }
-                });
+                }
+                painter.circle_filled(center, 2.2, pal.text.gamma_multiply(0.7));
+
+                if resp.clicked() {
+                    if let Some(preset) = resp.interact_pointer_pos().and_then(hit_preset) {
+                        state.stop_camera_preview(false);
+                        let fov = state.free_camera.fov_deg;
+                        let mut next = apply_axis_preset(
+                            preset,
+                            state.free_camera.target,
+                            state.free_camera.distance,
+                        );
+                        next.fov_deg = fov;
+                        res.fly_anim = Some((next, 0.0));
+                        ui.ctx().request_repaint();
+                    }
+                }
+
+                let tooltip = hovered
+                    .map(|p| format!("Snap to {} view", axis_preset_style(p).2))
+                    .unwrap_or_else(|| "Click an axis cap to snap camera".to_string());
+                resp.on_hover_text(tooltip);
             });
         });
+}
+
+pub(crate) fn switch_splat_camera_mode(state: &mut AppState, target: CameraMode) {
+    state.stop_camera_preview(false);
+    if target == state.camera_mode {
+        return;
+    }
+    if target == CameraMode::Free3D {
+        let (h, focal, focus_center) = if let Some(spv) = state.active_spv1() {
+            let fc = spv
+                .focus_center
+                .filter(|c| c.iter().all(|v| v.is_finite()))
+                .unwrap_or([0.0, 0.0, spv.center_depth.max(0.05)]);
+            (spv.height, spv.focal, fc)
+        } else {
+            (720, 1000.0, [0.0, 0.0, 2.0])
+        };
+        state.free_camera = framed_to_free(&state.camera, focus_center, h, focal);
+    } else if let Some(spv) = state.active_spv1() {
+        let fc = spv
+            .focus_center
+            .filter(|c| c.iter().all(|v| v.is_finite()))
+            .unwrap_or([0.0, 0.0, spv.center_depth.max(0.05)]);
+        let mut next = free_to_framed(&state.free_camera, fc, spv.width, spv.height, spv.focal);
+        let wrapped_yaw = wrap_angle_delta(0.0, state.free_camera.yaw);
+        let (y, p) = clamp_scene_tilt(
+            wrapped_yaw,
+            state.free_camera.pitch,
+            spv.width,
+            spv.height,
+            spv.focal,
+            spv.max_tilt_deg,
+        );
+        next.yaw = y;
+        next.pitch = p;
+        state.camera = next;
+    }
+    state.camera_mode = target;
+}
+
+fn apply_hud_zoom(state: &mut AppState, factor: f32) {
+    match state.camera_mode {
+        CameraMode::Framed => {
+            let (z, p) = zoom_around_point(state.camera.pan, state.camera.zoom, factor, [0.0, 0.0]);
+            state.camera.zoom = z.clamp(MIN_ZOOM, MAX_ZOOM);
+            state.camera.pan = p;
+        }
+        CameraMode::Free3D => {
+            state.free_camera.distance = (state.free_camera.distance / factor).clamp(0.05, 2000.0);
+        }
+    }
+}
+
+fn reset_hud_zoom(state: &mut AppState) {
+    match state.camera_mode {
+        CameraMode::Framed => {
+            state.camera.zoom = 1.0;
+            state.camera.pan = [0.0, 0.0];
+        }
+        CameraMode::Free3D => {
+            state.free_camera.distance = state.home_free_camera().distance.max(0.05);
+        }
+    }
+}
+
+fn hud_toggle_button(
+    ui: &mut egui::Ui,
+    pal: &StudioPalette,
+    label: &str,
+    active: bool,
+    enabled: bool,
+) -> egui::Response {
+    let fg = if active { pal.accent } else { pal.text };
+    let fill = if active {
+        pal.accent_soft
+    } else {
+        Color32::TRANSPARENT
+    };
+    let stroke = if active {
+        Stroke::new(1.0, pal.accent_border)
+    } else {
+        Stroke::NONE
+    };
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(RichText::new(label).size(10.5).color(fg))
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(egui::CornerRadius::same(10)),
+    )
+}
+
+fn render_compare_overlay_control(
+    ui: &mut egui::Ui,
+    pal: &StudioPalette,
+    state: &mut AppState,
+    enabled: bool,
+) {
+    let pct = (state.compare_opacity.clamp(0.0, 1.0) * 100.0).round() as u32;
+    if ui
+        .add_enabled(
+            enabled,
+            egui::Button::new(
+                RichText::new(format!("Overlay {pct}%"))
+                    .monospace()
+                    .size(10.0)
+                    .color(if enabled { pal.muted } else { pal.control }),
+            )
+            .frame(false),
+        )
+        .on_hover_text("Toggle original photo compare overlay (C)")
+        .clicked()
+    {
+        state.compare_opacity = if state.compare_opacity > 0.01 {
+            0.0
+        } else {
+            0.5
+        };
+    }
+    ui.add_enabled(
+        enabled,
+        egui::Slider::new(&mut state.compare_opacity, 0.0..=1.0).show_value(false),
+    );
+}
+
+fn render_fullscreen_button(ui: &mut egui::Ui, pal: &StudioPalette) {
+    let is_fs = ui.input(|i| i.viewport().fullscreen.unwrap_or(false));
+    let lbl = if is_fs { "Exit Full" } else { "Fullscreen" };
+    if hud_toggle_button(ui, pal, lbl, is_fs, true)
+        .on_hover_text("Toggle fullscreen viewport")
+        .clicked()
+    {
+        ui.ctx()
+            .send_viewport_cmd(egui::ViewportCommand::Fullscreen(!is_fs));
+    }
 }
 
 fn render_bottom_hud(
@@ -1131,35 +1934,337 @@ fn render_bottom_hud(
     state: &mut AppState,
     res: &mut ViewportResources,
 ) {
-    let pos = Pos2::new(stage_rect.center().x - 165.0, stage_rect.bottom() - 48.0);
     egui::Area::new(egui::Id::unique("stage_bottom_hud"))
-        .fixed_pos(pos)
+        .constrain_to(stage_rect)
+        .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -14.0))
         .show(ui.ctx(), |ui| {
             glass_pill_frame(pal, 16, 12, 5).show(ui, |ui| {
+                ui.spacing_mut().slider_width = 68.0;
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    if ui.small_button("Reset View (R)").clicked() {
-                        state.camera = CameraState::default();
-                        state.free_camera = state.home_free_camera();
-                        res.fly_anim = None;
-                    }
-                    if state.view_tab == ViewTab::Scene && state.preview_photo.is_some() {
-                        ui.separator();
-                        ui.label(RichText::new("Compare").size(10.0).color(pal.muted));
-                        ui.add(
-                            egui::Slider::new(&mut state.compare_opacity, 0.0..=1.0)
-                                .show_value(false),
-                        );
-                    }
-                    if state.view_tab == ViewTab::Hybrid {
-                        ui.separator();
-                        let hint = if state.hybrid_ui.selected_id.is_some() {
-                            "F fly · M/S/H mode"
-                        } else {
-                            "Click object to pick"
-                        };
-                        ui.label(RichText::new(hint).monospace().size(9.5).color(pal.muted));
+                    match state.view_tab {
+                        ViewTab::Scene => {
+                            if hud_toggle_button(
+                                ui,
+                                pal,
+                                "Framed",
+                                state.camera_mode == CameraMode::Framed,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                switch_splat_camera_mode(state, CameraMode::Framed);
+                                res.fly_anim = None;
+                            }
+                            if hud_toggle_button(
+                                ui,
+                                pal,
+                                "Free 3D",
+                                state.camera_mode == CameraMode::Free3D,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                switch_splat_camera_mode(state, CameraMode::Free3D);
+                                res.fly_anim = None;
+                            }
+                            ui.separator();
+
+                            let zoom_pct = match state.camera_mode {
+                                CameraMode::Framed => (state.camera.zoom * 100.0).round() as u32,
+                                CameraMode::Free3D => {
+                                    let home_d = state.home_free_camera().distance.max(0.05);
+                                    ((home_d / state.free_camera.distance.max(0.05)) * 100.0)
+                                        .round()
+                                        .clamp(1.0, 9999.0)
+                                        as u32
+                                }
+                            };
+                            if ui.small_button("−").on_hover_text("Zoom out (-)").clicked() {
+                                state.stop_camera_preview(false);
+                                apply_hud_zoom(state, 1.0 / 1.1);
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(format!("{zoom_pct}%"))
+                                            .monospace()
+                                            .size(10.0)
+                                            .color(pal.text),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_text("Reset zoom to 100%")
+                                .clicked()
+                            {
+                                state.stop_camera_preview(false);
+                                reset_hud_zoom(state);
+                            }
+                            if ui.small_button("+").on_hover_text("Zoom in (+)").clicked() {
+                                state.stop_camera_preview(false);
+                                apply_hud_zoom(state, 1.1);
+                            }
+
+                            if state.preview_photo.is_some() {
+                                ui.separator();
+                                render_compare_overlay_control(ui, pal, state, true);
+                            }
+                            ui.separator();
+                            if ui
+                                .small_button("Reset")
+                                .on_hover_text("Reset view (R)")
+                                .clicked()
+                            {
+                                state.stop_camera_preview(false);
+                                state.camera = CameraState::default();
+                                state.free_camera = state.home_free_camera();
+                                res.fly_anim = None;
+                            }
+                            render_fullscreen_button(ui, pal);
+                        }
+                        ViewTab::Hybrid => {
+                            let has_photo = state.preview_photo.is_some();
+                            render_compare_overlay_control(ui, pal, state, has_photo);
+                            ui.separator();
+                            if hud_toggle_button(ui, pal, "Wire", state.hybrid_ui.wireframe, true)
+                                .on_hover_text("Toggle wireframe (W)")
+                                .clicked()
+                            {
+                                state.hybrid_ui.wireframe = !state.hybrid_ui.wireframe;
+                            }
+                            let selected_id = state.hybrid_ui.selected_id.clone();
+                            if hud_toggle_button(ui, pal, "Focus", false, selected_id.is_some())
+                                .on_hover_text("Fly to selected object (F)")
+                                .clicked()
+                            {
+                                if let Some(id) = selected_id {
+                                    state.stop_camera_preview(false);
+                                    res.fly_to_item(state, &id);
+                                }
+                            }
+                            if ui
+                                .small_button("Reset")
+                                .on_hover_text("Reset view (R)")
+                                .clicked()
+                            {
+                                state.stop_camera_preview(false);
+                                state.camera = CameraState::default();
+                                state.free_camera = state.home_free_camera();
+                                res.fly_anim = None;
+                            }
+                            render_fullscreen_button(ui, pal);
+                        }
+                        ViewTab::Photo | ViewTab::Mask => {
+                            if ui.small_button("Reset View (R)").clicked() {
+                                state.stop_camera_preview(false);
+                                state.camera = CameraState::default();
+                                state.free_camera = state.home_free_camera();
+                                res.fly_anim = None;
+                            }
+                            render_fullscreen_button(ui, pal);
+                        }
                     }
                 });
             });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::is_plain_hybrid_shortcut_input;
+
+    #[test]
+    fn test_step_fly_anim_converges_on_target_and_fov_only() {
+        let start = FreeCameraState {
+            target: [0.0, 0.0, 5.0],
+            distance: 5.0,
+            yaw: 0.0,
+            pitch: 0.0,
+            fov_deg: 45.0,
+        };
+        let target_only = FreeCameraState {
+            target: [2.0, 0.0, 5.0],
+            ..start
+        };
+        let mut fc = start;
+        assert!(
+            step_fly_anim(&mut fc, target_only, 0.016),
+            "target-only recenter must animate smoothly instead of snapping on frame 1"
+        );
+        assert!(fc.target[0] > 0.0 && fc.target[0] < 2.0);
+        for _ in 0..200 {
+            if !step_fly_anim(&mut fc, target_only, 0.016) {
+                break;
+            }
+        }
+        assert_eq!(fc, target_only);
+
+        let fov_only = FreeCameraState {
+            fov_deg: 30.0,
+            ..start
+        };
+        let mut fc_fov = start;
+        assert!(
+            step_fly_anim(&mut fc_fov, fov_only, 0.016),
+            "fov-only change must animate smoothly instead of snapping on frame 1"
+        );
+        assert!(fc_fov.fov_deg < 45.0 && fc_fov.fov_deg > 30.0);
+    }
+
+    #[test]
+    fn test_apply_free_fly_delta_cancels_fly_anim_and_shifts_pan_start_target() {
+        let mut free = FreeCameraState {
+            target: [0.0, 0.0, 5.0],
+            distance: 5.0,
+            yaw: 0.0,
+            pitch: 0.0,
+            fov_deg: 45.0,
+        };
+        let mut res = ViewportResources::new(wgpu::TextureFormat::Bgra8Unorm);
+        res.fly_anim = Some((FreeCameraState::default(), 0.0));
+        res.drag = Some(ViewportDrag::PanFree {
+            origin_pos: Pos2::ZERO,
+            start_target: [0.0, 0.0, 5.0],
+        });
+
+        assert!(apply_free_fly_delta(
+            &mut free, &mut res, 1.0, 0.0, 0.0, 0.05
+        ));
+        assert!(
+            res.fly_anim.is_none(),
+            "WASD/QE must cancel active fly_anim"
+        );
+        let dz = free.target[2] - 5.0;
+        assert!(dz > 0.0);
+        match res.drag {
+            Some(ViewportDrag::PanFree { start_target, .. }) => {
+                assert!(
+                    (start_target[2] - (5.0 + dz)).abs() < 1e-5,
+                    "PanFree start_target must track fly delta: start_target={start_target:?} dz={dz}"
+                );
+            }
+            other => panic!("expected PanFree drag, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_switch_splat_camera_mode_wraps_yaw_before_clamp() {
+        let g = splat_core::Gaussians3D {
+            means: vec![[0.0, 0.0, 4.0]],
+            scales: vec![[0.1, 0.1, 0.1]],
+            quats: vec![[1.0, 0.0, 0.0, 0.0]],
+            colors_lin: vec![[0.5, 0.5, 0.5]],
+            opacities: vec![0.9],
+        };
+        let mut spv = splat_core::pack_gaussians_to_spv1(
+            &g,
+            1000,
+            1000,
+            1000.0,
+            splat_core::DEFAULT_SPV1_LIMIT,
+        )
+        .unwrap();
+        spv.max_tilt_deg = Some(20.0);
+
+        let mut state = AppState::new();
+        state.imported_spv1 = Some(Arc::new(spv));
+        state.camera_mode = CameraMode::Free3D;
+        state.free_camera.yaw = 2.0 * PI + 0.05;
+        state.free_camera.pitch = -0.04;
+
+        switch_splat_camera_mode(&mut state, CameraMode::Framed);
+        assert_eq!(state.camera_mode, CameraMode::Framed);
+        assert!(
+            (state.camera.yaw - 0.05).abs() < 1e-4,
+            "yaw should wrap to +0.05 before clamping, got {}",
+            state.camera.yaw
+        );
+        assert!(
+            (state.camera.pitch + 0.04).abs() < 1e-4,
+            "pitch should remain preserved after yaw wrap, got {}",
+            state.camera.pitch
+        );
+    }
+
+    #[test]
+    fn test_hybrid_shortcut_and_fly_gating() {
+        let none = egui::Modifiers::NONE;
+        let shift = egui::Modifiers {
+            shift: true,
+            ..none
+        };
+        let ctrl = egui::Modifiers { ctrl: true, ..none };
+        let cmd = egui::Modifiers {
+            command: true,
+            ..none
+        };
+        let alt = egui::Modifiers { alt: true, ..none };
+        let shift_ctrl = egui::Modifiers {
+            shift: true,
+            ctrl: true,
+            ..none
+        };
+
+        assert!(is_plain_hybrid_shortcut_input(none, false));
+        assert!(!is_plain_hybrid_shortcut_input(shift, false));
+        assert!(!is_plain_hybrid_shortcut_input(none, true));
+        assert!(!is_plain_hybrid_shortcut_input(ctrl, false));
+        assert!(!is_plain_hybrid_shortcut_input(cmd, false));
+        assert!(!is_plain_hybrid_shortcut_input(alt, false));
+
+        assert!(!is_hybrid_fly_input(none, false));
+        assert!(is_hybrid_fly_input(shift, false));
+        assert!(is_hybrid_fly_input(none, true));
+        assert!(!is_hybrid_fly_input(shift_ctrl, false));
+        assert!(!is_hybrid_fly_input(
+            egui::Modifiers {
+                command: true,
+                ..none
+            },
+            true
+        ));
+        assert!(!is_hybrid_fly_input(
+            egui::Modifiers { alt: true, ..none },
+            true
+        ));
+    }
+
+    #[test]
+    fn test_apply_hybrid_scene_reload_reset_clears_only_on_different_scene() {
+        let mut ui = crate::state::HybridUiState {
+            class_filter: "lantern".into(),
+            selected_id: Some("obj_1".into()),
+            hovered_id: Some("obj_2".into()),
+            effects_dirty: true,
+            ..Default::default()
+        };
+
+        let scene_a = Path::new("/scenes/a");
+        let scene_b = Path::new("/scenes/b");
+
+        // Same-scene reload preserves active filter and selection.
+        apply_hybrid_scene_reload_reset(&mut ui, Some(scene_a), Some(scene_a));
+        assert_eq!(ui.class_filter, "lantern");
+        assert_eq!(ui.selected_id.as_deref(), Some("obj_1"));
+        assert_eq!(ui.hovered_id.as_deref(), Some("obj_2"));
+        assert!(ui.effects_dirty);
+
+        // Different-scene reload resets filter, selection, hover, and effects_dirty.
+        apply_hybrid_scene_reload_reset(&mut ui, Some(scene_a), Some(scene_b));
+        assert_eq!(ui.class_filter, "all");
+        assert_eq!(ui.selected_id, None);
+        assert_eq!(ui.hovered_id, None);
+        assert!(!ui.effects_dirty);
+
+        // First load (None -> Some) also resets any stale state.
+        ui.class_filter = "car".into();
+        ui.selected_id = Some("stale".into());
+        ui.hovered_id = Some("stale_h".into());
+        ui.effects_dirty = true;
+        apply_hybrid_scene_reload_reset(&mut ui, None, Some(scene_a));
+        assert_eq!(ui.class_filter, "all");
+        assert_eq!(ui.selected_id, None);
+        assert_eq!(ui.hovered_id, None);
+        assert!(!ui.effects_dirty);
+    }
 }

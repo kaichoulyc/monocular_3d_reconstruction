@@ -2,19 +2,23 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 use egui::{
     Align, Button, CornerRadius, Frame as EguiFrame, Layout, Margin, RichText, Stroke, Vec2,
 };
 use splat_bridge::BridgeJobOptions;
 use splat_models::ComputeDevice;
-use splat_video::VideoConfig;
 
-use crate::state::{ActiveTask, AppMode, AppState, StageView, WorkerCommand};
+use crate::state::{
+    resolve_export_uses_hybrid, ActiveTask, AppMode, AppState, SavedSceneOrigin, StageView,
+    WorkerCommand,
+};
 use crate::theme::{
     accent_button, dock_label, paint_active_source_bar, seg_track_frame, segmented_option,
     StudioPalette,
 };
+use crate::ui::video_panel::{dispatch_mp4_export, render_export_source_toggle};
 use crate::worker::WorkerHandle;
 
 pub struct LeftDockActions {
@@ -199,7 +203,11 @@ pub fn render_left_dock(
                                 .on_hover_text("Refresh saved scenes")
                                 .clicked()
                             {
-                                worker.send(WorkerCommand::RefreshAutosaves);
+                                worker.send(WorkerCommand::RefreshAutosaves {
+                                    bridge_url: state
+                                        .bridge_ready()
+                                        .then(|| state.bridge_url.clone()),
+                                });
                             }
                         });
                     });
@@ -211,12 +219,14 @@ pub fn render_left_dock(
                                 .color(pal.muted),
                         );
                     } else {
-                        let mut load_dir = None;
+                        let mut load_origin: Option<SavedSceneOrigin> = None;
                         egui::ScrollArea::vertical()
                             .id_salt("autosaves_scroll")
                             .max_height(150.0)
                             .show(ui, |ui| {
                                 for item in &state.autosaves {
+                                    let is_server =
+                                        matches!(item.origin, SavedSceneOrigin::Server { .. });
                                     let resp = EguiFrame::new()
                                         .fill(pal.elevated)
                                         .stroke(Stroke::new(1.0, pal.border))
@@ -230,6 +240,22 @@ pub fn render_left_dock(
                                                             RichText::new(&item.name)
                                                                 .size(11.0)
                                                                 .color(pal.text),
+                                                        );
+                                                        ui.label(
+                                                            RichText::new(if is_server {
+                                                                "Server"
+                                                            } else {
+                                                                "Local"
+                                                            })
+                                                            .size(8.5)
+                                                            .strong()
+                                                            .color(if is_server {
+                                                                egui::Color32::from_rgb(
+                                                                    96, 165, 250,
+                                                                )
+                                                            } else {
+                                                                pal.muted
+                                                            }),
                                                         );
                                                         if item.has_hybrid {
                                                             ui.label(
@@ -260,14 +286,25 @@ pub fn render_left_dock(
                                         })
                                         .response
                                         .interact(egui::Sense::click());
-                                    if resp.clicked() {
-                                        load_dir = Some(item.path.clone());
+                                    if resp.clicked() && idle {
+                                        load_origin = Some(item.origin.clone());
                                     }
                                     ui.add_space(2.0);
                                 }
                             });
-                        if let Some(dir) = load_dir {
-                            actions.open_autosave_dir = Some(dir);
+                        match load_origin {
+                            Some(SavedSceneOrigin::Local(dir)) => {
+                                actions.open_autosave_dir = Some(dir);
+                            }
+                            Some(SavedSceneOrigin::Server { folder }) => {
+                                state.busy_task = Some(ActiveTask::LoadingAutosave);
+                                worker.send(WorkerCommand::LoadServerAutosave {
+                                    url: state.bridge_url.clone(),
+                                    folder,
+                                    cache_dir: worker.data_dir().join("bridge_cache"),
+                                });
+                            }
+                            None => {}
                         }
                     }
 
@@ -357,6 +394,39 @@ pub fn render_left_dock(
                                 !mode_locked,
                                 egui::Checkbox::new(&mut state.full_export_meshes, "UV PNG Meshes"),
                             );
+                            ui.add_space(4.0);
+                            dock_label(ui, pal, "Object Preset");
+                            ui.add_space(3.0);
+                            seg_track_frame(pal).show(ui, |ui| {
+                                ui.columns(3, |cols| {
+                                    for (i, (val, lbl)) in [
+                                        ("vehicles", "Vehicles"),
+                                        ("street", "Street"),
+                                        ("all", "All"),
+                                    ]
+                                    .into_iter()
+                                    .enumerate()
+                                    {
+                                        let active = state.full_object_preset == val;
+                                        if cols[i]
+                                            .add_enabled(
+                                                !mode_locked,
+                                                Button::new(RichText::new(lbl).size(10.5).color(
+                                                    if active { pal.accent } else { pal.muted },
+                                                ))
+                                                .fill(if active {
+                                                    pal.accent_soft
+                                                } else {
+                                                    egui::Color32::TRANSPARENT
+                                                }),
+                                            )
+                                            .clicked()
+                                        {
+                                            state.full_object_preset = val.to_string();
+                                        }
+                                    }
+                                });
+                            });
                         }
                         ui.label(
                             RichText::new(if gs_ok {
@@ -425,20 +495,72 @@ pub fn render_left_dock(
                             state.cancelling = true;
                         }
                     } else {
+                        let use_bridge_focus =
+                            state.mode == AppMode::SubjectFocus && state.bridge_ready();
                         let use_bridge_full = state.mode == AppMode::FullScene && gs_ok;
                         let can_gen = state.active_photo_path.is_some()
                             && state.stage != StageView::MaskEditor
-                            && (use_bridge_full || state.models_ready);
-                        let cta_label = if use_bridge_full {
+                            && (use_bridge_focus || use_bridge_full || state.models_ready);
+                        let cta_label = if use_bridge_full || use_bridge_focus {
                             "Generate (CUDA Bridge)"
                         } else {
                             "Generate Scene"
                         };
                         if accent_button(ui, pal, cta_label, can_gen, true).clicked() {
-                            if use_bridge_full {
+                            if use_bridge_focus {
                                 if let Some(photo_path) = state.active_photo_path.clone() {
+                                    let filename = photo_path
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string)
+                                        .unwrap_or_else(|| state.active_photo_name.clone());
+                                    state.error_banner = None;
+                                    state.info_banner = None;
+                                    state.scene_result = None;
+                                    state.imported_spv1 = None;
+                                    state.mask_editor = None;
+                                    state.segment_result = None;
+                                    state.show_no_subject_banner = false;
+                                    state.viewing_photo_in_scene = false;
+                                    state.busy_task = Some(ActiveTask::Segmenting);
+                                    state.current_stage = Some("segment".to_string());
+                                    state.stage_started_at = Some(Instant::now());
+                                    state.progress_pct = Some(5);
+                                    state.last_pipeline_mode = Some(AppMode::SubjectFocus);
+                                    state.last_pipeline_was_bridge_full = false;
+                                    state.stage_timings.clear();
+                                    state.segment_elapsed_s = None;
+                                    state.cancelling = false;
+                                    state.status_message =
+                                        "Segmenting subject (CUDA Bridge)…".to_string();
+                                    worker.send(WorkerCommand::BridgeCreateLayeredJob {
+                                        url: state.bridge_url.clone(),
+                                        photo_path,
+                                        filename,
+                                    });
+                                }
+                            } else if use_bridge_full {
+                                if let Some(photo_path) = state.active_photo_path.clone() {
+                                    state.error_banner = None;
+                                    state.info_banner = None;
+                                    state.current_stage = None;
+                                    state.video_progress = None;
+                                    state.mask_editor = None;
+                                    state.segment_result = None;
+                                    state.show_no_subject_banner = false;
+                                    state.viewing_photo_in_scene = false;
+                                    state.segment_elapsed_s = None;
                                     state.busy_task = Some(ActiveTask::BridgeJob);
                                     state.progress_pct = Some(5);
+                                    state.last_pipeline_mode = Some(AppMode::FullScene);
+                                    state.last_pipeline_was_bridge_full = true;
+                                    state.stage_started_at = Some(Instant::now());
+                                    state.stage_timings.clear();
+                                    state.cancelling = false;
+                                    state.status_message =
+                                        "Starting full-scene reconstruction (CUDA Bridge)…"
+                                            .to_string();
                                     let cache_dir = worker.data_dir().join("bridge_cache");
                                     worker.send(WorkerCommand::BridgeCreateFullJob {
                                         url: state.bridge_url.clone(),
@@ -520,10 +642,22 @@ pub fn render_left_dock(
                             }
                         }
 
+                        if state.has_hybrid() && state.active_spv1().is_some() {
+                            ui.add_space(4.0);
+                        }
+                        render_export_source_toggle(ui, pal, state, idle);
+
+                        let uses_hybrid = resolve_export_uses_hybrid(state);
+                        let can_export = idle
+                            && if uses_hybrid {
+                                state.has_hybrid()
+                            } else {
+                                state.active_spv1().is_some()
+                            };
                         if ui
                             .add_enabled(
-                                idle,
-                                Button::new(if state.has_hybrid() {
+                                can_export,
+                                Button::new(if uses_hybrid {
                                     "Export Hybrid MP4"
                                 } else {
                                     "Export Loop MP4"
@@ -532,42 +666,7 @@ pub fn render_left_dock(
                             )
                             .clicked()
                         {
-                            if let Some(out) = rfd::FileDialog::new()
-                                .set_file_name(format!("{stem}-loop.mp4"))
-                                .add_filter("MP4 Video", &["mp4"])
-                                .save_file()
-                            {
-                                state.busy_task = Some(ActiveTask::ExportingMp4);
-                                state.progress_pct = Some(0);
-                                if let Some(hyb_path) = state.hybrid_ui.scene_json_path.clone() {
-                                    let mut opts = state.video_options.clone();
-                                    opts.camera_motion =
-                                        state.hybrid_ui.effects.camera_motion.clone();
-                                    opts.overlay_photo = state.preview_photo.clone();
-                                    worker.send(WorkerCommand::ExportHybridMp4 {
-                                        scene_json_path: hyb_path,
-                                        effects: state.hybrid_ui.effects.clone(),
-                                        out_path: out,
-                                        opts,
-                                    });
-                                } else if let Some(spv) = state.active_spv1() {
-                                    let mut opts = state.video_options.clone();
-                                    opts.camera_motion =
-                                        state.hybrid_ui.effects.camera_motion.clone();
-                                    opts.overlay_photo = state.preview_photo.clone();
-                                    worker.send(WorkerCommand::ExportCameraPathMp4 {
-                                        spv1: spv,
-                                        out_path: out,
-                                        opts,
-                                    });
-                                } else if let Some(scene) = state.scene_result.clone() {
-                                    worker.send(WorkerCommand::ExportMp4 {
-                                        scene: Arc::new(scene.packed.clone()),
-                                        out_path: out,
-                                        config: VideoConfig::default(),
-                                    });
-                                }
-                            }
+                            dispatch_mp4_export(state, worker, "-loop.mp4");
                         }
                     }
                 });

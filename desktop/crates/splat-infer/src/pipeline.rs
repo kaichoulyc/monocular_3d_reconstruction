@@ -62,7 +62,7 @@ pub struct SegmentResult {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SceneResult {
     pub packed: PackedScene,
-    pub spv1: Spv1Scene,
+    pub spv1: Arc<Spv1Scene>,
     pub merged: Gaussians3D,
     pub timings: Vec<StageTiming>,
     pub device: ExecutionDevice,
@@ -612,8 +612,10 @@ impl InferenceEngine {
         let t_pack = Instant::now();
         let packed =
             pack_budgeted_scene(&fg_g, &bg_g, splat_limit, camera_xy, (width, height, focal));
-        let spv1 = pack_gaussians_to_spv1(&merged, width, height, focal, DEFAULT_SPV1_LIMIT)
-            .map_err(InferError::Core)?;
+        let spv1 = Arc::new(
+            pack_gaussians_to_spv1(&merged, width, height, focal, DEFAULT_SPV1_LIMIT)
+                .map_err(InferError::Core)?,
+        );
         timings.push(StageTiming {
             stage: "pack".to_string(),
             seconds: round_ms(t_pack.elapsed().as_secs_f32()),
@@ -902,8 +904,10 @@ impl InferenceEngine {
             height as f32 / (2.0 * focal.max(1e-3)),
         );
         let packed = pack_scene(&gaussians, splat_limit, camera_xy, (width, height, focal));
-        let spv1 = pack_gaussians_to_spv1(&gaussians, width, height, focal, DEFAULT_SPV1_LIMIT)
-            .map_err(InferError::Core)?;
+        let spv1 = Arc::new(
+            pack_gaussians_to_spv1(&gaussians, width, height, focal, DEFAULT_SPV1_LIMIT)
+                .map_err(InferError::Core)?,
+        );
         timings.push(StageTiming {
             stage: "pack".to_string(),
             seconds: round_ms(t_pack.elapsed().as_secs_f32()),

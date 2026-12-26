@@ -21,6 +21,7 @@ pub const SPV1_TEX_WIDTH: u32 = 2048;
 pub const SPV1_FLAG_ANTIALIASED: u32 = 1;
 pub const SPV1_FLAG_METRIC: u32 = 2;
 pub const DEFAULT_SPV1_LIMIT: usize = 2_500_000;
+pub const MAX_COMPOSED_SPLATS: usize = 4_000_000;
 
 const SQRT2: f32 = std::f32::consts::SQRT_2;
 const INV_SQRT2: f32 = std::f32::consts::FRAC_1_SQRT_2;
@@ -47,12 +48,19 @@ pub struct Spv1Scene {
     pub focal: f32,
     pub center_depth: f32,
     pub default_free_camera: bool,
+    pub is_lifted: bool,
+    pub focus_center: Option<[f32; 3]>,
+    pub orbit_distance: Option<f32>,
+    pub max_tilt_deg: Option<f32>,
     /// `RGBA32F` metric positions (`xyz`) and linear opacity (`w`).
     pub pos_alpha: Vec<[f32; 4]>,
     /// `RGBA32UI` packed `half2(ls0, ls1)`, `half2(ls2, dc_r)`, `half2(dc_g, dc_b)`, `quat_s3`.
     pub geom: Vec<[u32; 4]>,
     /// Optional 0..3 quantized SH1–SH3 band buffers (`RGBA32UI` per splat, signed-norm bytes + 128).
     pub sh_bands: Vec<Vec<[u32; 4]>>,
+    /// Optional per-splat compositor layer flags (`0` = street/phase-A, `1` = object, `2` = phase-B water).
+    /// Empty by default (treated as `0` for all splats); not serialized into `SPV1` binary files.
+    pub layer_flags: Vec<u32>,
 }
 
 impl Spv1Scene {
@@ -121,6 +129,58 @@ impl Spv1Scene {
             .clamp(5.0, 140.0)
     }
 
+    /// Compute effective `(ewa_filter, antialiased)` matching `web/viewer.js` lifted-scene rules.
+    pub fn effective_ewa_and_aa(&self, mode_hint: Option<&str>) -> (f32, bool) {
+        let lifted = self.is_lifted
+            || mode_hint == Some("layered")
+            || (mode_hint == Some("full") && self.sh_degree == 0 && self.ewa_filter <= 0.2);
+        if lifted {
+            (self.ewa_filter.min(0.1), false)
+        } else {
+            (self.ewa_filter, self.antialiased)
+        }
+    }
+
+    /// Compute outlier-resistant `(center, orbit_distance)` from median position and `2.2 * p90` radius.
+    pub fn world_framing(&self) -> ([f32; 3], f32) {
+        let mut xs = Vec::with_capacity(self.count);
+        let mut ys = Vec::with_capacity(self.count);
+        let mut zs = Vec::with_capacity(self.count);
+        for p in self.pos_alpha.iter().take(self.count) {
+            if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
+                xs.push(p[0]);
+                ys.push(p[1]);
+                zs.push(p[2]);
+            }
+        }
+        if xs.is_empty() {
+            return ([0.0, 0.0, 0.0], 1.0);
+        }
+        let center = [
+            percentile_f64(&xs, 50.0) as f32,
+            percentile_f64(&ys, 50.0) as f32,
+            percentile_f64(&zs, 50.0) as f32,
+        ];
+        let dists: Vec<f32> = xs
+            .iter()
+            .zip(ys.iter())
+            .zip(zs.iter())
+            .map(|((&x, &y), &z)| {
+                let dx = f64::from(x) - f64::from(center[0]);
+                let dy = f64::from(y) - f64::from(center[1]);
+                let dz = f64::from(z) - f64::from(center[2]);
+                dx.hypot(dy).hypot(dz) as f32
+            })
+            .collect();
+        let orbit_dist = (2.2 * percentile_f64(&dists, 90.0)).max(0.5) as f32;
+        let orbit_dist = if orbit_dist.is_finite() {
+            orbit_dist
+        } else {
+            1.0
+        };
+        (center, orbit_dist)
+    }
+
     /// Override inferred camera framing using saved metadata (`width`, `height`, `focal`, `depth`).
     pub fn apply_camera_metadata(
         &mut self,
@@ -129,6 +189,9 @@ impl Spv1Scene {
         focal: Option<f32>,
         depth: Option<f32>,
     ) {
+        let has_width = width.is_some_and(|w| w > 0);
+        let has_height = height.is_some_and(|h| h > 0);
+        let has_focal = focal.is_some_and(|f| f.is_finite() && f > 0.0);
         if let Some(w) = width.filter(|&v| v > 0) {
             self.width = w;
         }
@@ -140,6 +203,9 @@ impl Spv1Scene {
         }
         if let Some(d) = depth.filter(|v| v.is_finite() && *v > 0.05) {
             self.center_depth = d;
+        }
+        if has_width && has_height && has_focal {
+            self.default_free_camera = false;
         }
     }
 }
@@ -373,13 +439,255 @@ pub(crate) fn pack_raw_to_spv1(raw: RawSpv1Input) -> Result<Spv1Scene, CoreError
         focal: raw.focal.max(1.0),
         center_depth: 1.0,
         default_free_camera: raw.default_free_camera,
+        is_lifted: false,
+        focus_center: None,
+        orbit_distance: None,
+        max_tilt_deg: None,
         pos_alpha,
         geom,
         sh_bands,
+        layer_flags: Vec::new(),
     };
     let med = scene.median_depth();
     scene.center_depth = center_depth_metric(&scene.pos_alpha, scene.count, med);
     Ok(scene)
+}
+
+const SH_BYTE_RANGES: [(usize, std::ops::Range<usize>); 3] = [(0, 0..9), (1, 9..24), (2, 24..45)];
+
+fn allocate_layer_counts(counts: &[usize], budget: usize) -> Vec<usize> {
+    let total: usize = counts.iter().sum();
+    if budget == 0 || counts.is_empty() {
+        return vec![0; counts.len()];
+    }
+    if total <= budget {
+        return counts.to_vec();
+    }
+    let mut alloc: Vec<usize> = counts
+        .iter()
+        .map(|&n| ((n as u128 * budget as u128) / total as u128) as usize)
+        .collect();
+    let mut used: usize = alloc.iter().sum();
+    for (a, &n) in alloc.iter_mut().zip(counts) {
+        if used >= budget {
+            break;
+        }
+        if *a < n {
+            *a += 1;
+            used += 1;
+        }
+    }
+    alloc
+}
+
+fn copy_rescaled_sh_splat(
+    layer: &Spv1Scene,
+    src_idx: usize,
+    dst_scales: [f32; 3],
+    max_deg: usize,
+    sh_bands: &mut [Vec<[u32; 4]>],
+    dst_idx: usize,
+) {
+    let layer_deg = (layer.sh_degree as usize).min(layer.sh_bands.len()).min(3);
+    let mut flat = [128u8; 48];
+    for (tex_idx, band) in layer.sh_bands.iter().take(layer_deg).enumerate() {
+        if let Some(words) = band.get(src_idx) {
+            for (w_idx, &word) in words.iter().enumerate() {
+                let off = tex_idx * 16 + w_idx * 4;
+                flat[off..off + 4].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+    }
+    for (band_idx, range) in SH_BYTE_RANGES {
+        if band_idx >= max_deg {
+            break;
+        }
+        let old_scale = layer.sh_scales[band_idx];
+        let new_scale = dst_scales[band_idx];
+        let valid = band_idx < layer_deg
+            && old_scale.is_finite()
+            && old_scale > 0.0
+            && new_scale.is_finite()
+            && new_scale > 0.0;
+        if !valid {
+            for b in &mut flat[range] {
+                *b = 128;
+            }
+        } else if (old_scale - new_scale).abs() > 1e-12 {
+            let ratio = old_scale / new_scale;
+            for b in &mut flat[range] {
+                let scaled = (f32::from(*b) - 128.0) * ratio + 128.0;
+                *b = scaled.round_ties_even().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    for (tex_idx, band) in sh_bands.iter_mut().enumerate().take(max_deg) {
+        let off = tex_idx * 16;
+        let mut words = [0x8080_8080_u32; 4];
+        for (w_idx, word) in words.iter_mut().enumerate() {
+            let bo = off + w_idx * 4;
+            *word = u32::from_le_bytes([flat[bo], flat[bo + 1], flat[bo + 2], flat[bo + 3]]);
+        }
+        band[dst_idx] = words;
+    }
+}
+
+/// Merge multiple [`Spv1Scene`] layers tagged with `layer_flags` into a single GPU-ready scene.
+///
+/// When total active splats exceed `max_splats` (`0` means unlimited), non-street layers
+/// (`flag != 0`) are preserved intact up to `max_splats` and street layers (`flag == 0`) are
+/// uniformly stride-subsampled to fit the remaining budget. SH degrees and scales are harmonized
+/// across all contributing layers; SH0 layers are padded with neutral `0x8080_8080` words.
+pub fn merge_spv1_layers(layers: &[(&Spv1Scene, u32)], max_splats: usize) -> Spv1Scene {
+    let active: Vec<(&Spv1Scene, u32, usize)> = layers
+        .iter()
+        .filter_map(|&(scene, flag)| {
+            let n = scene.count.min(scene.pos_alpha.len()).min(scene.geom.len());
+            (n > 0).then_some((scene, flag, n))
+        })
+        .collect();
+
+    if active.is_empty() {
+        return Spv1Scene {
+            count: 0,
+            predicted: 0,
+            sh_degree: 0,
+            antialiased: false,
+            metric: true,
+            ewa_filter: 0.15,
+            sh_scales: [0.0; 3],
+            tex_width: SPV1_TEX_WIDTH,
+            tex_height: 1,
+            width: 1,
+            height: 1,
+            focal: 1.0,
+            center_depth: 1.0,
+            default_free_camera: false,
+            is_lifted: false,
+            focus_center: None,
+            orbit_distance: None,
+            max_tilt_deg: None,
+            pos_alpha: Vec::new(),
+            geom: Vec::new(),
+            sh_bands: Vec::new(),
+            layer_flags: Vec::new(),
+        };
+    }
+
+    let cap = if max_splats == 0 {
+        usize::MAX
+    } else {
+        max_splats
+    };
+    let non_street_counts: Vec<usize> = active
+        .iter()
+        .filter_map(|&(_, flag, n)| (flag != 0).then_some(n))
+        .collect();
+    let street_counts: Vec<usize> = active
+        .iter()
+        .filter_map(|&(_, flag, n)| (flag == 0).then_some(n))
+        .collect();
+    let non_street_total: usize = non_street_counts.iter().sum();
+    let non_street_alloc = allocate_layer_counts(&non_street_counts, cap);
+    let street_budget = cap.saturating_sub(non_street_total);
+    let street_alloc = allocate_layer_counts(&street_counts, street_budget);
+
+    let mut ns_cursor = 0usize;
+    let mut st_cursor = 0usize;
+    let mut plan: Vec<(&Spv1Scene, u32, usize, usize)> = Vec::with_capacity(active.len());
+    let mut total_out = 0usize;
+    let mut predicted = 0usize;
+    for &(scene, flag, n) in &active {
+        predicted = predicted.saturating_add(scene.predicted.max(n));
+        let keep = if flag == 0 {
+            let k = street_alloc[st_cursor];
+            st_cursor += 1;
+            k
+        } else {
+            let k = non_street_alloc[ns_cursor];
+            ns_cursor += 1;
+            k
+        };
+        if keep > 0 {
+            plan.push((scene, flag, n, keep));
+            total_out += keep;
+        }
+    }
+
+    let primary = active
+        .iter()
+        .find(|&&(_, flag, _)| flag == 0)
+        .unwrap_or(&active[0])
+        .0;
+
+    let max_deg = plan
+        .iter()
+        .map(|&(s, _, _, _)| (s.sh_degree as usize).min(s.sh_bands.len()).min(3))
+        .max()
+        .unwrap_or(0);
+    let mut sh_scales = [0.0_f32; 3];
+    for &(scene, _, _, _) in &plan {
+        let deg = (scene.sh_degree as usize).min(scene.sh_bands.len()).min(3);
+        for (b, scale) in sh_scales.iter_mut().enumerate().take(deg) {
+            let s = scene.sh_scales[b];
+            if s.is_finite() && s > 0.0 {
+                *scale = scale.max(s);
+            }
+        }
+    }
+
+    let tex_height = total_out.div_ceil(SPV1_TEX_WIDTH as usize).max(1) as u32;
+    let texels = (SPV1_TEX_WIDTH as usize) * (tex_height as usize);
+    let mut pos_alpha = vec![[0.0_f32; 4]; texels];
+    let mut geom = vec![[0_u32; 4]; texels];
+    let mut sh_bands = vec![vec![[0x8080_8080_u32; 4]; texels]; max_deg];
+    let mut layer_flags = Vec::with_capacity(total_out);
+
+    let mut out_i = 0usize;
+    for (scene, flag, src_len, keep) in plan {
+        for k in 0..keep {
+            let src_i = if keep == src_len {
+                k
+            } else {
+                ((k as u128 * src_len as u128) / keep as u128) as usize
+            };
+            pos_alpha[out_i] = scene.pos_alpha[src_i];
+            geom[out_i] = scene.geom[src_i];
+            if max_deg > 0 {
+                copy_rescaled_sh_splat(scene, src_i, sh_scales, max_deg, &mut sh_bands, out_i);
+            }
+            layer_flags.push(flag);
+            out_i += 1;
+        }
+    }
+
+    let mut merged = Spv1Scene {
+        count: total_out,
+        predicted: predicted.max(total_out),
+        sh_degree: max_deg as u8,
+        antialiased: primary.antialiased,
+        metric: primary.metric,
+        ewa_filter: primary.ewa_filter,
+        sh_scales,
+        tex_width: SPV1_TEX_WIDTH,
+        tex_height,
+        width: primary.width,
+        height: primary.height,
+        focal: primary.focal,
+        center_depth: primary.center_depth,
+        default_free_camera: primary.default_free_camera,
+        is_lifted: primary.is_lifted,
+        focus_center: primary.focus_center,
+        orbit_distance: primary.orbit_distance,
+        max_tilt_deg: primary.max_tilt_deg,
+        pos_alpha,
+        geom,
+        sh_bands,
+        layer_flags,
+    };
+    let med = merged.median_depth();
+    merged.center_depth = center_depth_metric(&merged.pos_alpha, merged.count, med);
+    merged
 }
 
 fn quantize_sh_bands(
@@ -525,7 +833,7 @@ pub fn pack_gaussians_to_spv1(
         opacities.push(o.clamp(0.0, 1.0));
     }
 
-    pack_raw_to_spv1(RawSpv1Input {
+    let mut scene = pack_raw_to_spv1(RawSpv1Input {
         xyz,
         log_scales,
         quats_wxyz,
@@ -533,25 +841,78 @@ pub fn pack_gaussians_to_spv1(
         opacities,
         sh_rest: None,
         sh_degree: 0,
-        ewa_filter: 0.15,
-        antialiased: true,
+        ewa_filter: 0.1,
+        antialiased: false,
         allow_negative_z: false,
         width,
         height,
         focal,
         default_free_camera: false,
         limit,
+    })?;
+    scene.is_lifted = true;
+    Ok(scene)
+}
+
+struct ParsedSplatRecord {
+    pos: [f32; 3],
+    scale: [f32; 3],
+    dc_srgb: [f32; 3],
+    opacity: f32,
+    quat_wxyz: [f32; 4],
+}
+
+fn parse_splat_record(rec: &[u8; 32]) -> Option<ParsedSplatRecord> {
+    let px = f32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]);
+    let py = f32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]);
+    let pz = f32::from_le_bytes([rec[8], rec[9], rec[10], rec[11]]);
+    let scx = f32::from_le_bytes([rec[12], rec[13], rec[14], rec[15]]);
+    let scy = f32::from_le_bytes([rec[16], rec[17], rec[18], rec[19]]);
+    let scz = f32::from_le_bytes([rec[20], rec[21], rec[22], rec[23]]);
+    let r = f32::from(rec[24]) / 255.0;
+    let g = f32::from(rec[25]) / 255.0;
+    let b = f32::from(rec[26]) / 255.0;
+    let a = f32::from(rec[27]) / 255.0;
+    let q = [
+        (f32::from(rec[28]) - 128.0) / 127.0,
+        (f32::from(rec[29]) - 128.0) / 127.0,
+        (f32::from(rec[30]) - 128.0) / 127.0,
+        (f32::from(rec[31]) - 128.0) / 127.0,
+    ];
+    if !(px.is_finite()
+        && py.is_finite()
+        && pz.is_finite()
+        && scx.is_finite()
+        && scy.is_finite()
+        && scz.is_finite()
+        && scx > 0.0
+        && scy > 0.0
+        && scz > 0.0
+        && a >= MIN_OPACITY_U8)
+    {
+        return None;
+    }
+    Some(ParsedSplatRecord {
+        pos: [px, py, pz],
+        scale: [scx, scy, scz],
+        dc_srgb: [r, g, b],
+        opacity: a,
+        quat_wxyz: q,
     })
 }
 
 /// Convert a legacy 32-byte-per-splat [`PackedScene`] into a metric [`Spv1Scene`].
 pub fn convert_packed_splat_to_spv1(packed: &PackedScene) -> Result<Spv1Scene, CoreError> {
-    convert_splat_bytes_to_spv1(
+    let mut scene = convert_splat_bytes_to_spv1(
         &packed.splat_bytes,
         packed.width,
         packed.height,
         packed.focal,
-    )
+    )?;
+    scene.ewa_filter = 0.1;
+    scene.antialiased = false;
+    scene.is_lifted = true;
+    Ok(scene)
 }
 
 /// Convert raw 32-byte-per-splat NDC `.splat` bytes into a metric [`Spv1Scene`].
@@ -583,54 +944,34 @@ pub fn convert_splat_bytes_to_spv1(
     let mut opacities = Vec::with_capacity(count);
 
     for rec in bytes.as_chunks::<32>().0 {
-        let px = f32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]);
-        let py = f32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]);
-        let pz = f32::from_le_bytes([rec[8], rec[9], rec[10], rec[11]]);
-        let scx = f32::from_le_bytes([rec[12], rec[13], rec[14], rec[15]]);
-        let scy = f32::from_le_bytes([rec[16], rec[17], rec[18], rec[19]]);
-        let scz = f32::from_le_bytes([rec[20], rec[21], rec[22], rec[23]]);
-        let r = f32::from(rec[24]) / 255.0;
-        let g = f32::from(rec[25]) / 255.0;
-        let b = f32::from(rec[26]) / 255.0;
-        let a = f32::from(rec[27]) / 255.0;
-        let q = [
-            (f32::from(rec[28]) - 128.0) / 127.0,
-            (f32::from(rec[29]) - 128.0) / 127.0,
-            (f32::from(rec[30]) - 128.0) / 127.0,
-            (f32::from(rec[31]) - 128.0) / 127.0,
-        ];
-        if !(px.is_finite()
-            && py.is_finite()
-            && pz.is_finite()
-            && scx.is_finite()
-            && scy.is_finite()
-            && scz.is_finite()
-            && pz > 0.0
-            && scx > 0.0
-            && scy > 0.0
-            && scz > 0.0
-            && a >= MIN_OPACITY_U8)
-        {
+        let Some(r) = parse_splat_record(rec) else {
+            continue;
+        };
+        if r.pos[2] <= 0.0 {
             continue;
         }
-        let rot = rot_from_quat_f64(q);
+        let rot = rot_from_quat_f64(r.quat_wxyz);
         let mut cov_factor = [[0.0_f64; 3]; 3];
         for row in 0..3 {
             for col in 0..3 {
                 cov_factor[row][col] =
-                    lin_scale[row] * rot[row][col] * f64::from([scx, scy, scz][col]).abs();
+                    lin_scale[row] * rot[row][col] * f64::from(r.scale[col]).abs();
             }
         }
         let (s_metric, u_metric) = svd_3x3(cov_factor);
-        xyz.push([(f64::from(px) * sx) as f32, (f64::from(py) * sy) as f32, pz]);
+        xyz.push([
+            (f64::from(r.pos[0]) * sx) as f32,
+            (f64::from(r.pos[1]) * sy) as f32,
+            r.pos[2],
+        ]);
         log_scales.push([
             (s_metric[0].max(1e-8).ln()) as f32,
             (s_metric[1].max(1e-8).ln()) as f32,
             (s_metric[2].max(1e-8).ln()) as f32,
         ]);
         quats_wxyz.push(quat_from_rot_f64(u_metric));
-        dc_srgb.push([r, g, b]);
-        opacities.push(a);
+        dc_srgb.push(r.dc_srgb);
+        opacities.push(r.opacity);
     }
 
     pack_raw_to_spv1(RawSpv1Input {
@@ -649,6 +990,64 @@ pub fn convert_splat_bytes_to_spv1(
         focal: eff_f,
         default_free_camera: false,
         limit: DEFAULT_SPV1_LIMIT,
+    })
+}
+
+/// Import a standalone 32-byte-per-splat `.splat` buffer into an [`Spv1Scene`] with isotropic coordinates.
+pub fn import_splat_bytes_to_spv1(bytes: &[u8], limit: usize) -> Result<Spv1Scene, CoreError> {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(32) {
+        return Err(CoreError::InvalidInput(
+            "invalid .splat buffer length (expected non-empty multiple of 32 bytes)".into(),
+        ));
+    }
+    let count = bytes.len() / 32;
+    let mut xyz = Vec::with_capacity(count);
+    let mut log_scales = Vec::with_capacity(count);
+    let mut quats_wxyz = Vec::with_capacity(count);
+    let mut dc_srgb = Vec::with_capacity(count);
+    let mut opacities = Vec::with_capacity(count);
+    let mut pos_z = 0usize;
+
+    for rec in bytes.as_chunks::<32>().0 {
+        let Some(r) = parse_splat_record(rec) else {
+            continue;
+        };
+        if r.pos[2] > 0.0 {
+            pos_z += 1;
+        }
+        xyz.push(r.pos);
+        log_scales.push([
+            r.scale[0].max(1e-8).ln(),
+            r.scale[1].max(1e-8).ln(),
+            r.scale[2].max(1e-8).ln(),
+        ]);
+        quats_wxyz.push(r.quat_wxyz);
+        dc_srgb.push(r.dc_srgb);
+        opacities.push(r.opacity);
+    }
+
+    let valid_count = xyz.len();
+    let default_free_camera = pos_z * 10 < valid_count * 9;
+    pack_raw_to_spv1(RawSpv1Input {
+        xyz,
+        log_scales,
+        quats_wxyz,
+        dc_srgb,
+        opacities,
+        sh_rest: None,
+        sh_degree: 0,
+        ewa_filter: 0.1,
+        antialiased: false,
+        allow_negative_z: true,
+        width: 1024,
+        height: 1024,
+        focal: 512.0,
+        default_free_camera,
+        limit: if limit == 0 {
+            DEFAULT_SPV1_LIMIT
+        } else {
+            limit
+        },
     })
 }
 
@@ -747,8 +1146,9 @@ pub fn parse_spv1_bytes(bytes: &[u8]) -> Result<Spv1Scene, CoreError> {
         .take(count)
         .map(|p| [p[0], p[1], p[2]])
         .collect();
+    let opacities: Vec<f32> = pos_alpha.iter().take(count).map(|p| p[3]).collect();
     let (inf_w, inf_h, inf_focal, default_free_camera) =
-        crate::ply_import::infer_camera_framing(&positions, None);
+        crate::ply_import::infer_camera_framing(&positions, Some(&opacities), None);
 
     let mut scene = Spv1Scene {
         count,
@@ -769,9 +1169,14 @@ pub fn parse_spv1_bytes(bytes: &[u8]) -> Result<Spv1Scene, CoreError> {
         focal: inf_focal,
         center_depth: 1.0,
         default_free_camera,
+        is_lifted: false,
+        focus_center: None,
+        orbit_distance: None,
+        max_tilt_deg: None,
         pos_alpha,
         geom,
         sh_bands,
+        layer_flags: Vec::new(),
     };
     let med = scene.median_depth();
     scene.center_depth = center_depth_metric(&scene.pos_alpha, scene.count, med);
@@ -867,6 +1272,116 @@ mod tests {
     use super::*;
     use crate::pack::pack_scene;
 
+    fn make_test_spv1(
+        count: usize,
+        sh_degree: u8,
+        antialiased: bool,
+        ewa_filter: f32,
+    ) -> Spv1Scene {
+        let positions = vec![[0.0, 0.0, 2.0]; count];
+        let mut spv = make_spv1_from_positions(&positions);
+        spv.sh_degree = sh_degree;
+        spv.antialiased = antialiased;
+        spv.ewa_filter = ewa_filter;
+        spv
+    }
+
+    fn make_spv1_from_positions(positions: &[[f32; 3]]) -> Spv1Scene {
+        let count = positions.len();
+        let tex_height = count.div_ceil(SPV1_TEX_WIDTH as usize).max(1) as u32;
+        let texels = (SPV1_TEX_WIDTH as usize) * (tex_height as usize);
+        let mut pos_alpha = vec![[0.0_f32; 4]; texels];
+        for (i, p) in positions.iter().enumerate() {
+            pos_alpha[i] = [p[0], p[1], p[2], 0.9];
+        }
+        Spv1Scene {
+            count,
+            predicted: count,
+            sh_degree: 0,
+            antialiased: true,
+            metric: true,
+            ewa_filter: 0.15,
+            sh_scales: [0.0; 3],
+            tex_width: SPV1_TEX_WIDTH,
+            tex_height,
+            width: 800,
+            height: 600,
+            focal: 700.0,
+            center_depth: 2.0,
+            default_free_camera: true,
+            is_lifted: false,
+            focus_center: None,
+            orbit_distance: None,
+            max_tilt_deg: None,
+            pos_alpha,
+            geom: vec![[0; 4]; texels],
+            sh_bands: Vec::new(),
+            layer_flags: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn test_effective_ewa_and_aa_matches_web_lifted_rule() {
+        let mut spv = make_test_spv1(4, 0, true, 0.15);
+        spv.is_lifted = false;
+        assert_eq!(spv.effective_ewa_and_aa(Some("layered")), (0.1, false));
+        assert_eq!(spv.effective_ewa_and_aa(Some("full")), (0.1, false));
+
+        let mut full_wide = make_test_spv1(4, 0, true, 0.25);
+        full_wide.is_lifted = false;
+        assert_eq!(full_wide.effective_ewa_and_aa(Some("full")), (0.25, true));
+
+        let mut sh3 = make_test_spv1(4, 3, true, 0.3);
+        sh3.is_lifted = false;
+        assert_eq!(sh3.effective_ewa_and_aa(None), (0.3, true));
+        assert_eq!(sh3.effective_ewa_and_aa(Some("full")), (0.3, true));
+
+        let mut lifted = make_test_spv1(4, 0, true, 0.25);
+        lifted.is_lifted = true;
+        assert_eq!(lifted.effective_ewa_and_aa(None), (0.1, false));
+
+        let mut lifted_tight = make_test_spv1(4, 0, true, 0.05);
+        lifted_tight.is_lifted = true;
+        assert_eq!(lifted_tight.effective_ewa_and_aa(None), (0.05, false));
+    }
+
+    #[test]
+    fn test_world_framing_ignores_distant_floater_outlier() {
+        let mut pos = vec![[0.0, 0.0, 0.0]; 99];
+        for (i, p) in pos.iter_mut().enumerate() {
+            p[0] = ((i % 10) as f32 - 4.5) * 0.2;
+            p[1] = ((i / 10) as f32 - 4.5) * 0.2;
+        }
+        pos.push([0.0, 0.0, 10_000.0]);
+        let spv = make_spv1_from_positions(&pos);
+        let (center, dist) = spv.world_framing();
+        assert!(center[2].abs() < 0.5, "center z blown out: {}", center[2]);
+        assert!(dist > 0.5 && dist < 10.0, "dist blown out: {dist}");
+    }
+
+    #[test]
+    fn test_world_framing_empty_scene_returns_safe_fallback() {
+        let spv = make_spv1_from_positions(&[]);
+        let (center, dist) = spv.world_framing();
+        assert_eq!(center, [0.0, 0.0, 0.0]);
+        assert!(dist.is_finite() && dist >= 0.5);
+    }
+
+    #[test]
+    fn test_pack_gaussians_to_spv1_sets_lifted_defaults() {
+        let g = Gaussians3D {
+            means: vec![[0.0, 0.0, 2.0]],
+            scales: vec![[0.05, 0.05, 0.01]],
+            quats: vec![[1.0, 0.0, 0.0, 0.0]],
+            colors_lin: vec![[0.5, 0.5, 0.5]],
+            opacities: vec![0.9],
+        };
+        let spv = pack_gaussians_to_spv1(&g, 640, 480, 500.0, DEFAULT_SPV1_LIMIT).unwrap();
+        assert!(spv.is_lifted);
+        assert!(!spv.antialiased);
+        assert!((spv.ewa_filter - 0.1).abs() < 1e-6);
+    }
+
     #[test]
     fn test_smallest_three_quat_roundtrip_all_components() {
         let cases = [
@@ -910,13 +1425,17 @@ mod tests {
         assert_eq!(parsed.count, 2);
         assert_eq!(parsed.sh_degree, 0);
         assert!(parsed.metric);
-        assert!(parsed.antialiased);
+        assert!(!parsed.antialiased);
+        assert!((parsed.ewa_filter - 0.1).abs() < 1e-6);
         assert!((parsed.pos_alpha[0][2] - 2.0).abs() < 1e-6);
 
         let packed = pack_scene(&g, 100, (800.0 / 1400.0, 600.0 / 1400.0), (800, 600, 700.0));
         let conv = convert_packed_splat_to_spv1(&packed).unwrap();
         assert_eq!(conv.count, 2);
         assert!(!conv.default_free_camera);
+        assert!(conv.is_lifted);
+        assert!(!conv.antialiased);
+        assert!((conv.ewa_filter - 0.1).abs() < 1e-6);
     }
 
     #[test]
@@ -939,5 +1458,155 @@ mod tests {
         assert!((parsed.focal - 13962.77).abs() < 1e-2);
         assert!((parsed.center_depth - 60.25).abs() < 1e-3);
         assert!((parsed.vertical_fov_deg() - 18.628).abs() < 0.05);
+    }
+
+    #[test]
+    fn test_world_framing_guards_infinite_orbit_distance() {
+        let g = Gaussians3D {
+            means: vec![[0.0, 0.0, 1.0], [1.0, 0.0, 1.0]],
+            scales: vec![[0.05, 0.05, 0.05]; 2],
+            quats: vec![[1.0, 0.0, 0.0, 0.0]; 2],
+            colors_lin: vec![[0.5, 0.5, 0.5]; 2],
+            opacities: vec![0.9, 0.9],
+        };
+        let mut spv = pack_gaussians_to_spv1(&g, 64, 64, 64.0, DEFAULT_SPV1_LIMIT).unwrap();
+        // Force extreme finite f32 coordinates whose spread * 2.2 overflows f32::MAX.
+        spv.pos_alpha[0] = [3e38, 0.0, 1.0, 0.9];
+        spv.pos_alpha[1] = [-3e38, 0.0, 1.0, 0.9];
+        let (_center, orbit_dist) = spv.world_framing();
+        assert!(
+            orbit_dist.is_finite() && (orbit_dist - 1.0).abs() < 1e-6,
+            "expected finite fallback orbit_dist=1.0, got {orbit_dist}"
+        );
+    }
+
+    #[test]
+    fn test_merge_spv1_layers_harmonizes_sh_sets_flags_and_subsamples_street() {
+        let street_pos: Vec<[f32; 3]> = (0..10).map(|i| [i as f32, 0.0, 2.0]).collect();
+        let street = make_spv1_from_positions(&street_pos);
+
+        let obj_pos: Vec<[f32; 3]> = (0..4).map(|i| [100.0 + i as f32, 1.0, 5.0]).collect();
+        let mut obj = make_spv1_from_positions(&obj_pos);
+        let obj_texels = (SPV1_TEX_WIDTH as usize) * (obj.tex_height as usize);
+        obj.sh_degree = 3;
+        obj.sh_scales = [2.0, 1.0, 0.5];
+        let mut band0 = vec![[0x8080_8080_u32; 4]; obj_texels];
+        let mut band1 = vec![[0x8080_8080_u32; 4]; obj_texels];
+        let mut band2 = vec![[0x8080_8080_u32; 4]; obj_texels];
+        for i in 0..4 {
+            band0[i] = [0x9090_9090, 0xA0A0_A0A0, 0x8080_8080, 0x7070_7070];
+            band1[i] = [0x8888_8888, 0x8080_8080, 0x7878_7878, 0x8080_8080];
+            band2[i] = [0x8484_8484, 0x8080_8080, 0x7C7C_7C7C, 0x8080_8080];
+        }
+        obj.sh_bands = vec![band0.clone(), band1.clone(), band2.clone()];
+
+        let pb_pos: Vec<[f32; 3]> = (0..3).map(|i| [200.0 + i as f32, 2.0, 8.0]).collect();
+        let phase_b = make_spv1_from_positions(&pb_pos);
+
+        let merged = merge_spv1_layers(&[(&street, 0), (&obj, 1), (&phase_b, 2)], 12);
+        const { assert!(MAX_COMPOSED_SPLATS == 4_000_000) };
+        assert_eq!(merged.count, 12);
+        assert_eq!(merged.layer_flags.len(), 12);
+        assert_eq!(merged.sh_degree, 3);
+        assert_eq!(merged.sh_bands.len(), 3);
+        assert_eq!(merged.sh_scales, [2.0, 1.0, 0.5]);
+
+        let street_indices: Vec<usize> = merged
+            .layer_flags
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &f)| (f == 0).then_some(i))
+            .collect();
+        let obj_indices: Vec<usize> = merged
+            .layer_flags
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &f)| (f == 1).then_some(i))
+            .collect();
+        let pb_indices: Vec<usize> = merged
+            .layer_flags
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &f)| (f == 2).then_some(i))
+            .collect();
+
+        assert_eq!(street_indices.len(), 5);
+        assert_eq!(obj_indices.len(), 4);
+        assert_eq!(pb_indices.len(), 3);
+
+        // Street uniformly stride-subsampled: 0, 2, 4, 6, 8.
+        for (k, &idx) in street_indices.iter().enumerate() {
+            assert_eq!(merged.pos_alpha[idx][0], (k * 2) as f32);
+            for band in &merged.sh_bands {
+                assert_eq!(band[idx], [0x8080_8080_u32; 4]);
+            }
+        }
+        // Object splats preserved intact including SH bands.
+        for (k, &idx) in obj_indices.iter().enumerate() {
+            assert_eq!(merged.pos_alpha[idx][0], 100.0 + k as f32);
+            assert_eq!(merged.sh_bands[0][idx], band0[k]);
+            assert_eq!(merged.sh_bands[1][idx], band1[k]);
+            assert_eq!(merged.sh_bands[2][idx], band2[k]);
+        }
+        // Phase-B splats preserved intact with neutral SH bytes.
+        for (k, &idx) in pb_indices.iter().enumerate() {
+            assert_eq!(merged.pos_alpha[idx][0], 200.0 + k as f32);
+            for band in &merged.sh_bands {
+                assert_eq!(band[idx], [0x8080_8080_u32; 4]);
+            }
+        }
+    }
+
+    #[test]
+    fn test_merge_spv1_layers_rescales_sh_and_handles_empty() {
+        let empty = merge_spv1_layers(&[], 100);
+        assert_eq!(empty.count, 0);
+        assert!(empty.layer_flags.is_empty());
+
+        let mut a = make_spv1_from_positions(&[[0.0, 0.0, 2.0]]);
+        let texels = (SPV1_TEX_WIDTH as usize) * (a.tex_height as usize);
+        a.sh_degree = 1;
+        a.sh_scales = [1.0, 0.0, 0.0];
+        let mut a_b0 = vec![[0x8080_8080_u32; 4]; texels];
+        // First byte of band 0 (SH1): +127 -> value +1.0 at scale 1.0 -> +64 offset (+128 = 192 = 0xC0) at scale 2.0.
+        a_b0[0][0] = u32::from_le_bytes([255, 1, 128, 128]);
+        a.sh_bands = vec![a_b0];
+
+        let mut b = make_spv1_from_positions(&[[1.0, 0.0, 2.0]]);
+        b.sh_degree = 1;
+        b.sh_scales = [2.0, 0.0, 0.0];
+        let mut b_b0 = vec![[0x8080_8080_u32; 4]; texels];
+        b_b0[0][0] = u32::from_le_bytes([200, 56, 128, 128]);
+        b.sh_bands = vec![b_b0];
+
+        let merged = merge_spv1_layers(&[(&a, 0), (&b, 1)], 10);
+        assert_eq!(merged.sh_scales[0], 2.0);
+        let rescaled = merged.sh_bands[0][0][0].to_le_bytes();
+        // (255 - 128) * 0.5 + 128 = 191.5 -> round_ties_even -> 192
+        // (1 - 128) * 0.5 + 128 = 64.5 -> round_ties_even -> 64
+        assert_eq!(rescaled, [192, 64, 128, 128]);
+        // Layer B keeps exact bytes because old_scale == new_scale.
+        assert_eq!(merged.sh_bands[0][1][0].to_le_bytes(), [200, 56, 128, 128]);
+    }
+
+    #[test]
+    fn test_apply_camera_metadata_clears_default_free_camera() {
+        let mut spv = make_spv1_from_positions(&[[0.0, 0.0, 2.0]]);
+        spv.default_free_camera = true;
+
+        // Incomplete or invalid camera metadata keeps default_free_camera = true.
+        spv.apply_camera_metadata(Some(800), Some(600), Some(f32::NAN), Some(2.0));
+        assert!(spv.default_free_camera);
+        spv.apply_camera_metadata(Some(0), Some(600), Some(500.0), Some(2.0));
+        assert!(spv.default_free_camera);
+        spv.apply_camera_metadata(Some(800), Some(600), None, Some(2.0));
+        assert!(spv.default_free_camera);
+
+        // Explicit positive width, height, and finite focal clears default_free_camera.
+        spv.apply_camera_metadata(Some(800), Some(600), Some(525.0), Some(2.5));
+        assert!(!spv.default_free_camera);
+        assert_eq!((spv.width, spv.height), (800, 600));
+        assert!((spv.focal - 525.0).abs() < 1e-6);
+        assert!((spv.center_depth - 2.5).abs() < 1e-6);
     }
 }

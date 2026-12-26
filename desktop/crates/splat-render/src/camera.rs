@@ -125,6 +125,36 @@ pub fn clamp_tilt(yaw: f32, pitch: f32, width: u32, height: u32, focal: f32) -> 
     (y * ratio, p * ratio)
 }
 
+/// Clamp `(yaw, pitch)` using per-scene `max_tilt_deg` (clamped to `[1, 30]` degrees) when present,
+/// otherwise falling back to [`clamp_tilt`].
+pub fn clamp_scene_tilt(
+    yaw: f32,
+    pitch: f32,
+    width: u32,
+    height: u32,
+    focal: f32,
+    max_tilt_deg: Option<f32>,
+) -> (f32, f32) {
+    if let Some(d) = max_tilt_deg.filter(|d| d.is_finite() && *d > 0.0) {
+        let y = if yaw.is_finite() { yaw } else { 0.0 };
+        let p = if pitch.is_finite() { pitch } else { 0.0 };
+        let maximum = d.clamp(1.0, 30.0).to_radians();
+        let length = y.hypot(p);
+        let ratio = if length > maximum && length > 0.0 {
+            maximum / length
+        } else {
+            1.0
+        };
+        return (y * ratio, p * ratio);
+    }
+    clamp_tilt(yaw, pitch, width, height, focal)
+}
+
+/// Return the shortest signed angular delta (radians) from `from` to `to` in `[-PI, PI)`.
+pub fn wrap_angle_delta(from: f32, to: f32) -> f32 {
+    (to - from + PI).rem_euclid(2.0 * PI) - PI
+}
+
 /// Cap device pixel ratio at [`MAX_DPR`] (`2.0`), defaulting invalid values to `1.0`.
 pub fn clamp_dpr(dpr: f32) -> f32 {
     if !dpr.is_finite() || dpr <= 0.0 {
@@ -175,6 +205,7 @@ pub enum AxisPreset {
     Left,
     Right,
     Top,
+    Bottom,
 }
 
 /// Orbit camera state for unconstrained `Free 3D` navigation (OpenCV `+X` right, `+Y` down, `+Z` forward).
@@ -260,12 +291,13 @@ pub fn framed_to_free(
     scene_height: u32,
     focal: f32,
 ) -> FreeCameraState {
-    let dist = (focus_center[0] * focus_center[0]
+    let base_dist = (focus_center[0] * focus_center[0]
         + focus_center[1] * focus_center[1]
         + focus_center[2] * focus_center[2])
         .sqrt()
         .max(0.25);
-    let eff_focal = (focal * cam.zoom).max(1.0);
+    let dist = (base_dist / clamp_zoom(cam.zoom)).max(0.05);
+    let eff_focal = focal.max(1.0);
     let fov_deg = (2.0 * (0.5 * scene_height.max(1) as f32 / eff_focal).atan())
         .to_degrees()
         .clamp(5.0, 140.0);
@@ -278,20 +310,55 @@ pub fn framed_to_free(
     }
 }
 
-/// Convert a [`FreeCameraState`] back into a clamped `Framed` [`CameraState`].
-pub fn free_to_framed(free: &FreeCameraState, width: u32, height: u32, focal: f32) -> CameraState {
+/// Convert a [`FreeCameraState`] back into a clamped `Framed` [`CameraState`], preserving zoom.
+pub fn free_to_framed(
+    free: &FreeCameraState,
+    focus_center: [f32; 3],
+    width: u32,
+    height: u32,
+    focal: f32,
+) -> CameraState {
+    let base_dist = (focus_center[0] * focus_center[0]
+        + focus_center[1] * focus_center[1]
+        + focus_center[2] * focus_center[2])
+        .sqrt()
+        .max(0.25);
+    let zoom = clamp_zoom(base_dist / free.distance.max(0.05));
     let (yaw, pitch) = clamp_tilt(free.yaw, free.pitch, width, height, focal);
     CameraState {
         yaw,
         pitch,
-        zoom: 1.0,
+        zoom,
         pan: [0.0, 0.0],
     }
 }
 
-/// Translate `free.target` along camera-relative forward/right/up vectors (`WASD`/`QE`).
-pub fn fly_move_free_camera(free: &mut FreeCameraState, forward: f32, right: f32, up: f32) {
-    let speed = (free.distance * 0.04).max(0.05);
+/// Pan `free.target` along camera-local right/down axes matching screen pixel drag `(dx_px, dy_px)`.
+pub fn pan_free_camera(free: &mut FreeCameraState, dx_px: f32, dy_px: f32, focal_px: f32) {
+    let rot = world_to_camera_matrix(free.yaw, free.pitch.clamp(-MAX_FREE_PITCH, MAX_FREE_PITCH));
+    let scale = free.distance.max(0.05) / focal_px.max(1.0);
+    let delta = rot.row(0) * (dx_px * scale) + rot.row(1) * (dy_px * scale);
+    free.target = [
+        free.target[0] - delta.x,
+        free.target[1] - delta.y,
+        free.target[2] - delta.z,
+    ];
+}
+
+/// Translate `free.target` along camera-relative forward/right/up vectors (`WASD`/`QE`), scaled by `dt_s`.
+pub fn fly_move_free_camera(
+    free: &mut FreeCameraState,
+    forward: f32,
+    right: f32,
+    up: f32,
+    dt_s: f32,
+) {
+    let dt = if dt_s.is_finite() {
+        dt_s.clamp(0.0, 0.1)
+    } else {
+        0.0
+    };
+    let speed = free.distance.max(0.5) * (dt * 2.0);
     let rot = world_to_camera_matrix(free.yaw, free.pitch.clamp(-MAX_FREE_PITCH, MAX_FREE_PITCH));
     let rt = rot.transpose();
     let dir_r = rt.x_axis;
@@ -314,9 +381,10 @@ pub fn apply_axis_preset(
     let (yaw, pitch) = match preset {
         AxisPreset::Home | AxisPreset::Front => (0.0, 0.0),
         AxisPreset::Back => (PI, 0.0),
-        AxisPreset::Left => (-PI * 0.5, 0.0),
-        AxisPreset::Right => (PI * 0.5, 0.0),
-        AxisPreset::Top => (0.0, -MAX_FREE_PITCH * 0.92),
+        AxisPreset::Left => (PI * 0.5, 0.0),
+        AxisPreset::Right => (-PI * 0.5, 0.0),
+        AxisPreset::Top => (0.0, MAX_FREE_PITCH * 0.92),
+        AxisPreset::Bottom => (0.0, -MAX_FREE_PITCH * 0.92),
     };
     FreeCameraState {
         target: base_target,
@@ -354,7 +422,7 @@ pub fn compute_fly_to_pose(
     let dir = if len > 1e-4 {
         [dx / len, dy / len, dz / len]
     } else {
-        [0.0, 0.25, 0.968]
+        [0.34, -0.32, -0.884]
     };
     CameraPose {
         position: [

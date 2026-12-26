@@ -203,34 +203,28 @@ fn resize_mask_to(mask: &GrayImage, dst_w: u32, dst_h: u32) -> GrayImage {
     }
 }
 
-/// Composite a sharp subject over a halo-free defocused background using normalized convolution.
-pub fn apply_background_defocus(
-    rgb: &RgbImage,
-    mask: &GrayImage,
-    settings: &DefocusSettings,
-) -> RgbImage {
-    let clamped =
-        DefocusSettings::new(settings.strength, settings.edge_grow, settings.edge_feather);
+/// Compute the halo-free normalized-convolution blurred background RGB image without compositing
+/// the sharp foreground back over it.
+pub fn compute_defocused_background(rgb: &RgbImage, alpha_f32: &[f32], strength: f32) -> RgbImage {
     let w = rgb.width as usize;
     let h = rgb.height as usize;
     let n = w * h;
-    if clamped.strength <= 0.0 || n == 0 || rgb.data.len() < n * 3 {
+    if !strength.is_finite()
+        || strength <= 0.0
+        || n == 0
+        || rgb.data.len() < n * 3
+        || alpha_f32.len() < n
+    {
         return rgb.clone();
     }
 
-    let sigma = compute_defocus_sigma(rgb.width, rgb.height, clamped.strength);
-    let sized_mask = resize_mask_to(mask, rgb.width, rgb.height);
-    let alpha = postprocess_mask(
-        &sized_mask,
-        &MaskSettings::new(clamped.edge_grow, clamped.edge_feather, false),
-    );
-
+    let sigma = compute_defocus_sigma(rgb.width, rgb.height, strength);
     let mut bg_weight = vec![0.0_f32; n];
     let mut r_num = vec![0.0_f32; n];
     let mut g_num = vec![0.0_f32; n];
     let mut b_num = vec![0.0_f32; n];
     for i in 0..n {
-        let wt = (1.0 - alpha.data[i] * FG_WEIGHT_SUPPRESS).clamp(0.0, 1.0);
+        let wt = (1.0 - alpha_f32[i] * FG_WEIGHT_SUPPRESS).clamp(0.0, 1.0);
         bg_weight[i] = wt;
         let base = i * 3;
         r_num[i] = f32::from(rgb.data[base]) * wt;
@@ -256,15 +250,51 @@ pub fn apply_background_defocus(
         let bg_r = (blur_r[i] / safe_den) * mix + src_r * inv_mix;
         let bg_g = (blur_g[i] / safe_den) * mix + src_g * inv_mix;
         let bg_b = (blur_b[i] / safe_den) * mix + src_b * inv_mix;
-        let a = alpha.data[i];
+        out[base] = bg_r.clamp(0.0, 255.0).round_ties_even() as u8;
+        out[base + 1] = bg_g.clamp(0.0, 255.0).round_ties_even() as u8;
+        out[base + 2] = bg_b.clamp(0.0, 255.0).round_ties_even() as u8;
+    }
+
+    RgbImage {
+        width: rgb.width,
+        height: rgb.height,
+        data: out,
+    }
+}
+
+/// Composite a sharp subject over a halo-free defocused background using normalized convolution.
+pub fn apply_background_defocus(
+    rgb: &RgbImage,
+    mask: &GrayImage,
+    settings: &DefocusSettings,
+) -> RgbImage {
+    let clamped =
+        DefocusSettings::new(settings.strength, settings.edge_grow, settings.edge_feather);
+    let w = rgb.width as usize;
+    let h = rgb.height as usize;
+    let n = w * h;
+    if clamped.strength <= 0.0 || n == 0 || rgb.data.len() < n * 3 {
+        return rgb.clone();
+    }
+
+    let sized_mask = resize_mask_to(mask, rgb.width, rgb.height);
+    let alpha = postprocess_mask(
+        &sized_mask,
+        &MaskSettings::new(clamped.edge_grow, clamped.edge_feather, false),
+    );
+    let bg = compute_defocused_background(rgb, &alpha.data, clamped.strength);
+
+    let mut out = vec![0u8; n * 3];
+    for (i, &a) in alpha.data.iter().enumerate().take(n) {
+        let base = i * 3;
         let inv_a = 1.0 - a;
-        out[base] = (src_r * a + bg_r * inv_a)
+        out[base] = (f32::from(rgb.data[base]) * a + f32::from(bg.data[base]) * inv_a)
             .clamp(0.0, 255.0)
             .round_ties_even() as u8;
-        out[base + 1] = (src_g * a + bg_g * inv_a)
+        out[base + 1] = (f32::from(rgb.data[base + 1]) * a + f32::from(bg.data[base + 1]) * inv_a)
             .clamp(0.0, 255.0)
             .round_ties_even() as u8;
-        out[base + 2] = (src_b * a + bg_b * inv_a)
+        out[base + 2] = (f32::from(rgb.data[base + 2]) * a + f32::from(bg.data[base + 2]) * inv_a)
             .clamp(0.0, 255.0)
             .round_ties_even() as u8;
     }
@@ -381,5 +411,55 @@ mod tests {
         assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
         let (decoded, _) = crate::image_io::read_image_bytes(&png).unwrap();
         assert_eq!((decoded.width, decoded.height), (16, 12));
+    }
+
+    #[test]
+    fn test_compute_defocused_background_suppresses_fg_bleed_without_compositing_fg() {
+        let w = 64u32;
+        let h = 64u32;
+        let mut rgb_data = vec![0u8; (w * h * 3) as usize];
+        let mut alpha_f32 = vec![0.0_f32; (w * h) as usize];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let idx = (y * w as usize + x) * 3;
+                if (20..44).contains(&x) && (20..44).contains(&y) {
+                    // Bright red foreground
+                    rgb_data[idx] = 255;
+                    rgb_data[idx + 1] = 0;
+                    rgb_data[idx + 2] = 0;
+                    alpha_f32[y * w as usize + x] = 1.0;
+                } else {
+                    // Dark blue background
+                    rgb_data[idx] = 10;
+                    rgb_data[idx + 1] = 20;
+                    rgb_data[idx + 2] = 180;
+                }
+            }
+        }
+        let rgb = RgbImage {
+            width: w,
+            height: h,
+            data: rgb_data,
+        };
+
+        assert_eq!(compute_defocused_background(&rgb, &alpha_f32, 0.0), rgb);
+        assert_eq!(compute_defocused_background(&rgb, &[], 0.8), rgb);
+
+        let bg = compute_defocused_background(&rgb, &alpha_f32, 0.8);
+        // Background pixel adjacent to bright red foreground must not pick up red bleed.
+        let adj_bg_idx = (32 * w as usize + 19) * 3;
+        assert!(
+            bg.data[adj_bg_idx] <= 12,
+            "unexpected red bleed into BG: {}",
+            bg.data[adj_bg_idx]
+        );
+        // Foreground boundary pixel (x=20, y=32) must receive pure blurred background,
+        // NOT the sharp red foreground composited back.
+        let fg_edge_idx = (32 * w as usize + 20) * 3;
+        assert!(
+            bg.data[fg_edge_idx] <= 20 && bg.data[fg_edge_idx + 2] >= 160,
+            "expected blurred background under FG edge, got {:?}",
+            &bg.data[fg_edge_idx..fg_edge_idx + 3]
+        );
     }
 }

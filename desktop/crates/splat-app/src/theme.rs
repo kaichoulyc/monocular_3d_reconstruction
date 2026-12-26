@@ -79,11 +79,23 @@ impl StudioPalette {
         }
     }
 
-    pub fn wgpu_clear_color(&self) -> wgpu::Color {
+    pub fn wgpu_clear_color(&self, target_is_srgb: bool) -> wgpu::Color {
+        let to_channel = |v: u8| {
+            let c = f64::from(v) / 255.0;
+            if target_is_srgb {
+                if c <= 0.04045 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            } else {
+                c
+            }
+        };
         wgpu::Color {
-            r: f64::from(self.bg.r()) / 255.0,
-            g: f64::from(self.bg.g()) / 255.0,
-            b: f64::from(self.bg.b()) / 255.0,
+            r: to_channel(self.bg.r()),
+            g: to_channel(self.bg.g()),
+            b: to_channel(self.bg.b()),
             a: 1.0,
         }
     }

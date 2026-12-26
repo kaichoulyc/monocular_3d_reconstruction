@@ -15,13 +15,14 @@ use std::sync::Arc;
 
 use egui::{Color32, Key};
 use splat_infer::ExecutionDevice;
+use splat_models::UserConfig;
 use splat_render::{CameraState, ObjectDisplayMode, SplatRenderer};
 
 use crate::flow_brush::{show_flow_brush_modal, FlowBrushState};
 use crate::mask_canvas::MAX_PREVIEW_EDGE;
 use crate::state::{
-    ActiveTask, AppState, StageView, ViewTab, WorkerCommand, EXAMPLE_DISPLAY_NAME,
-    EXAMPLE_WEBP_BYTES,
+    apply_hybrid_display_shortcut, is_autosave_or_hybrid_dir, ActiveTask, AppState, StageView,
+    ViewTab, WorkerCommand, WorkerEvent, EXAMPLE_DISPLAY_NAME, EXAMPLE_WEBP_BYTES,
 };
 use crate::theme::{apply_optical_darkroom_theme, StudioPalette};
 use crate::worker::{ensure_sample_photo_path, validate_image_header, WorkerHandle};
@@ -54,6 +55,7 @@ pub struct SplatStudioApp {
     worker: WorkerHandle,
     viewport_res: ViewportResources,
     flow_brush: FlowBrushState,
+    flow_brush_scene_dir: Option<PathBuf>,
     wgpu_rs: Option<egui_wgpu::RenderState>,
 }
 
@@ -70,6 +72,7 @@ impl SplatStudioApp {
                 .insert(SplatGpuResource {
                     renderer: SplatRenderer::new(&rs.device, rs.target_format),
                     uploaded_scene_id: None,
+                    sort_wake_cb: None,
                 });
             (
                 Some((rs.device.clone(), rs.queue.clone())),
@@ -82,11 +85,13 @@ impl SplatStudioApp {
 
         let mut worker = WorkerHandle::spawn(Some(cc.egui_ctx.clone()), gpu);
         let mut state = initial_state;
+        if let Ok(cfg) = UserConfig::load(worker.data_dir()) {
+            state.apply_user_config(&cfg);
+            apply_optical_darkroom_theme(&cc.egui_ctx, state.theme, state.accent);
+        }
         state.busy_task = Some(ActiveTask::CheckingModels);
-        worker.send(WorkerCommand::CheckOrDownloadModels);
-        worker.send(WorkerCommand::RefreshAutosaves);
-        worker.send(WorkerCommand::ProbePythonBridge {
-            url: state.bridge_url.clone(),
+        worker.send(WorkerCommand::CheckOrDownloadModels {
+            skip_auto_download_if_bridge_ready: true,
         });
 
         Self {
@@ -94,13 +99,84 @@ impl SplatStudioApp {
             worker,
             viewport_res: ViewportResources::new(target_format),
             flow_brush: FlowBrushState::default(),
+            flow_brush_scene_dir: None,
             wgpu_rs,
         }
     }
 
+    fn open_flow_brush(&mut self) {
+        let photo_dims = self
+            .state
+            .preview_photo
+            .as_ref()
+            .map(|p| (p.width, p.height))
+            .or(self.state.active_photo_dims)
+            .or_else(|| {
+                self.viewport_res
+                    .hybrid
+                    .as_ref()
+                    .map(|hyb| (hyb.image_hw[1], hyb.image_hw[0]))
+            })
+            .filter(|&(w, h)| w > 0 && h > 0);
+        if let Some((w, h)) = photo_dims {
+            self.flow_brush.resize_for_photo(w, h);
+        }
+        let scene_dir = self
+            .state
+            .hybrid_ui
+            .scene_json_path
+            .as_ref()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+        let scene_changed = scene_dir != self.flow_brush_scene_dir;
+        self.flow_brush_scene_dir = scene_dir.clone();
+        if let Some(dir) = scene_dir {
+            let flow_path = dir.join("flow_map.png");
+            match std::fs::read(&flow_path) {
+                Ok(bytes) => {
+                    if let Err(err) = self.flow_brush.load_png(&bytes) {
+                        self.state.error_banner = Some(err);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if scene_changed {
+                        self.flow_brush.clear_for_new_scene();
+                    }
+                }
+                Err(e) => {
+                    self.state.error_banner = Some(format!("Failed to read flow_map.png: {e}"));
+                }
+            }
+        } else if scene_changed {
+            self.flow_brush.clear_for_new_scene();
+        }
+    }
+
     fn drain_worker_events(&mut self) {
+        let was_bridge_ready = self.state.bridge_ready();
+        let mut newly_bound_scene_refs = Vec::new();
         while let Some(ev) = self.worker.try_recv() {
+            if let WorkerEvent::BridgeSceneRefBound(ref sref) = ev {
+                newly_bound_scene_refs.push(sref.clone());
+            }
             self.state.handle_worker_event(ev);
+        }
+        if !was_bridge_ready && self.state.bridge_ready() {
+            self.worker.send(WorkerCommand::RefreshAutosaves {
+                bridge_url: Some(self.state.bridge_url.clone()),
+            });
+            if let Some(sref) = self.state.hybrid_ui.bridge_scene_ref.clone() {
+                if !newly_bound_scene_refs.contains(&sref) {
+                    newly_bound_scene_refs.push(sref);
+                }
+            }
+        }
+        if self.state.bridge_ready() {
+            for sref in newly_bound_scene_refs {
+                self.worker.send(WorkerCommand::BridgeFetchEffectsMeta {
+                    url: self.state.bridge_url.clone(),
+                    scene_ref: sref,
+                });
+            }
         }
     }
 
@@ -139,9 +215,22 @@ impl SplatStudioApp {
     }
 
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        if self.state.busy_task.is_some() {
+            return;
+        }
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         for file in dropped {
             let path = file.path().to_path_buf();
+            if path.is_dir() {
+                if is_autosave_or_hybrid_dir(&path) {
+                    self.state.busy_task = Some(ActiveTask::LoadingAutosave);
+                    self.worker.send(WorkerCommand::LoadAutosaveFolder(path));
+                    break;
+                }
+                self.state.error_banner =
+                    Some("Dropped folder is not an autosave or hybrid scene bundle.".to_string());
+                continue;
+            }
             let ext = path
                 .extension()
                 .and_then(|e| e.to_str())
@@ -150,6 +239,7 @@ impl SplatStudioApp {
             if matches!(ext.as_str(), "ply" | "splat" | "spv1") {
                 self.state.busy_task = Some(ActiveTask::ImportingScene);
                 self.worker.send(WorkerCommand::ImportSceneFile(path));
+                break;
             } else {
                 self.open_photo(path);
             }
@@ -161,35 +251,47 @@ impl SplatStudioApp {
             return;
         }
         ctx.input(|i| {
-            if i.key_pressed(Key::Num1) {
+            let no_mod = !i.modifiers.ctrl && !i.modifiers.command && !i.modifiers.alt;
+            if no_mod && i.key_pressed(Key::Num1) {
                 self.state.switch_view_tab(ViewTab::Photo);
             }
-            if i.key_pressed(Key::Num2) {
+            if no_mod && i.key_pressed(Key::Num2) {
                 self.state.switch_view_tab(ViewTab::Mask);
             }
-            if i.key_pressed(Key::Num3) {
+            if no_mod && i.key_pressed(Key::Num3) {
                 self.state.switch_view_tab(ViewTab::Scene);
             }
-            if i.key_pressed(Key::Num4) {
+            if no_mod && i.key_pressed(Key::Num4) {
                 self.state.switch_view_tab(ViewTab::Hybrid);
             }
-            if i.key_pressed(Key::Z) && !i.modifiers.command && !i.modifiers.ctrl {
+            if no_mod && i.key_pressed(Key::Z) {
                 self.state.zen_mode = !self.state.zen_mode;
             }
-            if i.key_pressed(Key::OpenBracket) {
+            if no_mod && i.key_pressed(Key::OpenBracket) {
                 self.state.left_dock_open = !self.state.left_dock_open;
                 self.worker
                     .send(WorkerCommand::SaveUserConfig(self.state.to_user_config()));
             }
-            if i.key_pressed(Key::CloseBracket) {
+            if no_mod && i.key_pressed(Key::CloseBracket) {
                 self.state.right_inspector_open = !self.state.right_inspector_open;
                 self.worker
                     .send(WorkerCommand::SaveUserConfig(self.state.to_user_config()));
             }
-            if i.key_pressed(Key::Questionmark) {
+            if no_mod && i.key_pressed(Key::Questionmark) {
                 self.state.shortcuts_open = !self.state.shortcuts_open;
             }
             if i.key_pressed(Key::Escape) {
+                if self.state.view_tab == ViewTab::Mask
+                    && (self
+                        .state
+                        .mask_editor
+                        .as_ref()
+                        .is_some_and(|ed| ed.has_sam_preview() || !ed.sam_points().is_empty())
+                        || !self.state.selected_instance_ids.is_empty())
+                {
+                    self.state.clear_sam_state();
+                    return;
+                }
                 if self.state.zen_mode {
                     self.state.zen_mode = false;
                 } else {
@@ -197,27 +299,34 @@ impl SplatStudioApp {
                     self.state.shortcuts_open = false;
                 }
             }
-            if i.key_pressed(Key::Z) && (i.modifiers.command || i.modifiers.ctrl) {
+            if i.key_pressed(Key::Z)
+                && (i.modifiers.command || i.modifiers.ctrl)
+                && self.state.view_tab == ViewTab::Mask
+            {
                 self.state.undo_mask_edit();
             }
-            if i.key_pressed(Key::R) {
+            if no_mod && i.key_pressed(Key::R) {
+                self.state.stop_camera_preview(false);
                 self.state.camera = CameraState::default();
                 self.state.free_camera = self.state.home_free_camera();
                 self.viewport_res.fly_anim = None;
             }
-            if i.key_pressed(Key::C) {
+            if no_mod && i.key_pressed(Key::C) {
                 self.state.compare_opacity = if self.state.compare_opacity > 0.1 {
                     0.0
                 } else {
                     0.5
                 };
             }
-            if self.state.view_tab == ViewTab::Hybrid {
+            if self.state.view_tab == ViewTab::Hybrid
+                && is_plain_hybrid_shortcut_input(i.modifiers, i.pointer.secondary_down())
+            {
                 if i.key_pressed(Key::W) {
                     self.state.hybrid_ui.wireframe = !self.state.hybrid_ui.wireframe;
                 }
                 if i.key_pressed(Key::F) {
                     if let Some(id) = self.state.hybrid_ui.selected_id.clone() {
+                        self.state.stop_camera_preview(false);
                         self.viewport_res.fly_to_item(&self.state, &id);
                     }
                 }
@@ -230,23 +339,27 @@ impl SplatStudioApp {
                 } else {
                     None
                 };
-                if let (Some(mode), Some(sel_id)) =
-                    (set_mode, self.state.hybrid_ui.selected_id.clone())
-                {
-                    if let Some(item) = self
-                        .state
-                        .hybrid_ui
-                        .items
-                        .iter_mut()
-                        .find(|it| it.id == sel_id)
-                    {
-                        item.display = mode;
-                        if mode == ObjectDisplayMode::Splat {
-                            if let (Some(hyb), Some(rs)) =
-                                (&mut self.viewport_res.hybrid, &self.wgpu_rs)
-                            {
-                                hyb.ensure_object_splat_loaded(&rs.device, &rs.queue, &sel_id);
+                if let Some(mode) = set_mode {
+                    let cmd = apply_hybrid_display_shortcut(&mut self.state, mode);
+                    if mode == ObjectDisplayMode::Splat {
+                        if let Some(sel_id) = self.state.hybrid_ui.selected_id.clone() {
+                            let should_load = self.state.hybrid_ui.items.iter().any(|it| {
+                                it.id == sel_id
+                                    && it.display == ObjectDisplayMode::Splat
+                                    && it.has_splat
+                            });
+                            if should_load {
+                                if let (Some(hyb), Some(rs)) =
+                                    (&mut self.viewport_res.hybrid, &self.wgpu_rs)
+                                {
+                                    hyb.ensure_object_splat_loaded(&rs.device, &rs.queue, &sel_id);
+                                }
                             }
+                        }
+                    }
+                    if let Some(cmd) = cmd {
+                        if self.state.bridge_ready() {
+                            self.worker.send(cmd);
                         }
                     }
                 }
@@ -286,6 +399,7 @@ impl eframe::App for SplatStudioApp {
             self.worker.send(WorkerCommand::LoadAutosaveFolder(dir));
         }
 
+        let was_flow_brush_open = self.flow_brush.open;
         let insp_actions = render_right_inspector(
             ui,
             &pal,
@@ -293,12 +407,16 @@ impl eframe::App for SplatStudioApp {
             &mut self.worker,
             &mut self.flow_brush.open,
         );
+        if !was_flow_brush_open && self.flow_brush.open {
+            self.open_flow_brush();
+        }
         if let Some(item_id) = insp_actions.load_splat_for_item {
             if let (Some(hyb), Some(rs)) = (&mut self.viewport_res.hybrid, &self.wgpu_rs) {
                 hyb.ensure_object_splat_loaded(&rs.device, &rs.queue, &item_id);
             }
         }
         if let Some(item_id) = insp_actions.fly_to_item {
+            self.state.stop_camera_preview(false);
             self.viewport_res.fly_to_item(&self.state, &item_id);
         }
 
@@ -319,8 +437,18 @@ impl eframe::App for SplatStudioApp {
             self.load_sample_photo();
         }
 
-        let ai_flow_ok =
-            self.state.bridge_ready() && self.state.hybrid_ui.bridge_scene_ref.is_some();
+        let scene_ref = self.state.hybrid_ui.bridge_scene_ref.clone();
+        let local_import_dir = self.state.hybrid_ui.local_autosave_dir.clone();
+        let local_hybrid_dir = self
+            .state
+            .hybrid_ui
+            .scene_json_path
+            .as_ref()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+        let can_bridge_ref = scene_ref.is_some() || local_import_dir.is_some();
+        let ai_flow_ok = self.state.ai_water_flow_available()
+            && self.state.busy_task.is_none()
+            && can_bridge_ref;
         let fb_actions = show_flow_brush_modal(
             &ctx,
             &pal,
@@ -333,41 +461,47 @@ impl eframe::App for SplatStudioApp {
         if fb_actions.save_flow_map {
             match self.flow_brush.encode_png() {
                 Ok(png_bytes) => {
-                    if let Some(dir) = self
-                        .state
-                        .hybrid_ui
-                        .scene_json_path
-                        .as_ref()
-                        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-                    {
+                    self.state.hybrid_ui.effects.water.flow_map_file =
+                        Some("flow_map.png".to_string());
+                    self.state.hybrid_ui.effects.water.flow_source = "manual_brush".to_string();
+                    self.state.hybrid_ui.effects.water.enabled = true;
+                    if let Some(dir) = local_hybrid_dir.clone() {
                         self.worker.send(WorkerCommand::SaveLocalFlowMap {
-                            scene_dir: dir,
+                            scene_dir: dir.clone(),
                             png_bytes: png_bytes.clone(),
                         });
+                        self.worker.send(WorkerCommand::SaveLocalEffects {
+                            scene_dir: dir,
+                            effects: self.state.hybrid_ui.effects.clone(),
+                        });
                     }
-                    if self.state.bridge_ready() {
-                        if let Some(sref) = &self.state.hybrid_ui.bridge_scene_ref {
-                            self.worker.send(WorkerCommand::BridgeUploadFlowMap {
-                                url: self.state.bridge_url.clone(),
-                                scene_ref: sref.clone(),
-                                png_bytes,
-                            });
-                        }
+                    if self.state.bridge_ready() && can_bridge_ref {
+                        self.worker.send(WorkerCommand::BridgeUploadFlowMap {
+                            url: self.state.bridge_url.clone(),
+                            scene_ref: scene_ref.clone(),
+                            local_import_dir: local_import_dir.clone(),
+                            local_hybrid_dir: local_hybrid_dir.clone(),
+                            png_bytes,
+                            save_effects: Some(self.state.hybrid_ui.effects.clone()),
+                        });
                     }
-                    self.state.hybrid_ui.effects.water.enabled = true;
+                    self.flow_brush.open = false;
                 }
                 Err(err) => {
                     self.state.error_banner = Some(err);
                 }
             }
         }
-        if fb_actions.trigger_ai_flow {
-            if let Some(sref) = &self.state.hybrid_ui.bridge_scene_ref {
-                self.worker.send(WorkerCommand::BridgeAiWaterFlow {
-                    url: self.state.bridge_url.clone(),
-                    scene_ref: sref.clone(),
-                });
-            }
+        if fb_actions.trigger_ai_flow && can_bridge_ref {
+            self.state.busy_task = Some(ActiveTask::BridgeJob);
+            self.state.progress_pct = None;
+            self.state.cancelling = false;
+            self.worker.send(WorkerCommand::BridgeAiWaterFlow {
+                url: self.state.bridge_url.clone(),
+                scene_ref,
+                local_import_dir,
+                local_hybrid_dir,
+            });
         }
 
         show_shortcuts_dialog(&ctx, &pal, &mut self.state.shortcuts_open);
@@ -564,6 +698,14 @@ fn cpu_fallback_label() -> &'static str {
     {
         "CPU fallback — GPU unavailable"
     }
+}
+
+/// Return `true` when plain Hybrid viewport shortcuts (`W`/`S`/`M`/`H`/`F`) should fire.
+pub(crate) fn is_plain_hybrid_shortcut_input(
+    modifiers: egui::Modifiers,
+    secondary_down: bool,
+) -> bool {
+    !modifiers.shift && !secondary_down && !modifiers.ctrl && !modifiers.command && !modifiers.alt
 }
 
 fn cpu_fallback_tooltip(reason: &str) -> String {

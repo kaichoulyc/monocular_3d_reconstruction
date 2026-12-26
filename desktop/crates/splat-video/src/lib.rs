@@ -42,7 +42,7 @@ pub use camera_path::{
 };
 #[cfg(target_os = "windows")]
 pub use mf_writer::map_mf_hresult;
-pub use orbit::{export_video_size, loop_orbit_angles};
+pub use orbit::{export_video_size, loop_orbit_angles, resolve_export_dimensions};
 
 #[cfg(target_os = "macos")]
 use avf_writer::AvfH264Writer as PlatformH264Writer;
@@ -287,6 +287,9 @@ pub fn export_loop_mp4(
     Ok(())
 }
 
+/// Maximum H.264 target bitrate (bps) to stay within mainstream hardware/software encoder caps.
+pub const MAX_H264_BITRATE_BPS: u32 = 50_000_000;
+
 /// Options for C2 camera-path and Hybrid 3D MP4 export (`1080p`/`1440p`/`4K`, `24`/`30`/`60 FPS`).
 #[derive(Debug, Clone)]
 pub struct ExportVideoOptions {
@@ -321,37 +324,62 @@ impl ExportVideoOptions {
             12_000_000.0
         };
         let fps_scale = (f64::from(self.fps.max(1)) / 30.0).clamp(0.75, 2.0);
-        (base * fps_scale).round() as u32
+        ((base * fps_scale).round() as u32).min(MAX_H264_BITRATE_BPS)
     }
 }
 
-/// Resize `photo` to vertical-FOV cover-fit `(width, height)` as RGBA8 for fast per-frame compositing.
+/// Resize `photo` to vertical-FOV cover-fit `(width, height)` as RGBA8 using bilinear filtering.
 pub fn fit_photo_overlay_rgba(photo: &RgbImage, width: u32, height: u32) -> Vec<u8> {
     let dw = width as usize;
     let dh = height as usize;
     let sw = photo.width as usize;
     let sh = photo.height as usize;
-    if dw == 0 || dh == 0 || sw == 0 || sh == 0 {
+    let expected_src = sw
+        .checked_mul(sh)
+        .and_then(|px| px.checked_mul(3))
+        .unwrap_or(usize::MAX);
+    if dw == 0 || dh == 0 || sw == 0 || sh == 0 || photo.data.len() < expected_src {
         return Vec::new();
     }
     let scale = dh as f64 / sh as f64;
     let scaled_w = sw as f64 * scale;
     let x_offset = (scaled_w - dw as f64) * 0.5;
+    let max_sx = (sw - 1) as f64;
+    let max_sy = (sh - 1) as f64;
     let mut out = vec![0u8; dw * dh * 4];
     for dy in 0..dh {
-        let sy = ((dy as f64 / scale).floor() as usize).min(sh - 1);
+        let sy_f = ((dy as f64 + 0.5) / scale - 0.5).clamp(0.0, max_sy);
+        let y0 = sy_f.floor() as usize;
+        let y1 = (y0 + 1).min(sh - 1);
+        let wy = sy_f - y0 as f64;
+        let inv_wy = 1.0 - wy;
         for dx in 0..dw {
-            let sx_f = (dx as f64 + x_offset) / scale;
+            let sx_raw = (dx as f64 + 0.5 + x_offset) / scale - 0.5;
             let dst = (dy * dw + dx) * 4;
-            if sx_f < 0.0 || sx_f >= sw as f64 {
+            if sx_raw < -0.5 || sx_raw >= sw as f64 - 0.5 {
                 out[dst + 3] = 0;
                 continue;
             }
-            let sx = (sx_f.floor() as usize).min(sw - 1);
-            let src = (sy * sw + sx) * 3;
-            out[dst] = photo.data[src];
-            out[dst + 1] = photo.data[src + 1];
-            out[dst + 2] = photo.data[src + 2];
+            let sx_f = sx_raw.clamp(0.0, max_sx);
+            let x0 = sx_f.floor() as usize;
+            let x1 = (x0 + 1).min(sw - 1);
+            let wx = sx_f - x0 as f64;
+            let inv_wx = 1.0 - wx;
+            let w00 = inv_wx * inv_wy;
+            let w10 = wx * inv_wy;
+            let w01 = inv_wx * wy;
+            let w11 = wx * wy;
+            let p00 = (y0 * sw + x0) * 3;
+            let p10 = (y0 * sw + x1) * 3;
+            let p01 = (y1 * sw + x0) * 3;
+            let p11 = (y1 * sw + x1) * 3;
+            for c in 0..3 {
+                let v = f64::from(photo.data[p00 + c]) * w00
+                    + f64::from(photo.data[p10 + c]) * w10
+                    + f64::from(photo.data[p01 + c]) * w01
+                    + f64::from(photo.data[p11 + c]) * w11;
+                out[dst + c] = v.round().clamp(0.0, 255.0) as u8;
+            }
             out[dst + 3] = 255;
         }
     }
@@ -403,7 +431,7 @@ pub fn export_camera_path_mp4(
     if cancel.load(Ordering::Relaxed) {
         return Err(VideoError::Cancelled);
     }
-    let (width, height) = export_video_size(scene_dims.0, scene_dims.1, opts.max_edge);
+    let (width, height) = resolve_export_dimensions(scene_dims.0, scene_dims.1, opts.max_edge);
     let fps = opts.fps.max(1);
     let sampler = CameraMotionSampler::new(
         opts.camera_motion.clone(),
@@ -437,7 +465,7 @@ pub fn export_camera_path_mp4(
             if cancel.load(Ordering::Relaxed) {
                 return Err(VideoError::Cancelled);
             }
-            let t_sec = frame_idx as f32 / fps as f32;
+            let t_sec = sampler.sample_frame_time_sec(frame_idx, total_frames, fps);
             let pose = gltf_to_cv_pose(sampler.evaluate_at_time(t_sec));
             let mut rgba = renderer
                 .render_offscreen_pose_rgba(device, queue, &pose, (width, height))
@@ -472,7 +500,8 @@ pub fn export_hybrid_mp4(
     if cancel.load(Ordering::Relaxed) {
         return Err(VideoError::Cancelled);
     }
-    let (width, height) = export_video_size(hybrid.image_hw[1], hybrid.image_hw[0], opts.max_edge);
+    let (width, height) =
+        resolve_export_dimensions(hybrid.image_hw[1], hybrid.image_hw[0], opts.max_edge);
     let fps = opts.fps.max(1);
     let sampler = CameraMotionSampler::new(
         opts.camera_motion.clone(),
@@ -509,7 +538,7 @@ pub fn export_hybrid_mp4(
             if cancel.load(Ordering::Relaxed) {
                 return Err(VideoError::Cancelled);
             }
-            let t_sec = frame_idx as f32 / fps as f32;
+            let t_sec = sampler.sample_frame_time_sec(frame_idx, total_frames, fps);
             hybrid.anim_time_s = t_sec;
             let pose = gltf_to_cv_pose(sampler.evaluate_at_time(t_sec));
             let mut rgba = hybrid

@@ -6,7 +6,7 @@ use std::path::Path;
 use crate::bg_align::percentile_f64;
 use crate::image_io::CoreError;
 use crate::spv1::{
-    convert_splat_bytes_to_spv1, pack_raw_to_spv1, parse_spv1_bytes, sh0_to_srgb, RawSpv1Input,
+    import_splat_bytes_to_spv1, pack_raw_to_spv1, parse_spv1_bytes, sh0_to_srgb, RawSpv1Input,
     Spv1Scene, DEFAULT_SPV1_LIMIT,
 };
 
@@ -80,6 +80,7 @@ struct PlyElement {
     name: String,
     count: usize,
     stride: usize,
+    has_list: bool,
     props: Vec<PlyProperty>,
 }
 
@@ -139,6 +140,7 @@ fn parse_ply_header(data: &[u8]) -> Result<(PlyFormat, Vec<PlyElement>, usize), 
                     name,
                     count,
                     stride: 0,
+                    has_list: false,
                     props: Vec::new(),
                 });
             }
@@ -150,9 +152,15 @@ fn parse_ply_header(data: &[u8]) -> Result<(PlyFormat, Vec<PlyElement>, usize), 
                     .next()
                     .ok_or_else(|| CoreError::InvalidInput("PLY property missing type".into()))?;
                 if ty_str == "list" {
-                    return Err(CoreError::InvalidInput(
-                        "PLY list properties are not supported for 3DGS import".into(),
-                    ));
+                    if el.name == "vertex" {
+                        return Err(CoreError::InvalidInput(
+                            "PLY list properties are not supported on vertex element".into(),
+                        ));
+                    }
+                    let _count_ty = parts.next();
+                    let _item_ty = parts.next();
+                    el.has_list = true;
+                    continue;
                 }
                 let ty = PlyType::from_name(ty_str).ok_or_else(|| {
                     CoreError::InvalidInput(format!("unsupported PLY property type: {ty_str}"))
@@ -190,6 +198,7 @@ fn rest_count_for_degree(degree: u8) -> usize {
 
 pub(crate) fn infer_camera_framing(
     xyz: &[[f32; 3]],
+    opacities: Option<&[f32]>,
     meta_cam: Option<(u32, u32, f32)>,
 ) -> (u32, u32, f32, bool) {
     if let Some((w, h, f)) = meta_cam {
@@ -197,56 +206,111 @@ pub(crate) fn infer_camera_framing(
             return (w, h, f, false);
         }
     }
-    if xyz.is_empty() {
+    let finite_count = xyz
+        .iter()
+        .filter(|p| p[0].is_finite() && p[1].is_finite() && p[2].is_finite())
+        .count();
+    if finite_count == 0 {
         return (1280, 720, 1280.0, false);
     }
     let pos_z = xyz
         .iter()
-        .filter(|p| p[2].is_finite() && p[2] > 0.0)
+        .filter(|p| p[0].is_finite() && p[1].is_finite() && p[2].is_finite() && p[2] > 0.0)
         .count();
-    let default_free = pos_z * 20 < xyz.len() * 19; // >5% behind camera => world-space
+    let default_free = pos_z * 10 < finite_count * 9; // <90% in front of camera => world-space
     if default_free {
-        return (1280, 720, 1000.0, true);
+        return (1280, 960, 1000.0, true);
     }
 
     let stride = (xyz.len() / 100_000).max(1);
-    let mut tan_x = Vec::new();
-    let mut tan_y = Vec::new();
-    for p in xyz.iter().step_by(stride) {
-        if p[2].is_finite() && p[2] > 1e-3 && p[0].is_finite() && p[1].is_finite() {
-            tan_x.push((p[0].abs() / p[2]).min(4.0));
-            tan_y.push((p[1].abs() / p[2]).min(4.0));
+    let mut u_vals = Vec::new();
+    let mut v_vals = Vec::new();
+    let collect_uv = |filter_opacity: bool, u_out: &mut Vec<f32>, v_out: &mut Vec<f32>| {
+        for (i, p) in xyz.iter().enumerate().step_by(stride) {
+            if !(p[0].is_finite() && p[1].is_finite() && p[2].is_finite() && p[2] > 1e-3) {
+                continue;
+            }
+            if filter_opacity {
+                let opaque = opacities
+                    .and_then(|o| o.get(i).copied())
+                    .is_some_and(|o| o.is_finite() && o >= 0.1);
+                if !opaque {
+                    continue;
+                }
+            }
+            u_out.push(p[0] / p[2]);
+            v_out.push(p[1] / p[2]);
         }
+    };
+
+    if opacities.is_some() {
+        collect_uv(true, &mut u_vals, &mut v_vals);
     }
-    if tan_x.is_empty() {
+    if u_vals.is_empty() {
+        collect_uv(false, &mut u_vals, &mut v_vals);
+    }
+    if u_vals.is_empty() {
         return (1280, 720, 1280.0, false);
     }
-    let half_tx = percentile_f64(&tan_x, 98.0).clamp(0.05, 2.5);
-    let half_ty = percentile_f64(&tan_y, 98.0).clamp(0.05, 2.5);
-    let aspect = (half_tx / half_ty).clamp(0.5, 2.0);
+
+    let tan_x = percentile_f64(&u_vals, 5.0)
+        .abs()
+        .max(percentile_f64(&u_vals, 95.0).abs())
+        .clamp(0.05, 1.5);
+    let tan_y = percentile_f64(&v_vals, 5.0)
+        .abs()
+        .max(percentile_f64(&v_vals, 95.0).abs())
+        .clamp(0.05, 1.5);
+    let aspect = (tan_x / tan_y).clamp(0.35, 3.0);
     let long_edge = 1280.0_f64;
     let (w, h) = if aspect >= 1.0 {
         (
             long_edge.round() as u32,
-            (long_edge / aspect).round() as u32,
+            (long_edge / aspect).round().max(64.0) as u32,
         )
     } else {
         (
-            (long_edge * aspect).round() as u32,
+            (long_edge * aspect).round().max(64.0) as u32,
             long_edge.round() as u32,
         )
     };
-    let focal = (0.5 * f64::from(w) / half_tx).clamp(150.0, 20_000.0) as f32;
+    let focal = (0.5 * f64::from(w) / tan_x).clamp(150.0, 20_000.0) as f32;
     (w.max(16), h.max(16), focal, false)
+}
+
+fn read_le_camera_meta_element(
+    el: &PlyElement,
+    slice: &[u8],
+    intrinsic_f: &mut Option<f32>,
+    img_wh: &mut Option<(u32, u32)>,
+) {
+    if el.name == "intrinsic" && el.count == 9 && el.props.len() == 1 {
+        let p = &el.props[0];
+        *intrinsic_f = Some(p.ty.read_le_f32(&slice[p.offset..]));
+    } else if el.name == "image_size" && el.count == 2 && el.props.len() == 1 {
+        let p = &el.props[0];
+        let w = p.ty.read_le_f32(&slice[p.offset..]) as u32;
+        let h = p.ty.read_le_f32(&slice[el.stride + p.offset..]) as u32;
+        *img_wh = Some((w, h));
+    }
 }
 
 /// Import a binary little-endian or ASCII 3DGS `.ply` buffer into an [`Spv1Scene`].
 pub fn import_ply_bytes_to_spv1(data: &[u8], limit: usize) -> Result<Spv1Scene, CoreError> {
     let (fmt, elements, body_offset) = parse_ply_header(data)?;
-    let vertex = elements
+    let vertex_idx = elements
         .iter()
-        .find(|e| e.name == "vertex")
+        .position(|e| e.name == "vertex")
         .ok_or_else(|| CoreError::InvalidInput("PLY missing vertex element".into()))?;
+    for el in &elements[..vertex_idx] {
+        if el.has_list && el.count > 0 {
+            return Err(CoreError::InvalidInput(format!(
+                "PLY non-empty list element '{}' before vertex is not supported",
+                el.name
+            )));
+        }
+    }
+    let vertex = &elements[vertex_idx];
     let count = vertex.count;
     if count == 0 {
         return Err(CoreError::InvalidInput("PLY contains zero vertices".into()));
@@ -299,22 +363,39 @@ pub fn import_ply_bytes_to_spv1(data: &[u8], limit: usize) -> Result<Spv1Scene, 
         None
     };
 
-    let mut meta_cam: Option<(u32, u32, f32)> = None;
+    let mut intrinsic_f = None;
+    let mut img_wh = None;
 
     match fmt {
         PlyFormat::BinaryLe => {
+            let mut cursor = body_offset;
+            for el in &elements[..vertex_idx] {
+                let el_len = el.count.checked_mul(el.stride).ok_or_else(|| {
+                    CoreError::InvalidInput("PLY preceding element size overflow".into())
+                })?;
+                let next = cursor.checked_add(el_len).ok_or_else(|| {
+                    CoreError::InvalidInput("PLY preceding element offset overflow".into())
+                })?;
+                if data.len() < next {
+                    return Err(CoreError::InvalidInput(
+                        "PLY preceding element data truncated".into(),
+                    ));
+                }
+                read_le_camera_meta_element(el, &data[cursor..next], &mut intrinsic_f, &mut img_wh);
+                cursor = next;
+            }
+
             let v_bytes = count
                 .checked_mul(vertex.stride)
                 .ok_or_else(|| CoreError::InvalidInput("PLY vertex buffer overflow".into()))?;
-            let end = body_offset
+            let end = cursor
                 .checked_add(v_bytes)
                 .ok_or_else(|| CoreError::InvalidInput("PLY body offset overflow".into()))?;
             if data.len() < end {
                 return Err(CoreError::InvalidInput("PLY vertex data truncated".into()));
             }
             for i in 0..count {
-                let row =
-                    &data[body_offset + i * vertex.stride..body_offset + (i + 1) * vertex.stride];
+                let row = &data[cursor + i * vertex.stride..cursor + (i + 1) * vertex.stride];
                 let rd = |p: &PlyProperty| p.ty.read_le_f32(&row[p.offset..]);
                 xyz.push([rd(px_p), rd(py_p), rd(pz_p)]);
                 dc_srgb.push(sh0_to_srgb([rd(dc0_p), rd(dc1_p), rd(dc2_p)]));
@@ -333,31 +414,25 @@ pub fn import_ply_bytes_to_spv1(data: &[u8], limit: usize) -> Result<Spv1Scene, 
                 }
             }
 
-            // Parse optional Splat Studio intrinsic/image_size supplemental elements.
-            let mut cursor = end;
-            let mut intrinsic_f = None;
-            let mut img_wh = None;
-            for el in &elements {
-                if el.name == "vertex" {
+            cursor = end;
+            for el in &elements[vertex_idx + 1..] {
+                if el.has_list {
+                    if el.count > 0 {
+                        break;
+                    }
                     continue;
                 }
-                let el_len = el.count.saturating_mul(el.stride);
-                if data.len() < cursor + el_len {
+                let Some(el_len) = el.count.checked_mul(el.stride) else {
+                    break;
+                };
+                let Some(next) = cursor.checked_add(el_len) else {
+                    break;
+                };
+                if data.len() < next {
                     break;
                 }
-                if el.name == "intrinsic" && el.count == 9 && el.props.len() == 1 {
-                    let p = &el.props[0];
-                    intrinsic_f = Some(p.ty.read_le_f32(&data[cursor..]));
-                } else if el.name == "image_size" && el.count == 2 && el.props.len() == 1 {
-                    let p = &el.props[0];
-                    let w = p.ty.read_le_f32(&data[cursor..]) as u32;
-                    let h = p.ty.read_le_f32(&data[cursor + el.stride..]) as u32;
-                    img_wh = Some((w, h));
-                }
-                cursor += el_len;
-            }
-            if let (Some(f), Some((w, h))) = (intrinsic_f, img_wh) {
-                meta_cam = Some((w, h, f));
+                read_le_camera_meta_element(el, &data[cursor..next], &mut intrinsic_f, &mut img_wh);
+                cursor = next;
             }
         }
         PlyFormat::Ascii => {
@@ -386,7 +461,80 @@ pub fn import_ply_bytes_to_spv1(data: &[u8], limit: usize) -> Result<Spv1Scene, 
                 .map(|i| idx_of(&format!("f_rest_{i}")))
                 .collect();
 
-            for line in text.lines().take(count) {
+            let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+
+            let parse_ascii_meta = |el: &PlyElement,
+                                    lines: &mut dyn Iterator<Item = &str>,
+                                    intrinsic_f: &mut Option<f32>,
+                                    img_wh: &mut Option<(u32, u32)>,
+                                    required: bool|
+             -> Result<(), CoreError> {
+                if el.name == "intrinsic" && el.count == 9 && el.props.len() == 1 {
+                    let mut first = None;
+                    for row_i in 0..el.count {
+                        let Some(line) = lines.next() else {
+                            if required {
+                                return Err(CoreError::InvalidInput(
+                                    "ASCII PLY intrinsic element truncated".into(),
+                                ));
+                            }
+                            return Ok(());
+                        };
+                        if row_i == 0 {
+                            first = line
+                                .split_whitespace()
+                                .next()
+                                .and_then(|t| t.parse::<f32>().ok());
+                        }
+                    }
+                    if let Some(f) = first {
+                        *intrinsic_f = Some(f);
+                    }
+                } else if el.name == "image_size" && el.count == 2 && el.props.len() == 1 {
+                    let mut vals = [0_u32; 2];
+                    let mut valid = true;
+                    for slot in &mut vals {
+                        let Some(line) = lines.next() else {
+                            if required {
+                                return Err(CoreError::InvalidInput(
+                                    "ASCII PLY image_size element truncated".into(),
+                                ));
+                            }
+                            return Ok(());
+                        };
+                        match line
+                            .split_whitespace()
+                            .next()
+                            .and_then(|t| t.parse::<f64>().ok())
+                            .filter(|v| v.is_finite())
+                        {
+                            Some(v) => *slot = v.max(0.0).round() as u32,
+                            None => valid = false,
+                        }
+                    }
+                    if valid {
+                        *img_wh = Some((vals[0], vals[1]));
+                    }
+                } else {
+                    for _ in 0..el.count {
+                        if lines.next().is_none() {
+                            if required {
+                                return Err(CoreError::InvalidInput(
+                                    "ASCII PLY preceding element truncated".into(),
+                                ));
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
+                Ok(())
+            };
+
+            for el in &elements[..vertex_idx] {
+                parse_ascii_meta(el, &mut lines, &mut intrinsic_f, &mut img_wh, true)?;
+            }
+
+            for line in (&mut lines).take(count) {
                 let vals: Vec<f32> = line
                     .split_whitespace()
                     .filter_map(|t| t.parse::<f32>().ok())
@@ -416,10 +564,19 @@ pub fn import_ply_bytes_to_spv1(data: &[u8], limit: usize) -> Result<Spv1Scene, 
                     "ASCII PLY vertex count mismatch".into(),
                 ));
             }
+
+            for el in &elements[vertex_idx + 1..] {
+                parse_ascii_meta(el, &mut lines, &mut intrinsic_f, &mut img_wh, false)?;
+            }
         }
     }
 
-    let (width, height, focal, default_free_camera) = infer_camera_framing(&xyz, meta_cam);
+    let meta_cam = match (intrinsic_f, img_wh) {
+        (Some(f), Some((w, h))) => Some((w, h, f)),
+        _ => None,
+    };
+    let (width, height, focal, default_free_camera) =
+        infer_camera_framing(&xyz, Some(&opacities), meta_cam);
     pack_raw_to_spv1(RawSpv1Input {
         xyz,
         log_scales,
@@ -454,7 +611,7 @@ pub fn import_scene_file(path: &Path, limit: usize) -> Result<Spv1Scene, CoreErr
     match ext.as_str() {
         "spv1" => parse_spv1_bytes(&bytes),
         "ply" => import_ply_bytes_to_spv1(&bytes, limit),
-        "splat" => convert_splat_bytes_to_spv1(&bytes, 1280, 720, 1280.0),
+        "splat" => import_splat_bytes_to_spv1(&bytes, limit),
         _ => Err(CoreError::InvalidInput(format!(
             "unsupported scene file extension '.{ext}' (expected .ply, .splat, or .spv1)"
         ))),
@@ -466,6 +623,58 @@ mod tests {
     use super::*;
     use crate::lifting::Gaussians3D;
     use crate::ply::export_metric_ply;
+    use crate::spv1::import_splat_bytes_to_spv1;
+
+    fn make_raw_splat_records(positions: &[[f32; 3]]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(positions.len() * 32);
+        for p in positions {
+            for v in p {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            for s in [0.05_f32, 0.05, 0.05] {
+                out.extend_from_slice(&s.to_le_bytes());
+            }
+            out.extend_from_slice(&[200u8, 120, 60, 230]);
+            out.extend_from_slice(&[255u8, 128, 128, 128]);
+        }
+        out
+    }
+
+    fn make_ply_with_preceding_camera_and_empty_face_list() -> Vec<u8> {
+        let header = "ply\n\
+            format binary_little_endian 1.0\n\
+            element camera 1\n\
+            property float cam_id\n\
+            element vertex 2\n\
+            property float x\n\
+            property float y\n\
+            property float z\n\
+            property float f_dc_0\n\
+            property float f_dc_1\n\
+            property float f_dc_2\n\
+            property float opacity\n\
+            property float scale_0\n\
+            property float scale_1\n\
+            property float scale_2\n\
+            property float rot_0\n\
+            property float rot_1\n\
+            property float rot_2\n\
+            property float rot_3\n\
+            element face 0\n\
+            property list uchar int vertex_indices\n\
+            end_header\n";
+        let mut bytes = header.as_bytes().to_vec();
+        bytes.extend_from_slice(&42.0_f32.to_le_bytes());
+        for z in [3.0_f32, 5.0_f32] {
+            let row = [
+                0.0_f32, 0.0, z, 0.0, 0.0, 0.0, 2.0, -2.0, -2.0, -2.0, 1.0, 0.0, 0.0, 0.0,
+            ];
+            for v in row {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        bytes
+    }
 
     #[test]
     fn test_roundtrip_export_metric_ply_and_import() {
@@ -524,5 +733,194 @@ mod tests {
         assert_eq!(spv.sh_bands.len(), 3);
         assert!(spv.default_free_camera);
         assert!(spv.sh_scales[0] > 0.2);
+    }
+
+    #[test]
+    fn test_import_splat_keeps_negative_z_and_isotropic_scale() {
+        let bytes = make_raw_splat_records(&[[-1.0, 0.5, -2.0], [1.0, -0.5, -4.0]]);
+        let spv = import_splat_bytes_to_spv1(&bytes, DEFAULT_SPV1_LIMIT).unwrap();
+        assert_eq!(spv.count, 2);
+        assert_eq!((spv.width, spv.height), (1024, 1024));
+        assert!((spv.focal - 512.0).abs() < 1e-4);
+        assert!(spv.default_free_camera);
+        assert!(!spv.is_lifted);
+        assert!((spv.pos_alpha[0][0] - (-1.0)).abs() < 1e-4);
+        assert!((spv.pos_alpha[0][1] - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_import_scene_file_routes_splat_to_isotropic_importer() {
+        struct RemoveOnDrop(std::path::PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+        let bytes = make_raw_splat_records(&[[-1.0, 0.5, -2.0], [1.0, -0.5, 3.0]]);
+        let path = std::env::temp_dir().join(format!(
+            "splat_core_import_route_{}_{}.splat",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let _guard = RemoveOnDrop(path.clone());
+        fs::write(&path, &bytes).unwrap();
+        let spv = import_scene_file(&path, DEFAULT_SPV1_LIMIT).unwrap();
+        assert_eq!(spv.count, 2);
+        assert_eq!((spv.width, spv.height), (1024, 1024));
+        assert!((spv.focal - 512.0).abs() < 1e-4);
+        assert!(spv.default_free_camera);
+    }
+
+    #[test]
+    fn test_ply_with_trailing_face_list_and_preceding_element_imports() {
+        let bytes = make_ply_with_preceding_camera_and_empty_face_list();
+        let spv = import_ply_bytes_to_spv1(&bytes, DEFAULT_SPV1_LIMIT).unwrap();
+        assert_eq!(spv.count, 2);
+        assert!((spv.pos_alpha[0][2] - 3.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_ply_rejects_non_empty_list_before_vertex() {
+        let header = "ply\n\
+            format binary_little_endian 1.0\n\
+            element face 1\n\
+            property list uchar int vertex_indices\n\
+            element vertex 1\n\
+            property float x\nproperty float y\nproperty float z\n\
+            property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n\
+            property float opacity\n\
+            property float scale_0\nproperty float scale_1\nproperty float scale_2\n\
+            property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n\
+            end_header\n";
+        let mut bytes = header.as_bytes().to_vec();
+        bytes.extend_from_slice(&[3u8, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0]);
+        bytes.extend_from_slice(&[0.0_f32; 14].map(f32::to_le_bytes).concat());
+        let err = import_ply_bytes_to_spv1(&bytes, DEFAULT_SPV1_LIMIT).unwrap_err();
+        assert!(err.to_string().contains("list"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_ply_framing_filters_low_opacity_and_uses_90pct_pos_z() {
+        let mut xyz = vec![[0.1, 0.1, 2.0]; 9];
+        xyz.push([0.1, 0.1, -1.0]); // 90% positive Z -> stays framed
+        xyz.push([5.0, 5.0, 1.0]); // near-transparent outlier -> ignored
+        let mut opac = vec![0.9; 10];
+        opac.push(0.01);
+        let (_w, _h, focal, free) = infer_camera_framing(&xyz, Some(&opac), None);
+        assert!(!free);
+        assert!(focal > 1500.0, "low-opacity outlier widened focal: {focal}");
+    }
+
+    #[test]
+    fn test_ascii_ply_parses_intrinsic_image_size_and_preceding_element() {
+        let ascii = "\
+ply
+format ascii 1.0
+element meta 1
+property int tag
+element vertex 2
+property float x
+property float y
+property float z
+property float f_dc_0
+property float f_dc_1
+property float f_dc_2
+property float opacity
+property float scale_0
+property float scale_1
+property float scale_2
+property float rot_0
+property float rot_1
+property float rot_2
+property float rot_3
+element intrinsic 9
+property float intrinsic
+element image_size 2
+property int image_size
+element face 0
+property list uchar int vertex_indices
+end_header
+99
+0.0 0.0 3.0 0.0 0.0 0.0 2.0 -2.0 -2.0 -2.0 1.0 0.0 0.0 0.0
+0.2 -0.1 4.0 0.0 0.0 0.0 2.0 -2.0 -2.0 -2.0 1.0 0.0 0.0 0.0
+1800.0
+0.0
+400.0
+0.0
+1800.0
+300.0
+0.0
+0.0
+1.0
+800
+600
+";
+        let spv = import_ply_bytes_to_spv1(ascii.as_bytes(), DEFAULT_SPV1_LIMIT).unwrap();
+        assert_eq!(spv.count, 2);
+        assert_eq!((spv.width, spv.height), (800, 600));
+        assert!((spv.focal - 1800.0).abs() < 1e-3);
+        assert!(!spv.default_free_camera);
+        assert!((spv.pos_alpha[0][2] - 3.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_ascii_ply_malformed_image_size_still_consumes_rows() {
+        let ascii = "\
+ply
+format ascii 1.0
+element image_size 2
+property int image_size
+element vertex 2
+property float x
+property float y
+property float z
+property float f_dc_0
+property float f_dc_1
+property float f_dc_2
+property float opacity
+property float scale_0
+property float scale_1
+property float scale_2
+property float rot_0
+property float rot_1
+property float rot_2
+property float rot_3
+end_header
+bad_width
+600
+0.0 0.0 3.0 0.0 0.0 0.0 2.0 -2.0 -2.0 -2.0 1.0 0.0 0.0 0.0
+0.2 -0.1 4.0 0.0 0.0 0.0 2.0 -2.0 -2.0 -2.0 1.0 0.0 0.0 0.0
+";
+        let spv = import_ply_bytes_to_spv1(ascii.as_bytes(), DEFAULT_SPV1_LIMIT)
+            .expect("malformed image_size row must still consume all rows");
+        assert_eq!(spv.count, 2);
+        assert!((spv.pos_alpha[0][2] - 3.0).abs() < 1e-4);
+        assert!((spv.pos_alpha[1][2] - 4.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_binary_ply_trailing_element_overflow_does_not_panic() {
+        let header = "ply\n\
+            format binary_little_endian 1.0\n\
+            element vertex 1\n\
+            property float x\nproperty float y\nproperty float z\n\
+            property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n\
+            property float opacity\n\
+            property float scale_0\nproperty float scale_1\nproperty float scale_2\n\
+            property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n\
+            element trailing_huge 18446744073709551615\n\
+            property float pad\n\
+            end_header\n";
+        let mut bytes = header.as_bytes().to_vec();
+        let row = [
+            0.0_f32, 0.0, 3.0, 0.0, 0.0, 0.0, 2.0, -2.0, -2.0, -2.0, 1.0, 0.0, 0.0, 0.0,
+        ];
+        for v in row {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let spv = import_ply_bytes_to_spv1(&bytes, DEFAULT_SPV1_LIMIT)
+            .expect("huge trailing element must break safely without overflow");
+        assert_eq!(spv.count, 1);
+        assert!((spv.pos_alpha[0][2] - 3.0).abs() < 1e-4);
     }
 }

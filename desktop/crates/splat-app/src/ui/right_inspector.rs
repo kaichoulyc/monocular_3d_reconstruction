@@ -1,14 +1,20 @@
 //! 300px collapsible Optical Darkroom RightInspector switching contextually on `ViewTab`.
 
 use std::collections::HashMap;
+use std::io::Cursor;
 use std::sync::Arc;
+use std::time::Instant;
 
-use egui::{Align, Button, CornerRadius, Frame as EguiFrame, Layout, Margin, RichText, Stroke};
-use splat_core::{DefocusSettings, MAX_EDGE_FEATHER};
-use splat_render::{CameraMode, HybridShading, HybridViewMode, ObjectDisplayMode};
+use egui::{
+    Align, Button, Color32, CornerRadius, Frame as EguiFrame, Layout, Margin, RichText, Stroke,
+};
+use image::{ExtendedColorType, ImageEncoder};
+use splat_bridge::BridgeJobOptions;
+use splat_core::{DefocusSettings, GrayImage, MAX_EDGE_FEATHER};
+use splat_render::{CameraMode, HybridItemState, HybridShading, HybridViewMode, ObjectDisplayMode};
 
-use crate::mask_canvas::{MaskInteractionMode, MaskTool, MaskView, SamApplyAction};
-use crate::state::{ActiveTask, AppState, ViewTab, WorkerCommand};
+use crate::mask_canvas::{union_masks, MaskInteractionMode, MaskTool, MaskView, SamApplyAction};
+use crate::state::{ActiveTask, AppMode, AppState, ViewTab, WorkerCommand};
 use crate::theme::{
     accent_button, card_frame, dock_label, seg_track_frame, segmented_option, StudioPalette,
 };
@@ -20,6 +26,167 @@ pub struct InspectorActions {
     pub sync_hybrid_modes: bool,
     pub fly_to_item: Option<String>,
     pub load_splat_for_item: Option<String>,
+}
+
+fn normalized_item_label(item: &HybridItemState) -> String {
+    let trimmed = item.label.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        "object".to_string()
+    } else {
+        trimmed
+    }
+}
+
+/// Summarize normalized object class labels with counts sorted descending, then alphabetically.
+pub fn summarize_object_classes(items: &[HybridItemState]) -> Vec<(String, usize)> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for item in items {
+        *counts.entry(normalized_item_label(item)).or_insert(0) += 1;
+    }
+    let mut entries: Vec<(String, usize)> = counts.into_iter().collect();
+    entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    entries
+}
+
+/// Summary of a prompt-extracted or instanced prop group matching `hybridHelpers.js::summarizePromptGroups`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptGroupSummary {
+    pub key: String,
+    pub label: String,
+    pub prompt_slug: String,
+    pub total: usize,
+    pub enabled_count: usize,
+    pub cutout_count: usize,
+    pub recon_mode: &'static str,
+}
+
+fn is_prompt_item(item: &HybridItemState) -> bool {
+    item.prompt.as_deref().is_some_and(|s| !s.trim().is_empty())
+        || item
+            .prompt_slug
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        || item.is_instance
+}
+
+fn prompt_group_label(item: &HybridItemState) -> &str {
+    item.prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let trimmed = item.label.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        })
+        .unwrap_or("prop")
+}
+
+pub(crate) fn prompt_group_key(item: &HybridItemState) -> String {
+    prompt_group_label(item).to_ascii_lowercase()
+}
+
+fn slugify_prompt(text: &str) -> String {
+    let mut out = String::new();
+    let mut prev_underscore = false;
+    for ch in text.trim().to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            prev_underscore = false;
+        } else if !prev_underscore && !out.is_empty() {
+            out.push('_');
+            prev_underscore = true;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "prop".to_string()
+    } else {
+        out
+    }
+}
+
+/// Group prompt-extracted and instanced items alphabetically matching `hybridHelpers.js::summarizePromptGroups`.
+pub fn summarize_prompt_groups(items: &[HybridItemState]) -> Vec<PromptGroupSummary> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let mut groups: HashMap<String, PromptGroupSummary> = HashMap::new();
+    for item in items {
+        if !is_prompt_item(item) {
+            continue;
+        }
+        let label = prompt_group_label(item);
+        let key = label.to_ascii_lowercase();
+        let entry = groups.entry(key.clone()).or_insert_with(|| {
+            let slug = item
+                .prompt_slug
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| slugify_prompt(label));
+            PromptGroupSummary {
+                key,
+                label: label.to_string(),
+                prompt_slug: slug,
+                total: 0,
+                enabled_count: 0,
+                cutout_count: 0,
+                recon_mode: if item.is_instance {
+                    "instanced"
+                } else {
+                    "unique"
+                },
+            }
+        });
+        entry.total += 1;
+        if item.display != ObjectDisplayMode::Off {
+            entry.enabled_count += 1;
+        }
+        if item.cutout_applied {
+            entry.cutout_count += 1;
+        }
+    }
+    let mut out: Vec<PromptGroupSummary> = groups.into_values().collect();
+    out.sort_by(|a, b| {
+        a.label
+            .to_ascii_lowercase()
+            .cmp(&b.label.to_ascii_lowercase())
+            .then_with(|| a.label.cmp(&b.label))
+    });
+    out
+}
+
+/// Return `true` when `item` matches the outliner search query and class filter chip.
+pub fn matches_outliner_filter(item: &HybridItemState, query: &str, class_filter: &str) -> bool {
+    let label = normalized_item_label(item);
+    let norm_class = class_filter.trim().to_ascii_lowercase();
+    if !norm_class.is_empty() && norm_class != "all" && label != norm_class {
+        return false;
+    }
+    let norm_query = query.trim().to_ascii_lowercase();
+    norm_query.is_empty()
+        || item.id.to_ascii_lowercase().contains(&norm_query)
+        || label.contains(&norm_query)
+        || item
+            .prompt
+            .as_deref()
+            .is_some_and(|p| p.to_ascii_lowercase().contains(&norm_query))
+}
+
+pub(crate) fn outliner_badge(ui: &mut egui::Ui, text: &str, fill: Color32, fg: Color32) {
+    EguiFrame::new()
+        .fill(fill)
+        .corner_radius(CornerRadius::same(3))
+        .inner_margin(Margin::symmetric(4, 1))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(8.5).strong().color(fg));
+        });
 }
 
 pub fn render_right_inspector(
@@ -144,6 +311,14 @@ fn render_photo_inspector(
     }
 }
 
+fn encode_gray_png(mask: &GrayImage) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let enc = image::codecs::png::PngEncoder::new(Cursor::new(&mut out));
+    enc.write_image(&mask.data, mask.width, mask.height, ExtendedColorType::L8)
+        .map_err(|e| format!("mask PNG encode failed: {e}"))?;
+    Ok(out)
+}
+
 fn render_mask_inspector(
     ui: &mut egui::Ui,
     pal: &StudioPalette,
@@ -151,17 +326,30 @@ fn render_mask_inspector(
     worker: &mut WorkerHandle,
 ) {
     let idle = state.busy_task.is_none();
-    let bridge_sam = state.bridge_ready()
+    let bridge_ok = state.bridge_ready();
+    let gs_ok = bridge_ok
+        && state
+            .bridge_status
+            .as_ref()
+            .is_some_and(|s| s.gs_refine_available);
+    let sam3d_ok = bridge_ok
+        && state
+            .bridge_status
+            .as_ref()
+            .is_some_and(|s| s.sam3d_available);
+    let bridge_sam = bridge_ok
         && state
             .bridge_status
             .as_ref()
             .is_some_and(|s| s.sam3_available);
+    let bridge_mask_active = bridge_ok && state.bridge_job_id.is_some();
     let can_sam_job = bridge_sam && state.bridge_job_id.is_some();
 
     let Some(editor) = state.mask_editor.as_mut() else {
         ui.label(RichText::new("No active mask.").color(pal.muted));
         return;
     };
+    let mut refresh_no_subject = false;
 
     dock_label(ui, pal, "Preview View");
     ui.add_space(4.0);
@@ -274,11 +462,28 @@ fn render_mask_inspector(
             .color(pal.muted),
         );
         ui.horizontal(|ui| {
-            if ui.small_button("Undo Pin").clicked() {
-                editor.undo_sam_point();
+            if ui.small_button("Undo Pin").clicked()
+                && editor.undo_sam_point()
+                && !editor.sam_points().is_empty()
+            {
+                if let Some(job_id) = state.bridge_job_id.clone() {
+                    let points: Vec<(f32, f32, i32)> = editor
+                        .sam_points()
+                        .iter()
+                        .map(|sp| (sp.x, sp.y, sp.label))
+                        .collect();
+                    state.sam_busy = true;
+                    worker.send(WorkerCommand::BridgeSamPoints {
+                        url: state.bridge_url.clone(),
+                        job_id,
+                        points,
+                    });
+                }
             }
             if ui.small_button("Clear Pins").clicked() {
                 editor.clear_sam();
+                state.selected_instance_ids.clear();
+                state.sam_instance_masks.clear();
             }
         });
 
@@ -304,25 +509,78 @@ fn render_mask_inspector(
             }
         });
         if !state.sam_instances.is_empty() {
-            let mut pick_idx: Option<usize> = None;
+            let mut toggle_idx: Option<usize> = None;
+            let mut select_all = false;
+            let mut select_none = false;
+            ui.horizontal(|ui| {
+                if ui.small_button("All").clicked() {
+                    select_all = true;
+                }
+                if ui.small_button("None").clicked() {
+                    select_none = true;
+                }
+            });
             ui.horizontal_wrapped(|ui| {
                 for inst in &state.sam_instances {
-                    if ui
-                        .small_button(format!("#{} ({:.0}%)", inst.index, inst.score * 100.0))
-                        .clicked()
-                    {
-                        pick_idx = Some(inst.index);
+                    let selected = state.selected_instance_ids.contains(&inst.index);
+                    let mut btn =
+                        Button::new(format!("#{} ({:.0}%)", inst.index + 1, inst.score * 100.0))
+                            .small();
+                    if selected {
+                        btn = btn
+                            .fill(pal.accent_soft)
+                            .stroke(Stroke::new(1.0, pal.accent_border));
+                    }
+                    if ui.add(btn).clicked() {
+                        toggle_idx = Some(inst.index);
                     }
                 }
             });
-            if let Some(idx) = pick_idx {
-                if let Some(job_id) = state.bridge_job_id.clone() {
-                    state.sam_busy = true;
-                    worker.send(WorkerCommand::BridgeFetchSamInstance {
-                        url: state.bridge_url.clone(),
-                        job_id,
-                        index: idx,
-                    });
+            let mut needs_sync = false;
+            if let Some(idx) = toggle_idx {
+                if let Some(pos) = state.selected_instance_ids.iter().position(|&id| id == idx) {
+                    state.selected_instance_ids.remove(pos);
+                } else {
+                    state.selected_instance_ids.push(idx);
+                }
+                needs_sync = true;
+            } else if select_all {
+                state.selected_instance_ids = state.sam_instances.iter().map(|i| i.index).collect();
+                needs_sync = true;
+            } else if select_none {
+                state.selected_instance_ids.clear();
+                editor.clear_sam();
+            }
+            if needs_sync {
+                if state.selected_instance_ids.is_empty() {
+                    editor.clear_sam_preview();
+                } else {
+                    let mut cached_masks = Vec::new();
+                    let mut uncached = Vec::new();
+                    for &id in &state.selected_instance_ids {
+                        if let Some(mask) = state.sam_instance_masks.get(&id) {
+                            cached_masks.push(mask);
+                        } else {
+                            uncached.push(id);
+                        }
+                    }
+                    if !cached_masks.is_empty() {
+                        let union = union_masks(&cached_masks, editor.width(), editor.height());
+                        editor.set_sam_preview(union);
+                    }
+                    if !uncached.is_empty() {
+                        if let Some(job_id) = state.bridge_job_id.clone() {
+                            state.sam_pending_fetches += uncached.len();
+                            state.sam_busy = true;
+                            for idx in uncached {
+                                worker.send(WorkerCommand::BridgeFetchSamInstance {
+                                    url: state.bridge_url.clone(),
+                                    job_id: job_id.clone(),
+                                    index: idx,
+                                });
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -347,11 +605,17 @@ fn render_mask_inspector(
                 }
                 if ui.small_button("Clear").clicked() {
                     editor.clear_sam();
+                    state.selected_instance_ids.clear();
                 }
             });
             editor.set_sam_hover_action(hovered);
             if let Some(act) = clicked {
-                editor.apply_sam_preview(act);
+                if editor.apply_sam_preview(act) {
+                    state.sam_instances.clear();
+                    state.selected_instance_ids.clear();
+                    state.sam_instance_masks.clear();
+                    refresh_no_subject = true;
+                }
             }
         }
     }
@@ -397,13 +661,13 @@ fn render_mask_inspector(
 
     let export_focus_req = ui
         .add_enabled(
-            idle && state.segment_result.is_some(),
+            idle && (bridge_mask_active || state.segment_result.is_some()),
             Button::new("Export Focus PNG").min_size(egui::vec2(ui.available_width(), 26.0)),
         )
         .clicked();
     let refine_req = ui
         .add_enabled(
-            idle && state.models_ready && state.segment_result.is_some(),
+            idle && (bridge_mask_active || (state.models_ready && state.segment_result.is_some())),
             Button::new(if state.biref_busy {
                 "Refining Edges…"
             } else {
@@ -422,49 +686,97 @@ fn render_mask_inspector(
             .clicked()
         {
             editor.reset();
+            state.sam_instances.clear();
+            state.selected_instance_ids.clear();
+            state.sam_instance_masks.clear();
+            refresh_no_subject = true;
         }
         u
     });
 
+    if refresh_no_subject {
+        state.update_no_subject_from_editor();
+    }
     if undo_req.inner {
         state.undo_mask_edit();
     }
     if export_focus_req {
-        if let (Some(seg), Some(ed)) = (state.segment_result.clone(), state.mask_editor.as_ref()) {
+        if let Some(ed) = state.mask_editor.as_ref() {
+            let mask = ed.export_mask();
+            let settings =
+                DefocusSettings::new(ed.defocus_strength(), ed.edge_grow(), ed.edge_feather());
             let stem = state
                 .active_photo_path
                 .as_ref()
                 .and_then(|p| p.file_stem())
                 .and_then(|s| s.to_str())
                 .unwrap_or("photo");
-            if let Some(out) = rfd::FileDialog::new()
-                .set_file_name(format!("{stem}-focus.png"))
-                .add_filter("PNG Image", &["png"])
-                .save_file()
-            {
-                state.busy_task = Some(ActiveTask::ExportingFocusPng);
-                worker.send(WorkerCommand::ExportFocusPng {
-                    source_rgb: Arc::new(seg.source_rgb.clone()),
-                    mask: ed.export_mask(),
-                    settings: DefocusSettings::new(
-                        ed.defocus_strength(),
-                        ed.edge_grow(),
-                        ed.edge_feather(),
-                    ),
-                    out_path: out,
-                });
+            if bridge_mask_active {
+                if let Some(job_id) = state.bridge_job_id.clone() {
+                    if let Some(out) = rfd::FileDialog::new()
+                        .set_file_name(format!("{stem}-focus.png"))
+                        .add_filter("PNG Image", &["png"])
+                        .save_file()
+                    {
+                        match encode_gray_png(&mask) {
+                            Ok(mask_png) => {
+                                state.busy_task = Some(ActiveTask::ExportingFocusPng);
+                                worker.send(WorkerCommand::BridgeExportFocusPng {
+                                    url: state.bridge_url.clone(),
+                                    job_id,
+                                    mask_png,
+                                    settings,
+                                    out_path: out,
+                                });
+                            }
+                            Err(err) => state.error_banner = Some(err),
+                        }
+                    }
+                }
+            } else if let Some(seg) = state.segment_result.clone() {
+                if let Some(out) = rfd::FileDialog::new()
+                    .set_file_name(format!("{stem}-focus.png"))
+                    .add_filter("PNG Image", &["png"])
+                    .save_file()
+                {
+                    state.busy_task = Some(ActiveTask::ExportingFocusPng);
+                    worker.send(WorkerCommand::ExportFocusPng {
+                        source_rgb: Arc::new(seg.source_rgb.clone()),
+                        mask,
+                        settings,
+                        out_path: out,
+                    });
+                }
             }
         }
     }
     if refine_req {
-        if let (Some(seg), Some(ed)) = (state.segment_result.clone(), state.mask_editor.as_ref()) {
-            state.biref_busy = true;
-            state.busy_task = Some(ActiveTask::RefiningEdges);
-            worker.send(WorkerCommand::RefineBiRefNet {
-                source_rgb: Arc::new(seg.source_rgb.clone()),
-                current_mask: ed.export_mask(),
-                compute_device: state.compute_device,
-            });
+        if let Some(ed) = state.mask_editor.as_ref() {
+            let mask = ed.export_mask();
+            if bridge_mask_active {
+                if let Some(job_id) = state.bridge_job_id.clone() {
+                    match encode_gray_png(&mask) {
+                        Ok(mask_png) => {
+                            state.biref_busy = true;
+                            state.busy_task = Some(ActiveTask::RefiningEdges);
+                            worker.send(WorkerCommand::BridgeRefineBiRefNet {
+                                url: state.bridge_url.clone(),
+                                job_id,
+                                mask_png,
+                            });
+                        }
+                        Err(err) => state.error_banner = Some(err),
+                    }
+                }
+            } else if let Some(seg) = state.segment_result.clone() {
+                state.biref_busy = true;
+                state.busy_task = Some(ActiveTask::RefiningEdges);
+                worker.send(WorkerCommand::RefineBiRefNet {
+                    source_rgb: Arc::new(seg.source_rgb.clone()),
+                    current_mask: mask,
+                    compute_device: state.compute_device,
+                });
+            }
         }
     }
 
@@ -473,19 +785,143 @@ fn render_mask_inspector(
         ui,
         pal,
         "Reconstruct 3D",
-        idle && state.models_ready && state.segment_result.is_some(),
+        idle && (bridge_mask_active || (state.models_ready && state.segment_result.is_some())),
         true,
     )
     .clicked()
     {
-        if let Some(cmd) = state.reconstruct_layered_command() {
+        if bridge_mask_active {
+            if let (Some(job_id), Some(ed)) =
+                (state.bridge_job_id.clone(), state.mask_editor.as_ref())
+            {
+                let mask = ed.export_mask();
+                let settings = ed.mask_settings();
+                match encode_gray_png(&mask) {
+                    Ok(mask_png) => {
+                        state.mode = AppMode::SubjectFocus;
+                        state.last_pipeline_mode = Some(AppMode::SubjectFocus);
+                        state.last_pipeline_was_bridge_full = false;
+                        state.error_banner = None;
+                        state.info_banner = None;
+                        state.busy_task = Some(ActiveTask::Reconstructing);
+                        state.cancelling = false;
+                        state.current_stage = Some(if settings.inpaint_bg {
+                            "inpaint".to_string()
+                        } else {
+                            "predict_bg".to_string()
+                        });
+                        state.stage_started_at = Some(Instant::now());
+                        state.progress_pct = Some(10);
+                        state.status_message = if settings.inpaint_bg {
+                            "Inpainting background (CUDA Bridge)…".to_string()
+                        } else {
+                            "Reconstructing background 3D (CUDA Bridge)…".to_string()
+                        };
+                        let cache_dir = worker.data_dir().join("bridge_cache");
+                        let source_name = state.active_photo_name.clone();
+                        worker.send(WorkerCommand::BridgeReconstructLayered {
+                            url: state.bridge_url.clone(),
+                            job_id,
+                            mask_png,
+                            settings,
+                            cache_dir,
+                            source_name,
+                        });
+                    }
+                    Err(err) => state.error_banner = Some(err),
+                }
+            }
+        } else if let Some(cmd) = state.reconstruct_layered_command() {
             worker.send(cmd);
+        }
+    }
+    if !bridge_mask_active && !state.models_ready {
+        ui.add_space(6.0);
+        let note = if state.show_no_subject_banner && bridge_ok && gs_ok {
+            "Server job is no longer active — return to Photo to run Generate again, or click Switch to Full Scene."
+        } else if bridge_ok {
+            "Server job is no longer active — return to Photo to run Generate again (or Export Focus PNG)."
+        } else {
+            "Server job is no longer active and bridge is disconnected — reconnect the bridge, download local ONNX models, or return to Photo."
+        };
+        ui.label(RichText::new(note).size(10.5).color(pal.signal_warn));
+        ui.add_space(4.0);
+        if ui
+            .add_enabled(
+                idle,
+                Button::new("Back to Photo").min_size(egui::vec2(ui.available_width(), 26.0)),
+            )
+            .clicked()
+        {
+            state.switch_view_tab(ViewTab::Photo);
         }
     }
     if state.show_no_subject_banner {
         ui.add_space(4.0);
-        if ui.button("Switch to Full Scene").clicked() {
-            if let Some(cmd) = state.switch_to_full_scene_command() {
+        if ui
+            .add_enabled(
+                idle && ((bridge_ok && gs_ok) || state.models_ready),
+                Button::new("Switch to Full Scene"),
+            )
+            .clicked()
+        {
+            if bridge_mask_active && gs_ok {
+                if let Some(job_id) = state.bridge_job_id.clone() {
+                    state.error_banner = None;
+                    state.info_banner = None;
+                    state.busy_task = Some(ActiveTask::BridgeJob);
+                    state.cancelling = false;
+                    state.last_pipeline_mode = Some(AppMode::FullScene);
+                    state.last_pipeline_was_bridge_full = true;
+                    state.current_stage = None;
+                    state.stage_started_at = Some(Instant::now());
+                    state.progress_pct = Some(5);
+                    state.status_message =
+                        "Switching to Full Scene reconstruction (CUDA Bridge)…".to_string();
+                    let cache_dir = worker.data_dir().join("bridge_cache");
+                    worker.send(WorkerCommand::BridgeSwitchJobToFull {
+                        url: state.bridge_url.clone(),
+                        job_id,
+                        opts: BridgeJobOptions {
+                            mode: "full".to_string(),
+                            quality: state.full_quality.clone(),
+                            auto_objects: state.full_auto_objects && sam3d_ok,
+                            export_meshes: state.full_export_meshes && sam3d_ok,
+                            object_preset: state.full_object_preset.clone(),
+                            filename: state.active_photo_name.clone(),
+                        },
+                        cache_dir,
+                    });
+                }
+            } else if bridge_ok && gs_ok {
+                if let Some(photo_path) = state.active_photo_path.clone() {
+                    state.error_banner = None;
+                    state.info_banner = None;
+                    state.busy_task = Some(ActiveTask::BridgeJob);
+                    state.cancelling = false;
+                    state.last_pipeline_mode = Some(AppMode::FullScene);
+                    state.last_pipeline_was_bridge_full = true;
+                    state.current_stage = None;
+                    state.stage_started_at = Some(Instant::now());
+                    state.progress_pct = Some(5);
+                    state.status_message =
+                        "Switching to Full Scene reconstruction (CUDA Bridge)…".to_string();
+                    let cache_dir = worker.data_dir().join("bridge_cache");
+                    worker.send(WorkerCommand::BridgeCreateFullJob {
+                        url: state.bridge_url.clone(),
+                        photo_path,
+                        opts: BridgeJobOptions {
+                            mode: "full".to_string(),
+                            quality: state.full_quality.clone(),
+                            auto_objects: state.full_auto_objects && sam3d_ok,
+                            export_meshes: state.full_export_meshes && sam3d_ok,
+                            object_preset: state.full_object_preset.clone(),
+                            filename: state.active_photo_name.clone(),
+                        },
+                        cache_dir,
+                    });
+                }
+            } else if let Some(cmd) = state.switch_to_full_scene_command() {
                 worker.send(cmd);
             }
         }
@@ -522,20 +958,7 @@ fn render_scene_inspector(
         });
     });
     if cmode != state.camera_mode {
-        if cmode == CameraMode::Free3D {
-            let (w, h, focal, center_z) = if let Some(spv) = state.active_spv1() {
-                (spv.width, spv.height, spv.focal, spv.center_depth)
-            } else {
-                (1280, 720, 1000.0, 2.0)
-            };
-            state.free_camera =
-                splat_render::framed_to_free(&state.camera, [0.0, 0.0, center_z], h, focal);
-            let _ = w;
-        } else if let Some(spv) = state.active_spv1() {
-            state.camera =
-                splat_render::free_to_framed(&state.free_camera, spv.width, spv.height, spv.focal);
-        }
-        state.camera_mode = cmode;
+        crate::ui::viewport_stage::switch_splat_camera_mode(state, cmode);
     }
 
     // Scene Details KPI cards
@@ -650,9 +1073,14 @@ fn render_hybrid_inspector(
             .enumerate()
             {
                 let mut cur = state.hybrid_ui.view_mode;
-                if segmented_option(ui, pal, &mut cur, vm, lbl, true).clicked() {
+                let enabled = vm != HybridViewMode::Fused || state.hybrid_ui.has_fused_ply;
+                let resp = segmented_option(ui, pal, &mut cur, vm, lbl, enabled);
+                if resp.clicked() {
                     state.hybrid_ui.view_mode = vm;
                     actions.sync_hybrid_modes = true;
+                }
+                if vm == HybridViewMode::Fused && !enabled {
+                    resp.on_disabled_hover_text("No fused_ply in scene.json");
                 }
                 if i == 1 {
                     ui.end_row();
@@ -685,16 +1113,79 @@ fn render_hybrid_inspector(
         ui.label(RichText::new("Bright").size(10.5).color(pal.muted));
         ui.add(egui::Slider::new(
             &mut state.hybrid_ui.brightness,
-            0.3..=2.2,
+            0.2..=2.5,
         ));
     });
 
     ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        dock_label(
+            ui,
+            pal,
+            &format!("Scene Outliner ({})", state.hybrid_ui.items.len()),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let has_non_instance = state.hybrid_ui.items.iter().any(|it| !it.is_instance);
+            if has_non_instance
+                && ui
+                    .small_button("Reset len")
+                    .on_hover_text("Reset all non-instanced object lengths to 1.00×")
+                    .clicked()
+            {
+                for item in &mut state.hybrid_ui.items {
+                    if !item.is_instance && (item.length_factor - 1.0).abs() > 1e-4 {
+                        item.length_factor = 1.0;
+                        actions.sync_hybrid_modes = true;
+                    }
+                }
+            }
+        });
+    });
     ui.add(
         egui::TextEdit::singleline(&mut state.hybrid_ui.outliner_query)
             .desired_width(ui.available_width())
-            .hint_text("Search objects…"),
+            .hint_text("Filter by id or class…"),
     );
+
+    let classes = summarize_object_classes(&state.hybrid_ui.items);
+    if !classes.is_empty() {
+        ui.add_space(3.0);
+        ui.horizontal_wrapped(|ui| {
+            let mut draw_chip = |key: &str, text: String| {
+                let active = state
+                    .hybrid_ui
+                    .class_filter
+                    .trim()
+                    .eq_ignore_ascii_case(key);
+                let fill = if active { pal.accent_soft } else { pal.bg };
+                let stroke = Stroke::new(
+                    1.0,
+                    if active {
+                        pal.accent_border
+                    } else {
+                        pal.border
+                    },
+                );
+                let fg = if active { pal.accent } else { pal.muted };
+                if ui
+                    .add(
+                        Button::new(RichText::new(text).size(10.0).color(fg))
+                            .fill(fill)
+                            .stroke(stroke)
+                            .corner_radius(CornerRadius::same(10))
+                            .small(),
+                    )
+                    .clicked()
+                {
+                    state.hybrid_ui.class_filter = key.to_string();
+                }
+            };
+            draw_chip("all", "All".to_string());
+            for (label, count) in &classes {
+                draw_chip(label, format!("{label} ({count})"));
+            }
+        });
+    }
 
     // Batch visibility buttons
     ui.add_space(4.0);
@@ -711,7 +1202,6 @@ fn render_hybrid_inspector(
         }
     });
 
-    let q = state.hybrid_ui.outliner_query.to_ascii_lowercase();
     let mut patch_updates: HashMap<String, String> = HashMap::new();
     if let Some(bm) = batch_mode {
         for item in &mut state.hybrid_ui.items {
@@ -729,24 +1219,40 @@ fn render_hybrid_inspector(
     }
 
     ui.add_space(4.0);
+    let query = state.hybrid_ui.outliner_query.clone();
+    let class_filter = state.hybrid_ui.class_filter.clone();
+    let mut visible_count = 0usize;
     for item in &mut state.hybrid_ui.items {
-        if !q.is_empty()
-            && !item.id.to_ascii_lowercase().contains(&q)
-            && !item.label.to_ascii_lowercase().contains(&q)
-        {
+        if !matches_outliner_filter(item, &query, &class_filter) {
             continue;
         }
+        visible_count += 1;
         let selected = state.hybrid_ui.selected_id.as_deref() == Some(item.id.as_str());
         card_frame(pal, selected).show(ui, |ui| {
             ui.horizontal(|ui| {
-                if ui
-                    .selectable_label(selected, RichText::new(&item.label).strong().size(11.0))
-                    .clicked()
-                {
+                let lbl_resp =
+                    ui.selectable_label(selected, RichText::new(&item.label).strong().size(11.0));
+                if lbl_resp.double_clicked() {
                     state.hybrid_ui.selected_id = Some(item.id.clone());
                     actions.fly_to_item = Some(item.id.clone());
+                } else if lbl_resp.clicked() {
+                    state.hybrid_ui.selected_id = Some(item.id.clone());
+                }
+                if item.is_instance {
+                    outliner_badge(ui, "Inst", pal.bg, pal.muted);
+                }
+                if item.cutout_applied {
+                    outliner_badge(ui, "Cut", pal.accent_soft, pal.accent);
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .small_button("Focus")
+                        .on_hover_text("Fly to object (F)")
+                        .clicked()
+                    {
+                        state.hybrid_ui.selected_id = Some(item.id.clone());
+                        actions.fly_to_item = Some(item.id.clone());
+                    }
                     ui.label(
                         RichText::new(format!("{:.1}m", item.depth_m))
                             .monospace()
@@ -755,6 +1261,12 @@ fn render_hybrid_inspector(
                     );
                 });
             });
+            ui.label(
+                RichText::new(&item.id)
+                    .monospace()
+                    .size(9.5)
+                    .color(pal.muted),
+            );
             ui.horizontal(|ui| {
                 for (m, lbl, avail) in [
                     (ObjectDisplayMode::Mesh, "M", item.has_mesh),
@@ -775,6 +1287,7 @@ fn render_hybrid_inspector(
                         )
                         .clicked()
                     {
+                        state.hybrid_ui.selected_id = Some(item.id.clone());
                         item.display = m;
                         patch_updates.insert(item.id.clone(), m.as_str().to_string());
                         if m == ObjectDisplayMode::Splat {
@@ -783,20 +1296,111 @@ fn render_hybrid_inspector(
                         actions.sync_hybrid_modes = true;
                     }
                 }
-                ui.label(RichText::new("Len").size(9.5).color(pal.muted));
-                if ui
-                    .add(egui::Slider::new(&mut item.length_factor, 0.5..=2.2).show_value(false))
-                    .changed()
-                {
-                    actions.sync_hybrid_modes = true;
+                if !item.is_instance {
+                    ui.label(RichText::new("Len").size(9.5).color(pal.muted));
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut item.length_factor, 0.5..=2.5).show_value(false),
+                        )
+                        .changed()
+                    {
+                        actions.sync_hybrid_modes = true;
+                    }
+                    ui.label(
+                        RichText::new(format!("{:.2}×", item.length_factor))
+                            .monospace()
+                            .size(9.5)
+                            .color(pal.accent),
+                    );
+                    if (item.length_factor - 1.0).abs() > 0.005
+                        && ui
+                            .small_button("1×")
+                            .on_hover_text("Reset object length to 1.00×")
+                            .clicked()
+                    {
+                        item.length_factor = 1.0;
+                        actions.sync_hybrid_modes = true;
+                    }
                 }
             });
         });
         ui.add_space(2.0);
     }
 
-    if !patch_updates.is_empty() && state.bridge_ready() {
-        if let Some(sref) = &state.hybrid_ui.bridge_scene_ref {
+    if visible_count == 0 {
+        ui.add_space(6.0);
+        ui.vertical_centered(|ui| {
+            ui.label(
+                RichText::new("No matching objects.")
+                    .size(11.0)
+                    .color(pal.muted),
+            );
+        });
+    }
+
+    let bridge_ok = state.bridge_ready();
+    let scene_ref = state.hybrid_ui.bridge_scene_ref.clone();
+    let local_import_dir = state.hybrid_ui.local_autosave_dir.clone();
+    let local_hybrid_dir = state
+        .hybrid_ui
+        .scene_json_path
+        .as_ref()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    let can_bridge_action = bridge_ok
+        && state.busy_task.is_none()
+        && (scene_ref.is_some() || local_import_dir.is_some());
+    let has_prompt_items = state
+        .hybrid_ui
+        .items
+        .iter()
+        .any(|it| it.prompt.is_some() || it.prompt_slug.is_some() || it.is_instance);
+    if has_prompt_items || state.hybrid_ui.street_has_backup {
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(4.0);
+        if has_prompt_items
+            && ui
+                .add_enabled(
+                    can_bridge_action,
+                    Button::new("Cut out & Inpaint Active")
+                        .min_size(egui::vec2(ui.available_width(), 24.0)),
+                )
+                .on_disabled_hover_text("Requires local Python/CUDA bridge")
+                .clicked()
+        {
+            state.busy_task = Some(ActiveTask::BridgeJob);
+            state.progress_pct = None;
+            state.cancelling = false;
+            worker.send(WorkerCommand::BridgeCutoutInpaint {
+                url: state.bridge_url.clone(),
+                scene_ref: scene_ref.clone(),
+                local_import_dir: local_import_dir.clone(),
+                local_hybrid_dir: local_hybrid_dir.clone(),
+            });
+        }
+        if state.hybrid_ui.street_has_backup
+            && ui
+                .add_enabled(
+                    can_bridge_action,
+                    Button::new("Restore Street").min_size(egui::vec2(ui.available_width(), 24.0)),
+                )
+                .on_disabled_hover_text("Requires local Python/CUDA bridge")
+                .clicked()
+        {
+            state.busy_task = Some(ActiveTask::BridgeJob);
+            state.progress_pct = None;
+            state.cancelling = false;
+            worker.send(WorkerCommand::BridgeRestoreStreet {
+                url: state.bridge_url.clone(),
+                scene_ref: scene_ref.clone(),
+                local_import_dir: local_import_dir.clone(),
+                local_hybrid_dir: local_hybrid_dir.clone(),
+            });
+        }
+    }
+
+    if !patch_updates.is_empty() && bridge_ok {
+        if let Some(sref) = &scene_ref {
             worker.send(WorkerCommand::BridgePatchPropsVisibility {
                 url: state.bridge_url.clone(),
                 scene_ref: sref.clone(),

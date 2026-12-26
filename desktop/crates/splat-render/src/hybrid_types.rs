@@ -57,6 +57,8 @@ pub struct HybridCameraMeta {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HybridSceneManifest {
     #[serde(default)]
+    pub street_rev: Option<u64>,
+    #[serde(default)]
     pub camera: Option<HybridCameraMeta>,
     #[serde(default)]
     pub street_ply: Option<String>,
@@ -90,15 +92,27 @@ pub struct HybridObjectMeta {
     #[serde(default, alias = "splat_file")]
     pub splat_ply: Option<String>,
     #[serde(default)]
-    pub depth_m: f32,
-    #[serde(default = "default_display_str")]
-    pub display: String,
+    pub mask_file: Option<String>,
     #[serde(default)]
+    pub depth_m: f32,
+    #[serde(default)]
+    pub visible: Option<bool>,
+    #[serde(default)]
+    pub display: Option<String>,
+    #[serde(default, alias = "cutout")]
     pub cutout_applied: bool,
+    #[serde(default)]
+    pub pivot: Option<String>,
     #[serde(default)]
     pub axis_long: Option<[f32; 3]>,
     #[serde(default)]
     pub z_front: Option<f32>,
+    #[serde(default)]
+    pub sway_amp: Option<f32>,
+    #[serde(default)]
+    pub sway_phase: Option<f32>,
+    #[serde(default)]
+    pub tint_rgb: Option<[f32; 3]>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -115,29 +129,56 @@ pub struct HybridInstanceMeta {
     #[serde(default, alias = "splat_file")]
     pub splat_ply: Option<String>,
     #[serde(default)]
+    pub mask_file: Option<String>,
+    #[serde(default)]
     pub position_cv: [f32; 3],
     #[serde(default)]
     pub position_gltf: Option<[f32; 3]>,
     #[serde(
-        default = "default_scale_one",
-        deserialize_with = "deserialize_scale_f32"
+        default = "default_scale_vec3",
+        deserialize_with = "deserialize_scale_vec3"
     )]
-    pub scale: f32,
+    pub scale: [f32; 3],
     #[serde(default)]
     pub yaw_deg: f32,
     #[serde(default)]
     pub rotation_y: Option<f32>,
     #[serde(default)]
     pub depth_m: f32,
-    #[serde(default = "default_display_str")]
-    pub display: String,
+    #[serde(default)]
+    pub visible: Option<bool>,
+    #[serde(default)]
+    pub display: Option<String>,
     #[serde(default)]
     pub pivot: Option<String>,
     #[serde(default)]
+    pub tint_rgb: Option<[f32; 3]>,
+    #[serde(default)]
+    pub sway_amp: Option<f32>,
+    #[serde(default)]
+    pub sway_phase: Option<f32>,
+    #[serde(default, alias = "cutout")]
     pub cutout_applied: bool,
 }
 
-fn deserialize_scale_f32<'de, D>(deserializer: D) -> Result<f32, D::Error>
+/// Resolve the initial object display mode from `scene.json`'s `display` and `visible` fields.
+pub fn resolve_initial_display(display: Option<&str>, visible: Option<bool>) -> ObjectDisplayMode {
+    if let Some(trimmed) = display.map(str::trim).filter(|s| !s.is_empty()) {
+        if trimmed.eq_ignore_ascii_case("splat") {
+            ObjectDisplayMode::Splat
+        } else if trimmed.eq_ignore_ascii_case("off") {
+            ObjectDisplayMode::Off
+        } else {
+            ObjectDisplayMode::Mesh
+        }
+    } else if visible == Some(false) {
+        ObjectDisplayMode::Off
+    } else {
+        ObjectDisplayMode::Mesh
+    }
+}
+
+fn deserialize_scale_vec3<'de, D>(deserializer: D) -> Result<[f32; 3], D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -147,18 +188,18 @@ where
         Scalar(f32),
         Vec3([f32; 3]),
     }
+    let sanitize = |v: f32| if v.is_finite() { v } else { 1.0 };
     match ScaleVal::deserialize(deserializer)? {
-        ScaleVal::Scalar(s) => Ok(s),
-        ScaleVal::Vec3(v) => Ok((v[0].abs() + v[1].abs() + v[2].abs()) / 3.0),
+        ScaleVal::Scalar(s) => {
+            let v = sanitize(s);
+            Ok([v, v, v])
+        }
+        ScaleVal::Vec3(v) => Ok([sanitize(v[0]), sanitize(v[1]), sanitize(v[2])]),
     }
 }
 
-fn default_display_str() -> String {
-    "mesh".to_string()
-}
-
-fn default_scale_one() -> f32 {
-    1.0
+fn default_scale_vec3() -> [f32; 3] {
+    [1.0, 1.0, 1.0]
 }
 
 fn default_one() -> f32 {

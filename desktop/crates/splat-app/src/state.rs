@@ -2,14 +2,16 @@
 //! workflow timings, Hybrid 3D state, and worker message contracts.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
 use splat_bridge::{BridgeJobOptions, BridgeStatus, ExtractPropsRequest, SamTextInstance};
 use splat_core::{
-    is_no_subject, AutosaveSummary, DefocusSettings, Gaussians3D, GrayImage, LoadedAutosave,
-    MaskSettings, PackedScene, RgbImage, Spv1Scene,
+    compute_coverage, is_no_subject, saved_at_sort_key, DefocusSettings, Gaussians3D, GrayImage,
+    LoadedAutosave, MaskSettings, PackedScene, RgbImage, Spv1Scene,
 };
 use splat_infer::{ExecutionDevice, PipelineEvent, SceneResult, SegmentResult, StageTiming};
 use splat_models::{
@@ -17,12 +19,12 @@ use splat_models::{
     UserConfig, DEFAULT_PYTHON_BRIDGE_URL,
 };
 use splat_render::{
-    CameraMode, CameraState, FreeCameraState, HybridItemState, HybridShading, HybridViewMode,
-    SceneEffects,
+    CameraMode, CameraPose, CameraState, FreeCameraState, HybridItemState, HybridRenderSnapshot,
+    HybridShading, HybridViewMode, ObjectDisplayMode, SceneEffects,
 };
-use splat_video::{ExportVideoOptions, VideoConfig};
+use splat_video::ExportVideoOptions;
 
-use crate::mask_canvas::{downscale_rgb_preview, MaskEditorState};
+use crate::mask_canvas::{downscale_rgb_preview, union_masks, MaskEditorState};
 
 /// Default maximum Gaussian splats packed into legacy `.splat` export.
 pub const DEFAULT_SPLAT_LIMIT: usize = 1_000_000;
@@ -85,7 +87,28 @@ pub struct SourceItem {
     pub spv1: Option<Arc<Spv1Scene>>,
     pub hybrid_scene_json: Option<PathBuf>,
     pub bridge_job_id: Option<String>,
+    pub bridge_scene_ref: Option<String>,
+    pub local_autosave_dir: Option<PathBuf>,
     pub removable: bool,
+}
+
+/// Origin backing an entry in the Saved Scenes browser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SavedSceneOrigin {
+    Local(PathBuf),
+    Server { folder: String },
+}
+
+/// Unified local or server-backed entry displayed in the LeftDock Saved Scenes list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedSceneEntry {
+    pub origin: SavedSceneOrigin,
+    pub folder: String,
+    pub name: String,
+    pub mode: String,
+    pub saved_at: String,
+    pub splats: Option<usize>,
+    pub has_hybrid: bool,
 }
 
 /// UI state mirrored for the native `wgpu` Hybrid 3D viewer and Effects inspector.
@@ -105,11 +128,16 @@ pub struct HybridUiState {
     pub effects: SceneEffects,
     pub scene_json_path: Option<PathBuf>,
     pub bridge_scene_ref: Option<String>,
+    pub local_autosave_dir: Option<PathBuf>,
+    pub ai_water_flow_available: Option<bool>,
     pub street_has_backup: bool,
+    pub has_fused_ply: bool,
     pub home_fov_deg: f32,
     pub home_pivot_depth_m: f32,
-    pub fps: Option<u32>,
+    pub fps: f32,
+    pub flow_map_rev: u64,
     pub needs_reload: bool,
+    pub effects_dirty: bool,
     pub sub_tab_effects: bool,
     pub outliner_query: String,
     pub class_filter: String,
@@ -138,11 +166,16 @@ impl Default for HybridUiState {
             effects: SceneEffects::default(),
             scene_json_path: None,
             bridge_scene_ref: None,
+            local_autosave_dir: None,
+            ai_water_flow_available: None,
             street_has_backup: false,
+            has_fused_ply: false,
             home_fov_deg: 45.0,
             home_pivot_depth_m: 20.0,
-            fps: None,
+            fps: 0.0,
+            flow_map_rev: 0,
             needs_reload: false,
+            effects_dirty: false,
             sub_tab_effects: true,
             outliner_query: String::new(),
             class_filter: "all".to_string(),
@@ -186,7 +219,9 @@ pub enum ExportKind {
 /// Commands dispatched from the UI thread to the background worker thread.
 #[derive(Debug, Clone)]
 pub enum WorkerCommand {
-    CheckOrDownloadModels,
+    CheckOrDownloadModels {
+        skip_auto_download_if_bridge_ready: bool,
+    },
     SetComputeDevice(ComputeDevice),
     SaveUserConfig(UserConfig),
     ImportModelsFolder(PathBuf),
@@ -212,14 +247,25 @@ pub enum WorkerCommand {
         settings: MaskSettings,
         splat_limit: usize,
         compute_device: ComputeDevice,
+        autosave_enabled: bool,
+        source_filename: String,
+        source_path: Option<PathBuf>,
     },
     ReconstructFull {
         path: PathBuf,
         compute_device: ComputeDevice,
+        autosave_enabled: bool,
     },
     ImportSceneFile(PathBuf),
-    RefreshAutosaves,
+    RefreshAutosaves {
+        bridge_url: Option<String>,
+    },
     LoadAutosaveFolder(PathBuf),
+    LoadServerAutosave {
+        url: String,
+        folder: String,
+        cache_dir: PathBuf,
+    },
     ExportSplat {
         scene: Arc<PackedScene>,
         out_path: PathBuf,
@@ -231,19 +277,18 @@ pub enum WorkerCommand {
         focal: f32,
         out_path: PathBuf,
     },
-    ExportMp4 {
-        scene: Arc<PackedScene>,
-        out_path: PathBuf,
-        config: VideoConfig,
-    },
     ExportCameraPathMp4 {
         spv1: Arc<Spv1Scene>,
+        home_pose: CameraPose,
+        photo_path: Option<PathBuf>,
         out_path: PathBuf,
         opts: ExportVideoOptions,
     },
     ExportHybridMp4 {
         scene_json_path: PathBuf,
-        effects: SceneEffects,
+        snapshot: Box<HybridRenderSnapshot>,
+        home_pose: Option<CameraPose>,
+        photo_path: Option<PathBuf>,
         out_path: PathBuf,
         opts: ExportVideoOptions,
     },
@@ -255,6 +300,41 @@ pub enum WorkerCommand {
         photo_path: PathBuf,
         opts: BridgeJobOptions,
         cache_dir: PathBuf,
+    },
+    BridgeCreateLayeredJob {
+        url: String,
+        photo_path: PathBuf,
+        filename: String,
+    },
+    BridgeRefineBiRefNet {
+        url: String,
+        job_id: String,
+        mask_png: Vec<u8>,
+    },
+    BridgeExportFocusPng {
+        url: String,
+        job_id: String,
+        mask_png: Vec<u8>,
+        settings: DefocusSettings,
+        out_path: PathBuf,
+    },
+    BridgeReconstructLayered {
+        url: String,
+        job_id: String,
+        mask_png: Vec<u8>,
+        settings: MaskSettings,
+        cache_dir: PathBuf,
+        source_name: String,
+    },
+    BridgeSwitchJobToFull {
+        url: String,
+        job_id: String,
+        opts: BridgeJobOptions,
+        cache_dir: PathBuf,
+    },
+    BridgeFetchEffectsMeta {
+        url: String,
+        scene_ref: String,
     },
     BridgeSamPoints {
         url: String,
@@ -278,11 +358,15 @@ pub enum WorkerCommand {
     },
     BridgeAutoLights {
         url: String,
-        scene_ref: String,
+        scene_ref: Option<String>,
+        local_import_dir: Option<PathBuf>,
+        local_hybrid_dir: Option<PathBuf>,
     },
     BridgeExtractProps {
         url: String,
-        scene_ref: String,
+        scene_ref: Option<String>,
+        local_import_dir: Option<PathBuf>,
+        local_hybrid_dir: Option<PathBuf>,
         req: ExtractPropsRequest,
     },
     BridgePatchPropsVisibility {
@@ -292,29 +376,42 @@ pub enum WorkerCommand {
     },
     BridgeRemoveProps {
         url: String,
-        scene_ref: String,
-        prompt_slug: String,
+        scene_ref: Option<String>,
+        local_import_dir: Option<PathBuf>,
+        local_hybrid_dir: Option<PathBuf>,
+        prompt: String,
     },
     BridgeCutoutInpaint {
         url: String,
-        scene_ref: String,
+        scene_ref: Option<String>,
+        local_import_dir: Option<PathBuf>,
+        local_hybrid_dir: Option<PathBuf>,
     },
     BridgeRestoreStreet {
         url: String,
-        scene_ref: String,
+        scene_ref: Option<String>,
+        local_import_dir: Option<PathBuf>,
+        local_hybrid_dir: Option<PathBuf>,
     },
     BridgeAutoWater {
         url: String,
-        scene_ref: String,
+        scene_ref: Option<String>,
+        local_import_dir: Option<PathBuf>,
+        local_hybrid_dir: Option<PathBuf>,
     },
     BridgeAiWaterFlow {
         url: String,
-        scene_ref: String,
+        scene_ref: Option<String>,
+        local_import_dir: Option<PathBuf>,
+        local_hybrid_dir: Option<PathBuf>,
     },
     BridgeUploadFlowMap {
         url: String,
-        scene_ref: String,
+        scene_ref: Option<String>,
+        local_import_dir: Option<PathBuf>,
+        local_hybrid_dir: Option<PathBuf>,
         png_bytes: Vec<u8>,
+        save_effects: Option<SceneEffects>,
     },
     SaveLocalFlowMap {
         scene_dir: PathBuf,
@@ -334,6 +431,7 @@ pub enum WorkerEvent {
         all_ready: bool,
         download_urls: Vec<(ModelId, String)>,
         has_unconfigured_urls: bool,
+        auto_download_skipped: bool,
         models_dir: PathBuf,
         config_path: PathBuf,
         compute_device: ComputeDevice,
@@ -374,12 +472,19 @@ pub enum WorkerEvent {
         path: PathBuf,
         spv1: Spv1Scene,
     },
-    AutosavesListed(Vec<AutosaveSummary>),
+    SavedScenesListed {
+        entries: Vec<SavedSceneEntry>,
+        include_server: bool,
+    },
     AutosaveLoaded {
-        loaded: LoadedAutosave,
+        loaded: Box<LoadedAutosave>,
         preview_rgb: Option<RgbImage>,
         spv1: Option<Spv1Scene>,
+        bridge_scene_ref: Option<String>,
+        local_autosave_dir: Option<PathBuf>,
+        ai_water_flow_available: Option<bool>,
     },
+    BridgeSceneRefBound(String),
     VideoProgress {
         done_frames: u32,
         total_frames: u32,
@@ -392,22 +497,56 @@ pub enum WorkerEvent {
         url: String,
         status: Option<BridgeStatus>,
     },
+    BridgeLayeredSegmentFinished {
+        job_id: String,
+        photo_path: PathBuf,
+        source_rgb: RgbImage,
+        focal: f32,
+        mask: GrayImage,
+        no_subject_detected: bool,
+        elapsed_s: f32,
+    },
     BridgeJobFinished {
         job_id: String,
         spv1: Option<Spv1Scene>,
         hybrid_scene_json: Option<PathBuf>,
         source_name: String,
+        stage_timings: Vec<StageTiming>,
+        ai_water_flow_available: Option<bool>,
+        is_full_scene: bool,
+    },
+    BridgeEffectsMetaLoaded {
+        ai_water_flow_available: bool,
     },
     SamMaskReady(GrayImage),
+    SamInstanceMaskReady {
+        index: usize,
+        mask: GrayImage,
+    },
     SamTextResults(Vec<SamTextInstance>),
-    BridgeEffectsUpdated(SceneEffects),
-    BridgeHybridReloadNeeded,
+    BridgeEffectsUpdated {
+        effects: SceneEffects,
+        done_busy: bool,
+    },
+    BridgeHybridReloadNeeded {
+        done_busy: bool,
+    },
+    LocalFlowMapSaved,
     TaskCancelled(ActiveTask),
     TaskFailed {
         task: ActiveTask,
         error: String,
         media_feature_pack_missing: bool,
     },
+}
+
+#[derive(Debug)]
+struct WorldFramingCache {
+    scene_id: u64,
+    spv: Weak<Spv1Scene>,
+    count: usize,
+    center: [f32; 3],
+    distance: f32,
 }
 
 /// Complete UI and pipeline state owned by the main thread.
@@ -425,7 +564,7 @@ pub struct AppState {
     pub telemetry_expanded: bool,
     pub compare_opacity: f32,
     pub autosave_enabled: bool,
-    pub autosaves: Vec<AutosaveSummary>,
+    pub autosaves: Vec<SavedSceneEntry>,
     pub sources: Vec<SourceItem>,
     pub selected_source_id: Option<u64>,
     next_source_id: u64,
@@ -440,11 +579,16 @@ pub struct AppState {
     pub sam_text: String,
     pub sam_instances: Vec<SamTextInstance>,
     pub selected_instance_ids: Vec<usize>,
+    pub sam_instance_masks: HashMap<usize, GrayImage>,
     pub sam_busy: bool,
+    pub sam_pending_fetches: usize,
     pub biref_busy: bool,
     pub scene_result: Option<Arc<SceneResult>>,
     pub imported_spv1: Option<Arc<Spv1Scene>>,
     pub scene_id: u64,
+    world_framing_cache: Mutex<Option<WorldFramingCache>>,
+    #[cfg(test)]
+    world_framing_computes: AtomicU64,
     pub camera_mode: CameraMode,
     pub camera: CameraState,
     pub free_camera: FreeCameraState,
@@ -458,6 +602,8 @@ pub struct AppState {
     pub video_source_hybrid: bool,
     pub camera_preview_active: bool,
     pub camera_preview_started_at: Option<f64>,
+    pub camera_preview_time_s: Option<f32>,
+    pub camera_preview_prev_playing: Option<bool>,
     pub show_path_overlay: bool,
     pub bridge_enabled: bool,
     pub bridge_url: String,
@@ -484,6 +630,7 @@ pub struct AppState {
     pub stage_timings: Vec<StageTiming>,
     pub segment_elapsed_s: Option<f32>,
     pub last_pipeline_mode: Option<AppMode>,
+    pub last_pipeline_was_bridge_full: bool,
     pub status_message: String,
     pub error_banner: Option<String>,
     pub info_banner: Option<String>,
@@ -526,11 +673,16 @@ impl AppState {
             sam_text: String::new(),
             sam_instances: Vec::new(),
             selected_instance_ids: Vec::new(),
+            sam_instance_masks: HashMap::new(),
             sam_busy: false,
+            sam_pending_fetches: 0,
             biref_busy: false,
             scene_result: None,
             imported_spv1: None,
             scene_id: 0,
+            world_framing_cache: Mutex::new(None),
+            #[cfg(test)]
+            world_framing_computes: AtomicU64::new(0),
             camera_mode: CameraMode::Framed,
             camera: CameraState::default(),
             free_camera: FreeCameraState::default(),
@@ -544,6 +696,8 @@ impl AppState {
             video_source_hybrid: false,
             camera_preview_active: false,
             camera_preview_started_at: None,
+            camera_preview_time_s: None,
+            camera_preview_prev_playing: None,
             show_path_overlay: true,
             bridge_enabled: true,
             bridge_url: DEFAULT_PYTHON_BRIDGE_URL.to_string(),
@@ -570,6 +724,7 @@ impl AppState {
             stage_timings: Vec::new(),
             segment_elapsed_s: None,
             last_pipeline_mode: None,
+            last_pipeline_was_bridge_full: false,
             status_message: "Checking local ONNX models…".to_string(),
             error_banner: None,
             info_banner: None,
@@ -605,9 +760,34 @@ impl AppState {
         }
     }
 
-    /// Return the active scene's photo-matched home [`FreeCameraState`].
-    pub fn home_free_camera(&self) -> FreeCameraState {
-        if self.view_tab == ViewTab::Hybrid && self.has_hybrid() {
+    /// Snapshot live Hybrid 3D viewer settings and item overrides for offline MP4 export.
+    pub fn hybrid_render_snapshot(&self) -> HybridRenderSnapshot {
+        let pal = crate::theme::StudioPalette::from_config(self.theme, self.accent);
+        // Guard item_overrides during cold export before the Hybrid tab reloads scene items.
+        let item_overrides = if self.hybrid_ui.needs_reload {
+            HashMap::new()
+        } else {
+            self.hybrid_ui
+                .items
+                .iter()
+                .map(|it| (it.id.clone(), (it.display, it.length_factor)))
+                .collect()
+        };
+        HybridRenderSnapshot {
+            view_mode: self.hybrid_ui.view_mode,
+            shading: self.hybrid_ui.shading,
+            wireframe: self.hybrid_ui.wireframe,
+            brightness: self.hybrid_ui.brightness,
+            accent_rgb: pal.accent_rgb_f32(),
+            clear_color: pal.wgpu_clear_color(false),
+            effects: (!self.hybrid_ui.needs_reload).then(|| self.hybrid_ui.effects.clone()),
+            item_overrides,
+        }
+    }
+
+    /// Return the photo-matched home [`FreeCameraState`] for either Hybrid 3D or the SPV1 scene.
+    pub fn home_free_camera_for_source(&self, is_hybrid: bool) -> FreeCameraState {
+        if is_hybrid && self.has_hybrid() {
             let z = self.hybrid_ui.home_pivot_depth_m.max(0.5);
             return FreeCameraState {
                 target: [0.0, 0.0, z],
@@ -618,24 +798,19 @@ impl AppState {
             };
         }
         if let Some(spv) = self.active_spv1() {
+            let custom_target = spv.focus_center.filter(|c| c.iter().all(|v| v.is_finite()));
+            let custom_dist = spv.orbit_distance.filter(|d| d.is_finite() && *d > 0.05);
             if spv.default_free_camera {
-                let (lo, hi) = spv.bounds();
-                let center = [
-                    0.5 * (lo[0] + hi[0]),
-                    0.5 * (lo[1] + hi[1]),
-                    0.5 * (lo[2] + hi[2]),
-                ];
-                let ext = [
-                    (hi[0] - lo[0]).abs(),
-                    (hi[1] - lo[1]).abs(),
-                    (hi[2] - lo[2]).abs(),
-                ];
-                let radius =
-                    (0.5 * (ext[0] * ext[0] + ext[1] * ext[1] + ext[2] * ext[2]).sqrt()).max(0.25);
-                let dist = (radius / 22.5_f32.to_radians().sin()).max(0.5) * 1.1;
+                let (target, distance) = match (custom_target, custom_dist) {
+                    (Some(t), Some(d)) => (t, d),
+                    _ => {
+                        let (center, dist) = self.cached_world_framing(&spv);
+                        (custom_target.unwrap_or(center), custom_dist.unwrap_or(dist))
+                    }
+                };
                 return FreeCameraState {
-                    target: center,
-                    distance: dist,
+                    target,
+                    distance,
                     yaw: 0.0,
                     pitch: 0.0,
                     fov_deg: 45.0,
@@ -643,8 +818,8 @@ impl AppState {
             }
             let z = spv.center_depth.max(0.25);
             return FreeCameraState {
-                target: [0.0, 0.0, z],
-                distance: z,
+                target: custom_target.unwrap_or([0.0, 0.0, z]),
+                distance: custom_dist.unwrap_or(z),
                 yaw: 0.0,
                 pitch: 0.0,
                 fov_deg: spv.vertical_fov_deg(),
@@ -653,16 +828,84 @@ impl AppState {
         FreeCameraState::default()
     }
 
+    /// Return the active scene's photo-matched home [`FreeCameraState`].
+    pub fn home_free_camera(&self) -> FreeCameraState {
+        self.home_free_camera_for_source(self.view_tab == ViewTab::Hybrid)
+    }
+
+    /// Stop any active camera-motion preview, optionally restoring the home camera
+    /// and resetting `compare_opacity` when Photo → Scene Fade is enabled.
+    pub fn stop_camera_preview(&mut self, restore_home: bool) {
+        let was_active = self.camera_preview_active
+            || self.camera_preview_started_at.is_some()
+            || self.camera_preview_time_s.is_some();
+        self.camera_preview_active = false;
+        self.camera_preview_started_at = None;
+        self.camera_preview_time_s = None;
+        if let Some(prev) = self.camera_preview_prev_playing.take() {
+            self.hybrid_ui.playing = prev;
+        }
+        if !was_active {
+            return;
+        }
+        if restore_home {
+            self.free_camera = self.home_free_camera();
+        }
+        if self
+            .hybrid_ui
+            .effects
+            .camera_motion
+            .overlay_transition
+            .enabled
+        {
+            self.compare_opacity = 0.0;
+        }
+    }
+
+    fn cached_world_framing(&self, spv: &Arc<Spv1Scene>) -> ([f32; 3], f32) {
+        if let Some(entry) = self
+            .world_framing_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            if entry.scene_id == self.scene_id
+                && entry.count == spv.count
+                && std::ptr::eq(entry.spv.as_ptr(), Arc::as_ptr(spv))
+            {
+                return (entry.center, entry.distance);
+            }
+        }
+        #[cfg(test)]
+        self.world_framing_computes.fetch_add(1, Ordering::Relaxed);
+        let (center, distance) = spv.world_framing();
+        *self
+            .world_framing_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(WorldFramingCache {
+            scene_id: self.scene_id,
+            spv: Arc::downgrade(spv),
+            count: spv.count,
+            center,
+            distance,
+        });
+        (center, distance)
+    }
+
     /// Return the currently displayed [`Spv1Scene`], whether generated or imported.
     pub fn active_spv1(&self) -> Option<Arc<Spv1Scene>> {
         if let Some(imp) = &self.imported_spv1 {
             return Some(Arc::clone(imp));
         }
-        self.scene_result.as_ref().map(|r| Arc::new(r.spv1.clone()))
+        self.scene_result.as_ref().map(|r| Arc::clone(&r.spv1))
     }
 
     pub fn has_photo(&self) -> bool {
-        self.preview_photo.is_some() || self.active_photo_path.is_some()
+        self.preview_photo.is_some()
+            || self
+                .active_photo_path
+                .as_deref()
+                .is_some_and(is_supported_image_path)
     }
 
     pub fn has_mask(&self) -> bool {
@@ -681,10 +924,65 @@ impl AppState {
         self.bridge_enabled && self.bridge_status.as_ref().is_some_and(|s| s.ready)
     }
 
+    pub fn can_run_pipeline(&self) -> bool {
+        self.models_ready || self.bridge_ready()
+    }
+
+    pub fn ai_water_flow_available(&self) -> bool {
+        if !self.bridge_ready() {
+            return false;
+        }
+        if let Some(avail) = self.hybrid_ui.ai_water_flow_available {
+            return avail;
+        }
+        if self.hybrid_ui.bridge_scene_ref.is_none() && self.hybrid_ui.local_autosave_dir.is_some()
+        {
+            return true;
+        }
+        self.bridge_status
+            .as_ref()
+            .is_some_and(|s| s.ai_water_flow_available)
+    }
+
+    /// Clear per-scene reconstruction, mask, SAM, bridge, and Hybrid UI state while preserving
+    /// general user preferences (panel tabs, prop presets, outliner query, playing flag).
+    pub fn reset_scene_state(&mut self) {
+        self.segment_result = None;
+        self.clear_sam_state();
+        self.mask_editor = None;
+        self.biref_busy = false;
+        self.show_no_subject_banner = false;
+        self.scene_result = None;
+        self.imported_spv1 = None;
+        self.bridge_job_id = None;
+        self.stop_camera_preview(false);
+        self.hybrid_ui.scene_json_path = None;
+        self.hybrid_ui.bridge_scene_ref = None;
+        self.hybrid_ui.local_autosave_dir = None;
+        self.hybrid_ui.ai_water_flow_available = None;
+        self.hybrid_ui.needs_reload = false;
+        self.hybrid_ui.effects_dirty = false;
+        self.hybrid_ui.items.clear();
+        self.hybrid_ui.selected_id = None;
+        self.hybrid_ui.hovered_id = None;
+        self.hybrid_ui.selected_light_id = None;
+        self.hybrid_ui.placing_light = false;
+        self.hybrid_ui.class_filter = "all".to_string();
+        self.hybrid_ui.effects = SceneEffects::default();
+        self.hybrid_ui.street_has_backup = false;
+        self.hybrid_ui.has_fused_ply = false;
+        self.video_source_hybrid = false;
+        self.viewing_photo_in_scene = false;
+        self.compare_opacity = 0.0;
+        self.camera = CameraState::default();
+    }
+
     /// Switch the Optical Darkroom view tab if its backing content is available.
     pub fn switch_view_tab(&mut self, tab: ViewTab) -> bool {
         let allowed = match tab {
-            ViewTab::Photo => true,
+            ViewTab::Photo => {
+                self.has_photo() || (!self.has_scene() && !self.has_hybrid() && !self.has_mask())
+            }
             ViewTab::Mask => self.has_mask(),
             ViewTab::Scene => self.has_scene(),
             ViewTab::Hybrid => self.has_hybrid(),
@@ -692,7 +990,11 @@ impl AppState {
         if !allowed {
             return false;
         }
+        let changed = self.view_tab != tab;
         self.view_tab = tab;
+        if changed {
+            self.stop_camera_preview(true);
+        }
         self.viewing_photo_in_scene = tab == ViewTab::Photo && self.has_scene();
         if self.stage != StageView::ModelSetup {
             self.stage = match tab {
@@ -742,7 +1044,23 @@ impl AppState {
         if let Some(pos) = self.sources.iter().position(|s| s.id == id && s.removable) {
             self.sources.remove(pos);
             if self.selected_source_id == Some(id) {
-                self.selected_source_id = self.sources.last().map(|s| s.id);
+                if let Some(next_id) = self.sources.last().map(|s| s.id) {
+                    self.select_source_by_id(next_id);
+                } else {
+                    self.selected_source_id = None;
+                    self.active_photo_path = None;
+                    self.active_photo_name = "No photo selected".to_string();
+                    self.active_photo_dims = None;
+                    self.preview_photo = None;
+                    self.preview_revision = self.preview_revision.wrapping_add(1);
+                    self.reset_scene_state();
+                    self.view_tab = ViewTab::Photo;
+                    self.stage = if self.can_run_pipeline() {
+                        StageView::Empty
+                    } else {
+                        StageView::ModelSetup
+                    };
+                }
             }
         }
     }
@@ -752,6 +1070,7 @@ impl AppState {
         let Some(item) = self.sources.iter().find(|s| s.id == id).cloned() else {
             return;
         };
+        self.reset_scene_state();
         self.selected_source_id = Some(id);
         self.active_photo_name = item.name.clone();
         self.active_photo_path = item.path.clone();
@@ -761,15 +1080,23 @@ impl AppState {
         self.scene_result = item.scene.clone();
         self.imported_spv1 = item.spv1.clone();
         self.hybrid_ui.scene_json_path = item.hybrid_scene_json.clone();
+        self.bridge_job_id = item.bridge_job_id.clone();
+        self.hybrid_ui.bridge_scene_ref = item.bridge_scene_ref.clone().or_else(|| {
+            item.hybrid_scene_json
+                .as_ref()
+                .and_then(|_| item.bridge_job_id.clone())
+        });
+        self.hybrid_ui.local_autosave_dir = item.local_autosave_dir.clone();
         if item.hybrid_scene_json.is_some() {
             self.hybrid_ui.needs_reload = true;
+            self.video_source_hybrid = true;
         }
+        self.camera_mode = if self.active_spv1().is_some_and(|s| s.default_free_camera) {
+            CameraMode::Free3D
+        } else {
+            CameraMode::Framed
+        };
         self.scene_id = self.scene_id.wrapping_add(1);
-        self.mask_editor = None;
-        self.segment_result = None;
-        self.camera = CameraState::default();
-        self.camera_preview_active = false;
-        self.camera_preview_started_at = None;
         if item.hybrid_scene_json.is_some() {
             self.view_tab = ViewTab::Hybrid;
             self.stage = StageView::Viewport3D;
@@ -778,7 +1105,7 @@ impl AppState {
             self.stage = StageView::Viewport3D;
         } else {
             self.view_tab = ViewTab::Photo;
-            self.stage = if self.models_ready {
+            self.stage = if self.can_run_pipeline() {
                 StageView::Empty
             } else {
                 StageView::ModelSetup
@@ -807,6 +1134,24 @@ impl AppState {
         }
     }
 
+    /// Stage `(id, label)` list for the given mode and backend (Bridge Full Scene vs local ONNX).
+    pub fn stage_definitions_for_run(
+        mode: AppMode,
+        bridge_full: bool,
+    ) -> &'static [(&'static str, &'static str)] {
+        if mode == AppMode::FullScene && bridge_full {
+            &[
+                ("objects", "Detect objects"),
+                ("geometry", "3D geometry"),
+                ("warm_fit", "Warm 3DGS fit"),
+                ("refine", "Tiled Difix refine"),
+                ("preview", "Pack preview"),
+            ]
+        } else {
+            Self::stage_definitions(mode)
+        }
+    }
+
     /// Select a photo path (after header validation) and reset prior scene/mask state.
     pub fn select_photo(
         &mut self,
@@ -829,21 +1174,12 @@ impl AppState {
             }
         });
         let is_sample = name == EXAMPLE_DISPLAY_NAME;
+        self.reset_scene_state();
         self.active_photo_name = name.clone();
         self.active_photo_path = Some(photo_path.clone());
         self.active_photo_dims = dims;
         self.preview_photo = bounded.clone();
         self.preview_revision = self.preview_revision.wrapping_add(1);
-        self.segment_result = None;
-        self.mask_editor = None;
-        self.sam_instances.clear();
-        self.selected_instance_ids.clear();
-        self.show_no_subject_banner = false;
-        self.scene_result = None;
-        self.imported_spv1 = None;
-        self.hybrid_ui.scene_json_path = None;
-        self.viewing_photo_in_scene = false;
-        self.camera = CameraState::default();
         self.stage_timings.clear();
         self.segment_elapsed_s = None;
         self.current_stage = None;
@@ -852,11 +1188,12 @@ impl AppState {
         self.error_banner = None;
         self.info_banner = None;
         self.view_tab = ViewTab::Photo;
-        self.stage = if self.models_ready {
+        self.stage = if self.can_run_pipeline() {
             StageView::Empty
         } else {
             StageView::ModelSetup
         };
+        self.last_pipeline_was_bridge_full = false;
         self.register_source(SourceItem {
             id: 0,
             kind: if is_sample {
@@ -873,6 +1210,8 @@ impl AppState {
             spv1: None,
             hybrid_scene_json: None,
             bridge_job_id: None,
+            bridge_scene_ref: None,
+            local_autosave_dir: None,
             removable: !is_sample,
         });
         self.status_message = "Ready to generate scene.".to_string();
@@ -895,6 +1234,7 @@ impl AppState {
         self.stage_timings.clear();
         self.segment_elapsed_s = None;
         self.last_pipeline_mode = Some(self.mode);
+        self.last_pipeline_was_bridge_full = false;
         self.stage = StageView::Empty;
         self.view_tab = ViewTab::Photo;
         self.device = initial_execution_device(self.compute_device);
@@ -920,6 +1260,7 @@ impl AppState {
                 Some(WorkerCommand::ReconstructFull {
                     path,
                     compute_device: self.compute_device,
+                    autosave_enabled: self.autosave_enabled,
                 })
             }
         }
@@ -937,6 +1278,7 @@ impl AppState {
 
         self.mode = AppMode::SubjectFocus;
         self.last_pipeline_mode = Some(AppMode::SubjectFocus);
+        self.last_pipeline_was_bridge_full = false;
         self.device = initial_execution_device(self.compute_device);
         self.error_banner = None;
         self.info_banner = None;
@@ -964,12 +1306,31 @@ impl AppState {
             "Reconstructing background 3D…".to_string()
         };
 
+        let source_path = self.active_photo_path.clone();
+        let source_filename = source_path
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                let trimmed = self.active_photo_name.trim();
+                if trimmed.is_empty() || trimmed == "No photo selected" {
+                    "focus_scene".to_string()
+                } else {
+                    trimmed.to_string()
+                }
+            });
+
         Some(WorkerCommand::ReconstructLayered {
             segment,
             edited_mask,
             settings,
             splat_limit: DEFAULT_SPLAT_LIMIT,
             compute_device: self.compute_device,
+            autosave_enabled: self.autosave_enabled,
+            source_filename,
+            source_path,
         })
     }
 
@@ -981,6 +1342,7 @@ impl AppState {
         let path = self.active_photo_path.clone()?;
         self.mode = AppMode::FullScene;
         self.last_pipeline_mode = Some(AppMode::FullScene);
+        self.last_pipeline_was_bridge_full = false;
         self.device = initial_execution_device(self.compute_device);
         self.mask_editor = None;
         self.segment_result = None;
@@ -1002,6 +1364,7 @@ impl AppState {
         Some(WorkerCommand::ReconstructFull {
             path,
             compute_device: self.compute_device,
+            autosave_enabled: self.autosave_enabled,
         })
     }
 
@@ -1023,9 +1386,21 @@ impl AppState {
         }
     }
 
+    /// Clear cached SAM 3 instances, selections, fetched masks, busy flag, and editor preview.
+    pub fn clear_sam_state(&mut self) {
+        self.sam_instances.clear();
+        self.selected_instance_ids.clear();
+        self.sam_instance_masks.clear();
+        self.sam_pending_fetches = 0;
+        self.sam_busy = false;
+        if let Some(editor) = &mut self.mask_editor {
+            editor.clear_sam();
+        }
+    }
+
     /// Return whether the top-bar `Models` / `Close Setup` toggle button should be enabled.
     pub fn can_toggle_model_setup(&self) -> bool {
-        self.busy_task.is_none() && (self.stage != StageView::ModelSetup || self.models_ready)
+        self.busy_task.is_none() && (self.stage != StageView::ModelSetup || self.can_run_pipeline())
     }
 
     /// Return whether `Check / Retry Download` should be enabled in Model Setup.
@@ -1044,7 +1419,9 @@ impl AppState {
         self.info_banner = None;
         self.progress_pct = None;
         self.status_message = "Checking local ONNX models…".to_string();
-        Some(WorkerCommand::CheckOrDownloadModels)
+        Some(WorkerCommand::CheckOrDownloadModels {
+            skip_auto_download_if_bridge_ready: false,
+        })
     }
 
     /// Undo the most recent mask brush stroke when idle.
@@ -1062,8 +1439,14 @@ impl AppState {
         undone
     }
 
-    /// Populate mask editor state after Phase 1 BiRefNet segmentation finishes.
-    pub fn apply_segment_result(&mut self, photo_path: PathBuf, result: SegmentResult) {
+    fn apply_mask_editor_state(
+        &mut self,
+        photo_path: PathBuf,
+        source_rgb: &RgbImage,
+        mask: &GrayImage,
+        no_subject_detected: bool,
+        elapsed_s: f32,
+    ) {
         let fallback_name = photo_path
             .file_name()
             .and_then(|n| n.to_str())
@@ -1075,22 +1458,19 @@ impl AppState {
             self.active_photo_path = Some(photo_path);
             self.preview_photo = None;
         }
-        self.active_photo_dims = Some((result.source_rgb.width, result.source_rgb.height));
+        self.active_photo_dims = Some((source_rgb.width, source_rgb.height));
         if self.preview_photo.is_none() {
-            self.preview_photo = Some(downscale_rgb_preview(&result.source_rgb, PREVIEW_MAX_EDGE));
+            self.preview_photo = Some(downscale_rgb_preview(source_rgb, PREVIEW_MAX_EDGE));
             self.preview_revision = self.preview_revision.wrapping_add(1);
         }
-        self.show_no_subject_banner = result.no_subject_detected || is_no_subject(&result.mask);
-        self.segment_elapsed_s = Some(result.elapsed_s);
+        self.show_no_subject_banner = no_subject_detected || is_no_subject(mask);
+        self.segment_elapsed_s = Some(elapsed_s);
         self.stage_timings = vec![StageTiming {
             stage: "segment".to_string(),
-            seconds: result.elapsed_s,
+            seconds: elapsed_s,
         }];
-        self.mask_editor = Some(MaskEditorState::from_source(
-            &result.source_rgb,
-            &result.mask,
-        ));
-        self.segment_result = Some(Arc::new(result));
+        self.clear_sam_state();
+        self.mask_editor = Some(MaskEditorState::from_source(source_rgb, mask));
         self.stage = StageView::MaskEditor;
         self.view_tab = ViewTab::Mask;
         self.busy_task = None;
@@ -1098,11 +1478,24 @@ impl AppState {
         self.progress_pct = None;
         self.current_stage = None;
         self.stage_started_at = None;
+        self.error_banner = None;
         self.status_message = if self.show_no_subject_banner {
             "No clear subject detected. Paint the mask or switch to Full Scene.".to_string()
         } else {
             "Review the subject mask, then click Reconstruct 3D.".to_string()
         };
+    }
+
+    /// Populate mask editor state after Phase 1 BiRefNet segmentation finishes.
+    pub fn apply_segment_result(&mut self, photo_path: PathBuf, result: SegmentResult) {
+        self.apply_mask_editor_state(
+            photo_path,
+            &result.source_rgb,
+            &result.mask,
+            result.no_subject_detected,
+            result.elapsed_s,
+        );
+        self.segment_result = Some(Arc::new(result));
     }
 
     /// Apply a [`WorkerEvent`] emitted by the background worker thread.
@@ -1113,6 +1506,7 @@ impl AppState {
                 all_ready,
                 download_urls,
                 has_unconfigured_urls,
+                auto_download_skipped,
                 models_dir,
                 config_path,
                 compute_device,
@@ -1152,6 +1546,11 @@ impl AppState {
                         };
                     }
                     self.status_message = "All ONNX models verified and ready.".to_string();
+                } else if auto_download_skipped {
+                    self.busy_task = None;
+                    self.cancelling = false;
+                    self.status_message =
+                        "Connected to Python/CUDA bridge (local ONNX models optional).".to_string();
                 } else {
                     self.stage = StageView::ModelSetup;
                     if has_unconfigured_urls {
@@ -1287,6 +1686,7 @@ impl AppState {
                 self.progress_pct = None;
                 self.current_stage = None;
                 self.stage_started_at = None;
+                self.clear_sam_state();
                 if let Some(editor) = &mut self.mask_editor {
                     editor.replace_working_mask(mask);
                     self.update_no_subject_from_editor();
@@ -1309,25 +1709,24 @@ impl AppState {
                 combined_timings.extend(result.timings.iter().cloned());
                 self.stage_timings = combined_timings;
                 let count = result.spv1.count.max(result.packed.splat_count);
+                let free_cam = result.spv1.default_free_camera;
                 let arc_res = Arc::new(result);
+                self.reset_scene_state();
                 if let Some(sel) = self.selected_source_id {
                     if let Some(src) = self.sources.iter_mut().find(|s| s.id == sel) {
                         src.scene = Some(Arc::clone(&arc_res));
-                        src.spv1 = Some(Arc::new(arc_res.spv1.clone()));
+                        src.spv1 = Some(Arc::clone(&arc_res.spv1));
                         src.status = format!("{count} splats");
                     }
                 }
                 self.scene_result = Some(arc_res);
-                self.imported_spv1 = None;
-                self.mask_editor = None;
-                self.segment_result = None;
                 self.scene_id = self.scene_id.wrapping_add(1);
-                self.camera = CameraState::default();
-                self.camera_mode = CameraMode::Framed;
-                self.camera_preview_active = false;
-                self.camera_preview_started_at = None;
+                self.camera_mode = if free_cam {
+                    CameraMode::Free3D
+                } else {
+                    CameraMode::Framed
+                };
                 self.free_camera = self.home_free_camera();
-                self.viewing_photo_in_scene = false;
                 self.stage = StageView::Viewport3D;
                 self.view_tab = ViewTab::Scene;
                 self.busy_task = None;
@@ -1347,28 +1746,29 @@ impl AppState {
                 let count = spv1.count;
                 let free_cam = spv1.default_free_camera;
                 let spv_arc = Arc::new(spv1);
+                self.reset_scene_state();
                 self.imported_spv1 = Some(Arc::clone(&spv_arc));
-                self.scene_result = None;
-                self.hybrid_ui.scene_json_path = None;
-                self.mask_editor = None;
-                self.segment_result = None;
                 self.active_photo_name = name.clone();
                 self.active_photo_path = Some(path.clone());
+                self.active_photo_dims = None;
                 self.preview_photo = None;
+                self.preview_revision = self.preview_revision.wrapping_add(1);
                 self.scene_id = self.scene_id.wrapping_add(1);
-                self.camera = CameraState::default();
-                self.camera_preview_active = false;
-                self.camera_preview_started_at = None;
-                self.free_camera = self.home_free_camera();
                 self.camera_mode = if free_cam {
                     CameraMode::Free3D
                 } else {
                     CameraMode::Framed
                 };
+                self.free_camera = self.home_free_camera();
                 self.view_tab = ViewTab::Scene;
                 self.stage = StageView::Viewport3D;
                 self.busy_task = None;
                 self.progress_pct = None;
+                self.stage_timings.clear();
+                self.segment_elapsed_s = None;
+                self.current_stage = None;
+                self.stage_started_at = None;
+                self.error_banner = None;
                 self.register_source(SourceItem {
                     id: 0,
                     kind: SourceKind::ImportedSplat,
@@ -1381,20 +1781,46 @@ impl AppState {
                     spv1: Some(spv_arc),
                     hybrid_scene_json: None,
                     bridge_job_id: None,
+                    bridge_scene_ref: None,
+                    local_autosave_dir: None,
                     removable: true,
                 });
                 self.status_message = format!("Imported {count} splats.");
             }
-            WorkerEvent::AutosavesListed(list) => {
-                self.autosaves = list;
+            WorkerEvent::SavedScenesListed {
+                entries,
+                include_server,
+            } => {
+                if include_server {
+                    self.autosaves = entries;
+                } else {
+                    let mut merged: Vec<SavedSceneEntry> = self
+                        .autosaves
+                        .iter()
+                        .filter(|e| matches!(e.origin, SavedSceneOrigin::Server { .. }))
+                        .cloned()
+                        .collect();
+                    merged.extend(entries);
+                    merged.sort_by(|a, b| {
+                        saved_at_sort_key(&b.saved_at)
+                            .cmp(&saved_at_sort_key(&a.saved_at))
+                            .then_with(|| b.folder.cmp(&a.folder))
+                    });
+                    self.autosaves = merged;
+                }
             }
             WorkerEvent::AutosaveLoaded {
                 loaded,
                 preview_rgb,
                 spv1,
+                bridge_scene_ref,
+                local_autosave_dir,
+                ai_water_flow_available,
             } => {
                 let spv_arc = spv1.map(Arc::new);
+                let free_cam = spv_arc.as_ref().is_some_and(|s| s.default_free_camera);
                 let has_hyb = loaded.hybrid_scene_json.is_some();
+                self.reset_scene_state();
                 self.active_photo_name = loaded.name.clone();
                 self.active_photo_path = loaded.source_path.clone();
                 self.active_photo_dims = match (loaded.width, loaded.height) {
@@ -1403,28 +1829,34 @@ impl AppState {
                 };
                 self.preview_photo = preview_rgb.clone();
                 self.preview_revision = self.preview_revision.wrapping_add(1);
-                self.scene_result = None;
                 self.imported_spv1 = spv_arc.clone();
                 self.hybrid_ui.scene_json_path = loaded.hybrid_scene_json.clone();
-                self.hybrid_ui.bridge_scene_ref = Some(loaded.folder.clone());
+                self.hybrid_ui.bridge_scene_ref = bridge_scene_ref.clone();
+                self.hybrid_ui.local_autosave_dir = local_autosave_dir.clone();
+                self.hybrid_ui.ai_water_flow_available = ai_water_flow_available;
                 if has_hyb {
                     self.hybrid_ui.needs_reload = true;
                     self.video_source_hybrid = true;
-                } else {
-                    self.video_source_hybrid = false;
                 }
                 self.scene_id = self.scene_id.wrapping_add(1);
-                self.camera = CameraState::default();
                 self.busy_task = None;
                 self.progress_pct = None;
+                self.stage_timings.clear();
+                self.segment_elapsed_s = None;
+                self.current_stage = None;
+                self.stage_started_at = None;
+                self.error_banner = None;
                 self.stage = StageView::Viewport3D;
                 self.view_tab = if has_hyb {
                     ViewTab::Hybrid
                 } else {
                     ViewTab::Scene
                 };
-                self.camera_preview_active = false;
-                self.camera_preview_started_at = None;
+                self.camera_mode = if free_cam {
+                    CameraMode::Free3D
+                } else {
+                    CameraMode::Framed
+                };
                 self.free_camera = self.home_free_camera();
                 self.register_source(SourceItem {
                     id: 0,
@@ -1438,9 +1870,19 @@ impl AppState {
                     spv1: spv_arc,
                     hybrid_scene_json: loaded.hybrid_scene_json,
                     bridge_job_id: None,
+                    bridge_scene_ref,
+                    local_autosave_dir,
                     removable: true,
                 });
                 self.status_message = "Loaded saved scene.".to_string();
+            }
+            WorkerEvent::BridgeSceneRefBound(scene_ref) => {
+                self.hybrid_ui.bridge_scene_ref = Some(scene_ref.clone());
+                if let Some(sel) = self.selected_source_id {
+                    if let Some(src) = self.sources.iter_mut().find(|s| s.id == sel) {
+                        src.bridge_scene_ref = Some(scene_ref);
+                    }
+                }
             }
             WorkerEvent::VideoProgress {
                 done_frames,
@@ -1474,33 +1916,136 @@ impl AppState {
             WorkerEvent::BridgeStatusChecked { url, status } => {
                 if self.bridge_url.trim_end_matches('/') == url.trim_end_matches('/') {
                     self.bridge_status = status;
+                    if self.bridge_ready()
+                        && self.stage == StageView::ModelSetup
+                        && self.busy_task.is_none()
+                    {
+                        self.stage = if self.has_scene() {
+                            StageView::Viewport3D
+                        } else if self.has_mask() {
+                            StageView::MaskEditor
+                        } else {
+                            StageView::Empty
+                        };
+                        self.status_message = "CUDA bridge connected and ready.".to_string();
+                    }
                 }
+            }
+            WorkerEvent::BridgeLayeredSegmentFinished {
+                job_id,
+                photo_path,
+                source_rgb,
+                focal,
+                mask,
+                no_subject_detected,
+                elapsed_s,
+            } => {
+                self.apply_mask_editor_state(
+                    photo_path,
+                    &source_rgb,
+                    &mask,
+                    no_subject_detected,
+                    elapsed_s,
+                );
+                let coverage = compute_coverage(&mask);
+                self.segment_result = Some(Arc::new(SegmentResult {
+                    source_rgb,
+                    focal,
+                    mask,
+                    coverage,
+                    no_subject_detected,
+                    elapsed_s,
+                }));
+                self.bridge_job_id = Some(job_id);
             }
             WorkerEvent::BridgeJobFinished {
                 job_id,
                 spv1,
                 hybrid_scene_json,
                 source_name,
+                stage_timings,
+                ai_water_flow_available,
+                is_full_scene,
             } => {
                 self.busy_task = None;
+                self.cancelling = false;
                 self.progress_pct = None;
+                self.current_stage = None;
+                self.stage_started_at = None;
+                if spv1.is_none() && hybrid_scene_json.is_none() {
+                    self.error_banner = Some(format!(
+                        "CUDA reconstruction for {source_name} returned no scene assets."
+                    ));
+                    self.status_message = "Bridge job returned no scene assets.".to_string();
+                    return;
+                }
+                self.error_banner = None;
+                let seg_s = self.segment_elapsed_s;
+                let spv_arc = spv1.map(Arc::new);
+                let count = spv_arc.as_ref().map(|s| s.count).unwrap_or(0);
+                let free_cam = spv_arc.as_ref().is_some_and(|s| s.default_free_camera);
+                self.reset_scene_state();
                 self.bridge_job_id = Some(job_id.clone());
-                self.imported_spv1 = spv1.map(Arc::new);
-                if let Some(hyb) = hybrid_scene_json {
+                self.imported_spv1 = spv_arc.clone();
+                let mut combined_timings = Vec::new();
+                if !is_full_scene {
+                    if let Some(seg_s) = seg_s {
+                        if !stage_timings.iter().any(|t| t.stage == "segment") {
+                            combined_timings.push(StageTiming {
+                                stage: "segment".to_string(),
+                                seconds: seg_s,
+                            });
+                        }
+                    }
+                }
+                combined_timings.extend(stage_timings);
+                self.stage_timings = combined_timings;
+                if let Some(hyb) = hybrid_scene_json.clone() {
+                    self.hybrid_ui.ai_water_flow_available = ai_water_flow_available;
                     self.hybrid_ui.scene_json_path = Some(hyb);
-                    self.hybrid_ui.bridge_scene_ref = Some(job_id);
+                    self.hybrid_ui.bridge_scene_ref = Some(job_id.clone());
                     self.hybrid_ui.needs_reload = true;
                     self.video_source_hybrid = true;
                     self.view_tab = ViewTab::Hybrid;
                 } else {
                     self.view_tab = ViewTab::Scene;
                 }
+                self.last_pipeline_mode = Some(if is_full_scene {
+                    AppMode::FullScene
+                } else {
+                    AppMode::SubjectFocus
+                });
+                self.last_pipeline_was_bridge_full = is_full_scene;
+                let status = if hybrid_scene_json.is_some() {
+                    "Hybrid".to_string()
+                } else {
+                    format!("{count} splats")
+                };
+                if let Some(sel) = self.selected_source_id {
+                    if let Some(src) = self.sources.iter_mut().find(|s| s.id == sel) {
+                        src.scene = None;
+                        src.spv1 = spv_arc;
+                        src.bridge_scene_ref = hybrid_scene_json.as_ref().map(|_| job_id.clone());
+                        src.local_autosave_dir = None;
+                        src.hybrid_scene_json = hybrid_scene_json;
+                        src.bridge_job_id = Some(job_id);
+                        src.status = status;
+                    }
+                }
                 self.stage = StageView::Viewport3D;
-                self.camera_preview_active = false;
-                self.camera_preview_started_at = None;
+                self.camera_mode = if free_cam {
+                    CameraMode::Free3D
+                } else {
+                    CameraMode::Framed
+                };
                 self.free_camera = self.home_free_camera();
                 self.scene_id = self.scene_id.wrapping_add(1);
                 self.status_message = format!("CUDA reconstruction ready for {source_name}.");
+            }
+            WorkerEvent::BridgeEffectsMetaLoaded {
+                ai_water_flow_available,
+            } => {
+                self.hybrid_ui.ai_water_flow_available = Some(ai_water_flow_available);
             }
             WorkerEvent::SamMaskReady(mask) => {
                 self.sam_busy = false;
@@ -1511,24 +2056,74 @@ impl AppState {
                             .to_string();
                 }
             }
+            WorkerEvent::SamInstanceMaskReady { index, mask } => {
+                self.sam_instance_masks.insert(index, mask);
+                self.sam_pending_fetches = self.sam_pending_fetches.saturating_sub(1);
+                if self.sam_pending_fetches == 0 {
+                    self.sam_busy = false;
+                }
+                if self.selected_instance_ids.contains(&index) {
+                    if let Some(editor) = &mut self.mask_editor {
+                        let masks: Vec<&GrayImage> = self
+                            .selected_instance_ids
+                            .iter()
+                            .filter_map(|id| self.sam_instance_masks.get(id))
+                            .collect();
+                        if !masks.is_empty() {
+                            let union = union_masks(&masks, editor.width(), editor.height());
+                            editor.set_sam_preview(union);
+                            self.status_message = format!(
+                                "SAM 3 selection ready ({} instance(s)) — hover & choose Add / Remove / Replace.",
+                                masks.len()
+                            );
+                        }
+                    }
+                }
+            }
             WorkerEvent::SamTextResults(instances) => {
-                self.sam_busy = false;
-                self.sam_instances = instances;
+                self.sam_instance_masks.clear();
                 self.selected_instance_ids.clear();
+                self.sam_instances = instances;
+                if let Some(first) = self.sam_instances.first() {
+                    self.selected_instance_ids.push(first.index);
+                    // Keep sam_busy true while the worker eagerly fetches the first instance mask.
+                    self.sam_pending_fetches = 1;
+                    self.sam_busy = true;
+                } else {
+                    self.sam_pending_fetches = 0;
+                    self.sam_busy = false;
+                }
+                if let Some(editor) = &mut self.mask_editor {
+                    editor.clear_sam_preview();
+                }
                 self.status_message =
                     format!("Found {} SAM 3 instances.", self.sam_instances.len());
             }
-            WorkerEvent::BridgeEffectsUpdated(fx) => {
-                self.hybrid_ui.effects = fx;
+            WorkerEvent::BridgeEffectsUpdated { effects, done_busy } => {
+                self.hybrid_ui.effects = effects;
+                if done_busy {
+                    self.busy_task = None;
+                    self.cancelling = false;
+                    self.progress_pct = None;
+                }
                 self.status_message = "Scene effects updated.".to_string();
             }
-            WorkerEvent::BridgeHybridReloadNeeded => {
+            WorkerEvent::BridgeHybridReloadNeeded { done_busy } => {
                 self.hybrid_ui.needs_reload = true;
+                if done_busy {
+                    self.busy_task = None;
+                    self.cancelling = false;
+                    self.progress_pct = None;
+                }
                 self.status_message = "Hybrid scene updated — reloading…".to_string();
+            }
+            WorkerEvent::LocalFlowMapSaved => {
+                self.hybrid_ui.flow_map_rev = self.hybrid_ui.flow_map_rev.wrapping_add(1);
             }
             WorkerEvent::TaskCancelled(task) => {
                 self.busy_task = None;
                 self.biref_busy = false;
+                self.sam_pending_fetches = 0;
                 self.sam_busy = false;
                 self.cancelling = false;
                 self.progress_pct = None;
@@ -1539,7 +2134,22 @@ impl AppState {
                 self.download_speed_bps = None;
                 self.download_eta_s = None;
                 self.download_sample = None;
-                self.info_banner = Some("Operation cancelled.".to_string());
+                let is_job_task = matches!(
+                    task,
+                    ActiveTask::Segmenting | ActiveTask::Reconstructing | ActiveTask::BridgeJob
+                );
+                let had_bridge_job = self.bridge_job_id.is_some();
+                if is_job_task {
+                    self.bridge_job_id = None;
+                }
+                self.info_banner = Some(
+                    if is_job_task && had_bridge_job && self.mask_editor.is_some() {
+                        "Cancelled server job — click Generate or Reconstruct to start a new job."
+                            .to_string()
+                    } else {
+                        "Operation cancelled.".to_string()
+                    },
+                );
                 self.status_message = "Cancelled.".to_string();
                 self.restore_stage_after_abort(task);
             }
@@ -1550,6 +2160,7 @@ impl AppState {
             } => {
                 self.busy_task = None;
                 self.biref_busy = false;
+                self.sam_pending_fetches = 0;
                 self.sam_busy = false;
                 self.cancelling = false;
                 self.progress_pct = None;
@@ -1623,26 +2234,30 @@ impl AppState {
             ActiveTask::Segmenting => {
                 self.stage = StageView::Empty;
             }
-            ActiveTask::RefiningEdges | ActiveTask::ExportingFocusPng => {
+            ActiveTask::BridgeJob
+            | ActiveTask::Reconstructing
+            | ActiveTask::RefiningEdges
+            | ActiveTask::ExportingFocusPng => {
                 if self.mask_editor.is_some() {
                     self.stage = StageView::MaskEditor;
-                }
-            }
-            ActiveTask::Reconstructing => {
-                if self.mode == AppMode::SubjectFocus && self.mask_editor.is_some() {
-                    self.stage = StageView::MaskEditor;
-                } else if self.has_scene() {
-                    self.stage = StageView::Viewport3D;
-                } else {
-                    self.stage = StageView::Empty;
+                    self.view_tab = ViewTab::Mask;
+                    if self.mode == AppMode::SubjectFocus {
+                        self.last_pipeline_mode = Some(AppMode::SubjectFocus);
+                        self.last_pipeline_was_bridge_full = false;
+                    }
+                } else if matches!(task, ActiveTask::BridgeJob | ActiveTask::Reconstructing) {
+                    if self.has_scene() {
+                        self.stage = StageView::Viewport3D;
+                    } else {
+                        self.stage = StageView::Empty;
+                    }
                 }
             }
             ActiveTask::ExportingSplat
             | ActiveTask::ExportingPly
             | ActiveTask::ExportingMp4
             | ActiveTask::ImportingScene
-            | ActiveTask::LoadingAutosave
-            | ActiveTask::BridgeJob => {
+            | ActiveTask::LoadingAutosave => {
                 if self.has_scene() {
                     self.stage = StageView::Viewport3D;
                 }
@@ -1681,11 +2296,101 @@ impl AppState {
     }
 }
 
+/// Resolve whether MP4 export should render the Hybrid 3D scene or the 3D Splat scene.
+///
+/// Honors `state.video_source_hybrid` when both sources are available, and safely falls back
+/// to whichever source exists when only one is loaded.
+pub fn resolve_export_uses_hybrid(state: &AppState) -> bool {
+    match (state.has_hybrid(), state.active_spv1().is_some()) {
+        (true, true) => state.video_source_hybrid,
+        (true, false) => true,
+        (false, _) => false,
+    }
+}
+
+/// Apply a guarded Hybrid display shortcut (`M`/`S`/`H`) to the currently selected item.
+///
+/// Enforces `item.has_mesh` for [`ObjectDisplayMode::Mesh`] and `item.has_splat` for
+/// [`ObjectDisplayMode::Splat`]; [`ObjectDisplayMode::Off`] is always allowed. When the
+/// display mode changes on a bridge-backed scene (`bridge_scene_ref.is_some()`), returns
+/// a [`WorkerCommand::BridgePatchPropsVisibility`] command for synchronization.
+pub fn apply_hybrid_display_shortcut(
+    state: &mut AppState,
+    mode: ObjectDisplayMode,
+) -> Option<WorkerCommand> {
+    let sel_id = state.hybrid_ui.selected_id.clone()?;
+    let item = state
+        .hybrid_ui
+        .items
+        .iter_mut()
+        .find(|it| it.id == sel_id)?;
+    let allowed = match mode {
+        ObjectDisplayMode::Mesh => item.has_mesh,
+        ObjectDisplayMode::Splat => item.has_splat,
+        ObjectDisplayMode::Off => true,
+    };
+    if !allowed || item.display == mode {
+        return None;
+    }
+    item.display = mode;
+    let mut updates = HashMap::new();
+    updates.insert(sel_id, mode.as_str().to_string());
+    state.hybrid_ui.bridge_scene_ref.as_ref().map(|sref| {
+        WorkerCommand::BridgePatchPropsVisibility {
+            url: state.bridge_url.clone(),
+            scene_ref: sref.clone(),
+            updates,
+        }
+    })
+}
+
 fn initial_execution_device(device: ComputeDevice) -> ExecutionDevice {
     match device {
         ComputeDevice::Auto => ExecutionDevice::platform_default(),
         ComputeDevice::Cpu => ExecutionDevice::CpuForced,
     }
+}
+
+/// Return `true` when `path` carries a supported raster photo extension (case-insensitive).
+pub fn is_supported_image_path(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "jpg"
+            | "jpeg"
+            | "jpe"
+            | "jfif"
+            | "png"
+            | "webp"
+            | "bmp"
+            | "gif"
+            | "tif"
+            | "tiff"
+            | "ico"
+            | "tga"
+            | "qoi"
+            | "pnm"
+            | "ppm"
+            | "pgm"
+            | "pbm"
+            | "heic"
+            | "heif"
+            | "avif"
+            | "jp2"
+    )
+}
+
+/// Return `true` when `path` is a directory containing an autosave or standalone Hybrid bundle.
+pub fn is_autosave_or_hybrid_dir(path: &Path) -> bool {
+    if !path.is_dir() {
+        return false;
+    }
+    ["scene.spv1", "scene.splat", "scene.ply", "scene.json"]
+        .iter()
+        .any(|name| path.join(name).exists())
+        || path.join("hybrid").join("scene.json").exists()
 }
 
 fn friendly_stage_label(stage: &str) -> &'static str {
@@ -1699,6 +2404,105 @@ fn friendly_stage_label(stage: &str) -> &'static str {
         "pack" => "Packing 3D splats…",
         "prepare" => "Preparing image…",
         "predict" => "Estimating depth and 3D geometry…",
+        "upload" => "Uploading photo to CUDA bridge…",
+        "queue" => "Waiting in CUDA bridge queue…",
+        "objects" => "Detecting 3D objects…",
+        "geometry" => "Estimating 3D geometry…",
+        "warm_fit" => "Warm-fitting 3DGS…",
+        "refine" => "Refining views with tiled Difix…",
+        "preview" => "Packing preview scene…",
         _ => "Processing…",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+
+    use splat_core::{convert_packed_splat_to_spv1, pack_scene};
+
+    use super::*;
+
+    fn make_world_spv1(z_base: f32) -> Spv1Scene {
+        let mut positions = vec![[0.0_f32, 0.0, z_base]; 99];
+        for (i, p) in positions.iter_mut().enumerate() {
+            p[0] = ((i % 10) as f32 - 4.5) * 0.2;
+            p[1] = ((i / 10) as f32 - 4.5) * 0.2;
+        }
+        positions.push([0.0, 0.0, 10_000.0]);
+        let g = Gaussians3D {
+            means: positions,
+            scales: vec![[0.05, 0.05, 0.05]; 100],
+            quats: vec![[1.0, 0.0, 0.0, 0.0]; 100],
+            colors_lin: vec![[0.5, 0.5, 0.5]; 100],
+            opacities: vec![0.9; 100],
+        };
+        let packed = pack_scene(&g, 100, (1.0, 1.0), (512, 512, 512.0));
+        let mut spv = convert_packed_splat_to_spv1(&packed).unwrap();
+        spv.default_free_camera = true;
+        spv
+    }
+
+    #[test]
+    fn test_home_free_camera_caches_world_framing_and_skips_when_overridden() {
+        let mut state = AppState::new();
+        state.view_tab = ViewTab::Scene;
+
+        // 1. Both overrides present: world_framing() is never called.
+        let mut overridden = make_world_spv1(2.0);
+        overridden.focus_center = Some([1.0, -2.0, 4.0]);
+        overridden.orbit_distance = Some(7.5);
+        state.imported_spv1 = Some(Arc::new(overridden));
+        for _ in 0..3 {
+            let home = state.home_free_camera();
+            assert_eq!(home.target, [1.0, -2.0, 4.0]);
+            assert!((home.distance - 7.5).abs() < 1e-4);
+        }
+        assert_eq!(state.world_framing_computes.load(Ordering::Relaxed), 0);
+
+        // 2. Missing metadata: computes once and reuses cache across repeated calls.
+        let raw = make_world_spv1(2.0);
+        let (expected_center, expected_dist) = raw.world_framing();
+        state.imported_spv1 = Some(Arc::new(raw));
+        for _ in 0..5 {
+            let home = state.home_free_camera();
+            assert_eq!(home.target, expected_center);
+            assert!((home.distance - expected_dist).abs() < 1e-4);
+        }
+        assert_eq!(state.world_framing_computes.load(Ordering::Relaxed), 1);
+
+        // 3. Replacing Arc<Spv1Scene> even without bumping scene_id invalidates cache.
+        let raw_shifted = make_world_spv1(6.0);
+        let (shifted_center, shifted_dist) = raw_shifted.world_framing();
+        state.imported_spv1 = Some(Arc::new(raw_shifted));
+        let home_shifted = state.home_free_camera();
+        assert_eq!(home_shifted.target, shifted_center);
+        assert!((home_shifted.distance - shifted_dist).abs() < 1e-4);
+        assert_eq!(state.world_framing_computes.load(Ordering::Relaxed), 2);
+        let _ = state.home_free_camera();
+        assert_eq!(state.world_framing_computes.load(Ordering::Relaxed), 2);
+
+        // 4. Partial override computes once and reuses cached fallback for missing field.
+        let mut partial = make_world_spv1(3.0);
+        partial.focus_center = Some([0.5, 0.5, 3.0]);
+        let (_, partial_dist) = partial.world_framing();
+        state.imported_spv1 = Some(Arc::new(partial));
+        let h1 = state.home_free_camera();
+        let h2 = state.home_free_camera();
+        assert_eq!(h1.target, [0.5, 0.5, 3.0]);
+        assert!((h1.distance - partial_dist).abs() < 1e-4);
+        assert_eq!(h1, h2);
+        assert_eq!(state.world_framing_computes.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn test_local_flow_map_saved_increments_flow_map_rev() {
+        let mut state = AppState::new();
+        assert_eq!(state.hybrid_ui.flow_map_rev, 0);
+        state.handle_worker_event(WorkerEvent::LocalFlowMapSaved);
+        assert_eq!(state.hybrid_ui.flow_map_rev, 1);
+        state.hybrid_ui.flow_map_rev = u64::MAX;
+        state.handle_worker_event(WorkerEvent::LocalFlowMapSaved);
+        assert_eq!(state.hybrid_ui.flow_map_rev, 0);
     }
 }

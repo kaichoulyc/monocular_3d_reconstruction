@@ -4,10 +4,13 @@ struct Uniforms {
     world_to_camera_c2: vec4<f32>,
     camera_pos_and_focal: vec4<f32>,
     frame_and_pan: vec4<f32>,
-    params: vec4<f32>,    // x=ewa_filter, y=use_mip_comp, z=near_plane, w=sh_degree
-    sh_scales: vec4<f32>, // xyz=scales for bands 1..3, w=time_rad
-    fx_params: vec4<f32>, // x=water_amp, y=water_speed, z=light_boost, w=light_count
-    depth_proj: vec4<f32>, // x=far/(far-near), y=-(far*near)/(far-near), z=use_proj_z, w=0
+    params: vec4<f32>,       // x=ewa_filter, y=use_mip_comp, z=near_plane, w=sh_degree
+    sh_scales: vec4<f32>,    // xyz=scales for bands 1..3, w=time_rad
+    fx_params: vec4<f32>,    // x=unused, y=unused, z=light_boost, w=light_count
+    depth_proj: vec4<f32>,   // x=far/(far-near), y=-(far*near)/(far-near), z=use_proj_z, w=target_is_srgb
+    water_params: vec4<f32>, // x=enabled, y=mode (0=calm_lake,1=rippling_river,2=waterfall_cascade), z=speed, w=amp
+    water_extra: vec4<f32>,  // x=advection_blend, y=shimmer, z=loop_duration_s, w=time_s
+    water_cam: vec4<f32>,    // x=focal_px, y=img_w, z=img_h, w=0
 };
 
 struct DynLight {
@@ -22,6 +25,9 @@ struct DynLight {
 @group(0) @binding(4) var<storage, read> sh1_buf: array<vec4<u32>>;
 @group(0) @binding(5) var<storage, read> sh2_buf: array<vec4<u32>>;
 @group(0) @binding(6) var<storage, read> lights_buf: array<DynLight>;
+@group(0) @binding(7) var<storage, read> layer_flags_buf: array<u32>;
+@group(0) @binding(8) var flow_tex: texture_2d<f32>;
+@group(0) @binding(9) var flow_samp: sampler;
 
 struct SplatInstance {
     @builtin(vertex_index) vertex_index: u32,
@@ -144,13 +150,111 @@ fn eval_sh_rest(idx: u32, sh_deg: u32, dir: vec3<f32>) -> vec3<f32> {
 @vertex
 fn vs_main(in: SplatInstance) -> VertexOutput {
     let idx = in.sort_index;
+    let layer_flag = layer_flags_buf[min(idx, arrayLength(&layer_flags_buf) - 1u)];
     let pos_alpha = pos_alpha_buf[idx];
     var world_pos = pos_alpha.xyz;
 
-    // Optional subtle periodic water wave offset when active in Hybrid 3D.
-    if u.fx_params.x > 0.001 && world_pos.y > 0.0 {
-        let phase = u.sh_scales.w * u.fx_params.y;
-        world_pos.y += sin(world_pos.x * 1.4 + world_pos.z * 0.9 + phase) * (u.fx_params.x * 0.025);
+    // Image-UV masked water animation matching splatEffectsDyno.js:116-198.
+    // layer_flag: 0=street/phase-A (phase 0.0), 1=object splat (skip water), 2=phase-B waterfall (phase 0.5).
+    let is_water_layer = layer_flag == 0u || layer_flag == 2u;
+    let is_phase_b = layer_flag == 2u;
+    let phase_offset = select(0.0, 0.5, is_phase_b);
+    let water_enabled = u.water_params.x > 0.5;
+    let water_mode = u32(u.water_params.y + 0.5);
+
+    var water_alpha_mul = 1.0;
+    var water_w_mask = 0.0;
+    var water_glint_kind = 0u; // 0=none, 1=calm_lake, 2=rippling_river, 3=waterfall_foam
+    var water_shimmer = 0.0;
+    var water_wave_a = 0.0;
+    var water_wave_b = 0.0;
+    var water_foam_boost = 0.0;
+
+    if is_water_layer {
+        let fx_z = max(world_pos.z, 0.001);
+        let fx_focal = max(u.water_cam.x, 1.0);
+        let fx_img_w = max(u.water_cam.y, 1.0);
+        let fx_img_h = max(u.water_cam.z, 1.0);
+        let fx_uv = vec2<f32>(
+            (world_pos.x / fx_z) * (fx_focal / fx_img_w) + 0.5,
+            (world_pos.y / fx_z) * (fx_focal / fx_img_h) + 0.5,
+        );
+        let fx_in_img = world_pos.z > 0.05
+            && fx_uv.x >= 0.0 && fx_uv.x <= 1.0
+            && fx_uv.y >= 0.0 && fx_uv.y <= 1.0;
+
+        if water_enabled && fx_in_img {
+            let flow_sample = textureSampleLevel(flow_tex, flow_samp, fx_uv, 0.0);
+            let w_mask = flow_sample.a;
+            if w_mask > 0.02 {
+                if is_phase_b && water_mode != 2u {
+                    water_alpha_mul = 0.0;
+                } else {
+                    water_w_mask = w_mask;
+                    let dur = max(u.water_extra.z, 0.5);
+                    let omega = 6.2831853 / dur;
+                    let t = u.water_extra.w;
+                    let spd = max(u.water_params.z, 0.0);
+                    let cycles = max(1.0, round(spd));
+                    let amp = u.water_params.w;
+                    let adv_blend = u.water_extra.x;
+                    let shimmer = u.water_extra.y;
+                    let f_vec = flow_sample.rg * 2.0 - vec2<f32>(1.0, 1.0);
+                    let turb = flow_sample.b;
+                    let px_scale = fx_z / fx_focal;
+
+                    if water_mode == 0u {
+                        // Calm lake: reflection-preserving horizontal ripples + glint
+                        let wave = sin(fx_uv.y * 120.0 - omega * t * cycles + fx_uv.x * 18.0);
+                        let wave2 = cos(fx_uv.x * 55.0 + omega * t * cycles - fx_uv.y * 40.0);
+                        world_pos.x += wave * amp * px_scale * 6.0 * w_mask;
+                        world_pos.y += wave2 * amp * px_scale * 2.2 * w_mask;
+                        water_glint_kind = 1u;
+                        water_shimmer = shimmer;
+                        water_wave_a = wave;
+                        water_wave_b = wave2;
+                    } else if water_mode == 1u {
+                        // Rippling river: directional Gerstner ripples + gentle drift
+                        let dir_phase = dot(
+                            fx_uv * vec2<f32>(75.0, 110.0),
+                            normalize(f_vec + vec2<f32>(0.001, 0.0)),
+                        );
+                        let r1 = sin(dir_phase - omega * t * cycles);
+                        let r2 = cos(fx_uv.x * 90.0 + fx_uv.y * 65.0 - omega * t * 2.0 * cycles);
+                        world_pos.x += (f_vec.x * r1 * 0.6 + r2 * 0.4) * amp * px_scale * 9.0 * w_mask;
+                        world_pos.y += (r1 * 0.5 + f_vec.y * r2 * 0.5) * amp * px_scale * 5.0 * w_mask;
+                        water_glint_kind = 2u;
+                        water_shimmer = shimmer;
+                        water_wave_a = r1;
+                    } else {
+                        // Waterfall cascade: dual-phase cyclic Eulerian advection
+                        let phi = fract(t * cycles / dur + phase_offset);
+                        let fade = 1.0 - abs(2.0 * phi - 1.0);
+                        let adv_px = (18.0 + 36.0 * amp) * (1.0 + 0.5 * turb);
+                        let disp_uv = f_vec * (phi - 0.5) * adv_px * px_scale;
+                        world_pos.x += disp_uv.x * w_mask;
+                        world_pos.y += disp_uv.y * w_mask;
+                        let wob = sin(fx_uv.x * 140.0 + fx_uv.y * 90.0 - omega * t * cycles * 2.0);
+                        world_pos.x += wob * px_scale * 3.0 * turb * amp * w_mask;
+                        if is_phase_b {
+                            water_alpha_mul = fade * adv_blend * w_mask;
+                        } else {
+                            water_alpha_mul = mix(1.0, fade, adv_blend * w_mask);
+                        }
+                        water_glint_kind = 3u;
+                        water_foam_boost = max(0.0, wob) * turb * shimmer * 0.18 * w_mask;
+                    }
+                }
+            } else if is_phase_b {
+                water_alpha_mul = 0.0;
+            }
+        } else if is_phase_b {
+            water_alpha_mul = 0.0;
+        }
+    }
+
+    if water_alpha_mul < (1.0 / 255.0) {
+        return cull_vertex();
     }
 
     let world_to_camera = mat3x3<f32>(
@@ -207,7 +311,7 @@ fn vs_main(in: SplatInstance) -> VertexOutput {
     let det_blur = max(a * d - b * b, 1e-6);
     let comp = select(1.0, sqrt(clamp(det_orig / det_blur, 0.0, 1.0)), use_mip_comp > 0.5);
 
-    let eff_alpha = pos_alpha.w * comp;
+    let eff_alpha = pos_alpha.w * comp * water_alpha_mul;
     if eff_alpha < (1.0 / 255.0) {
         return cull_vertex();
     }
@@ -250,6 +354,18 @@ fn vs_main(in: SplatInstance) -> VertexOutput {
         rgb += eval_sh_rest(idx, sh_deg, dir);
     }
 
+    if water_glint_kind == 1u {
+        let lum = dot(rgb, vec3<f32>(0.299, 0.587, 0.114));
+        let glint = smoothstep(0.45, 0.92, lum) * max(0.0, water_wave_a * water_wave_b);
+        rgb += vec3<f32>(glint * water_shimmer * 0.25 * water_w_mask);
+    } else if water_glint_kind == 2u {
+        let lum = dot(rgb, vec3<f32>(0.299, 0.587, 0.114));
+        let glint = smoothstep(0.42, 0.95, lum) * max(0.0, water_wave_a);
+        rgb += vec3<f32>(glint * water_shimmer * 0.30 * water_w_mask);
+    } else if water_glint_kind == 3u {
+        rgb += vec3<f32>(water_foam_boost);
+    }
+
     // Dynamic light emissive glow modulation matching splatEffectsDyno.js (dual-lobe highlight-preserving bounce).
     let light_count = u32(u.fx_params.w + 0.5);
     if light_count > 0u {
@@ -283,6 +399,13 @@ fn vs_main(in: SplatInstance) -> VertexOutput {
     return out;
 }
 
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    let s = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    let low = s / 12.92;
+    let high = pow((s + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
+    return select(high, low, s <= vec3<f32>(0.04045));
+}
+
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let r2 = dot(in.local, in.local);
@@ -293,5 +416,6 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     if alpha < (1.0 / 255.0) {
         discard;
     }
-    return vec4<f32>(in.color.rgb * alpha, alpha);
+    let rgb = select(in.color.rgb, srgb_to_linear(in.color.rgb), u.depth_proj.w > 0.5);
+    return vec4<f32>(rgb * alpha, alpha);
 }

@@ -134,11 +134,16 @@ pub struct SortResult {
     pub camera_pos: [f32; 3],
 }
 
+type WakeCallback = Arc<dyn Fn() + Send + Sync>;
+
 struct SharedSortState {
     positions: Arc<Vec<[f32; 3]>>,
     generation: u64,
     pending: Option<SortRequest>,
+    in_flight: bool,
+    in_flight_gen: Option<u64>,
     result: Option<SortResult>,
+    wake_callback: Option<WakeCallback>,
     shutdown: bool,
 }
 
@@ -156,7 +161,10 @@ impl AsyncSplatSorter {
                 positions: Arc::new(Vec::new()),
                 generation: 0,
                 pending: None,
+                in_flight: false,
+                in_flight_gen: None,
                 result: None,
+                wake_callback: None,
                 shutdown: false,
             }),
             Condvar::new(),
@@ -177,6 +185,8 @@ impl AsyncSplatSorter {
                             break;
                         }
                         let req = guard.pending.take().expect("pending checked");
+                        guard.in_flight = true;
+                        guard.in_flight_gen = Some(req.generation);
                         (req, Arc::clone(&guard.positions))
                     };
                     let mut out = Vec::with_capacity(positions.len());
@@ -187,15 +197,25 @@ impl AsyncSplatSorter {
                         &mut scratch,
                         &mut out,
                     );
-                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    if guard.generation == req.generation {
-                        guard.result = Some(SortResult {
-                            generation: req.generation,
-                            visible_count,
-                            indices: out,
-                            view_dir: req.view_dir,
-                            camera_pos: req.camera_pos,
-                        });
+                    let wake_cb = {
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.in_flight = false;
+                        guard.in_flight_gen = None;
+                        if guard.generation == req.generation {
+                            guard.result = Some(SortResult {
+                                generation: req.generation,
+                                visible_count,
+                                indices: out,
+                                view_dir: req.view_dir,
+                                camera_pos: req.camera_pos,
+                            });
+                            guard.wake_callback.clone()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(cb) = wake_cb {
+                        cb();
                     }
                 }
             })
@@ -204,6 +224,21 @@ impl AsyncSplatSorter {
             shared,
             join_handle: Some(join_handle),
         }
+    }
+
+    /// Register a callback invoked (outside the mutex) when a sort for the active generation finishes.
+    pub fn set_wake_callback(&self, cb: Option<Arc<dyn Fn() + Send + Sync>>) {
+        let (lock, _) = &*self.shared;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.wake_callback = cb;
+    }
+
+    /// Return `true` while a sort for the active generation is queued or running.
+    pub fn is_in_flight(&self) -> bool {
+        let (lock, _) = &*self.shared;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        (guard.in_flight && guard.in_flight_gen == Some(guard.generation))
+            || guard.pending.is_some()
     }
 
     /// Replace the active scene position array and bump `generation`.

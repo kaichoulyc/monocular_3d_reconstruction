@@ -267,7 +267,7 @@ fn test_reconstruct_cancel_and_media_feature_pack_error_recovery() {
         mode: AppMode::SubjectFocus,
         result: SceneResult {
             packed,
-            spv1,
+            spv1: Arc::new(spv1),
             merged: g,
             timings: Vec::new(),
             device: ExecutionDevice::DirectMl,
@@ -605,7 +605,7 @@ fn test_switch_to_full_and_scene_finished_clear_mask_editor_and_segment() {
         mode: AppMode::SubjectFocus,
         result: SceneResult {
             packed,
-            spv1,
+            spv1: Arc::new(spv1),
             merged: g,
             timings: Vec::new(),
             device: ExecutionDevice::DirectMl,
@@ -648,6 +648,7 @@ fn test_download_cancel_updates_status_message_and_placeholder_allows_retry() {
         all_ready: false,
         download_urls: Vec::new(),
         has_unconfigured_urls: true,
+        auto_download_skipped: false,
         models_dir: PathBuf::from("models"),
         config_path: PathBuf::from("config.json"),
         compute_device: ComputeDevice::Auto,
@@ -669,7 +670,12 @@ fn test_download_cancel_updates_status_message_and_placeholder_allows_retry() {
     let cmd = state
         .retry_model_check_command()
         .expect("retry_model_check_command must queue CheckOrDownloadModels");
-    assert!(matches!(cmd, WorkerCommand::CheckOrDownloadModels));
+    assert!(matches!(
+        cmd,
+        WorkerCommand::CheckOrDownloadModels {
+            skip_auto_download_if_bridge_ready: false
+        }
+    ));
     assert_eq!(state.busy_task, Some(ActiveTask::CheckingModels));
     assert!(!state.can_toggle_model_setup());
 
@@ -703,6 +709,7 @@ fn test_download_cancel_updates_status_message_and_placeholder_allows_retry() {
         all_ready: true,
         download_urls: Vec::new(),
         has_unconfigured_urls: false,
+        auto_download_skipped: false,
         models_dir: PathBuf::from("models"),
         config_path: PathBuf::from("config.json"),
         compute_device: ComputeDevice::Auto,
@@ -761,6 +768,7 @@ fn test_manual_compute_device_selection_propagates_to_commands_and_config_events
         all_ready: true,
         download_urls: Vec::new(),
         has_unconfigured_urls: false,
+        auto_download_skipped: false,
         models_dir: PathBuf::from("models"),
         config_path: PathBuf::from("config.json"),
         compute_device: ComputeDevice::Cpu,
@@ -1052,4 +1060,2420 @@ fn test_home_free_camera_uses_telephoto_spv1_and_hybrid_metadata() {
     let hyb_home = state.home_free_camera();
     assert!((hyb_home.distance - 93.8353).abs() < 1e-3);
     assert!((hyb_home.fov_deg - 18.612).abs() < 1e-3);
+}
+
+fn make_dummy_scene_result() -> Arc<SceneResult> {
+    let g = Gaussians3D {
+        means: vec![[0.0, 0.0, 2.0]],
+        scales: vec![[0.1, 0.1, 0.02]],
+        quats: vec![[1.0, 0.0, 0.0, 0.0]],
+        colors_lin: vec![[0.8, 0.2, 0.2]],
+        opacities: vec![0.95],
+    };
+    let packed = pack_scene(&g, 100, (1.0, 1.0), (32, 24, 400.0));
+    let spv1 = Arc::new(convert_packed_splat_to_spv1(&packed).unwrap());
+    Arc::new(SceneResult {
+        packed,
+        spv1,
+        merged: g,
+        timings: Vec::new(),
+        device: ExecutionDevice::DirectMl,
+    })
+}
+
+#[test]
+fn test_active_spv1_returns_same_arc_without_cloning() {
+    let mut state = AppState::default();
+    state.scene_result = Some(make_dummy_scene_result());
+    let a = state.active_spv1().expect("spv1 present");
+    let b = state.active_spv1().expect("spv1 present");
+    assert!(std::sync::Arc::ptr_eq(&a, &b));
+}
+
+#[test]
+fn test_home_free_camera_uses_world_framing_and_metadata_overrides() {
+    let mut positions = vec![[0.0_f32, 0.0, 2.0]; 99];
+    for (i, p) in positions.iter_mut().enumerate() {
+        p[0] = ((i % 10) as f32 - 4.5) * 0.2;
+        p[1] = ((i / 10) as f32 - 4.5) * 0.2;
+    }
+    positions.push([0.0, 0.0, 10_000.0]);
+    let g = Gaussians3D {
+        means: positions,
+        scales: vec![[0.05, 0.05, 0.05]; 100],
+        quats: vec![[1.0, 0.0, 0.0, 0.0]; 100],
+        colors_lin: vec![[0.5, 0.5, 0.5]; 100],
+        opacities: vec![0.9; 100],
+    };
+    let packed = pack_scene(&g, 100, (1.0, 1.0), (512, 512, 512.0));
+    let mut spv = convert_packed_splat_to_spv1(&packed).unwrap();
+    spv.default_free_camera = true;
+    let (expected_center, expected_dist) = spv.world_framing();
+
+    let mut state = AppState::new();
+    state.imported_spv1 = Some(Arc::new(spv));
+    state.view_tab = ViewTab::Scene;
+
+    let home = state.home_free_camera();
+    assert_eq!(home.target, expected_center);
+    assert!((home.distance - expected_dist).abs() < 1e-4);
+    assert!((home.target[2] - 2.0).abs() < 0.5 && home.distance < 10.0);
+
+    // Explicit focus_center / orbit_distance override geometry-derived framing.
+    let mut overridden = (*state.imported_spv1.as_ref().unwrap().as_ref()).clone();
+    overridden.focus_center = Some([1.0, -2.0, 4.0]);
+    overridden.orbit_distance = Some(7.5);
+    state.imported_spv1 = Some(Arc::new(overridden));
+
+    let home_ov = state.home_free_camera();
+    assert_eq!(home_ov.target, [1.0, -2.0, 4.0]);
+    assert!((home_ov.distance - 7.5).abs() < 1e-4);
+
+    // Partial overrides preserve the outlier-resistant framing for whichever field is absent.
+    let mut target_only = (*state.imported_spv1.as_ref().unwrap().as_ref()).clone();
+    target_only.focus_center = Some([0.25, -0.5, 2.0]);
+    target_only.orbit_distance = None;
+    let (_, expected_partial_dist) = target_only.world_framing();
+    state.imported_spv1 = Some(Arc::new(target_only));
+    let home_t = state.home_free_camera();
+    assert_eq!(home_t.target, [0.25, -0.5, 2.0]);
+    assert!((home_t.distance - expected_partial_dist).abs() < 1e-4);
+    assert_eq!(home_t, state.home_free_camera());
+
+    let mut dist_only = (*state.imported_spv1.as_ref().unwrap().as_ref()).clone();
+    dist_only.focus_center = None;
+    dist_only.orbit_distance = Some(4.5);
+    let (expected_partial_center, _) = dist_only.world_framing();
+    state.imported_spv1 = Some(Arc::new(dist_only));
+    let home_d = state.home_free_camera();
+    assert_eq!(home_d.target, expected_partial_center);
+    assert!((home_d.distance - 4.5).abs() < 1e-4);
+    assert_eq!(home_d, state.home_free_camera());
+}
+
+#[test]
+fn test_compare_overlay_rect_height_fits_hybrid_on_portrait_viewport() {
+    use splat_app::ui::viewport_stage::{compare_overlay_rect, framed_photo_rect};
+    use splat_render::{CameraMode, CameraState};
+
+    let vp = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(400.0, 900.0));
+    let rect = compare_overlay_rect(
+        vp,
+        1600,
+        900,
+        CameraMode::Free3D,
+        &CameraState::default(),
+        true,
+    );
+    assert!(
+        (rect.height() - 900.0).abs() < 0.5,
+        "expected height-fit 900px, got {}",
+        rect.height()
+    );
+    assert!(
+        (rect.width() - 1600.0).abs() < 0.5,
+        "expected aspect-preserved 1600px, got {}",
+        rect.width()
+    );
+
+    // Splat Free 3D uses contain-fit matching SplatRenderer's unified focal.
+    let free_rect = compare_overlay_rect(
+        vp,
+        1600,
+        900,
+        CameraMode::Free3D,
+        &CameraState::default(),
+        false,
+    );
+    let base_fit = framed_photo_rect(vp, 1600, 900);
+    assert!((free_rect.width() - 400.0).abs() < 0.5);
+    assert!((free_rect.height() - 225.0).abs() < 0.5);
+    assert_eq!(free_rect, base_fit);
+
+    // Splat Framed applies zoom and pan relative to framed_photo_rect.
+    let zoomed_cam = CameraState {
+        yaw: 0.0,
+        pitch: 0.0,
+        zoom: 2.0,
+        pan: [0.25, -0.5],
+    };
+    let framed_rect = compare_overlay_rect(vp, 1600, 900, CameraMode::Framed, &zoomed_cam, false);
+    assert!((framed_rect.width() - 800.0).abs() < 0.5);
+    assert!((framed_rect.height() - 450.0).abs() < 0.5);
+    assert!((framed_rect.center().x - (base_fit.center().x + 100.0)).abs() < 0.5);
+    assert!((framed_rect.center().y - (base_fit.center().y - 112.5)).abs() < 0.5);
+}
+
+#[test]
+fn test_project_axis_gizmo_axes_sorts_back_to_front() {
+    use splat_app::ui::viewport_stage::project_axis_gizmo_axes;
+    use splat_render::AxisPreset;
+
+    let axes = project_axis_gizmo_axes(0.3, -0.2);
+    assert_eq!(axes.len(), 6);
+    for w in axes.windows(2) {
+        assert!(
+            w[0].1[2] <= w[1].1[2] + 1e-6,
+            "axes not sorted back-to-front: {axes:?}"
+        );
+    }
+
+    let id = project_axis_gizmo_axes(0.0, 0.0);
+    let find = |preset: AxisPreset| id.iter().find(|(p, _)| *p == preset).unwrap().1;
+    assert_eq!(find(AxisPreset::Right), [1.0, 0.0, 0.0]);
+    assert_eq!(find(AxisPreset::Left), [-1.0, 0.0, 0.0]);
+    assert_eq!(find(AxisPreset::Bottom), [0.0, 1.0, 0.0]);
+    assert_eq!(find(AxisPreset::Top), [0.0, -1.0, 0.0]);
+    assert_eq!(find(AxisPreset::Front), [0.0, 0.0, -1.0]);
+    assert_eq!(find(AxisPreset::Back), [0.0, 0.0, 1.0]);
+}
+
+#[test]
+fn test_hybrid_telemetry_parts_formats_focal_splats_objects_and_fps() {
+    use splat_app::ui::telemetry_bar::{
+        format_splat_count, fov_to_35mm_equiv, hybrid_telemetry_parts,
+    };
+
+    assert_eq!(fov_to_35mm_equiv(45.0), 29);
+    assert_eq!(fov_to_35mm_equiv(18.612), 73);
+    assert_eq!(format_splat_count(42_500), "42500 splats");
+    assert_eq!(format_splat_count(1_250_000), "1.25M splats");
+
+    let parts = hybrid_telemetry_parts(45.0, 1_250_000, 4, 59.6);
+    assert_eq!(parts, vec!["f≈29mm", "1.25M splats", "4 obj", "60 FPS"]);
+
+    let idle_parts = hybrid_telemetry_parts(45.0, 0, 0, 0.0);
+    assert_eq!(idle_parts, vec!["f≈29mm", "0 obj"]);
+}
+
+fn make_hybrid_item(
+    id: &str,
+    label: &str,
+    has_mesh: bool,
+    has_splat: bool,
+) -> splat_render::HybridItemState {
+    splat_render::HybridItemState {
+        id: id.to_string(),
+        label: label.to_string(),
+        prompt: None,
+        prompt_slug: None,
+        is_instance: false,
+        depth_m: 10.0,
+        display: splat_render::ObjectDisplayMode::Mesh,
+        has_mesh,
+        has_splat,
+        cutout_applied: false,
+        length_factor: 1.0,
+        pivot: "front".to_string(),
+        axis_long: [0.0, 0.0, 1.0],
+        z_front: 1.0,
+        bounds_min: [-0.5, -0.5, -1.0],
+        bounds_max: [0.5, 0.5, 1.0],
+        base_pos: [0.0, 0.0, 10.0],
+        base_scale: [1.0, 1.0, 1.0],
+        yaw_deg: 0.0,
+        tint_rgb: None,
+        sway_amp: None,
+        sway_phase: None,
+        glb_rel: has_mesh.then(|| format!("{id}.glb")),
+        splat_rel: has_splat.then(|| format!("{id}.ply")),
+    }
+}
+
+fn make_state_with_hybrid_item(
+    id: &str,
+    has_mesh: bool,
+    has_splat: bool,
+    bridge_scene_ref: Option<&str>,
+) -> AppState {
+    let mut state = AppState::new();
+    let mut item = make_hybrid_item(id, "car", has_mesh, has_splat);
+    item.display = if has_mesh {
+        splat_render::ObjectDisplayMode::Mesh
+    } else if has_splat {
+        splat_render::ObjectDisplayMode::Splat
+    } else {
+        splat_render::ObjectDisplayMode::Off
+    };
+    state.hybrid_ui.items.push(item);
+    state.hybrid_ui.bridge_scene_ref = bridge_scene_ref.map(str::to_string);
+    state
+}
+
+#[test]
+fn test_hybrid_display_shortcut_guards_capability_and_emits_bridge_patch() {
+    use splat_app::state::apply_hybrid_display_shortcut;
+    use splat_render::ObjectDisplayMode;
+
+    let mut state = make_state_with_hybrid_item("car_0", true, false, Some("job_1"));
+    state.hybrid_ui.selected_id = Some("car_0".into());
+
+    // Mesh-only item ignores Splat shortcut.
+    assert!(apply_hybrid_display_shortcut(&mut state, ObjectDisplayMode::Splat).is_none());
+    assert_eq!(state.hybrid_ui.items[0].display, ObjectDisplayMode::Mesh);
+
+    // Repeating active mode is a no-op.
+    assert!(apply_hybrid_display_shortcut(&mut state, ObjectDisplayMode::Mesh).is_none());
+
+    // Hide succeeds and emits BridgePatchPropsVisibility for bridge-backed scene.
+    let cmd = apply_hybrid_display_shortcut(&mut state, ObjectDisplayMode::Off);
+    assert_eq!(state.hybrid_ui.items[0].display, ObjectDisplayMode::Off);
+    match cmd {
+        Some(WorkerCommand::BridgePatchPropsVisibility {
+            url,
+            scene_ref,
+            updates,
+        }) => {
+            assert_eq!(url, state.bridge_url);
+            assert_eq!(scene_ref, "job_1");
+            assert_eq!(updates.get("car_0").map(String::as_str), Some("off"));
+            assert_eq!(updates.len(), 1);
+        }
+        other => panic!("expected BridgePatchPropsVisibility, got {other:?}"),
+    }
+
+    // Restoring to Mesh works and emits "mesh".
+    let mesh_cmd = apply_hybrid_display_shortcut(&mut state, ObjectDisplayMode::Mesh);
+    assert_eq!(state.hybrid_ui.items[0].display, ObjectDisplayMode::Mesh);
+    match mesh_cmd {
+        Some(WorkerCommand::BridgePatchPropsVisibility { updates, .. }) => {
+            assert_eq!(updates.get("car_0").map(String::as_str), Some("mesh"));
+        }
+        other => panic!("expected BridgePatchPropsVisibility, got {other:?}"),
+    }
+
+    // Splat-only item ignores Mesh shortcut and allows Splat/Off without bridge_scene_ref.
+    let mut splat_state = make_state_with_hybrid_item("lamp_1", false, true, None);
+    splat_state.hybrid_ui.selected_id = Some("lamp_1".into());
+    assert!(apply_hybrid_display_shortcut(&mut splat_state, ObjectDisplayMode::Mesh).is_none());
+    assert_eq!(
+        splat_state.hybrid_ui.items[0].display,
+        ObjectDisplayMode::Splat
+    );
+    assert!(apply_hybrid_display_shortcut(&mut splat_state, ObjectDisplayMode::Off).is_none());
+    assert_eq!(
+        splat_state.hybrid_ui.items[0].display,
+        ObjectDisplayMode::Off
+    );
+    assert!(apply_hybrid_display_shortcut(&mut splat_state, ObjectDisplayMode::Splat).is_none());
+    assert_eq!(
+        splat_state.hybrid_ui.items[0].display,
+        ObjectDisplayMode::Splat
+    );
+
+    // No selection returns None without mutating items.
+    splat_state.hybrid_ui.selected_id = None;
+    assert!(apply_hybrid_display_shortcut(&mut splat_state, ObjectDisplayMode::Off).is_none());
+    assert_eq!(
+        splat_state.hybrid_ui.items[0].display,
+        ObjectDisplayMode::Splat
+    );
+}
+
+#[test]
+fn test_hybrid_outliner_class_filter_and_summary() {
+    use splat_app::ui::right_inspector::{matches_outliner_filter, summarize_object_classes};
+
+    let items = vec![
+        make_hybrid_item("car_0", "Car", true, true),
+        make_hybrid_item("lantern_2", " lantern ", true, false),
+        make_hybrid_item("car_1", "car", true, false),
+        make_hybrid_item("misc_0", "", true, false),
+    ];
+
+    let summary = summarize_object_classes(&items);
+    assert_eq!(
+        summary,
+        vec![
+            ("car".to_string(), 2),
+            ("lantern".to_string(), 1),
+            ("object".to_string(), 1),
+        ]
+    );
+
+    assert!(matches_outliner_filter(&items[0], "", "all"));
+    assert!(matches_outliner_filter(&items[0], "", "car"));
+    assert!(matches_outliner_filter(&items[0], "", "CAR"));
+    assert!(!matches_outliner_filter(&items[1], "", "car"));
+    assert!(matches_outliner_filter(&items[1], "tern", "lantern"));
+    assert!(matches_outliner_filter(&items[2], "car_1", "car"));
+    assert!(!matches_outliner_filter(&items[2], "car_0", "car"));
+    assert!(matches_outliner_filter(&items[3], "misc", "object"));
+}
+
+#[test]
+fn test_flow_brush_rgba_roundtrip_and_stationary_drag_guard() {
+    use splat_app::flow_brush::{FlowBrushState, FlowBrushTool};
+
+    assert_eq!(splat_app::HybridUiState::default().flow_map_rev, 0);
+
+    let mut fb = FlowBrushState::default();
+    fb.resize_for_photo(1600, 800);
+    assert_eq!((fb.width, fb.height), (768, 384));
+    // Unpainted cell encodes alpha = 0 (NOT 255).
+    let empty_png = fb.encode_png().unwrap();
+    let img = image::load_from_memory(&empty_png).unwrap().to_rgba8();
+    assert_eq!(img.get_pixel(0, 0)[3], 0);
+    // Stationary click / <= 0.5px drag does not inject downward (0, 1) flow.
+    fb.tool = FlowBrushTool::Flow;
+    fb.paint_stroke_step(100.0, 100.0, None);
+    fb.paint_stroke_step(100.3, 100.0, Some((100.0, 100.0)));
+    let cell = fb.grid[100 * fb.width as usize + 100];
+    assert!(
+        cell[0].abs() < 1e-4 && cell[1].abs() < 1e-4,
+        "stationary drag injected flow: {cell:?}"
+    );
+    // Strong rightward drag encodes R > 200, G ~ 128, A > 128; load_png round-trips it.
+    fb.paint_stroke_step(110.0, 100.0, Some((100.0, 100.0)));
+    fb.tool = FlowBrushTool::Foam;
+    fb.paint_stroke_step(110.0, 100.0, None);
+    let png = fb.encode_png().unwrap();
+    let raw_px = image::load_from_memory(&png)
+        .unwrap()
+        .to_rgba8()
+        .get_pixel(110, 100)
+        .0;
+    assert!(
+        raw_px[0] > 200
+            && (i16::from(raw_px[1]) - 128).abs() <= 2
+            && raw_px[2] > 50
+            && raw_px[3] > 128,
+        "unexpected encoded RGBA pixel: {raw_px:?}"
+    );
+    let mut loaded = FlowBrushState::default();
+    loaded.load_png(&png).unwrap();
+    assert_eq!((loaded.width, loaded.height), (768, 384));
+    let c = loaded.grid[100 * loaded.width as usize + 110];
+    assert!(
+        c[0] > 0.5 && c[1].abs() < 0.15 && c[2] > 0.2 && c[3] > 0.5,
+        "bad round-trip: {c:?}"
+    );
+    assert!(!loaded.undo());
+    // AddMask raises mask without altering flow vector.
+    fb.tool = FlowBrushTool::AddMask;
+    fb.paint_stroke_step(200.0, 200.0, None);
+    let added = fb.grid[200 * fb.width as usize + 200];
+    assert!(added[0].abs() < 1e-4 && added[1].abs() < 1e-4 && added[3] > 0.5);
+    // Erase clears mask and zeroes vx/vy/turbulence below threshold.
+    fb.tool = FlowBrushTool::Erase;
+    fb.paint_stroke_step(110.0, 100.0, None);
+    fb.paint_stroke_step(110.0, 100.0, None);
+    let erased = fb.grid[100 * fb.width as usize + 110];
+    assert_eq!(erased, [0.0, 0.0, 0.0, 0.0]);
+    // Reset + Undo restores previous content.
+    fb.tool = FlowBrushTool::AddMask;
+    fb.paint_stroke_step(110.0, 100.0, None);
+    fb.reset();
+    assert_eq!(fb.grid[100 * fb.width as usize + 110][3], 0.0);
+    assert!(fb.undo());
+    assert!(fb.grid[100 * fb.width as usize + 110][3] > 0.5);
+    // Corrupt PNG bytes return Err.
+    assert!(loaded.load_png(b"not a png").is_err());
+    // Oversized PNG is clamped to MAX_FLOW_EDGE while preserving aspect ratio.
+    let mut big = image::RgbaImage::new(1024, 512);
+    big.put_pixel(512, 256, image::Rgba([255, 128, 200, 255]));
+    let mut big_bytes = Vec::new();
+    big.write_to(
+        &mut std::io::Cursor::new(&mut big_bytes),
+        image::ImageFormat::Png,
+    )
+    .unwrap();
+    loaded.load_png(&big_bytes).unwrap();
+    assert_eq!((loaded.width, loaded.height), (768, 384));
+    let mid = loaded.grid[192 * 768 + 384];
+    assert!(
+        mid[0] > 0.9 && mid[2] > 0.7 && mid[3] > 0.9,
+        "bad downscaled load: {mid:?}"
+    );
+}
+
+#[test]
+fn test_flow_brush_slow_drag_accumulates_past_threshold() {
+    use splat_app::flow_brush::{FlowBrushState, FlowBrushTool};
+
+    let mut fb = FlowBrushState::default();
+    fb.resize_for_photo(768, 384);
+    fb.tool = FlowBrushTool::Flow;
+
+    // Direct step guard returns false when <= 0.5px and true when > 0.5px.
+    assert!(!fb.paint_stroke_step(100.0, 100.0, None));
+    assert!(!fb.paint_stroke_step(100.3, 100.0, Some((100.0, 100.0))));
+
+    // Slow drag starting at x=100.0 stepping by +0.3px per frame across 3.0px.
+    fb.begin_stroke(100.0, 100.0);
+    assert!(!fb.can_undo());
+    fb.continue_stroke(100.3, 100.0);
+    assert!(!fb.can_undo());
+    let before = fb.grid[100 * fb.width as usize + 100];
+    assert_eq!(before, [0.0, 0.0, 0.0, 0.0]);
+
+    for step in 2..=10 {
+        fb.continue_stroke(100.0 + step as f32 * 0.3, 100.0);
+    }
+    fb.end_stroke();
+
+    let painted = fb.grid[100 * fb.width as usize + 103];
+    assert!(
+        painted[0] > 0.9 && painted[1].abs() < 1e-4 && painted[3] > 0.5,
+        "slow 0.3px drag failed to paint flow: {painted:?}"
+    );
+    // Entire slow stroke produced exactly one lazy undo snapshot.
+    assert!(fb.undo());
+    assert!(!fb.can_undo());
+    assert_eq!(fb.grid[100 * fb.width as usize + 103], [0.0, 0.0, 0.0, 0.0]);
+
+    // Stationary click + tiny sub-threshold drag pushes no undo snapshot.
+    fb.begin_stroke(120.0, 120.0);
+    fb.continue_stroke(120.3, 120.0);
+    fb.end_stroke();
+    assert!(!fb.can_undo());
+}
+
+#[test]
+fn test_flow_brush_canvas_fit_preserves_portrait_and_landscape_aspect() {
+    use splat_app::flow_brush::fit_flow_canvas_size;
+
+    // Portrait 1:2 inside wide modal fits to height 440 -> width 220 (exact 0.5 aspect).
+    let (pw, ph) = fit_flow_canvas_size(680.0, 0.5);
+    assert!(
+        (ph - 440.0).abs() < 1e-4,
+        "expected portrait h=440, got {ph}"
+    );
+    assert!(
+        (pw - 220.0).abs() < 1e-4,
+        "expected portrait w=220, got {pw}"
+    );
+    assert!((pw / ph - 0.5).abs() < 1e-4);
+
+    // Portrait 9:16 photo (0.5625) fits to height 440 -> width 247.5.
+    let (pw2, ph2) = fit_flow_canvas_size(680.0, 9.0 / 16.0);
+    assert!((ph2 - 440.0).abs() < 1e-4);
+    assert!((pw2 / ph2 - 9.0 / 16.0).abs() < 1e-4);
+
+    // Landscape 2:1 inside wide modal fits to width 680 -> height 340 (exact 2.0 aspect).
+    let (lw, lh) = fit_flow_canvas_size(800.0, 2.0);
+    assert!(
+        (lw - 680.0).abs() < 1e-4,
+        "expected landscape w=680, got {lw}"
+    );
+    assert!(
+        (lh - 340.0).abs() < 1e-4,
+        "expected landscape h=340, got {lh}"
+    );
+    assert!((lw / lh - 2.0).abs() < 1e-4);
+}
+
+#[test]
+fn test_apply_light_kind_defaults_covers_traffic_light_and_steady() {
+    use splat_app::ui::effects_panel::{apply_light_kind_defaults, LIGHT_KINDS, LIGHT_PRESETS};
+    use splat_render::LightEmitter;
+
+    assert!(
+        LIGHT_KINDS.iter().any(|(id, _)| *id == "traffic_light"),
+        "LIGHT_KINDS must use traffic_light ID"
+    );
+    assert!(
+        !LIGHT_KINDS.iter().any(|(id, _)| *id == "traffic"),
+        "LIGHT_KINDS must not contain legacy traffic ID"
+    );
+    assert!(
+        LIGHT_PRESETS.iter().any(|(id, _)| *id == "steady"),
+        "LIGHT_PRESETS must include steady"
+    );
+
+    let mut light = LightEmitter {
+        id: "l1".to_string(),
+        kind: "lantern".to_string(),
+        preset: "lantern_flicker".to_string(),
+        position_cv: [1.0, 2.0, 15.0],
+        color_rgb: [0.9, 0.8, 0.7],
+        radius_m: 1.0,
+        intensity: 1.2,
+        amplitude: 0.25,
+        speed: 1.0,
+        phase: 0.0,
+        halo_size: 1.0,
+        cone: true,
+        cone_length_m: 5.0,
+        cone_angle_rad: 0.2,
+        cone_yaw_deg: 0.0,
+        cone_pitch_deg: 0.0,
+        ray_intensity: 0.5,
+        ray_speed: 0.5,
+        enabled: true,
+        source_label: "manual".to_string(),
+    };
+
+    apply_light_kind_defaults(&mut light, "traffic_light");
+    assert_eq!(light.kind, "traffic_light");
+    assert_eq!(light.preset, "traffic_blink");
+    assert!(!light.cone);
+    assert!((light.halo_size - 2.4).abs() < 1e-5);
+    assert_eq!(light.position_cv, [1.0, 2.0, 15.0]);
+
+    apply_light_kind_defaults(&mut light, "headlight");
+    assert_eq!(light.kind, "headlight");
+    assert_eq!(light.preset, "headlight_flare");
+    assert!(light.cone);
+    assert!((light.cone_length_m - 11.0).abs() < 1e-5);
+    assert!((light.cone_angle_rad - 0.42).abs() < 1e-5);
+    assert!((light.ray_intensity - 1.25).abs() < 1e-5);
+    assert!((light.ray_speed - 1.0).abs() < 1e-5);
+    assert!((light.halo_size - 3.2).abs() < 1e-5);
+
+    apply_light_kind_defaults(&mut light, "streetlight");
+    assert_eq!(light.kind, "streetlight");
+    assert_eq!(light.preset, "streetlight_shimmer");
+    assert!(light.cone);
+    assert!((light.cone_length_m - 10.0).abs() < 1e-5);
+    assert!((light.cone_angle_rad - 0.45).abs() < 1e-5);
+    assert!((light.ray_intensity - 1.0).abs() < 1e-5);
+    assert!((light.ray_speed - 1.0).abs() < 1e-5);
+    assert!((light.halo_size - 3.4).abs() < 1e-5);
+
+    apply_light_kind_defaults(&mut light, "lantern");
+    assert_eq!(light.kind, "lantern");
+    assert_eq!(light.preset, "lantern_flicker");
+    assert!(!light.cone);
+    assert!((light.halo_size - 3.0).abs() < 1e-5);
+
+    apply_light_kind_defaults(&mut light, "taillight");
+    assert_eq!(light.kind, "taillight");
+    assert_eq!(light.preset, "taillight_glow");
+    assert!(!light.cone);
+    assert!((light.halo_size - 2.6).abs() < 1e-5);
+}
+
+#[test]
+fn test_prompt_groups_summary_and_wind_targets_filtering() {
+    use splat_app::ui::effects_panel::{
+        resolve_active_wind_types, summarize_prompt_groups, summarize_wind_classes,
+        toggle_wind_target_type, WATER_PRESETS,
+    };
+    use splat_app::ui::right_inspector::matches_outliner_filter;
+    use splat_render::ObjectDisplayMode;
+
+    assert_eq!(
+        WATER_PRESETS.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        vec!["calm_lake", "rippling_river", "waterfall_cascade"]
+    );
+
+    let mut l0 = make_hybrid_item("l_0", "lantern", true, true);
+    l0.prompt = Some("Red Paper Lantern".to_string());
+    l0.prompt_slug = Some("red_paper_lantern".to_string());
+    l0.cutout_applied = true;
+
+    let mut l1 = make_hybrid_item("l_1", "lantern", true, false);
+    l1.prompt = Some("red paper lantern".to_string());
+    l1.prompt_slug = Some("red_paper_lantern".to_string());
+    l1.display = ObjectDisplayMode::Off;
+
+    let mut tree = make_hybrid_item("t_0", "pine tree", true, false);
+    tree.is_instance = true;
+    tree.cutout_applied = false;
+
+    let car = make_hybrid_item("c_0", "car", true, false);
+    let items = vec![l0, l1, tree, car];
+
+    // Prompt groups exclude plain non-prompt auto objects like car_0.
+    let groups = summarize_prompt_groups(&items);
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[0].key, "pine tree");
+    assert_eq!(groups[0].label, "pine tree");
+    assert_eq!(groups[0].prompt_slug, "pine_tree");
+    assert_eq!(groups[0].total, 1);
+    assert_eq!(groups[0].enabled_count, 1);
+    assert_eq!(groups[0].cutout_count, 0);
+    assert_eq!(groups[0].recon_mode, "instanced");
+
+    assert_eq!(groups[1].key, "red paper lantern");
+    assert_eq!(groups[1].prompt_slug, "red_paper_lantern");
+    assert_eq!(groups[1].total, 2);
+    assert_eq!(groups[1].enabled_count, 1);
+    assert_eq!(groups[1].cutout_count, 1);
+    assert_eq!(groups[1].recon_mode, "unique");
+
+    // Inspect-in-outliner jump query on prompt text matches both lantern items.
+    assert!(matches_outliner_filter(
+        &items[0],
+        "red paper lantern",
+        "all"
+    ));
+    assert!(matches_outliner_filter(
+        &items[1],
+        "red paper lantern",
+        "all"
+    ));
+    assert!(!matches_outliner_filter(
+        &items[3],
+        "red paper lantern",
+        "all"
+    ));
+
+    // Wind targets: Auto (None), All, None (Some(vec![])), and chip toggle.
+    let classes = summarize_wind_classes(&items);
+    assert_eq!(
+        classes,
+        vec![
+            ("lantern".to_string(), 2),
+            ("car".to_string(), 1),
+            ("pine tree".to_string(), 1),
+        ]
+    );
+    assert_eq!(
+        resolve_active_wind_types(&items, None),
+        vec!["lantern".to_string(), "pine tree".to_string()]
+    );
+    let all_types: Vec<String> = classes.iter().map(|(k, _)| k.clone()).collect();
+    assert_eq!(
+        resolve_active_wind_types(&items, Some(&all_types)),
+        vec![
+            "car".to_string(),
+            "lantern".to_string(),
+            "pine tree".to_string()
+        ]
+    );
+    assert!(resolve_active_wind_types(&items, Some(&[])).is_empty());
+
+    // Toggling off "lantern" from Auto leaves only "pine tree"; toggling on "car" adds it.
+    let after_off = toggle_wind_target_type(&items, None, "lantern");
+    assert_eq!(after_off, vec!["pine tree".to_string()]);
+    let after_on = toggle_wind_target_type(&items, Some(&after_off), "car");
+    assert_eq!(after_on, vec!["car".to_string(), "pine tree".to_string()]);
+}
+
+#[test]
+fn test_video_keyframe_capture_and_jump_in_framed_and_world_space_modes() {
+    use splat_app::ui::video_panel::{current_camera_pose_for_view, home_camera_pose_cv};
+    use splat_render::{framed_to_free, free_orbit_camera_pose, CameraMode, FreeCameraState};
+
+    let mut state = AppState::new();
+    let g = Gaussians3D {
+        means: vec![[0.0, 0.0, 4.0]],
+        scales: vec![[0.1, 0.1, 0.1]],
+        quats: vec![[1.0, 0.0, 0.0, 0.0]],
+        colors_lin: vec![[0.5, 0.5, 0.5]],
+        opacities: vec![0.9],
+    };
+    let mut spv =
+        splat_core::pack_gaussians_to_spv1(&g, 1280, 720, 1000.0, splat_core::DEFAULT_SPV1_LIMIT)
+            .unwrap();
+    spv.focus_center = Some([0.0, 0.0, 4.0]);
+    state.imported_spv1 = Some(Arc::new(spv));
+    state.view_tab = ViewTab::Scene;
+
+    // Framed mode capture converts state.camera via framed_to_free instead of stale free_camera.
+    state.camera_mode = CameraMode::Framed;
+    state.camera.yaw = 0.1;
+    state.camera.zoom = 2.0;
+    state.free_camera = FreeCameraState::default();
+
+    let expected_free = framed_to_free(&state.camera, [0.0, 0.0, 4.0], 720, 1000.0);
+    let (_, expected_pos, _) = free_orbit_camera_pose(&expected_free);
+    let captured = current_camera_pose_for_view(&state, false);
+    assert_eq!(captured.target, expected_free.target);
+    assert!((captured.fov_deg - expected_free.fov_deg).abs() < 1e-4);
+    for k in 0..3 {
+        assert!(
+            (captured.position[k] - expected_pos[k]).abs() < 1e-4,
+            "captured position[{k}] mismatch: {:?} vs {:?}",
+            captured.position,
+            expected_pos
+        );
+    }
+    assert!(
+        captured.position[0].abs() > 0.05 && (captured.position[2] - 2.0).abs() < 0.05,
+        "expected tilted/zoomed Framed pose, got {:?}",
+        captured.position
+    );
+
+    // World-space default_free_camera scene home pose is centered on scene, not origin.
+    let mut world_spv =
+        splat_core::pack_gaussians_to_spv1(&g, 1280, 720, 1000.0, splat_core::DEFAULT_SPV1_LIMIT)
+            .unwrap();
+    world_spv.default_free_camera = true;
+    world_spv.focus_center = Some([10.0, 2.0, -5.0]);
+    world_spv.orbit_distance = Some(8.0);
+    state.imported_spv1 = Some(Arc::new(world_spv));
+
+    let world_home = home_camera_pose_cv(&state, false);
+    assert_ne!(world_home.position, [0.0, 0.0, 0.0]);
+    for (a, b) in world_home.target.iter().zip([10.0_f32, 2.0, -5.0]) {
+        assert!((a - b).abs() < 1e-4);
+    }
+
+    // Carry-over #1: Splat export while on Hybrid tab still gets SPV1 home camera.
+    state.hybrid_ui.scene_json_path = Some(PathBuf::from("hybrid/scene.json"));
+    state.hybrid_ui.home_pivot_depth_m = 25.0;
+    state.hybrid_ui.home_fov_deg = 60.0;
+    state.view_tab = ViewTab::Hybrid;
+
+    let splat_home_from_hybrid_tab = home_camera_pose_cv(&state, false);
+    assert_eq!(splat_home_from_hybrid_tab.position, world_home.position);
+    assert_eq!(splat_home_from_hybrid_tab.target, world_home.target);
+    assert_eq!(splat_home_from_hybrid_tab.fov_deg, world_home.fov_deg);
+
+    let hybrid_home = home_camera_pose_cv(&state, true);
+    assert_eq!(hybrid_home.position, [0.0, 0.0, 0.0]);
+    assert_eq!(hybrid_home.target, [0.0, 0.0, 25.0]);
+    assert_eq!(hybrid_home.fov_deg, 60.0);
+
+    // Carry-over #2: cold Hybrid export with needs_reload omits stale item_overrides and effects.
+    state
+        .hybrid_ui
+        .items
+        .push(make_hybrid_item("stale_0", "car", true, false));
+    state.hybrid_ui.needs_reload = true;
+    let cold_snap = state.hybrid_render_snapshot();
+    assert!(
+        cold_snap.item_overrides.is_empty(),
+        "needs_reload must guard item_overrides against stale IDs"
+    );
+    assert!(
+        cold_snap.effects.is_none(),
+        "needs_reload must guard effects against overwriting newly loaded effects.json"
+    );
+    state.hybrid_ui.needs_reload = false;
+    let warm_snap = state.hybrid_render_snapshot();
+    assert!(warm_snap.item_overrides.contains_key("stale_0"));
+    assert!(warm_snap.effects.is_some());
+}
+
+#[test]
+fn test_camera_preview_prev_playing_save_and_restore() {
+    let mut state = AppState::new();
+    assert_eq!(state.camera_preview_prev_playing, None);
+
+    // Paused before preview -> restored to false when stopped.
+    state.hybrid_ui.playing = false;
+    state.camera_preview_prev_playing = Some(state.hybrid_ui.playing);
+    state.hybrid_ui.playing = true;
+    state.camera_preview_active = true;
+    state.stop_camera_preview(false);
+    assert!(!state.hybrid_ui.playing);
+    assert_eq!(state.camera_preview_prev_playing, None);
+
+    // Playing before preview -> restored to true when stopped.
+    state.hybrid_ui.playing = true;
+    state.camera_preview_prev_playing = Some(state.hybrid_ui.playing);
+    state.camera_preview_active = true;
+    state.stop_camera_preview(false);
+    assert!(state.hybrid_ui.playing);
+    assert_eq!(state.camera_preview_prev_playing, None);
+}
+
+#[test]
+fn test_build_mp4_export_command_overlay_fallback_and_ply_gate() {
+    use splat_app::ui::video_panel::build_mp4_export_command;
+
+    let mut state = AppState::new();
+    let g = Gaussians3D {
+        means: vec![[0.0, 0.0, 4.0]],
+        scales: vec![[0.1, 0.1, 0.1]],
+        quats: vec![[1.0, 0.0, 0.0, 0.0]],
+        colors_lin: vec![[0.5, 0.5, 0.5]],
+        opacities: vec![0.9],
+    };
+    let spv =
+        splat_core::pack_gaussians_to_spv1(&g, 640, 480, 500.0, splat_core::DEFAULT_SPV1_LIMIT)
+            .unwrap();
+    state.imported_spv1 = Some(Arc::new(spv));
+    state
+        .hybrid_ui
+        .effects
+        .camera_motion
+        .overlay_transition
+        .enabled = true;
+
+    // 1. Photo loaded + active_photo_path set: sends BOTH photo_path AND fallback overlay_photo.
+    state.preview_photo = Some(synthetic_rgb(16, 12));
+    state.active_photo_path = Some(PathBuf::from("photo.jpg"));
+    match build_mp4_export_command(&state, PathBuf::from("out.mp4"))
+        .expect("should build spv1 export")
+    {
+        WorkerCommand::ExportCameraPathMp4 {
+            photo_path, opts, ..
+        } => {
+            assert_eq!(photo_path, Some(PathBuf::from("photo.jpg")));
+            assert!(
+                opts.overlay_photo.is_some(),
+                "must pass preview_photo fallback even when photo_path is Some"
+            );
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    // 2. Imported .ply/.splat (preview_photo is None): neither photo_path nor overlay_photo sent.
+    state.preview_photo = None;
+    state.active_photo_path = Some(PathBuf::from("imported.ply"));
+    match build_mp4_export_command(&state, PathBuf::from("out.mp4"))
+        .expect("should build spv1 export")
+    {
+        WorkerCommand::ExportCameraPathMp4 {
+            photo_path, opts, ..
+        } => {
+            assert_eq!(photo_path, None);
+            assert!(opts.overlay_photo.is_none());
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    // 3. Cold Hybrid export (needs_reload = true) forwards snapshot.effects = None and fallback
+    // overlay_photo even when stale previous-scene overlay_transition.enabled is false.
+    state.hybrid_ui.scene_json_path = Some(PathBuf::from("hybrid/scene.json"));
+    state.hybrid_ui.needs_reload = true;
+    state.video_source_hybrid = true;
+    state
+        .hybrid_ui
+        .effects
+        .camera_motion
+        .overlay_transition
+        .enabled = false;
+    state.preview_photo = Some(synthetic_rgb(16, 12));
+    state.active_photo_path = Some(PathBuf::from("new_scene.jpg"));
+    match build_mp4_export_command(&state, PathBuf::from("out.mp4"))
+        .expect("should build hybrid export")
+    {
+        WorkerCommand::ExportHybridMp4 {
+            snapshot,
+            home_pose,
+            photo_path,
+            opts,
+            ..
+        } => {
+            assert!(snapshot.effects.is_none());
+            assert!(home_pose.is_none());
+            assert_eq!(photo_path, Some(PathBuf::from("new_scene.jpg")));
+            assert!(opts.overlay_photo.is_some());
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+}
+
+#[test]
+fn test_stop_camera_preview_on_tab_switch_resets_compare_opacity() {
+    let mut state = AppState::new();
+    let g = Gaussians3D {
+        means: vec![[0.0, 0.0, 4.0]],
+        scales: vec![[0.1, 0.1, 0.1]],
+        quats: vec![[1.0, 0.0, 0.0, 0.0]],
+        colors_lin: vec![[0.5, 0.5, 0.5]],
+        opacities: vec![0.9],
+    };
+    let mut spv =
+        splat_core::pack_gaussians_to_spv1(&g, 1280, 720, 1000.0, splat_core::DEFAULT_SPV1_LIMIT)
+            .unwrap();
+    spv.default_free_camera = true;
+    spv.focus_center = Some([5.0, 1.0, -3.0]);
+    spv.orbit_distance = Some(7.0);
+    state.imported_spv1 = Some(Arc::new(spv));
+    state.hybrid_ui.scene_json_path = Some(PathBuf::from("hybrid/scene.json"));
+    state.view_tab = ViewTab::Hybrid;
+    assert!(!state.hybrid_ui.effects_dirty);
+
+    // Stopping when preview is NOT active must preserve manual compare_opacity.
+    state
+        .hybrid_ui
+        .effects
+        .camera_motion
+        .overlay_transition
+        .enabled = true;
+    state.compare_opacity = 0.5;
+    state.stop_camera_preview(false);
+    assert_eq!(state.compare_opacity, 0.5);
+
+    // Active preview stops cleanly on tab switch and resets compare_opacity + restores new tab home.
+    state.camera_preview_active = true;
+    state.camera_preview_started_at = Some(1.0);
+    state.camera_preview_time_s = Some(1.5);
+    state.compare_opacity = 0.8;
+
+    assert!(state.switch_view_tab(ViewTab::Scene));
+    assert!(!state.camera_preview_active);
+    assert!(state.camera_preview_started_at.is_none());
+    assert!(state.camera_preview_time_s.is_none());
+    assert_eq!(state.compare_opacity, 0.0);
+    assert_eq!(state.free_camera.target, [5.0, 1.0, -3.0]);
+}
+
+#[test]
+fn test_can_save_local_effects_guards_needs_reload() {
+    use splat_app::ui::video_panel::can_save_local_effects;
+
+    let mut state = AppState::new();
+    assert!(!can_save_local_effects(&state));
+
+    state.hybrid_ui.scene_json_path = Some(PathBuf::from("hybrid/scene.json"));
+    state.hybrid_ui.needs_reload = true;
+    assert!(
+        !can_save_local_effects(&state),
+        "must not overwrite new scene effects.json while needs_reload is true"
+    );
+
+    state.hybrid_ui.needs_reload = false;
+    assert!(can_save_local_effects(&state));
+}
+
+#[test]
+fn test_project_splat_path_overlay_projects_in_front_and_culls_behind() {
+    use splat_app::ui::viewport_stage::project_splat_path_overlay;
+    use splat_render::{view_direction, world_to_camera_matrix};
+
+    let draw_rect =
+        egui::Rect::from_min_max(egui::Pos2::new(100.0, 50.0), egui::Pos2::new(500.0, 350.0));
+    let center = draw_rect.center();
+    let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let pts = [[0.0, 0.0, 5.0], [2.0, 0.0, 5.0], [0.0, 0.0, -1.0]];
+
+    let projected = project_splat_path_overlay(&pts, identity, [0.0, 0.0, 0.0], 500.0, draw_rect);
+    assert_eq!(projected.len(), 2, "behind-camera point must be culled");
+    assert!((projected[0].x - center.x).abs() < 1e-4);
+    assert!((projected[0].y - center.y).abs() < 1e-4);
+    assert!(projected[1].x > center.x);
+    assert!((projected[1].x - (center.x + 200.0)).abs() < 1e-4);
+    assert!((projected[1].y - center.y).abs() < 1e-4);
+
+    // Rotated camera confirms column-major `Mat3::to_cols_array_2d()` convention.
+    let (yaw, pitch) = (0.4_f32, -0.25_f32);
+    let rot_cols = world_to_camera_matrix(yaw, pitch).to_cols_array_2d();
+    let fwd = view_direction(yaw, pitch);
+    let cam_pos = [1.0, -0.5, 2.0];
+    let target = [
+        cam_pos[0] + fwd[0] * 5.0,
+        cam_pos[1] + fwd[1] * 5.0,
+        cam_pos[2] + fwd[2] * 5.0,
+    ];
+    let behind = [
+        cam_pos[0] - fwd[0] * 1.0,
+        cam_pos[1] - fwd[1] * 1.0,
+        cam_pos[2] - fwd[2] * 1.0,
+    ];
+    let rot_proj =
+        project_splat_path_overlay(&[target, behind], rot_cols, cam_pos, 500.0, draw_rect);
+    assert_eq!(rot_proj.len(), 1);
+    assert!((rot_proj[0].x - center.x).abs() < 1e-3);
+    assert!((rot_proj[0].y - center.y).abs() < 1e-3);
+}
+
+#[test]
+fn test_resolve_export_uses_hybrid_respects_switcher_when_both_available() {
+    use splat_app::state::resolve_export_uses_hybrid;
+
+    let mut state = AppState::new();
+    assert!(!resolve_export_uses_hybrid(&state));
+
+    // Only SPV1 loaded -> always false regardless of toggle.
+    let g = Gaussians3D {
+        means: vec![[0.0, 0.0, 4.0]],
+        scales: vec![[0.1, 0.1, 0.1]],
+        quats: vec![[1.0, 0.0, 0.0, 0.0]],
+        colors_lin: vec![[0.5, 0.5, 0.5]],
+        opacities: vec![0.9],
+    };
+    let spv =
+        splat_core::pack_gaussians_to_spv1(&g, 1280, 720, 1000.0, splat_core::DEFAULT_SPV1_LIMIT)
+            .unwrap();
+    state.imported_spv1 = Some(Arc::new(spv));
+    state.video_source_hybrid = true;
+    assert!(!resolve_export_uses_hybrid(&state));
+    state.video_source_hybrid = false;
+    assert!(!resolve_export_uses_hybrid(&state));
+
+    // Only Hybrid loaded -> always true regardless of toggle.
+    state.imported_spv1 = None;
+    state.hybrid_ui.scene_json_path = Some(PathBuf::from("hybrid/scene.json"));
+    state.video_source_hybrid = false;
+    assert!(resolve_export_uses_hybrid(&state));
+    state.video_source_hybrid = true;
+    assert!(resolve_export_uses_hybrid(&state));
+
+    // Both loaded -> honors video_source_hybrid switcher.
+    let spv2 =
+        splat_core::pack_gaussians_to_spv1(&g, 1280, 720, 1000.0, splat_core::DEFAULT_SPV1_LIMIT)
+            .unwrap();
+    state.imported_spv1 = Some(Arc::new(spv2));
+    state.video_source_hybrid = false;
+    assert!(!resolve_export_uses_hybrid(&state));
+    state.video_source_hybrid = true;
+    assert!(resolve_export_uses_hybrid(&state));
+}
+
+#[test]
+fn test_defocus_preview_single_pass_and_bilinear_upsample() {
+    // 1. Single-pass composite avoids double-composite darkening at a semi-transparent boundary.
+    let w = 64u32;
+    let h = 64u32;
+    let mut rgb_data = vec![0u8; (w * h * 3) as usize];
+    let mut alpha_data = vec![0u8; (w * h) as usize];
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let idx = (y * w as usize + x) * 3;
+            if x < 31 {
+                rgb_data[idx] = 200;
+                rgb_data[idx + 1] = 200;
+                rgb_data[idx + 2] = 200;
+                alpha_data[y * w as usize + x] = 0;
+            } else if x == 31 {
+                rgb_data[idx] = 0;
+                rgb_data[idx + 1] = 0;
+                rgb_data[idx + 2] = 0;
+                // alpha = 175 -> bg_weight = (1 - 175/255 * 1.5).max(0) = 0, so pure bg is ~200.
+                alpha_data[y * w as usize + x] = 175;
+            } else {
+                rgb_data[idx] = 0;
+                rgb_data[idx + 1] = 0;
+                rgb_data[idx + 2] = 0;
+                alpha_data[y * w as usize + x] = 255;
+            }
+        }
+    }
+    let mut editor = MaskEditorState::new(
+        RgbImage {
+            width: w,
+            height: h,
+            data: rgb_data,
+        },
+        GrayImage {
+            width: w,
+            height: h,
+            data: alpha_data,
+        },
+    );
+    editor.set_edge_params(0, 0);
+    editor.set_defocus_strength(0.5);
+    editor.set_view(MaskView::Defocus);
+    let rgba = editor.render_preview_rgba();
+    let edge_px = (32 * w as usize + 31) * 4;
+    // Single-pass expected: 0 * (175/255) + 200 * (80/255) ~= 63 (double-composite gave ~20).
+    assert!(
+        (58..=68).contains(&rgba[edge_px]),
+        "expected single-pass composite near 63, got {}",
+        rgba[edge_px]
+    );
+
+    // 2. Upsampling from <= 512px uses centered bilinear interpolation (no 2px staircase pairs).
+    let uw = 1024u32;
+    let uh = 16u32;
+    let mut step_rgb = vec![0u8; (uw * uh * 3) as usize];
+    for y in 0..uh as usize {
+        for x in 0..uw as usize {
+            let v = if x < 512 { 0u8 } else { 255u8 };
+            let idx = (y * uw as usize + x) * 3;
+            step_rgb[idx] = v;
+            step_rgb[idx + 1] = v;
+            step_rgb[idx + 2] = v;
+        }
+    }
+    let mut wide_editor = MaskEditorState::new(
+        RgbImage {
+            width: uw,
+            height: uh,
+            data: step_rgb,
+        },
+        GrayImage {
+            width: uw,
+            height: uh,
+            data: vec![0u8; (uw * uh) as usize],
+        },
+    );
+    wide_editor.set_edge_params(0, 0);
+    wide_editor.set_defocus_strength(0.15);
+    wide_editor.set_view(MaskView::Defocus);
+    let wide_rgba = wide_editor.render_preview_rgba();
+    let row = 8 * uw as usize;
+    let mut diff_pairs = 0usize;
+    for pair in 252..260 {
+        let x0 = pair * 2;
+        let x1 = x0 + 1;
+        if wide_rgba[(row + x0) * 4] != wide_rgba[(row + x1) * 4] {
+            diff_pairs += 1;
+        }
+    }
+    assert!(
+        diff_pairs >= 4,
+        "expected bilinear interpolation across upsampled boundary, only {diff_pairs} pairs differed"
+    );
+}
+
+#[test]
+fn test_sam_hover_action_runs_before_edge_preview() {
+    let w = 32u32;
+    let h = 32u32;
+    let mut green_rgb = vec![0u8; (w * h * 3) as usize];
+    for px in green_rgb.as_chunks_mut::<3>().0 {
+        px[0] = 0;
+        px[1] = 220;
+        px[2] = 0;
+    }
+    let mut sam_data = vec![0u8; (w * h) as usize];
+    for y in 12..20 {
+        for x in 12..20 {
+            sam_data[y * w as usize + x] = 255;
+        }
+    }
+    let sam_mask = GrayImage {
+        width: w,
+        height: h,
+        data: sam_data,
+    };
+
+    // Add + edge_grow=2 grows the SAM selection outward to x=10..22.
+    let mut add_editor = MaskEditorState::new(
+        RgbImage {
+            width: w,
+            height: h,
+            data: green_rgb.clone(),
+        },
+        GrayImage {
+            width: w,
+            height: h,
+            data: vec![0u8; (w * h) as usize],
+        },
+    );
+    add_editor.set_view(MaskView::Cutout);
+    add_editor.set_edge_params(2, 0);
+    add_editor.set_sam_preview(sam_mask.clone());
+    add_editor.set_sam_hover_action(Some(SamApplyAction::Add));
+    let add_rgba = add_editor.render_preview_rgba();
+    assert_eq!(
+        add_rgba[(16 * w as usize + 10) * 4 + 1],
+        220,
+        "Add hover preview must grow SAM selection by edge_grow=2"
+    );
+    assert!(add_rgba[(16 * w as usize + 5) * 4 + 1] <= 52);
+
+    // Replace + edge_grow=2 replaces initial full-mask and grows SAM selection.
+    let mut replace_editor = MaskEditorState::new(
+        RgbImage {
+            width: w,
+            height: h,
+            data: green_rgb.clone(),
+        },
+        GrayImage {
+            width: w,
+            height: h,
+            data: vec![255u8; (w * h) as usize],
+        },
+    );
+    replace_editor.set_view(MaskView::Cutout);
+    replace_editor.set_edge_params(2, 0);
+    replace_editor.set_sam_preview(sam_mask.clone());
+    replace_editor.set_sam_hover_action(Some(SamApplyAction::Replace));
+    let rep_rgba = replace_editor.render_preview_rgba();
+    assert_eq!(
+        rep_rgba[(16 * w as usize + 10) * 4 + 1],
+        220,
+        "Replace hover preview must grow SAM selection by edge_grow=2"
+    );
+    assert!(rep_rgba[(16 * w as usize + 5) * 4 + 1] <= 52);
+
+    // Remove + edge_grow=2 applies Remove before grow, shrinking the hole inward at x=12.
+    let mut remove_editor = MaskEditorState::new(
+        RgbImage {
+            width: w,
+            height: h,
+            data: green_rgb,
+        },
+        GrayImage {
+            width: w,
+            height: h,
+            data: vec![255u8; (w * h) as usize],
+        },
+    );
+    remove_editor.set_view(MaskView::Cutout);
+    remove_editor.set_edge_params(2, 0);
+    remove_editor.set_sam_preview(sam_mask);
+    remove_editor.set_sam_hover_action(Some(SamApplyAction::Remove));
+    let rem_rgba = remove_editor.render_preview_rgba();
+    assert_eq!(
+        rem_rgba[(16 * w as usize + 12) * 4 + 1],
+        220,
+        "Remove hover preview must apply edge_grow after subtracting SAM selection"
+    );
+    assert!(rem_rgba[(16 * w as usize + 16) * 4 + 1] <= 52);
+}
+
+#[test]
+fn test_sam_pins_hit_test_remove_undo_union_and_reset() {
+    use splat_app::mask_canvas::union_masks;
+
+    let mut editor = MaskEditorState::new(
+        synthetic_rgb(32, 32),
+        GrayImage {
+            width: 32,
+            height: 32,
+            data: vec![0u8; 32 * 32],
+        },
+    );
+    editor.add_sam_point(5.0, 5.0, 1);
+    editor.add_sam_point(10.0, 10.0, 0);
+    editor.add_sam_point(12.0, 10.0, 1);
+    assert_eq!(editor.find_sam_point_near(10.5, 10.0, 3.0), Some(1));
+    assert_eq!(editor.find_sam_point_near(11.5, 10.0, 3.0), Some(2));
+    assert_eq!(editor.find_sam_point_near(25.0, 25.0, 3.0), None);
+    assert_eq!(editor.find_sam_point_near(f32::NAN, 5.0, 3.0), None);
+
+    editor.set_sam_preview(GrayImage {
+        width: 32,
+        height: 32,
+        data: vec![200u8; 32 * 32],
+    });
+    assert!(editor.has_sam_preview());
+    assert!(!editor.remove_sam_point(99));
+    assert!(editor.remove_sam_point(1));
+    assert_eq!(editor.sam_points().len(), 2);
+    assert!(editor.has_sam_preview());
+
+    // Undo one pin leaves 1 pin (preview retained); removing last pin clears preview.
+    assert!(editor.undo_sam_point());
+    assert_eq!(editor.sam_points().len(), 1);
+    assert!(editor.has_sam_preview());
+    assert!(editor.remove_sam_point(0));
+    assert!(editor.sam_points().is_empty());
+    assert!(!editor.has_sam_preview());
+
+    // undo_sam_point on last pin also clears preview.
+    editor.add_sam_point(4.0, 4.0, 1);
+    editor.set_sam_preview(GrayImage {
+        width: 32,
+        height: 32,
+        data: vec![200u8; 32 * 32],
+    });
+    assert!(editor.undo_sam_point());
+    assert!(!editor.has_sam_preview());
+    assert!(!editor.undo_sam_point());
+
+    // union_masks combines matching and mismatched dimensions via pixelwise max.
+    let mut m1 = vec![0u8; 8 * 8];
+    m1[0] = 200;
+    let m1 = GrayImage {
+        width: 8,
+        height: 8,
+        data: m1,
+    };
+    let mut m2 = vec![0u8; 4 * 4];
+    m2[3 * 4 + 3] = 250;
+    let m2 = GrayImage {
+        width: 4,
+        height: 4,
+        data: m2,
+    };
+    let u = union_masks(&[&m1, &m2], 8, 8);
+    assert_eq!((u.width, u.height), (8, 8));
+    assert_eq!(u.data[0], 200);
+    assert_eq!(u.data[7 * 8 + 7], 250);
+    assert_eq!(u.data[3 * 8 + 3], 0);
+    let empty_u = union_masks(&[], 8, 8);
+    assert_eq!(empty_u.data, vec![0u8; 64]);
+
+    // reset() restores edge_grow=0, edge_feather=1, defocus_strength=0.5 and clears SAM state.
+    editor.add_sam_point(6.0, 6.0, 1);
+    editor.set_sam_preview(GrayImage {
+        width: 32,
+        height: 32,
+        data: vec![255u8; 32 * 32],
+    });
+    editor.set_sam_hover_action(Some(SamApplyAction::Replace));
+    editor.set_edge_params(7, 15);
+    editor.set_defocus_strength(0.9);
+    editor.reset();
+    assert_eq!(editor.edge_grow(), 0);
+    assert_eq!(editor.edge_feather(), 1);
+    assert!((editor.defocus_strength() - 0.5).abs() < 1e-6);
+    assert!(editor.sam_points().is_empty());
+    assert!(!editor.has_sam_preview());
+}
+
+#[test]
+fn test_sam_instance_mask_ready_union_and_birefnet_clears_sam_state() {
+    use splat_bridge::SamTextInstance;
+
+    let mut state = AppState::new();
+    state.models_ready = true;
+    state.handle_worker_event(WorkerEvent::SegmentFinished {
+        photo_path: PathBuf::from("photo.png"),
+        result: SegmentResult {
+            source_rgb: synthetic_rgb(16, 16),
+            focal: 200.0,
+            mask: GrayImage {
+                width: 16,
+                height: 16,
+                data: vec![0u8; 16 * 16],
+            },
+            coverage: 0.0,
+            no_subject_detected: true,
+            elapsed_s: 0.1,
+        },
+    });
+    assert!(state.show_no_subject_banner);
+
+    state.sam_busy = true;
+    state.handle_worker_event(WorkerEvent::SamTextResults(vec![
+        SamTextInstance {
+            index: 0,
+            score: 0.92,
+            mask_url: None,
+        },
+        SamTextInstance {
+            index: 1,
+            score: 0.81,
+            mask_url: None,
+        },
+    ]));
+    assert_eq!(state.selected_instance_ids, vec![0]);
+    assert!(state.sam_instance_masks.is_empty());
+    assert!(state.sam_busy);
+
+    let mut mask0 = vec![0u8; 16 * 16];
+    mask0[1] = 255;
+    state.handle_worker_event(WorkerEvent::SamInstanceMaskReady {
+        index: 0,
+        mask: GrayImage {
+            width: 16,
+            height: 16,
+            data: mask0,
+        },
+    });
+    assert!(!state.sam_busy);
+    assert!(state.sam_instance_masks.contains_key(&0));
+    assert!(state.mask_editor.as_ref().unwrap().has_sam_preview());
+
+    // Select both instance 0 and instance 1, then receive mask 1 -> union includes both pixels.
+    state.selected_instance_ids.push(1);
+    let mut mask1 = vec![0u8; 16 * 16];
+    mask1[15 * 16 + 15] = 255;
+    state.handle_worker_event(WorkerEvent::SamInstanceMaskReady {
+        index: 1,
+        mask: GrayImage {
+            width: 16,
+            height: 16,
+            data: mask1,
+        },
+    });
+    assert_eq!(state.sam_instance_masks.len(), 2);
+    {
+        let ed = state.mask_editor.as_mut().unwrap();
+        assert!(ed.apply_sam_preview(SamApplyAction::Replace));
+        assert_eq!(ed.working_alpha()[1], 255);
+        assert_eq!(ed.working_alpha()[15 * 16 + 15], 255);
+        assert_eq!(ed.working_alpha()[8 * 16 + 8], 0);
+    }
+
+    // Repopulate SAM state, then BiRefNetRefineFinished clears it and updates no-subject banner.
+    state.sam_instances.push(SamTextInstance {
+        index: 0,
+        score: 0.9,
+        mask_url: None,
+    });
+    state.selected_instance_ids.push(0);
+    state
+        .mask_editor
+        .as_mut()
+        .unwrap()
+        .add_sam_point(2.0, 2.0, 1);
+    state
+        .mask_editor
+        .as_mut()
+        .unwrap()
+        .set_sam_preview(GrayImage {
+            width: 16,
+            height: 16,
+            data: vec![200u8; 16 * 16],
+        });
+    let mut refined = vec![0u8; 16 * 16];
+    for y in 4..12 {
+        for x in 4..12 {
+            refined[y * 16 + x] = 255;
+        }
+    }
+    state.handle_worker_event(WorkerEvent::BiRefNetRefineFinished(GrayImage {
+        width: 16,
+        height: 16,
+        data: refined,
+    }));
+    assert!(state.sam_instances.is_empty());
+    assert!(state.selected_instance_ids.is_empty());
+    assert!(state.sam_instance_masks.is_empty());
+    assert!(!state.mask_editor.as_ref().unwrap().has_sam_preview());
+    assert!(state.mask_editor.as_ref().unwrap().sam_points().is_empty());
+    assert!(
+        !state.show_no_subject_banner,
+        "BiRefNetRefineFinished with 25% subject mask must clear show_no_subject_banner"
+    );
+}
+
+#[test]
+fn test_autosave_loaded_sets_server_vs_local_bridge_refs_and_reconstruct_layered_metadata() {
+    use splat_core::LoadedAutosave;
+
+    let mut state = AppState::new();
+    let base_loaded = |folder: &str| LoadedAutosave {
+        folder: folder.to_string(),
+        dir: PathBuf::from(format!("/autosaves/{folder}")),
+        name: "scene.jpg".to_string(),
+        mode: "full".to_string(),
+        saved_at: Some("2025-01-01T00:00:00Z".to_string()),
+        source_path: None,
+        mask_path: None,
+        spv1_path: None,
+        splat_path: None,
+        ply_path: None,
+        hybrid_scene_json: Some(PathBuf::from(format!("/cache/{folder}/hybrid/scene.json"))),
+        width: Some(640),
+        height: Some(480),
+        focal: Some(500.0),
+        depth: Some(2.0),
+        focus_center: None,
+        orbit_distance: None,
+        max_tilt_deg: None,
+        ewa_filter: None,
+        antialiased: None,
+        is_lifted: None,
+        default_camera_mode: Some("framed".to_string()),
+    };
+
+    // Server autosave binds bridge_scene_ref = autosave:<folder> and leaves local_autosave_dir = None.
+    state.handle_worker_event(WorkerEvent::AutosaveLoaded {
+        loaded: Box::new(base_loaded("srv-1234")),
+        preview_rgb: None,
+        spv1: None,
+        bridge_scene_ref: Some("autosave:srv-1234".to_string()),
+        local_autosave_dir: None,
+        ai_water_flow_available: Some(true),
+    });
+    assert_eq!(
+        state.hybrid_ui.bridge_scene_ref.as_deref(),
+        Some("autosave:srv-1234")
+    );
+    assert_eq!(state.hybrid_ui.local_autosave_dir, None);
+    assert_eq!(state.hybrid_ui.ai_water_flow_available, Some(true));
+
+    // Local autosave leaves bridge_scene_ref = None and stores local_autosave_dir for Task 4 auto-import.
+    let local_dir = PathBuf::from("/local/autosaves/loc-5678");
+    state.handle_worker_event(WorkerEvent::AutosaveLoaded {
+        loaded: Box::new(base_loaded("loc-5678")),
+        preview_rgb: None,
+        spv1: None,
+        bridge_scene_ref: None,
+        local_autosave_dir: Some(local_dir.clone()),
+        ai_water_flow_available: None,
+    });
+    assert_eq!(state.hybrid_ui.bridge_scene_ref, None);
+    assert_eq!(state.hybrid_ui.local_autosave_dir, Some(local_dir));
+    assert_eq!(state.hybrid_ui.ai_water_flow_available, None);
+
+    // BridgeSceneRefBound updates bridge_scene_ref in place.
+    state.handle_worker_event(WorkerEvent::BridgeSceneRefBound(
+        "autosave:imported-99".to_string(),
+    ));
+    assert_eq!(
+        state.hybrid_ui.bridge_scene_ref.as_deref(),
+        Some("autosave:imported-99")
+    );
+
+    // reconstruct_layered_command propagates real source_filename, source_path, and autosave_enabled.
+    state.models_ready = true;
+    state.autosave_enabled = false;
+    let photo_path = PathBuf::from("/photos/portrait_hero.webp");
+    state.select_photo(photo_path.clone(), None, Some((16, 16)), None);
+    state.handle_worker_event(WorkerEvent::SegmentFinished {
+        photo_path: photo_path.clone(),
+        result: SegmentResult {
+            source_rgb: synthetic_rgb(16, 16),
+            focal: 200.0,
+            mask: GrayImage {
+                width: 16,
+                height: 16,
+                data: vec![255u8; 16 * 16],
+            },
+            coverage: 1.0,
+            no_subject_detected: false,
+            elapsed_s: 0.1,
+        },
+    });
+    let cmd = state
+        .reconstruct_layered_command()
+        .expect("reconstruct_layered_command");
+    assert!(matches!(
+        cmd,
+        WorkerCommand::ReconstructLayered {
+            autosave_enabled: false,
+            ref source_filename,
+            ref source_path,
+            ..
+        } if source_filename == "portrait_hero.webp" && source_path.as_ref() == Some(&photo_path)
+    ));
+}
+
+#[test]
+fn test_bridge_status_checked_exits_model_setup_and_mid_session_failure_keeps_mask() {
+    use splat_bridge::BridgeStatus;
+    use splat_infer::StageTiming;
+
+    let mut state = AppState::new();
+    state.stage = StageView::ModelSetup;
+    state.models_ready = false;
+    state.busy_task = None;
+    assert!(!state.can_toggle_model_setup());
+    assert!(!state.can_run_pipeline());
+
+    let bridge_url = state.bridge_url.clone();
+    state.handle_worker_event(WorkerEvent::BridgeStatusChecked {
+        url: bridge_url,
+        status: Some(BridgeStatus {
+            ready: true,
+            device: Some("cuda".to_string()),
+            gs_refine_available: true,
+            sam3d_available: true,
+            sam3_available: true,
+            sam3_detail: None,
+            ai_water_flow_available: true,
+            ffmpeg_available: true,
+        }),
+    });
+    assert!(state.can_run_pipeline());
+    assert!(state.can_toggle_model_setup());
+    assert!(state.ai_water_flow_available());
+    assert_eq!(state.stage, StageView::Empty);
+
+    // Bridge-first layered segment opens MaskEditor and preserves edited mask on failure.
+    let photo_path = PathBuf::from("bridge_subject.png");
+    state.busy_task = Some(ActiveTask::Segmenting);
+    state.handle_worker_event(WorkerEvent::BridgeLayeredSegmentFinished {
+        job_id: "job_lay_1".to_string(),
+        photo_path: photo_path.clone(),
+        source_rgb: synthetic_rgb(16, 16),
+        focal: 16.0,
+        mask: GrayImage {
+            width: 16,
+            height: 16,
+            data: vec![0u8; 16 * 16],
+        },
+        no_subject_detected: true,
+        elapsed_s: 0.75,
+    });
+    assert_eq!(state.stage, StageView::MaskEditor);
+    assert_eq!(state.view_tab, ViewTab::Mask);
+    assert_eq!(state.bridge_job_id.as_deref(), Some("job_lay_1"));
+    let seg = state
+        .segment_result
+        .as_ref()
+        .expect("segment_result must be populated for local ONNX fallback");
+    assert!((seg.focal - 16.0).abs() < 1e-4);
+    assert!((seg.coverage - 0.0).abs() < 1e-4);
+    assert!(state.show_no_subject_banner);
+    assert_eq!(state.busy_task, None);
+    {
+        let ed = state.mask_editor.as_mut().unwrap();
+        ed.set_tool(MaskTool::Add);
+        ed.set_brush_size(2.0);
+        ed.apply_stroke_segment((4.0, 4.0), (8.0, 4.0));
+    }
+
+    // Mid-session bridge failure leaves MaskEditor and painted mask intact.
+    for task in [
+        ActiveTask::BridgeJob,
+        ActiveTask::Reconstructing,
+        ActiveTask::RefiningEdges,
+        ActiveTask::ExportingFocusPng,
+    ] {
+        state.busy_task = Some(task);
+        state.view_tab = ViewTab::Photo;
+        state.handle_worker_event(WorkerEvent::TaskFailed {
+            task,
+            error: "server restarted".to_string(),
+            media_feature_pack_missing: false,
+        });
+        assert_eq!(state.busy_task, None);
+        assert_eq!(state.stage, StageView::MaskEditor);
+        assert_eq!(state.view_tab, ViewTab::Mask);
+        assert_eq!(state.error_banner.as_deref(), Some("server restarted"));
+        assert_eq!(
+            state.mask_editor.as_ref().unwrap().working_alpha()[4 * 16 + 6],
+            255
+        );
+    }
+
+    // BridgeJobFinished clears mask/local_autosave_dir and populates timings + source metadata.
+    state.hybrid_ui.local_autosave_dir = Some(PathBuf::from("/stale/local/autosave"));
+    state.select_photo(photo_path, None, Some((16, 16)), None);
+    state.hybrid_ui.local_autosave_dir = Some(PathBuf::from("/stale/local/autosave"));
+    state.handle_worker_event(WorkerEvent::BridgeJobFinished {
+        job_id: "job_full_2".to_string(),
+        spv1: None,
+        hybrid_scene_json: Some(PathBuf::from("/cache/job_full_2/hybrid/scene.json")),
+        source_name: "bridge_subject.png".to_string(),
+        stage_timings: vec![StageTiming {
+            stage: "predict".to_string(),
+            seconds: 3.2,
+        }],
+        ai_water_flow_available: Some(false),
+        is_full_scene: true,
+    });
+    assert_eq!(state.hybrid_ui.local_autosave_dir, None);
+    assert_eq!(state.hybrid_ui.ai_water_flow_available, Some(false));
+    assert!(!state.ai_water_flow_available());
+    assert!(state.last_pipeline_was_bridge_full);
+    assert!(state.mask_editor.is_none());
+    assert_eq!(state.view_tab, ViewTab::Hybrid);
+    assert_eq!(state.stage, StageView::Viewport3D);
+    assert_eq!(state.stage_timings.len(), 1);
+    assert_eq!(state.stage_timings[0].stage, "predict");
+    let src = state
+        .sources
+        .iter()
+        .find(|s| Some(s.id) == state.selected_source_id)
+        .unwrap();
+    assert_eq!(src.bridge_job_id.as_deref(), Some("job_full_2"));
+    assert_eq!(src.status, "Hybrid");
+
+    // BridgeEffectsMetaLoaded updates ai_water_flow_available override.
+    state.handle_worker_event(WorkerEvent::BridgeEffectsMetaLoaded {
+        ai_water_flow_available: true,
+    });
+    assert!(state.ai_water_flow_available());
+
+    // BridgeEffectsUpdated & BridgeHybridReloadNeeded honor done_busy flag.
+    state.busy_task = Some(ActiveTask::BridgeJob);
+    state.handle_worker_event(WorkerEvent::BridgeEffectsUpdated {
+        effects: Default::default(),
+        done_busy: false,
+    });
+    assert_eq!(state.busy_task, Some(ActiveTask::BridgeJob));
+    state.handle_worker_event(WorkerEvent::BridgeHybridReloadNeeded { done_busy: true });
+    assert_eq!(state.busy_task, None);
+    assert!(state.hybrid_ui.needs_reload);
+}
+
+#[test]
+fn test_bridge_job_finished_clears_stale_hybrid_guards_empty_and_cancel_clears_job_id() {
+    use splat_render::SceneEffects;
+
+    let mut state = AppState::new();
+    let g = Gaussians3D {
+        means: vec![[0.0, 0.0, 2.0]],
+        scales: vec![[0.1, 0.1, 0.1]],
+        quats: vec![[1.0, 0.0, 0.0, 0.0]],
+        colors_lin: vec![[0.5, 0.5, 0.5]],
+        opacities: vec![0.9],
+    };
+    let packed = pack_scene(&g, 100, (1.0, 1.0), (16, 16, 100.0));
+    let spv = convert_packed_splat_to_spv1(&packed).unwrap();
+
+    // Seed stale hybrid_ui fields before receiving a non-hybrid BridgeJobFinished.
+    state.select_photo(PathBuf::from("one.png"), None, Some((16, 16)), None);
+    state
+        .hybrid_ui
+        .items
+        .push(make_hybrid_item("car_01", "car", true, true));
+    state.hybrid_ui.selected_id = Some("car_01".to_string());
+    state.hybrid_ui.hovered_id = Some("car_01".to_string());
+    state.hybrid_ui.selected_light_id = Some("light_1".to_string());
+    state.hybrid_ui.placing_light = true;
+    state.hybrid_ui.effects = SceneEffects {
+        loop_duration_s: 9.0,
+        ..Default::default()
+    };
+    state.hybrid_ui.street_has_backup = true;
+    state.hybrid_ui.has_fused_ply = true;
+    state.hybrid_ui.effects_dirty = true;
+    state.hybrid_ui.class_filter = "car".to_string();
+    state.hybrid_ui.ai_water_flow_available = Some(true);
+    state.hybrid_ui.local_autosave_dir = Some(PathBuf::from("/stale"));
+    state.hybrid_ui.needs_reload = true;
+
+    state.handle_worker_event(WorkerEvent::BridgeJobFinished {
+        job_id: "job_spv_only".to_string(),
+        spv1: Some(spv),
+        hybrid_scene_json: None,
+        source_name: "one.png".to_string(),
+        stage_timings: Vec::new(),
+        ai_water_flow_available: Some(true),
+        is_full_scene: false,
+    });
+    assert_eq!(state.stage, StageView::Viewport3D);
+    assert_eq!(state.view_tab, ViewTab::Scene);
+    assert!(state.hybrid_ui.items.is_empty());
+    assert_eq!(state.hybrid_ui.selected_id, None);
+    assert_eq!(state.hybrid_ui.hovered_id, None);
+    assert_eq!(state.hybrid_ui.selected_light_id, None);
+    assert!(!state.hybrid_ui.placing_light);
+    assert_eq!(state.hybrid_ui.effects, SceneEffects::default());
+    assert!(!state.hybrid_ui.street_has_backup);
+    assert!(!state.hybrid_ui.has_fused_ply);
+    assert!(!state.hybrid_ui.effects_dirty);
+    assert_eq!(state.hybrid_ui.class_filter, "all");
+    assert_eq!(state.hybrid_ui.ai_water_flow_available, None);
+    assert_eq!(state.hybrid_ui.local_autosave_dir, None);
+    assert!(!state.hybrid_ui.needs_reload);
+
+    // When both spv1 and hybrid_scene_json are None, do NOT enter empty Viewport3D.
+    state.stage = StageView::MaskEditor;
+    state.view_tab = ViewTab::Mask;
+    state.busy_task = Some(ActiveTask::BridgeJob);
+    state.handle_worker_event(WorkerEvent::BridgeJobFinished {
+        job_id: "job_empty".to_string(),
+        spv1: None,
+        hybrid_scene_json: None,
+        source_name: "empty.png".to_string(),
+        stage_timings: Vec::new(),
+        ai_water_flow_available: None,
+        is_full_scene: true,
+    });
+    assert_eq!(state.busy_task, None);
+    assert_eq!(state.stage, StageView::MaskEditor);
+    assert_eq!(state.view_tab, ViewTab::Mask);
+    assert!(state.error_banner.is_some());
+
+    // select_source_by_id syncs bridge_job_id and clears bridge_scene_ref / local_autosave_dir.
+    state.select_photo(PathBuf::from("two.png"), None, Some((16, 16)), None);
+    let second_id = state.selected_source_id.unwrap();
+    let first_id = state.sources[0].id;
+    assert_ne!(first_id, second_id);
+    state.hybrid_ui.bridge_scene_ref = Some("autosave:stale".to_string());
+    state.hybrid_ui.local_autosave_dir = Some(PathBuf::from("/stale"));
+    state.select_source_by_id(first_id);
+    assert_eq!(state.bridge_job_id.as_deref(), Some("job_spv_only"));
+    assert_eq!(state.hybrid_ui.bridge_scene_ref, None);
+    assert_eq!(state.hybrid_ui.local_autosave_dir, None);
+
+    // TaskCancelled clears bridge_job_id and surfaces server-job banner when mask_editor is open.
+    state.handle_worker_event(WorkerEvent::BridgeLayeredSegmentFinished {
+        job_id: "job_cancel_me".to_string(),
+        photo_path: PathBuf::from("two.png"),
+        source_rgb: synthetic_rgb(16, 16),
+        focal: 20.0,
+        mask: GrayImage {
+            width: 16,
+            height: 16,
+            data: vec![255u8; 16 * 16],
+        },
+        no_subject_detected: false,
+        elapsed_s: 0.2,
+    });
+    assert_eq!(state.bridge_job_id.as_deref(), Some("job_cancel_me"));
+    state.busy_task = Some(ActiveTask::Reconstructing);
+    state.handle_worker_event(WorkerEvent::TaskCancelled(ActiveTask::Reconstructing));
+    assert_eq!(state.bridge_job_id, None);
+    let seg_after_cancel = state
+        .segment_result
+        .as_ref()
+        .expect("segment_result stays populated after TaskCancelled");
+    assert!((seg_after_cancel.focal - 20.0).abs() < 1e-4);
+    assert!((seg_after_cancel.coverage - 1.0).abs() < 1e-4);
+    assert!(state
+        .info_banner
+        .as_deref()
+        .unwrap_or("")
+        .contains("Cancelled server job"));
+}
+
+#[test]
+fn test_reset_scene_state_on_select_photo_and_remove_source_preserves_ui_prefs() {
+    use splat_render::{CameraMode, SceneEffects};
+
+    let mut state = AppState::new();
+    state.models_ready = true;
+    state.select_photo(
+        PathBuf::from("first.png"),
+        Some("First".into()),
+        Some((16, 16)),
+        None,
+    );
+    let first_id = state.selected_source_id.unwrap();
+    state.select_photo(
+        PathBuf::from("second.png"),
+        Some("Second".into()),
+        Some((32, 32)),
+        None,
+    );
+    let second_id = state.selected_source_id.unwrap();
+
+    // Customize general user preferences that must NOT be clobbered by reset_scene_state.
+    state.hybrid_ui.sub_tab_effects = false;
+    state.hybrid_ui.prompt_list = vec!["neon sign".to_string()];
+    state.hybrid_ui.prop_mode = "instanced".to_string();
+    state.hybrid_ui.prop_heroes = 3;
+    state.hybrid_ui.prop_max_per_prompt = 5;
+    state.hybrid_ui.prop_cutout = true;
+    state.hybrid_ui.outliner_query = "lantern".to_string();
+    state.hybrid_ui.playing = false;
+
+    let seed_dirty = |s: &mut AppState| {
+        s.bridge_job_id = Some("job_stale".to_string());
+        s.mask_editor = Some(MaskEditorState::new(
+            synthetic_rgb(16, 16),
+            GrayImage {
+                width: 16,
+                height: 16,
+                data: vec![255u8; 16 * 16],
+            },
+        ));
+        s.sam_instances.push(splat_bridge::SamTextInstance {
+            index: 0,
+            score: 0.9,
+            mask_url: Some("/api/jobs/job_stale/sam-instances/0".to_string()),
+        });
+        s.selected_instance_ids.push(0);
+        s.sam_instance_masks.insert(
+            0,
+            GrayImage {
+                width: 16,
+                height: 16,
+                data: vec![255u8; 16 * 16],
+            },
+        );
+        s.sam_busy = true;
+        s.biref_busy = true;
+        s.show_no_subject_banner = true;
+        s.hybrid_ui.scene_json_path = Some(PathBuf::from("/stale/hybrid/scene.json"));
+        s.hybrid_ui.bridge_scene_ref = Some("job_stale".to_string());
+        s.hybrid_ui.local_autosave_dir = Some(PathBuf::from("/stale/autosave"));
+        s.hybrid_ui.ai_water_flow_available = Some(true);
+        s.hybrid_ui.needs_reload = true;
+        s.hybrid_ui.effects_dirty = true;
+        s.hybrid_ui
+            .items
+            .push(make_hybrid_item("car_1", "car", true, true));
+        s.hybrid_ui.selected_id = Some("car_1".to_string());
+        s.hybrid_ui.hovered_id = Some("car_1".to_string());
+        s.hybrid_ui.selected_light_id = Some("light_1".to_string());
+        s.hybrid_ui.placing_light = true;
+        s.hybrid_ui.class_filter = "car".to_string();
+        s.hybrid_ui.effects = SceneEffects {
+            loop_duration_s: 12.0,
+            ..Default::default()
+        };
+        s.viewing_photo_in_scene = true;
+        s.compare_opacity = 0.7;
+        s.camera_preview_active = true;
+    };
+
+    let assert_clean_and_prefs_kept = |s: &AppState| {
+        assert_eq!(s.bridge_job_id, None);
+        assert!(s.mask_editor.is_none());
+        assert!(s.segment_result.is_none());
+        assert!(s.sam_instances.is_empty());
+        assert!(s.selected_instance_ids.is_empty());
+        assert!(s.sam_instance_masks.is_empty());
+        assert!(!s.sam_busy);
+        assert!(!s.biref_busy);
+        assert!(!s.show_no_subject_banner);
+        assert_eq!(s.hybrid_ui.scene_json_path, None);
+        assert_eq!(s.hybrid_ui.bridge_scene_ref, None);
+        assert_eq!(s.hybrid_ui.local_autosave_dir, None);
+        assert_eq!(s.hybrid_ui.ai_water_flow_available, None);
+        assert!(!s.hybrid_ui.needs_reload);
+        assert!(!s.hybrid_ui.effects_dirty);
+        assert!(s.hybrid_ui.items.is_empty());
+        assert_eq!(s.hybrid_ui.selected_id, None);
+        assert_eq!(s.hybrid_ui.hovered_id, None);
+        assert_eq!(s.hybrid_ui.selected_light_id, None);
+        assert!(!s.hybrid_ui.placing_light);
+        assert_eq!(s.hybrid_ui.class_filter, "all");
+        assert!(!s.viewing_photo_in_scene);
+        assert_eq!(s.compare_opacity, 0.0);
+        assert!(!s.camera_preview_active);
+        // Preserved general preferences:
+        assert!(!s.hybrid_ui.sub_tab_effects);
+        assert_eq!(s.hybrid_ui.prompt_list, vec!["neon sign".to_string()]);
+        assert_eq!(s.hybrid_ui.prop_mode, "instanced");
+        assert_eq!(s.hybrid_ui.prop_heroes, 3);
+        assert_eq!(s.hybrid_ui.prop_max_per_prompt, 5);
+        assert!(s.hybrid_ui.prop_cutout);
+        assert_eq!(s.hybrid_ui.outliner_query, "lantern");
+        assert!(!s.hybrid_ui.playing);
+    };
+
+    // 1. select_photo clears per-scene state and keeps user prefs.
+    seed_dirty(&mut state);
+    state.select_photo(
+        PathBuf::from("second.png"),
+        Some("Second".into()),
+        Some((32, 32)),
+        None,
+    );
+    assert_clean_and_prefs_kept(&state);
+
+    // 2. remove_source of active source selects remaining source and clears stale state.
+    seed_dirty(&mut state);
+    state.remove_source(second_id);
+    assert_eq!(state.selected_source_id, Some(first_id));
+    assert_eq!(state.active_photo_name, "First");
+    assert_clean_and_prefs_kept(&state);
+
+    // 3. remove_source of last source resets photo metadata, stage, tab, and scene state.
+    seed_dirty(&mut state);
+    state.view_tab = ViewTab::Hybrid;
+    state.stage = StageView::Viewport3D;
+    state.remove_source(first_id);
+    assert_eq!(state.selected_source_id, None);
+    assert_eq!(state.active_photo_path, None);
+    assert_eq!(state.active_photo_name, "No photo selected");
+    assert_eq!(state.active_photo_dims, None);
+    assert!(state.preview_photo.is_none());
+    assert_eq!(state.view_tab, ViewTab::Photo);
+    assert_eq!(state.stage, StageView::Empty);
+    assert_clean_and_prefs_kept(&state);
+
+    // 4. SceneFinished respects spv.default_free_camera for camera_mode.
+    let g = Gaussians3D {
+        means: vec![[0.0, 0.0, 2.0]],
+        scales: vec![[0.1, 0.1, 0.1]],
+        quats: vec![[1.0, 0.0, 0.0, 0.0]],
+        colors_lin: vec![[0.5, 0.5, 0.5]],
+        opacities: vec![0.9],
+    };
+    let packed = pack_scene(&g, 100, (1.0, 1.0), (16, 16, 100.0));
+    let mut spv_world = convert_packed_splat_to_spv1(&packed).unwrap();
+    spv_world.default_free_camera = true;
+    let spv_framed = convert_packed_splat_to_spv1(&packed).unwrap();
+    state.handle_worker_event(WorkerEvent::SceneFinished {
+        mode: AppMode::FullScene,
+        result: SceneResult {
+            packed,
+            spv1: Arc::new(spv_world.clone()),
+            merged: g,
+            timings: Vec::new(),
+            device: ExecutionDevice::CpuDefault,
+        },
+    });
+    assert_eq!(state.camera_mode, CameraMode::Free3D);
+
+    // BridgeJobFinished, SceneImported, AutosaveLoaded, and select_source_by_id sync camera_mode.
+    state.handle_worker_event(WorkerEvent::BridgeJobFinished {
+        job_id: "job_framed".to_string(),
+        spv1: Some(spv_framed.clone()),
+        hybrid_scene_json: None,
+        source_name: "framed.png".to_string(),
+        stage_timings: Vec::new(),
+        ai_water_flow_available: None,
+        is_full_scene: false,
+    });
+    assert_eq!(state.camera_mode, CameraMode::Framed);
+
+    state.handle_worker_event(WorkerEvent::SceneImported {
+        path: PathBuf::from("world.ply"),
+        spv1: spv_world.clone(),
+    });
+    assert_eq!(state.camera_mode, CameraMode::Free3D);
+    let world_src_id = state.selected_source_id.unwrap();
+
+    state.handle_worker_event(WorkerEvent::AutosaveLoaded {
+        loaded: Box::new(splat_core::LoadedAutosave {
+            folder: "saved_framed".to_string(),
+            dir: PathBuf::from("/autosaves/saved_framed"),
+            name: "saved_framed".to_string(),
+            mode: "full".to_string(),
+            saved_at: None,
+            source_path: None,
+            mask_path: None,
+            spv1_path: None,
+            splat_path: None,
+            ply_path: None,
+            hybrid_scene_json: None,
+            width: None,
+            height: None,
+            focal: None,
+            depth: None,
+            focus_center: None,
+            orbit_distance: None,
+            max_tilt_deg: None,
+            ewa_filter: None,
+            antialiased: None,
+            is_lifted: None,
+            default_camera_mode: Some("framed".to_string()),
+        }),
+        preview_rgb: None,
+        spv1: Some(spv_framed),
+        bridge_scene_ref: None,
+        local_autosave_dir: None,
+        ai_water_flow_available: None,
+    });
+    assert_eq!(state.camera_mode, CameraMode::Framed);
+
+    state.select_source_by_id(world_src_id);
+    assert_eq!(state.camera_mode, CameraMode::Free3D);
+
+    // 5. Explicit reset_scene_state works directly.
+    seed_dirty(&mut state);
+    state.reset_scene_state();
+    assert_clean_and_prefs_kept(&state);
+}
+
+#[test]
+fn test_imported_splat_has_no_photo_and_blocks_photo_tab() {
+    use splat_app::state::is_supported_image_path;
+
+    for ok in [
+        "a.jpg", "B.JPG", "c.jpeg", "d.webp", "e.HEIC", "f.avif", "g.jp2", "h.png",
+    ] {
+        assert!(
+            is_supported_image_path(std::path::Path::new(ok)),
+            "expected image: {ok}"
+        );
+    }
+    for bad in [
+        "scene.ply",
+        "scene.splat",
+        "scene.spv1",
+        "notes.txt",
+        "noext",
+    ] {
+        assert!(
+            !is_supported_image_path(std::path::Path::new(bad)),
+            "expected non-image: {bad}"
+        );
+    }
+
+    let g = Gaussians3D {
+        means: vec![[0.0, 0.0, 2.0]],
+        scales: vec![[0.1, 0.1, 0.1]],
+        quats: vec![[1.0, 0.0, 0.0, 0.0]],
+        colors_lin: vec![[0.5, 0.5, 0.5]],
+        opacities: vec![0.9],
+    };
+    let packed = pack_scene(&g, 100, (1.0, 1.0), (16, 16, 100.0));
+    let spv = convert_packed_splat_to_spv1(&packed).unwrap();
+
+    for name in ["imported.ply", "imported.splat"] {
+        let mut state = AppState::new();
+        state.handle_worker_event(WorkerEvent::SceneImported {
+            path: PathBuf::from(name),
+            spv1: spv.clone(),
+        });
+        assert!(
+            !state.has_photo(),
+            "{name} must report has_photo() == false"
+        );
+        assert!(
+            !state.switch_view_tab(ViewTab::Photo),
+            "{name} must block Photo tab"
+        );
+        assert_eq!(state.view_tab, ViewTab::Scene);
+    }
+}
+
+#[test]
+fn test_live_total_seconds_and_bridge_full_stage_definitions() {
+    use splat_app::ui::telemetry_bar::compute_live_total_seconds;
+    use splat_infer::StageTiming;
+
+    let done = vec![
+        StageTiming {
+            stage: "objects".to_string(),
+            seconds: 4.5,
+        },
+        StageTiming {
+            stage: "geometry".to_string(),
+            seconds: 2.0,
+        },
+    ];
+    assert!((compute_live_total_seconds(&done, Some("warm_fit"), Some(1.25)) - 7.75).abs() < 1e-4);
+    // Does not double-count a stage already present in completed timings.
+    assert!((compute_live_total_seconds(&done, Some("geometry"), Some(9.0)) - 6.5).abs() < 1e-4);
+    // Ignores non-finite / negative active elapsed values.
+    assert!(
+        (compute_live_total_seconds(&done, Some("warm_fit"), Some(f32::NAN)) - 6.5).abs() < 1e-4
+    );
+    assert!((compute_live_total_seconds(&done, Some("warm_fit"), Some(-3.0)) - 6.5).abs() < 1e-4);
+    assert!((compute_live_total_seconds(&done, None, Some(5.0)) - 6.5).abs() < 1e-4);
+
+    let bridge_full = AppState::stage_definitions_for_run(AppMode::FullScene, true);
+    let ids: Vec<&str> = bridge_full.iter().map(|(id, _)| *id).collect();
+    assert_eq!(
+        ids,
+        vec!["objects", "geometry", "warm_fit", "refine", "preview"]
+    );
+    assert_eq!(
+        AppState::stage_definitions_for_run(AppMode::FullScene, false),
+        AppState::stage_definitions(AppMode::FullScene)
+    );
+    assert_eq!(
+        AppState::stage_definitions_for_run(AppMode::SubjectFocus, true),
+        AppState::stage_definitions(AppMode::SubjectFocus)
+    );
+}
+
+#[test]
+fn test_is_autosave_or_hybrid_dir_detection() {
+    use splat_app::state::is_autosave_or_hybrid_dir;
+
+    let base = std::env::temp_dir().join(format!("splat_app_dir_check_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    let empty = base.join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    assert!(!is_autosave_or_hybrid_dir(&empty));
+
+    let file_path = base.join("scene.spv1");
+    std::fs::write(&file_path, b"x").unwrap();
+    assert!(!is_autosave_or_hybrid_dir(&file_path));
+
+    for marker in ["scene.spv1", "scene.splat", "scene.ply", "scene.json"] {
+        let dir = base.join(format!("case_{marker}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(marker), b"x").unwrap();
+        assert!(
+            is_autosave_or_hybrid_dir(&dir),
+            "expected true for {marker}"
+        );
+    }
+
+    let nested = base.join("case_nested_hybrid");
+    std::fs::create_dir_all(nested.join("hybrid")).unwrap();
+    std::fs::write(nested.join("hybrid").join("scene.json"), b"{}").unwrap();
+    assert!(is_autosave_or_hybrid_dir(&nested));
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_phase5_final_review_behavioral_regressions() {
+    use splat_bridge::BridgeStatus;
+    use splat_infer::StageTiming;
+
+    // Critical #2: ModelsChecked { all_ready: false } keeps studio open when bridge_ready() is true.
+    let mut state = AppState::new();
+    state.stage = StageView::Empty;
+    state.busy_task = Some(ActiveTask::CheckingModels);
+    state.handle_worker_event(WorkerEvent::BridgeStatusChecked {
+        url: state.bridge_url.clone(),
+        status: Some(BridgeStatus {
+            ready: true,
+            device: Some("cuda".to_string()),
+            gs_refine_available: true,
+            sam3d_available: true,
+            sam3_available: true,
+            sam3_detail: None,
+            ai_water_flow_available: false,
+            ffmpeg_available: true,
+        }),
+    });
+    state.handle_worker_event(WorkerEvent::ModelsChecked {
+        statuses: Vec::new(),
+        all_ready: false,
+        download_urls: Vec::new(),
+        has_unconfigured_urls: false,
+        auto_download_skipped: true,
+        models_dir: PathBuf::from("models"),
+        config_path: PathBuf::from("config.json"),
+        compute_device: ComputeDevice::Auto,
+    });
+    assert_eq!(state.stage, StageView::Empty);
+    assert_eq!(state.busy_task, None);
+    assert!(state.can_toggle_model_setup());
+    assert!(state.status_message.contains("local ONNX models optional"));
+
+    // Manual Check / Retry Download while bridge is connected keeps DownloadingModels active.
+    state.handle_worker_event(WorkerEvent::ModelsChecked {
+        statuses: Vec::new(),
+        all_ready: false,
+        download_urls: Vec::new(),
+        has_unconfigured_urls: false,
+        auto_download_skipped: false,
+        models_dir: PathBuf::from("models"),
+        config_path: PathBuf::from("config.json"),
+        compute_device: ComputeDevice::Auto,
+    });
+    assert_eq!(state.stage, StageView::ModelSetup);
+    assert_eq!(state.busy_task, Some(ActiveTask::DownloadingModels));
+
+    // Important #4: ai_water_flow_available() is true for unimported local autosaves when bridge ready.
+    state.hybrid_ui.ai_water_flow_available = None;
+    state.hybrid_ui.bridge_scene_ref = None;
+    state.hybrid_ui.local_autosave_dir = Some(PathBuf::from("/local/autosave"));
+    assert!(state.ai_water_flow_available());
+
+    // Important #5: restore_stage_after_abort restores Focus telemetry when mask editor is active.
+    state.mode = AppMode::SubjectFocus;
+    state.mask_editor = Some(MaskEditorState::from_source(
+        &synthetic_rgb(16, 16),
+        &GrayImage {
+            width: 16,
+            height: 16,
+            data: vec![255u8; 16 * 16],
+        },
+    ));
+    state.last_pipeline_mode = Some(AppMode::FullScene);
+    state.last_pipeline_was_bridge_full = true;
+    state.busy_task = Some(ActiveTask::BridgeJob);
+    state.handle_worker_event(WorkerEvent::TaskFailed {
+        task: ActiveTask::BridgeJob,
+        error: "bridge failed".to_string(),
+        media_feature_pack_missing: false,
+    });
+    assert_eq!(state.stage, StageView::MaskEditor);
+    assert_eq!(state.last_pipeline_mode, Some(AppMode::SubjectFocus));
+    assert!(!state.last_pipeline_was_bridge_full);
+
+    // Minor #6: SceneImported and AutosaveLoaded clear stale stage_timings & error_banner.
+    state.stage_timings = vec![StageTiming {
+        stage: "predict".to_string(),
+        seconds: 1.5,
+    }];
+    state.current_stage = Some("pack".to_string());
+    state.stage_started_at = Some(std::time::Instant::now());
+    state.error_banner = Some("stale error".to_string());
+    state.handle_worker_event(WorkerEvent::SceneImported {
+        path: PathBuf::from("fresh.ply"),
+        spv1: (*make_dummy_scene_result().spv1).clone(),
+    });
+    assert!(state.stage_timings.is_empty());
+    assert!(state.current_stage.is_none());
+    assert!(state.stage_started_at.is_none());
+    assert!(state.error_banner.is_none());
+
+    state.stage_timings = vec![StageTiming {
+        stage: "merge".to_string(),
+        seconds: 2.0,
+    }];
+    state.current_stage = Some("merge".to_string());
+    state.stage_started_at = Some(std::time::Instant::now());
+    state.error_banner = Some("stale autosave error".to_string());
+    state.handle_worker_event(WorkerEvent::AutosaveLoaded {
+        loaded: Box::new(splat_core::LoadedAutosave {
+            folder: "a-12345678".to_string(),
+            dir: PathBuf::from("/local/a-12345678"),
+            name: "Auto".to_string(),
+            mode: "full".to_string(),
+            saved_at: None,
+            source_path: None,
+            mask_path: None,
+            spv1_path: None,
+            splat_path: None,
+            ply_path: None,
+            hybrid_scene_json: None,
+            width: None,
+            height: None,
+            focal: None,
+            depth: None,
+            focus_center: None,
+            orbit_distance: None,
+            max_tilt_deg: None,
+            ewa_filter: None,
+            antialiased: None,
+            is_lifted: None,
+            default_camera_mode: None,
+        }),
+        preview_rgb: None,
+        spv1: Some((*make_dummy_scene_result().spv1).clone()),
+        bridge_scene_ref: Some("autosave:a-12345678".to_string()),
+        local_autosave_dir: Some(PathBuf::from("/local/a-12345678")),
+        ai_water_flow_available: None,
+    });
+    assert!(state.stage_timings.is_empty());
+    assert!(state.current_stage.is_none());
+    assert!(state.stage_started_at.is_none());
+    assert!(state.error_banner.is_none());
+
+    // Important #1: switching away from Hybrid source and back restores bridge_scene_ref & local_autosave_dir.
+    let hyb_id = state.selected_source_id.unwrap();
+    state.handle_worker_event(WorkerEvent::BridgeSceneRefBound("bound_ref_9".to_string()));
+    state.select_photo(PathBuf::from("other.png"), None, Some((16, 16)), None);
+    assert_eq!(state.hybrid_ui.bridge_scene_ref, None);
+    assert_eq!(state.hybrid_ui.local_autosave_dir, None);
+    state.select_source_by_id(hyb_id);
+    assert_eq!(
+        state.hybrid_ui.bridge_scene_ref.as_deref(),
+        Some("bound_ref_9")
+    );
+    assert_eq!(
+        state.hybrid_ui.local_autosave_dir.as_deref(),
+        Some(std::path::Path::new("/local/a-12345678"))
+    );
+}
+
+#[test]
+fn test_saved_scenes_listed_local_refresh_preserves_server_entries() {
+    use splat_app::state::{SavedSceneEntry, SavedSceneOrigin};
+
+    let mut state = AppState::new();
+    let srv_old = SavedSceneEntry {
+        origin: SavedSceneOrigin::Server {
+            folder: "srv-old".to_string(),
+        },
+        folder: "srv-old".to_string(),
+        name: "Server Old".to_string(),
+        mode: "full".to_string(),
+        saved_at: "2026-12-26T10:00:00Z".to_string(),
+        splats: Some(100),
+        has_hybrid: true,
+    };
+    let srv_new = SavedSceneEntry {
+        origin: SavedSceneOrigin::Server {
+            folder: "srv-new".to_string(),
+        },
+        folder: "srv-new".to_string(),
+        name: "Server New".to_string(),
+        mode: "full".to_string(),
+        saved_at: "2026-12-26T12:00:00.500Z".to_string(),
+        splats: Some(200),
+        has_hybrid: false,
+    };
+    state.handle_worker_event(WorkerEvent::SavedScenesListed {
+        entries: vec![srv_new.clone(), srv_old.clone()],
+        include_server: true,
+    });
+    assert_eq!(state.autosaves.len(), 2);
+
+    let loc_mid = SavedSceneEntry {
+        origin: SavedSceneOrigin::Local(PathBuf::from("/local/loc-mid")),
+        folder: "loc-mid".to_string(),
+        name: "Local Mid".to_string(),
+        mode: "layered".to_string(),
+        saved_at: "2026-12-26T11:00:00Z".to_string(),
+        splats: Some(50),
+        has_hybrid: false,
+    };
+    state.handle_worker_event(WorkerEvent::SavedScenesListed {
+        entries: vec![loc_mid],
+        include_server: false,
+    });
+    let folders: Vec<&str> = state.autosaves.iter().map(|e| e.folder.as_str()).collect();
+    assert_eq!(folders, vec!["srv-new", "loc-mid", "srv-old"]);
+
+    // Server-inclusive refresh replaces the full list.
+    state.handle_worker_event(WorkerEvent::SavedScenesListed {
+        entries: vec![srv_old],
+        include_server: true,
+    });
+    let folders_after: Vec<&str> = state.autosaves.iter().map(|e| e.folder.as_str()).collect();
+    assert_eq!(folders_after, vec!["srv-old"]);
+}
+
+#[test]
+fn test_sam_pending_fetches_keeps_busy_until_last_ready() {
+    let mut state = AppState::new();
+    state.mask_editor = Some(MaskEditorState::from_source(
+        &synthetic_rgb(16, 16),
+        &GrayImage {
+            width: 16,
+            height: 16,
+            data: vec![0u8; 16 * 16],
+        },
+    ));
+    state.selected_instance_ids = vec![0, 1];
+    state.sam_pending_fetches = 2;
+    state.sam_busy = true;
+
+    let mask = GrayImage {
+        width: 16,
+        height: 16,
+        data: vec![255u8; 16 * 16],
+    };
+    state.handle_worker_event(WorkerEvent::SamInstanceMaskReady {
+        index: 0,
+        mask: mask.clone(),
+    });
+    assert_eq!(state.sam_pending_fetches, 1);
+    assert!(
+        state.sam_busy,
+        "sam_busy must stay true while another fetch is in flight"
+    );
+
+    state.handle_worker_event(WorkerEvent::SamInstanceMaskReady { index: 1, mask });
+    assert_eq!(state.sam_pending_fetches, 0);
+    assert!(!state.sam_busy);
 }

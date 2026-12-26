@@ -13,7 +13,7 @@ pub use mask_canvas::{
     SamApplyAction, SamPoint, MAX_PREVIEW_EDGE, MAX_UNDO_STEPS,
 };
 pub use state::{
-    ActiveTask, AppMode, AppState, ExportKind, HybridUiState, SourceItem, SourceKind, StageView,
-    ViewTab, WorkerCommand, WorkerEvent, DEFAULT_SPLAT_LIMIT, EXAMPLE_DISPLAY_NAME,
-    EXAMPLE_WEBP_BYTES, PREVIEW_MAX_EDGE,
+    ActiveTask, AppMode, AppState, ExportKind, HybridUiState, SavedSceneEntry, SavedSceneOrigin,
+    SourceItem, SourceKind, StageView, ViewTab, WorkerCommand, WorkerEvent, DEFAULT_SPLAT_LIMIT,
+    EXAMPLE_DISPLAY_NAME, EXAMPLE_WEBP_BYTES, PREVIEW_MAX_EDGE,
 };
