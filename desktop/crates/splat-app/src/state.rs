@@ -376,7 +376,7 @@ pub enum WorkerEvent {
     },
     AutosavesListed(Vec<AutosaveSummary>),
     AutosaveLoaded {
-        loaded: LoadedAutosave,
+        loaded: Box<LoadedAutosave>,
         preview_rgb: Option<RgbImage>,
         spv1: Option<Spv1Scene>,
     },
@@ -618,24 +618,13 @@ impl AppState {
             };
         }
         if let Some(spv) = self.active_spv1() {
+            let custom_target = spv.focus_center.filter(|c| c.iter().all(|v| v.is_finite()));
+            let custom_dist = spv.orbit_distance.filter(|d| d.is_finite() && *d > 0.05);
             if spv.default_free_camera {
-                let (lo, hi) = spv.bounds();
-                let center = [
-                    0.5 * (lo[0] + hi[0]),
-                    0.5 * (lo[1] + hi[1]),
-                    0.5 * (lo[2] + hi[2]),
-                ];
-                let ext = [
-                    (hi[0] - lo[0]).abs(),
-                    (hi[1] - lo[1]).abs(),
-                    (hi[2] - lo[2]).abs(),
-                ];
-                let radius =
-                    (0.5 * (ext[0] * ext[0] + ext[1] * ext[1] + ext[2] * ext[2]).sqrt()).max(0.25);
-                let dist = (radius / 22.5_f32.to_radians().sin()).max(0.5) * 1.1;
+                let (center, dist) = spv.world_framing();
                 return FreeCameraState {
-                    target: center,
-                    distance: dist,
+                    target: custom_target.unwrap_or(center),
+                    distance: custom_dist.unwrap_or(dist),
                     yaw: 0.0,
                     pitch: 0.0,
                     fov_deg: 45.0,
@@ -643,8 +632,8 @@ impl AppState {
             }
             let z = spv.center_depth.max(0.25);
             return FreeCameraState {
-                target: [0.0, 0.0, z],
-                distance: z,
+                target: custom_target.unwrap_or([0.0, 0.0, z]),
+                distance: custom_dist.unwrap_or(z),
                 yaw: 0.0,
                 pitch: 0.0,
                 fov_deg: spv.vertical_fov_deg(),
@@ -658,7 +647,7 @@ impl AppState {
         if let Some(imp) = &self.imported_spv1 {
             return Some(Arc::clone(imp));
         }
-        self.scene_result.as_ref().map(|r| Arc::new(r.spv1.clone()))
+        self.scene_result.as_ref().map(|r| Arc::clone(&r.spv1))
     }
 
     pub fn has_photo(&self) -> bool {
@@ -1313,7 +1302,7 @@ impl AppState {
                 if let Some(sel) = self.selected_source_id {
                     if let Some(src) = self.sources.iter_mut().find(|s| s.id == sel) {
                         src.scene = Some(Arc::clone(&arc_res));
-                        src.spv1 = Some(Arc::new(arc_res.spv1.clone()));
+                        src.spv1 = Some(Arc::clone(&arc_res.spv1));
                         src.status = format!("{count} splats");
                     }
                 }

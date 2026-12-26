@@ -63,6 +63,12 @@ pub struct LoadedAutosave {
     pub height: Option<u32>,
     pub focal: Option<f32>,
     pub depth: Option<f32>,
+    pub focus_center: Option<[f32; 3]>,
+    pub orbit_distance: Option<f32>,
+    pub max_tilt_deg: Option<f32>,
+    pub ewa_filter: Option<f32>,
+    pub antialiased: Option<bool>,
+    pub is_lifted: Option<bool>,
 }
 
 /// Inputs for persisting a completed generation to the local autosave root.
@@ -114,6 +120,18 @@ struct AutosaveSceneMeta {
     depth: Option<f32>,
     #[serde(default)]
     sh_degree: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    focus_center: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    orbit_distance: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_tilt_deg: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ewa_filter: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    antialiased: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    is_lifted: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -308,6 +326,12 @@ pub fn autosave_scene(req: &AutosaveWriteRequest<'_>) -> Result<PathBuf, CoreErr
             focal: Some(req.packed.focal),
             depth: Some(req.spv1.center_depth),
             sh_degree: Some(req.spv1.sh_degree),
+            focus_center: req.spv1.focus_center,
+            orbit_distance: req.spv1.orbit_distance,
+            max_tilt_deg: req.spv1.max_tilt_deg,
+            ewa_filter: Some(req.spv1.ewa_filter),
+            antialiased: Some(req.spv1.antialiased),
+            is_lifted: Some(req.spv1.is_lifted),
         },
         workflow: Some(AutosaveWorkflowMeta { seconds }),
     };
@@ -443,6 +467,12 @@ pub fn load_autosave_folder(dir: &Path) -> Result<LoadedAutosave, CoreError> {
         height: meta.scene.height,
         focal: meta.scene.focal,
         depth: meta.scene.depth,
+        focus_center: meta.scene.focus_center,
+        orbit_distance: meta.scene.orbit_distance,
+        max_tilt_deg: meta.scene.max_tilt_deg,
+        ewa_filter: meta.scene.ewa_filter,
+        antialiased: meta.scene.antialiased,
+        is_lifted: meta.scene.is_lifted,
     })
 }
 
@@ -498,6 +528,67 @@ mod tests {
         let loaded = load_autosave_folder(&saved_dir).unwrap();
         assert_eq!(loaded.name, "portrait.jpg");
         assert!(loaded.spv1_path.is_some());
+        assert_eq!(loaded.ewa_filter, Some(0.1));
+        assert_eq!(loaded.antialiased, Some(false));
+        assert_eq!(loaded.is_lifted, Some(true));
+        assert_eq!(loaded.focus_center, None);
+        assert_eq!(loaded.orbit_distance, None);
+        assert_eq!(loaded.max_tilt_deg, None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_autosave_framing_metadata_roundtrip_and_legacy_defaults() {
+        let root =
+            std::env::temp_dir().join(format!("splat_autosave_meta_test_{}", Uuid::new_v4()));
+        let g = Gaussians3D {
+            means: vec![[0.0, 0.0, 2.0]],
+            scales: vec![[0.05, 0.05, 0.01]],
+            quats: vec![[1.0, 0.0, 0.0, 0.0]],
+            colors_lin: vec![[0.5, 0.5, 0.5]],
+            opacities: vec![0.9],
+        };
+        let packed = pack_scene(&g, 100, (0.5, 0.5), (64, 64, 64.0));
+        let mut spv1 = pack_gaussians_to_spv1(&g, 64, 64, 64.0, DEFAULT_SPV1_LIMIT).unwrap();
+        spv1.focus_center = Some([0.2, -0.1, 3.5]);
+        spv1.orbit_distance = Some(5.25);
+        spv1.max_tilt_deg = Some(14.5);
+        spv1.ewa_filter = 0.2;
+        spv1.antialiased = true;
+        spv1.is_lifted = false;
+
+        let saved_dir = autosave_scene(&AutosaveWriteRequest {
+            autosave_root: &root,
+            mode: "full",
+            source_filename: "street.jpg",
+            source_path: None,
+            mask: None,
+            packed: &packed,
+            spv1: &spv1,
+            merged: &g,
+            stage_timings: &[],
+        })
+        .unwrap();
+
+        let loaded = load_autosave_folder(&saved_dir).unwrap();
+        assert_eq!(loaded.focus_center, Some([0.2, -0.1, 3.5]));
+        assert_eq!(loaded.orbit_distance, Some(5.25));
+        assert_eq!(loaded.max_tilt_deg, Some(14.5));
+        assert_eq!(loaded.ewa_filter, Some(0.2));
+        assert_eq!(loaded.antialiased, Some(true));
+        assert_eq!(loaded.is_lifted, Some(false));
+
+        // Older metadata.json without framing/AA keys still deserializes cleanly.
+        let legacy_json = r#"{"source_filename":"old.jpg","scene":{"width":32,"height":32,"focal":40.0,"depth":2.0}}"#;
+        fs::write(saved_dir.join("metadata.json"), legacy_json).unwrap();
+        let legacy_loaded = load_autosave_folder(&saved_dir).unwrap();
+        assert_eq!(legacy_loaded.focus_center, None);
+        assert_eq!(legacy_loaded.orbit_distance, None);
+        assert_eq!(legacy_loaded.max_tilt_deg, None);
+        assert_eq!(legacy_loaded.ewa_filter, None);
+        assert_eq!(legacy_loaded.antialiased, None);
+        assert_eq!(legacy_loaded.is_lifted, None);
+
         let _ = fs::remove_dir_all(&root);
     }
 }

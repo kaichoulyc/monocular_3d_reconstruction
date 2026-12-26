@@ -267,7 +267,7 @@ fn test_reconstruct_cancel_and_media_feature_pack_error_recovery() {
         mode: AppMode::SubjectFocus,
         result: SceneResult {
             packed,
-            spv1,
+            spv1: Arc::new(spv1),
             merged: g,
             timings: Vec::new(),
             device: ExecutionDevice::DirectMl,
@@ -605,7 +605,7 @@ fn test_switch_to_full_and_scene_finished_clear_mask_editor_and_segment() {
         mode: AppMode::SubjectFocus,
         result: SceneResult {
             packed,
-            spv1,
+            spv1: Arc::new(spv1),
             merged: g,
             timings: Vec::new(),
             device: ExecutionDevice::DirectMl,
@@ -1052,4 +1052,72 @@ fn test_home_free_camera_uses_telephoto_spv1_and_hybrid_metadata() {
     let hyb_home = state.home_free_camera();
     assert!((hyb_home.distance - 93.8353).abs() < 1e-3);
     assert!((hyb_home.fov_deg - 18.612).abs() < 1e-3);
+}
+
+fn make_dummy_scene_result() -> Arc<SceneResult> {
+    let g = Gaussians3D {
+        means: vec![[0.0, 0.0, 2.0]],
+        scales: vec![[0.1, 0.1, 0.02]],
+        quats: vec![[1.0, 0.0, 0.0, 0.0]],
+        colors_lin: vec![[0.8, 0.2, 0.2]],
+        opacities: vec![0.95],
+    };
+    let packed = pack_scene(&g, 100, (1.0, 1.0), (32, 24, 400.0));
+    let spv1 = Arc::new(convert_packed_splat_to_spv1(&packed).unwrap());
+    Arc::new(SceneResult {
+        packed,
+        spv1,
+        merged: g,
+        timings: Vec::new(),
+        device: ExecutionDevice::DirectMl,
+    })
+}
+
+#[test]
+fn test_active_spv1_returns_same_arc_without_cloning() {
+    let mut state = AppState::default();
+    state.scene_result = Some(make_dummy_scene_result());
+    let a = state.active_spv1().expect("spv1 present");
+    let b = state.active_spv1().expect("spv1 present");
+    assert!(std::sync::Arc::ptr_eq(&a, &b));
+}
+
+#[test]
+fn test_home_free_camera_uses_world_framing_and_metadata_overrides() {
+    let mut positions = vec![[0.0_f32, 0.0, 2.0]; 99];
+    for (i, p) in positions.iter_mut().enumerate() {
+        p[0] = ((i % 10) as f32 - 4.5) * 0.2;
+        p[1] = ((i / 10) as f32 - 4.5) * 0.2;
+    }
+    positions.push([0.0, 0.0, 10_000.0]);
+    let g = Gaussians3D {
+        means: positions,
+        scales: vec![[0.05, 0.05, 0.05]; 100],
+        quats: vec![[1.0, 0.0, 0.0, 0.0]; 100],
+        colors_lin: vec![[0.5, 0.5, 0.5]; 100],
+        opacities: vec![0.9; 100],
+    };
+    let packed = pack_scene(&g, 100, (1.0, 1.0), (512, 512, 512.0));
+    let mut spv = convert_packed_splat_to_spv1(&packed).unwrap();
+    spv.default_free_camera = true;
+    let (expected_center, expected_dist) = spv.world_framing();
+
+    let mut state = AppState::new();
+    state.imported_spv1 = Some(Arc::new(spv));
+    state.view_tab = ViewTab::Scene;
+
+    let home = state.home_free_camera();
+    assert_eq!(home.target, expected_center);
+    assert!((home.distance - expected_dist).abs() < 1e-4);
+    assert!((home.target[2] - 2.0).abs() < 0.5 && home.distance < 10.0);
+
+    // Explicit focus_center / orbit_distance override geometry-derived framing.
+    let mut overridden = (*state.imported_spv1.as_ref().unwrap().as_ref()).clone();
+    overridden.focus_center = Some([1.0, -2.0, 4.0]);
+    overridden.orbit_distance = Some(7.5);
+    state.imported_spv1 = Some(Arc::new(overridden));
+
+    let home_ov = state.home_free_camera();
+    assert_eq!(home_ov.target, [1.0, -2.0, 4.0]);
+    assert!((home_ov.distance - 7.5).abs() < 1e-4);
 }

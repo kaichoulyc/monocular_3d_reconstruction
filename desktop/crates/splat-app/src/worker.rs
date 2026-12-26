@@ -987,9 +987,30 @@ fn handle_load_autosave(dir: &Path, emit: &(dyn Fn(WorkerEvent) + Sync)) {
     };
     if let Some(ref mut s) = spv1 {
         s.apply_camera_metadata(loaded.width, loaded.height, loaded.focal, loaded.depth);
+        if let Some(fc) = loaded
+            .focus_center
+            .filter(|c| c.iter().all(|v| v.is_finite()))
+        {
+            s.focus_center = Some(fc);
+        }
+        if let Some(od) = loaded.orbit_distance.filter(|v| v.is_finite() && *v > 0.05) {
+            s.orbit_distance = Some(od);
+        }
+        if let Some(mt) = loaded.max_tilt_deg.filter(|v| v.is_finite() && *v > 0.0) {
+            s.max_tilt_deg = Some(mt);
+        }
+        if let Some(ef) = loaded.ewa_filter.filter(|v| v.is_finite() && *v >= 0.0) {
+            s.ewa_filter = ef;
+        }
+        if let Some(aa) = loaded.antialiased {
+            s.antialiased = aa;
+        }
+        if let Some(il) = loaded.is_lifted {
+            s.is_lifted = il;
+        }
     }
     emit(WorkerEvent::AutosaveLoaded {
-        loaded,
+        loaded: Box::new(loaded),
         preview_rgb,
         spv1,
     });

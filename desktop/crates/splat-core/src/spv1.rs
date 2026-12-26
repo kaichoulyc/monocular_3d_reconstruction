@@ -47,6 +47,10 @@ pub struct Spv1Scene {
     pub focal: f32,
     pub center_depth: f32,
     pub default_free_camera: bool,
+    pub is_lifted: bool,
+    pub focus_center: Option<[f32; 3]>,
+    pub orbit_distance: Option<f32>,
+    pub max_tilt_deg: Option<f32>,
     /// `RGBA32F` metric positions (`xyz`) and linear opacity (`w`).
     pub pos_alpha: Vec<[f32; 4]>,
     /// `RGBA32UI` packed `half2(ls0, ls1)`, `half2(ls2, dc_r)`, `half2(dc_g, dc_b)`, `quat_s3`.
@@ -119,6 +123,53 @@ impl Spv1Scene {
         (2.0 * (0.5 * self.height.max(1) as f32 / self.focal.max(1.0)).atan())
             .to_degrees()
             .clamp(5.0, 140.0)
+    }
+
+    /// Compute effective `(ewa_filter, antialiased)` matching `web/viewer.js` lifted-scene rules.
+    pub fn effective_ewa_and_aa(&self, mode_hint: Option<&str>) -> (f32, bool) {
+        let lifted = self.is_lifted
+            || mode_hint == Some("layered")
+            || (mode_hint == Some("full") && self.sh_degree == 0 && self.ewa_filter <= 0.2);
+        if lifted {
+            (self.ewa_filter.min(0.1), false)
+        } else {
+            (self.ewa_filter, self.antialiased)
+        }
+    }
+
+    /// Compute outlier-resistant `(center, orbit_distance)` from median position and `2.2 * p90` radius.
+    pub fn world_framing(&self) -> ([f32; 3], f32) {
+        let mut xs = Vec::with_capacity(self.count);
+        let mut ys = Vec::with_capacity(self.count);
+        let mut zs = Vec::with_capacity(self.count);
+        for p in self.pos_alpha.iter().take(self.count) {
+            if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
+                xs.push(p[0]);
+                ys.push(p[1]);
+                zs.push(p[2]);
+            }
+        }
+        if xs.is_empty() {
+            return ([0.0, 0.0, 0.0], 1.0);
+        }
+        let center = [
+            percentile_f64(&xs, 50.0) as f32,
+            percentile_f64(&ys, 50.0) as f32,
+            percentile_f64(&zs, 50.0) as f32,
+        ];
+        let dists: Vec<f32> = xs
+            .iter()
+            .zip(ys.iter())
+            .zip(zs.iter())
+            .map(|((&x, &y), &z)| {
+                let dx = f64::from(x) - f64::from(center[0]);
+                let dy = f64::from(y) - f64::from(center[1]);
+                let dz = f64::from(z) - f64::from(center[2]);
+                dx.hypot(dy).hypot(dz) as f32
+            })
+            .collect();
+        let orbit_dist = (2.2 * percentile_f64(&dists, 90.0)).max(0.5) as f32;
+        (center, orbit_dist)
     }
 
     /// Override inferred camera framing using saved metadata (`width`, `height`, `focal`, `depth`).
@@ -373,6 +424,10 @@ pub(crate) fn pack_raw_to_spv1(raw: RawSpv1Input) -> Result<Spv1Scene, CoreError
         focal: raw.focal.max(1.0),
         center_depth: 1.0,
         default_free_camera: raw.default_free_camera,
+        is_lifted: false,
+        focus_center: None,
+        orbit_distance: None,
+        max_tilt_deg: None,
         pos_alpha,
         geom,
         sh_bands,
@@ -525,7 +580,7 @@ pub fn pack_gaussians_to_spv1(
         opacities.push(o.clamp(0.0, 1.0));
     }
 
-    pack_raw_to_spv1(RawSpv1Input {
+    let mut scene = pack_raw_to_spv1(RawSpv1Input {
         xyz,
         log_scales,
         quats_wxyz,
@@ -533,15 +588,17 @@ pub fn pack_gaussians_to_spv1(
         opacities,
         sh_rest: None,
         sh_degree: 0,
-        ewa_filter: 0.15,
-        antialiased: true,
+        ewa_filter: 0.1,
+        antialiased: false,
         allow_negative_z: false,
         width,
         height,
         focal,
         default_free_camera: false,
         limit,
-    })
+    })?;
+    scene.is_lifted = true;
+    Ok(scene)
 }
 
 /// Convert a legacy 32-byte-per-splat [`PackedScene`] into a metric [`Spv1Scene`].
@@ -769,6 +826,10 @@ pub fn parse_spv1_bytes(bytes: &[u8]) -> Result<Spv1Scene, CoreError> {
         focal: inf_focal,
         center_depth: 1.0,
         default_free_camera,
+        is_lifted: false,
+        focus_center: None,
+        orbit_distance: None,
+        max_tilt_deg: None,
         pos_alpha,
         geom,
         sh_bands,
@@ -867,6 +928,115 @@ mod tests {
     use super::*;
     use crate::pack::pack_scene;
 
+    fn make_test_spv1(
+        count: usize,
+        sh_degree: u8,
+        antialiased: bool,
+        ewa_filter: f32,
+    ) -> Spv1Scene {
+        let positions = vec![[0.0, 0.0, 2.0]; count];
+        let mut spv = make_spv1_from_positions(&positions);
+        spv.sh_degree = sh_degree;
+        spv.antialiased = antialiased;
+        spv.ewa_filter = ewa_filter;
+        spv
+    }
+
+    fn make_spv1_from_positions(positions: &[[f32; 3]]) -> Spv1Scene {
+        let count = positions.len();
+        let tex_height = count.div_ceil(SPV1_TEX_WIDTH as usize).max(1) as u32;
+        let texels = (SPV1_TEX_WIDTH as usize) * (tex_height as usize);
+        let mut pos_alpha = vec![[0.0_f32; 4]; texels];
+        for (i, p) in positions.iter().enumerate() {
+            pos_alpha[i] = [p[0], p[1], p[2], 0.9];
+        }
+        Spv1Scene {
+            count,
+            predicted: count,
+            sh_degree: 0,
+            antialiased: true,
+            metric: true,
+            ewa_filter: 0.15,
+            sh_scales: [0.0; 3],
+            tex_width: SPV1_TEX_WIDTH,
+            tex_height,
+            width: 800,
+            height: 600,
+            focal: 700.0,
+            center_depth: 2.0,
+            default_free_camera: true,
+            is_lifted: false,
+            focus_center: None,
+            orbit_distance: None,
+            max_tilt_deg: None,
+            pos_alpha,
+            geom: vec![[0; 4]; texels],
+            sh_bands: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn test_effective_ewa_and_aa_matches_web_lifted_rule() {
+        let mut spv = make_test_spv1(4, 0, true, 0.15);
+        spv.is_lifted = false;
+        assert_eq!(spv.effective_ewa_and_aa(Some("layered")), (0.1, false));
+        assert_eq!(spv.effective_ewa_and_aa(Some("full")), (0.1, false));
+
+        let mut full_wide = make_test_spv1(4, 0, true, 0.25);
+        full_wide.is_lifted = false;
+        assert_eq!(full_wide.effective_ewa_and_aa(Some("full")), (0.25, true));
+
+        let mut sh3 = make_test_spv1(4, 3, true, 0.3);
+        sh3.is_lifted = false;
+        assert_eq!(sh3.effective_ewa_and_aa(None), (0.3, true));
+        assert_eq!(sh3.effective_ewa_and_aa(Some("full")), (0.3, true));
+
+        let mut lifted = make_test_spv1(4, 0, true, 0.25);
+        lifted.is_lifted = true;
+        assert_eq!(lifted.effective_ewa_and_aa(None), (0.1, false));
+
+        let mut lifted_tight = make_test_spv1(4, 0, true, 0.05);
+        lifted_tight.is_lifted = true;
+        assert_eq!(lifted_tight.effective_ewa_and_aa(None), (0.05, false));
+    }
+
+    #[test]
+    fn test_world_framing_ignores_distant_floater_outlier() {
+        let mut pos = vec![[0.0, 0.0, 0.0]; 99];
+        for (i, p) in pos.iter_mut().enumerate() {
+            p[0] = ((i % 10) as f32 - 4.5) * 0.2;
+            p[1] = ((i / 10) as f32 - 4.5) * 0.2;
+        }
+        pos.push([0.0, 0.0, 10_000.0]);
+        let spv = make_spv1_from_positions(&pos);
+        let (center, dist) = spv.world_framing();
+        assert!(center[2].abs() < 0.5, "center z blown out: {}", center[2]);
+        assert!(dist > 0.5 && dist < 10.0, "dist blown out: {dist}");
+    }
+
+    #[test]
+    fn test_world_framing_empty_scene_returns_safe_fallback() {
+        let spv = make_spv1_from_positions(&[]);
+        let (center, dist) = spv.world_framing();
+        assert_eq!(center, [0.0, 0.0, 0.0]);
+        assert!(dist.is_finite() && dist >= 0.5);
+    }
+
+    #[test]
+    fn test_pack_gaussians_to_spv1_sets_lifted_defaults() {
+        let g = Gaussians3D {
+            means: vec![[0.0, 0.0, 2.0]],
+            scales: vec![[0.05, 0.05, 0.01]],
+            quats: vec![[1.0, 0.0, 0.0, 0.0]],
+            colors_lin: vec![[0.5, 0.5, 0.5]],
+            opacities: vec![0.9],
+        };
+        let spv = pack_gaussians_to_spv1(&g, 640, 480, 500.0, DEFAULT_SPV1_LIMIT).unwrap();
+        assert!(spv.is_lifted);
+        assert!(!spv.antialiased);
+        assert!((spv.ewa_filter - 0.1).abs() < 1e-6);
+    }
+
     #[test]
     fn test_smallest_three_quat_roundtrip_all_components() {
         let cases = [
@@ -910,7 +1080,8 @@ mod tests {
         assert_eq!(parsed.count, 2);
         assert_eq!(parsed.sh_degree, 0);
         assert!(parsed.metric);
-        assert!(parsed.antialiased);
+        assert!(!parsed.antialiased);
+        assert!((parsed.ewa_filter - 0.1).abs() < 1e-6);
         assert!((parsed.pos_alpha[0][2] - 2.0).abs() < 1e-6);
 
         let packed = pack_scene(&g, 100, (800.0 / 1400.0, 600.0 / 1400.0), (800, 600, 700.0));
