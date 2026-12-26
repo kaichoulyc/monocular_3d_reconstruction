@@ -674,6 +674,13 @@ body {
   accent-color: var(--accent);
 }
 
+.director-hint {
+  font-size: 10px;
+  line-height: 1.35;
+  color: var(--ink-muted);
+  padding-left: 20px;
+}
+
 .director-scrub {
   display: flex;
   flex-direction: column;

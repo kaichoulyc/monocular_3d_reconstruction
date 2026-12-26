@@ -179,8 +179,14 @@ export function mountDirectorPanel(
   togglesWrap.append(
     makeToggle(bridgeCheck, "Bridge from #000000"),
     makeToggle(arcsCheck, "Show arcs"),
-    makeToggle(pillCheck, "Show place pill"),
+    makeToggle(pillCheck, "Show place pill (state/preview only)"),
   );
+  const pillNote = createEl(
+    "div",
+    "director-hint",
+    "Note: DOM overlays (place pills & titles) are excluded from canvas-only MP4/WebM exports.",
+  );
+  togglesWrap.appendChild(pillNote);
   body.appendChild(togglesWrap);
 
   // Scrubber & preview controls
@@ -326,11 +332,11 @@ export function mountDirectorPanel(
     app.pauseInteractiveLoop(false);
   };
 
-  const renderScrubTime = async (timeSec: number): Promise<void> => {
+  const renderScrubTime = async (timeSec: number): Promise<boolean> => {
     const place = getSelectedPlace();
     const photo = getSelectedPhoto();
     if (!place || !photo) {
-      return;
+      return false;
     }
     const preloadKey = `${place.id}::${photo.id}`;
     if (!previewing) {
@@ -347,11 +353,11 @@ export function mountDirectorPanel(
         const message = error instanceof Error ? error.message : String(error);
         statusEl.textContent = `Preload failed: ${message}`;
         exitPreviewToLive();
-        return;
+        return false;
       }
     }
-    if (disposed || exportAbort) {
-      return;
+    if (disposed || exportAbort || !previewing) {
+      return false;
     }
     const total = getTotalFinaleDuration(durations);
     const clamped = Math.max(0, Math.min(total, timeSec));
@@ -369,6 +375,7 @@ export function mountDirectorPanel(
     });
     phaseLabel.textContent = evalState.phase;
     app.renderAtEvalState(evalState);
+    return true;
   };
 
   const handleToggleCollapse = (): void => {
@@ -387,15 +394,16 @@ export function mountDirectorPanel(
     }
     const total = getTotalFinaleDuration(durations);
     previewStartOffsetSec = Number(scrubber.value) >= total ? 0 : Number(scrubber.value);
-    await renderScrubTime(previewStartOffsetSec);
-    if (disposed || exportAbort) {
+    const ok = await renderScrubTime(previewStartOffsetSec);
+    if (!ok || disposed || exportAbort || !previewing) {
+      stopPreviewPlayback();
       return;
     }
     previewStartMs = performance.now();
     previewBtn.textContent = "Pause";
 
     const step = (nowMs: number) => {
-      if (disposed || exportAbort) {
+      if (disposed || exportAbort || !previewing) {
         stopPreviewPlayback();
         return;
       }
@@ -406,8 +414,12 @@ export function mountDirectorPanel(
         stopPreviewPlayback();
         return;
       }
-      void renderScrubTime(elapsed);
       previewRafId = requestAnimationFrame(step);
+      void renderScrubTime(elapsed).then((stepOk) => {
+        if (!stepOk) {
+          stopPreviewPlayback();
+        }
+      });
     };
     previewRafId = requestAnimationFrame(step);
   };

@@ -38,6 +38,25 @@ describe("FinaleTimeline", () => {
     expect(state.hideChrome).toBe(true);
   });
 
+  it("keeps earth dimmed at collapse_to_container start instead of popping bright", () => {
+    const collapseStart = evaluateFinaleState(
+      DEFAULT_FINALE_DURATIONS.holdFullSec,
+      DEFAULT_FINALE_DURATIONS,
+    );
+    const collapseEnd = evaluateFinaleState(
+      DEFAULT_FINALE_DURATIONS.holdFullSec +
+        DEFAULT_FINALE_DURATIONS.collapseToContainerSec,
+      DEFAULT_FINALE_DURATIONS,
+    );
+
+    expect(collapseStart.phase).toBe("collapse_to_container");
+    expect(collapseStart.earthDimFactor).toBeGreaterThanOrEqual(0.35);
+    expect(collapseStart.earthDimFactor).toBeGreaterThanOrEqual(
+      collapseEnd.earthDimFactor,
+    );
+    expect(collapseEnd.earthDimFactor).toBeCloseTo(0.35, 6);
+  });
+
   it("evaluates midpoint of containerHoldSec with opaque container and frozen earth", () => {
     const midContainerHold =
       DEFAULT_FINALE_DURATIONS.holdFullSec +

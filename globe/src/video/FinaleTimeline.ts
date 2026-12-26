@@ -223,7 +223,7 @@ export function evaluateFinaleState(
       bgHex: interpolateFinaleBgHex(backdropBlend),
       earthVisible: true,
       earthFrozen: true,
-      earthDimFactor: CONTAINER_EARTH_DIM * smoothstep(0, 0.4, u),
+      earthDimFactor: 1.0 + (CONTAINER_EARTH_DIM - 1.0) * smoothstep(0, 0.4, u),
       globeRotLonDeg: targetLon,
       globeDistance: startDist,
       showBeacons: false,
