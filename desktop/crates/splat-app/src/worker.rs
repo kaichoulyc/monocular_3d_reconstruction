@@ -1262,7 +1262,7 @@ fn handle_export_hybrid_mp4(
     gpu: Option<&(wgpu::Device, wgpu::Queue)>,
     scene_json_path: &Path,
     snapshot: &HybridRenderSnapshot,
-    home_pose: CameraPose,
+    home_pose: Option<CameraPose>,
     photo_path: Option<&Path>,
     out_path: &Path,
     mut opts: splat_video::ExportVideoOptions,
@@ -1297,6 +1297,7 @@ fn handle_export_hybrid_mp4(
         return;
     }
     hybrid.apply_render_snapshot(device, queue, snapshot);
+    let home_pose = home_pose.unwrap_or_else(|| hybrid.home_camera_pose());
     let fallback = opts.overlay_photo.take();
     opts.overlay_photo = load_full_res_overlay_photo(
         photo_path,

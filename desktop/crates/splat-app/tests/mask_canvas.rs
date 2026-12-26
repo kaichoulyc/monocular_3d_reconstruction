@@ -1733,3 +1733,142 @@ fn test_prompt_groups_summary_and_wind_targets_filtering() {
     let after_on = toggle_wind_target_type(&items, Some(&after_off), "car");
     assert_eq!(after_on, vec!["car".to_string(), "pine tree".to_string()]);
 }
+
+#[test]
+fn test_video_keyframe_capture_and_jump_in_framed_and_world_space_modes() {
+    use splat_app::ui::video_panel::{current_camera_pose_for_view, home_camera_pose_cv};
+    use splat_render::{framed_to_free, free_orbit_camera_pose, CameraMode, FreeCameraState};
+
+    let mut state = AppState::new();
+    let g = Gaussians3D {
+        means: vec![[0.0, 0.0, 4.0]],
+        scales: vec![[0.1, 0.1, 0.1]],
+        quats: vec![[1.0, 0.0, 0.0, 0.0]],
+        colors_lin: vec![[0.5, 0.5, 0.5]],
+        opacities: vec![0.9],
+    };
+    let mut spv =
+        splat_core::pack_gaussians_to_spv1(&g, 1280, 720, 1000.0, splat_core::DEFAULT_SPV1_LIMIT)
+            .unwrap();
+    spv.focus_center = Some([0.0, 0.0, 4.0]);
+    state.imported_spv1 = Some(Arc::new(spv));
+    state.view_tab = ViewTab::Scene;
+
+    // Framed mode capture converts state.camera via framed_to_free instead of stale free_camera.
+    state.camera_mode = CameraMode::Framed;
+    state.camera.yaw = 0.1;
+    state.camera.zoom = 2.0;
+    state.free_camera = FreeCameraState::default();
+
+    let expected_free = framed_to_free(&state.camera, [0.0, 0.0, 4.0], 720, 1000.0);
+    let (_, expected_pos, _) = free_orbit_camera_pose(&expected_free);
+    let captured = current_camera_pose_for_view(&state, false);
+    assert_eq!(captured.target, expected_free.target);
+    assert!((captured.fov_deg - expected_free.fov_deg).abs() < 1e-4);
+    for k in 0..3 {
+        assert!(
+            (captured.position[k] - expected_pos[k]).abs() < 1e-4,
+            "captured position[{k}] mismatch: {:?} vs {:?}",
+            captured.position,
+            expected_pos
+        );
+    }
+    assert!(
+        captured.position[0].abs() > 0.05 && (captured.position[2] - 2.0).abs() < 0.05,
+        "expected tilted/zoomed Framed pose, got {:?}",
+        captured.position
+    );
+
+    // World-space default_free_camera scene home pose is centered on scene, not origin.
+    let mut world_spv =
+        splat_core::pack_gaussians_to_spv1(&g, 1280, 720, 1000.0, splat_core::DEFAULT_SPV1_LIMIT)
+            .unwrap();
+    world_spv.default_free_camera = true;
+    world_spv.focus_center = Some([10.0, 2.0, -5.0]);
+    world_spv.orbit_distance = Some(8.0);
+    state.imported_spv1 = Some(Arc::new(world_spv));
+
+    let world_home = home_camera_pose_cv(&state, false);
+    assert_ne!(world_home.position, [0.0, 0.0, 0.0]);
+    for (a, b) in world_home.target.iter().zip([10.0_f32, 2.0, -5.0]) {
+        assert!((a - b).abs() < 1e-4);
+    }
+
+    // Carry-over #1: Splat export while on Hybrid tab still gets SPV1 home camera.
+    state.hybrid_ui.scene_json_path = Some(PathBuf::from("hybrid/scene.json"));
+    state.hybrid_ui.home_pivot_depth_m = 25.0;
+    state.hybrid_ui.home_fov_deg = 60.0;
+    state.view_tab = ViewTab::Hybrid;
+
+    let splat_home_from_hybrid_tab = home_camera_pose_cv(&state, false);
+    assert_eq!(splat_home_from_hybrid_tab.position, world_home.position);
+    assert_eq!(splat_home_from_hybrid_tab.target, world_home.target);
+    assert_eq!(splat_home_from_hybrid_tab.fov_deg, world_home.fov_deg);
+
+    let hybrid_home = home_camera_pose_cv(&state, true);
+    assert_eq!(hybrid_home.position, [0.0, 0.0, 0.0]);
+    assert_eq!(hybrid_home.target, [0.0, 0.0, 25.0]);
+    assert_eq!(hybrid_home.fov_deg, 60.0);
+
+    // Carry-over #2: cold Hybrid export with needs_reload omits stale item_overrides.
+    state
+        .hybrid_ui
+        .items
+        .push(make_hybrid_item("stale_0", "car", true, false));
+    state.hybrid_ui.needs_reload = true;
+    assert!(
+        state.hybrid_render_snapshot().item_overrides.is_empty(),
+        "needs_reload must guard item_overrides against stale IDs"
+    );
+    state.hybrid_ui.needs_reload = false;
+    assert!(state
+        .hybrid_render_snapshot()
+        .item_overrides
+        .contains_key("stale_0"));
+}
+
+#[test]
+fn test_stop_camera_preview_on_tab_switch_resets_compare_opacity() {
+    let mut state = AppState::new();
+    let g = Gaussians3D {
+        means: vec![[0.0, 0.0, 4.0]],
+        scales: vec![[0.1, 0.1, 0.1]],
+        quats: vec![[1.0, 0.0, 0.0, 0.0]],
+        colors_lin: vec![[0.5, 0.5, 0.5]],
+        opacities: vec![0.9],
+    };
+    let mut spv =
+        splat_core::pack_gaussians_to_spv1(&g, 1280, 720, 1000.0, splat_core::DEFAULT_SPV1_LIMIT)
+            .unwrap();
+    spv.default_free_camera = true;
+    spv.focus_center = Some([5.0, 1.0, -3.0]);
+    spv.orbit_distance = Some(7.0);
+    state.imported_spv1 = Some(Arc::new(spv));
+    state.hybrid_ui.scene_json_path = Some(PathBuf::from("hybrid/scene.json"));
+    state.view_tab = ViewTab::Hybrid;
+    assert!(!state.hybrid_ui.effects_dirty);
+
+    // Stopping when preview is NOT active must preserve manual compare_opacity.
+    state
+        .hybrid_ui
+        .effects
+        .camera_motion
+        .overlay_transition
+        .enabled = true;
+    state.compare_opacity = 0.5;
+    state.stop_camera_preview(false);
+    assert_eq!(state.compare_opacity, 0.5);
+
+    // Active preview stops cleanly on tab switch and resets compare_opacity + restores new tab home.
+    state.camera_preview_active = true;
+    state.camera_preview_started_at = Some(1.0);
+    state.camera_preview_time_s = Some(1.5);
+    state.compare_opacity = 0.8;
+
+    assert!(state.switch_view_tab(ViewTab::Scene));
+    assert!(!state.camera_preview_active);
+    assert!(state.camera_preview_started_at.is_none());
+    assert!(state.camera_preview_time_s.is_none());
+    assert_eq!(state.compare_opacity, 0.0);
+    assert_eq!(state.free_camera.target, [5.0, 1.0, -3.0]);
+}

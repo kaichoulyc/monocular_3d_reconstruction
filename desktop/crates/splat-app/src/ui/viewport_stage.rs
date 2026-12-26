@@ -794,9 +794,9 @@ fn handle_free_fly_keys(
     free: &mut FreeCameraState,
     res: &mut ViewportResources,
     require_fly_gate: bool,
-) {
+) -> bool {
     if ui.ctx().egui_wants_keyboard_input() {
-        return;
+        return false;
     }
     let (fwd, right, up, dt) = ui.input(|i| {
         if require_fly_gate && !is_hybrid_fly_input(i.modifiers, i.pointer.secondary_down()) {
@@ -825,9 +825,11 @@ fn handle_free_fly_keys(
         }
         (fwd, right, up, i.stable_dt)
     });
-    if apply_free_fly_delta(free, res, fwd, right, up, dt) {
+    let moved = apply_free_fly_delta(free, res, fwd, right, up, dt);
+    if moved {
         ui.ctx().request_repaint();
     }
+    moved
 }
 
 fn handle_splat_keyboard(
@@ -866,12 +868,14 @@ fn handle_splat_keyboard(
         (dyaw, dpitch, zoom, i.key_pressed(egui::Key::Home))
     });
     if reset_home {
+        state.stop_camera_preview(false);
         state.camera = CameraState::default();
         state.free_camera = state.home_free_camera();
         res.fly_anim = None;
         return;
     }
     if dyaw != 0.0 || dpitch != 0.0 {
+        state.stop_camera_preview(false);
         res.fly_anim = None;
         match state.camera_mode {
             CameraMode::Framed => {
@@ -894,6 +898,7 @@ fn handle_splat_keyboard(
         }
     }
     if (zoom_factor - 1.0).abs() > 1e-4 {
+        state.stop_camera_preview(false);
         res.fly_anim = None;
         match state.camera_mode {
             CameraMode::Framed => {
@@ -908,8 +913,10 @@ fn handle_splat_keyboard(
             }
         }
     }
-    if state.camera_mode == CameraMode::Free3D {
-        handle_free_fly_keys(ui, &mut state.free_camera, res, false);
+    if state.camera_mode == CameraMode::Free3D
+        && handle_free_fly_keys(ui, &mut state.free_camera, res, false)
+    {
+        state.stop_camera_preview(false);
     }
 }
 
@@ -944,6 +951,7 @@ fn render_splat_stage(
     // Pointer interactions
     if resp.drag_started_by(PointerButton::Primary) {
         if let Some(origin) = resp.interact_pointer_pos() {
+            state.stop_camera_preview(false);
             res.fly_anim = None;
             let shift = ui.input(|i| i.modifiers.shift);
             res.drag = Some(match (state.camera_mode, shift) {
@@ -971,6 +979,7 @@ fn render_splat_stage(
         || resp.drag_started_by(PointerButton::Middle)
     {
         if let Some(origin) = resp.interact_pointer_pos() {
+            state.stop_camera_preview(false);
             res.fly_anim = None;
             res.drag = Some(match state.camera_mode {
                 CameraMode::Framed => ViewportDrag::PanFramed {
@@ -1061,6 +1070,7 @@ fn render_splat_stage(
     if resp.hovered() {
         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
         if scroll.abs() > 0.1 {
+            state.stop_camera_preview(false);
             res.fly_anim = None;
             let factor = (scroll * 0.002).exp();
             match state.camera_mode {
@@ -1158,6 +1168,7 @@ fn render_hybrid_stage(
     // Orbit / pan / zoom controls
     if resp.drag_started_by(PointerButton::Primary) {
         if let Some(origin) = resp.interact_pointer_pos() {
+            state.stop_camera_preview(false);
             res.fly_anim = None;
             res.drag = Some(if ui.input(|i| i.modifiers.shift) {
                 ViewportDrag::PanFree {
@@ -1176,6 +1187,7 @@ fn render_hybrid_stage(
         || resp.drag_started_by(PointerButton::Middle)
     {
         if let Some(origin) = resp.interact_pointer_pos() {
+            state.stop_camera_preview(false);
             res.fly_anim = None;
             res.drag = Some(ViewportDrag::PanFree {
                 origin_pos: origin,
@@ -1219,12 +1231,15 @@ fn render_hybrid_stage(
     if resp.hovered() {
         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
         if scroll.abs() > 0.1 {
+            state.stop_camera_preview(false);
             res.fly_anim = None;
             let factor = (scroll * 0.002).exp();
             state.free_camera.distance = (state.free_camera.distance / factor).clamp(0.05, 2000.0);
         }
     }
-    handle_free_fly_keys(ui, &mut state.free_camera, res, true);
+    if handle_free_fly_keys(ui, &mut state.free_camera, res, true) {
+        state.stop_camera_preview(false);
+    }
 
     let dpr = clamp_dpr(ui.ctx().pixels_per_point());
     let px_w = ((rect.width() * dpr).round() as u32).max(16);
@@ -1237,7 +1252,14 @@ fn render_hybrid_stage(
     };
 
     if let Some(hyb) = &mut res.hybrid {
-        if state.hybrid_ui.playing {
+        if let Some(t) = state
+            .camera_preview_active
+            .then_some(state.camera_preview_time_s)
+            .flatten()
+        {
+            hyb.anim_time_s = t;
+            ui.ctx().request_repaint();
+        } else if state.hybrid_ui.playing {
             let dt = ui.input(|i| i.stable_dt).clamp(0.0, 0.1);
             hyb.anim_time_s += dt;
             ui.ctx().request_repaint();

@@ -114,6 +114,7 @@ pub struct HybridUiState {
     pub fps: f32,
     pub flow_map_rev: u64,
     pub needs_reload: bool,
+    pub effects_dirty: bool,
     pub sub_tab_effects: bool,
     pub outliner_query: String,
     pub class_filter: String,
@@ -149,6 +150,7 @@ impl Default for HybridUiState {
             fps: 0.0,
             flow_map_rev: 0,
             needs_reload: false,
+            effects_dirty: false,
             sub_tab_effects: true,
             outliner_query: String::new(),
             class_filter: "all".to_string(),
@@ -252,7 +254,7 @@ pub enum WorkerCommand {
     ExportHybridMp4 {
         scene_json_path: PathBuf,
         snapshot: Box<HybridRenderSnapshot>,
-        home_pose: CameraPose,
+        home_pose: Option<CameraPose>,
         photo_path: Option<PathBuf>,
         out_path: PathBuf,
         opts: ExportVideoOptions,
@@ -481,6 +483,7 @@ pub struct AppState {
     pub video_source_hybrid: bool,
     pub camera_preview_active: bool,
     pub camera_preview_started_at: Option<f64>,
+    pub camera_preview_time_s: Option<f32>,
     pub show_path_overlay: bool,
     pub bridge_enabled: bool,
     pub bridge_url: String,
@@ -570,6 +573,7 @@ impl AppState {
             video_source_hybrid: false,
             camera_preview_active: false,
             camera_preview_started_at: None,
+            camera_preview_time_s: None,
             show_path_overlay: true,
             bridge_enabled: true,
             bridge_url: DEFAULT_PYTHON_BRIDGE_URL.to_string(),
@@ -634,12 +638,16 @@ impl AppState {
     /// Snapshot live Hybrid 3D viewer settings and item overrides for offline MP4 export.
     pub fn hybrid_render_snapshot(&self) -> HybridRenderSnapshot {
         let pal = crate::theme::StudioPalette::from_config(self.theme, self.accent);
-        let item_overrides = self
-            .hybrid_ui
-            .items
-            .iter()
-            .map(|it| (it.id.clone(), (it.display, it.length_factor)))
-            .collect();
+        // Guard item_overrides during cold export before the Hybrid tab reloads scene items.
+        let item_overrides = if self.hybrid_ui.needs_reload {
+            HashMap::new()
+        } else {
+            self.hybrid_ui
+                .items
+                .iter()
+                .map(|it| (it.id.clone(), (it.display, it.length_factor)))
+                .collect()
+        };
         HybridRenderSnapshot {
             view_mode: self.hybrid_ui.view_mode,
             shading: self.hybrid_ui.shading,
@@ -652,9 +660,9 @@ impl AppState {
         }
     }
 
-    /// Return the active scene's photo-matched home [`FreeCameraState`].
-    pub fn home_free_camera(&self) -> FreeCameraState {
-        if self.view_tab == ViewTab::Hybrid && self.has_hybrid() {
+    /// Return the photo-matched home [`FreeCameraState`] for either Hybrid 3D or the SPV1 scene.
+    pub fn home_free_camera_for_source(&self, is_hybrid: bool) -> FreeCameraState {
+        if is_hybrid && self.has_hybrid() {
             let z = self.hybrid_ui.home_pivot_depth_m.max(0.5);
             return FreeCameraState {
                 target: [0.0, 0.0, z],
@@ -693,6 +701,37 @@ impl AppState {
             };
         }
         FreeCameraState::default()
+    }
+
+    /// Return the active scene's photo-matched home [`FreeCameraState`].
+    pub fn home_free_camera(&self) -> FreeCameraState {
+        self.home_free_camera_for_source(self.view_tab == ViewTab::Hybrid)
+    }
+
+    /// Stop any active camera-motion preview, optionally restoring the home camera
+    /// and resetting `compare_opacity` when Photo → Scene Fade is enabled.
+    pub fn stop_camera_preview(&mut self, restore_home: bool) {
+        let was_active = self.camera_preview_active
+            || self.camera_preview_started_at.is_some()
+            || self.camera_preview_time_s.is_some();
+        self.camera_preview_active = false;
+        self.camera_preview_started_at = None;
+        self.camera_preview_time_s = None;
+        if !was_active {
+            return;
+        }
+        if restore_home {
+            self.free_camera = self.home_free_camera();
+        }
+        if self
+            .hybrid_ui
+            .effects
+            .camera_motion
+            .overlay_transition
+            .enabled
+        {
+            self.compare_opacity = 0.0;
+        }
     }
 
     fn cached_world_framing(&self, spv: &Arc<Spv1Scene>) -> ([f32; 3], f32) {
@@ -764,7 +803,11 @@ impl AppState {
         if !allowed {
             return false;
         }
+        let changed = self.view_tab != tab;
         self.view_tab = tab;
+        if changed {
+            self.stop_camera_preview(true);
+        }
         self.viewing_photo_in_scene = tab == ViewTab::Photo && self.has_scene();
         if self.stage != StageView::ModelSetup {
             self.stage = match tab {
@@ -840,8 +883,7 @@ impl AppState {
         self.mask_editor = None;
         self.segment_result = None;
         self.camera = CameraState::default();
-        self.camera_preview_active = false;
-        self.camera_preview_started_at = None;
+        self.stop_camera_preview(false);
         if item.hybrid_scene_json.is_some() {
             self.view_tab = ViewTab::Hybrid;
             self.stage = StageView::Viewport3D;
@@ -1396,8 +1438,7 @@ impl AppState {
                 self.scene_id = self.scene_id.wrapping_add(1);
                 self.camera = CameraState::default();
                 self.camera_mode = CameraMode::Framed;
-                self.camera_preview_active = false;
-                self.camera_preview_started_at = None;
+                self.stop_camera_preview(false);
                 self.free_camera = self.home_free_camera();
                 self.viewing_photo_in_scene = false;
                 self.stage = StageView::Viewport3D;
@@ -1429,8 +1470,7 @@ impl AppState {
                 self.preview_photo = None;
                 self.scene_id = self.scene_id.wrapping_add(1);
                 self.camera = CameraState::default();
-                self.camera_preview_active = false;
-                self.camera_preview_started_at = None;
+                self.stop_camera_preview(false);
                 self.free_camera = self.home_free_camera();
                 self.camera_mode = if free_cam {
                     CameraMode::Free3D
@@ -1495,8 +1535,7 @@ impl AppState {
                 } else {
                     ViewTab::Scene
                 };
-                self.camera_preview_active = false;
-                self.camera_preview_started_at = None;
+                self.stop_camera_preview(false);
                 self.free_camera = self.home_free_camera();
                 self.register_source(SourceItem {
                     id: 0,
@@ -1568,8 +1607,7 @@ impl AppState {
                     self.view_tab = ViewTab::Scene;
                 }
                 self.stage = StageView::Viewport3D;
-                self.camera_preview_active = false;
-                self.camera_preview_started_at = None;
+                self.stop_camera_preview(false);
                 self.free_camera = self.home_free_camera();
                 self.scene_id = self.scene_id.wrapping_add(1);
                 self.status_message = format!("CUDA reconstruction ready for {source_name}.");

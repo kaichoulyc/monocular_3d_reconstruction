@@ -8,7 +8,6 @@ use egui::{
 };
 use splat_bridge::BridgeJobOptions;
 use splat_models::ComputeDevice;
-use splat_render::{free_orbit_camera_pose, CameraPose};
 use splat_video::VideoConfig;
 
 use crate::state::{ActiveTask, AppMode, AppState, StageView, WorkerCommand};
@@ -16,6 +15,7 @@ use crate::theme::{
     accent_button, dock_label, paint_active_source_bar, seg_track_frame, segmented_option,
     StudioPalette,
 };
+use crate::ui::video_panel::home_camera_pose_cv;
 use crate::worker::WorkerHandle;
 
 pub struct LeftDockActions {
@@ -553,12 +553,8 @@ pub fn render_left_dock(
                                         } else {
                                             None
                                         };
-                                    let z = state.hybrid_ui.home_pivot_depth_m.max(0.5);
-                                    let home_pose = CameraPose {
-                                        position: [0.0, 0.0, 0.0],
-                                        target: [0.0, 0.0, z],
-                                        fov_deg: state.hybrid_ui.home_fov_deg.clamp(5.0, 140.0),
-                                    };
+                                    let home_pose = (!state.hybrid_ui.needs_reload)
+                                        .then(|| home_camera_pose_cv(state, true));
                                     worker.send(WorkerCommand::ExportHybridMp4 {
                                         scene_json_path: hyb_path,
                                         snapshot: Box::new(state.hybrid_render_snapshot()),
@@ -580,13 +576,7 @@ pub fn render_left_dock(
                                         } else {
                                             None
                                         };
-                                    let home_free = state.home_free_camera();
-                                    let (_, pos, _) = free_orbit_camera_pose(&home_free);
-                                    let home_pose = CameraPose {
-                                        position: pos,
-                                        target: home_free.target,
-                                        fov_deg: home_free.fov_deg,
-                                    };
+                                    let home_pose = home_camera_pose_cv(state, false);
                                     worker.send(WorkerCommand::ExportCameraPathMp4 {
                                         spv1: spv,
                                         home_pose,
