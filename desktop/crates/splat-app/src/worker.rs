@@ -10,6 +10,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const WORKER_DROP_JOIN_TIMEOUT: Duration = Duration::from_millis(500);
+const BRIDGE_START_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const BRIDGE_START_MAX_POLLS: usize = 120;
 
 use splat_bridge::{
     collect_local_autosave_files, hybrid_scene_json_url_for_ref, BridgeClient, BridgeError,
@@ -32,6 +34,10 @@ use splat_render::{
 };
 use splat_video::{export_camera_path_mp4, export_hybrid_mp4, VideoError};
 
+use crate::bridge_launcher::{
+    parse_local_bridge_target, read_log_tail, resolve_backend_launch_spec,
+    resolve_python_backend_root, BackendLaunchSpec, ManagedBridgeProcess,
+};
 use crate::mask_canvas::downscale_rgb_preview;
 use crate::state::{
     ActiveTask, AppMode, ExportKind, SavedSceneEntry, SavedSceneOrigin, WorkerCommand, WorkerEvent,
@@ -174,7 +180,17 @@ pub struct WorkerHandle {
     active_cancel: Option<Arc<AtomicBool>>,
     join_handle: Option<JoinHandle<()>>,
     finished: Arc<(Mutex<bool>, Condvar)>,
+    managed_bridge: Arc<ManagedBridgeProcess>,
+    shutdown_flag: Arc<AtomicBool>,
     data_dir: PathBuf,
+}
+
+struct BridgeStartGuard(Arc<AtomicBool>);
+
+impl Drop for BridgeStartGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 struct WorkerExitGuard(Arc<(Mutex<bool>, Condvar)>);
@@ -196,9 +212,28 @@ impl WorkerHandle {
     ) -> Self {
         let data_dir = resolve_data_dir();
         let data_dir_bg = data_dir.clone();
-        Self::spawn_with_loop(data_dir, move |cmd_rx, event_tx| {
-            worker_loop(cmd_rx, event_tx, egui_ctx, gpu, data_dir_bg);
-        })
+        let managed_bridge = Arc::new(ManagedBridgeProcess::default());
+        let managed_bridge_bg = Arc::clone(&managed_bridge);
+        let bridge_start_in_flight = Arc::new(AtomicBool::new(false));
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let shutdown_bg = Arc::clone(&shutdown_flag);
+        Self::spawn_with_loop(
+            data_dir,
+            managed_bridge,
+            shutdown_flag,
+            move |cmd_rx, event_tx| {
+                worker_loop(
+                    cmd_rx,
+                    event_tx,
+                    egui_ctx,
+                    gpu,
+                    data_dir_bg,
+                    managed_bridge_bg,
+                    bridge_start_in_flight,
+                    shutdown_bg,
+                );
+            },
+        )
     }
 
     #[cfg(test)]
@@ -207,11 +242,18 @@ impl WorkerHandle {
             + Send
             + 'static,
     ) -> Self {
-        Self::spawn_with_loop(resolve_data_dir(), loop_fn)
+        Self::spawn_with_loop(
+            resolve_data_dir(),
+            Arc::new(ManagedBridgeProcess::default()),
+            Arc::new(AtomicBool::new(false)),
+            loop_fn,
+        )
     }
 
     fn spawn_with_loop(
         data_dir: PathBuf,
+        managed_bridge: Arc<ManagedBridgeProcess>,
+        shutdown_flag: Arc<AtomicBool>,
         loop_fn: impl FnOnce(mpsc::Receiver<(WorkerCommand, Arc<AtomicBool>)>, mpsc::Sender<WorkerEvent>)
             + Send
             + 'static,
@@ -235,6 +277,8 @@ impl WorkerHandle {
             active_cancel: None,
             join_handle: Some(join_handle),
             finished,
+            managed_bridge,
+            shutdown_flag,
             data_dir,
         }
     }
@@ -258,7 +302,9 @@ impl WorkerHandle {
     }
 
     pub fn request_shutdown(&mut self) {
+        self.shutdown_flag.store(true, Ordering::Relaxed);
         self.cancel_active();
+        self.managed_bridge.stop();
         drop(self.cmd_tx.take());
     }
 
@@ -304,12 +350,16 @@ impl Drop for WorkerHandle {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn worker_loop(
     cmd_rx: mpsc::Receiver<(WorkerCommand, Arc<AtomicBool>)>,
     event_tx: mpsc::Sender<WorkerEvent>,
     egui_ctx: Option<egui::Context>,
     gpu: Option<(wgpu::Device, wgpu::Queue)>,
     data_dir: PathBuf,
+    managed_bridge: Arc<ManagedBridgeProcess>,
+    bridge_start_in_flight: Arc<AtomicBool>,
+    shutdown_flag: Arc<AtomicBool>,
 ) {
     let emit = |event: WorkerEvent| {
         let _ = event_tx.send(event);
@@ -323,8 +373,17 @@ fn worker_loop(
             WorkerCommand::CheckOrDownloadModels {
                 skip_auto_download_if_bridge_ready,
             } => {
-                let bridge_url =
-                    handle_check_or_download(skip_auto_download_if_bridge_ready, &emit, &cancel);
+                let bridge_url = handle_check_or_download(
+                    skip_auto_download_if_bridge_ready,
+                    &data_dir,
+                    &managed_bridge,
+                    &bridge_start_in_flight,
+                    &shutdown_flag,
+                    &event_tx,
+                    egui_ctx.as_ref(),
+                    &emit,
+                    &cancel,
+                );
                 handle_refresh_autosaves(&data_dir, bridge_url.as_deref(), &emit);
             }
             WorkerCommand::SetComputeDevice(device) => handle_set_compute_device(device, &emit),
@@ -454,6 +513,19 @@ fn worker_loop(
                     .ok()
                     .and_then(|c| c.check_status().ok());
                 emit(WorkerEvent::BridgeStatusChecked { url, status });
+            }
+            WorkerCommand::StartPythonBridge { url, explicit_dir } => {
+                spawn_bridge_starter_thread(
+                    url,
+                    explicit_dir,
+                    data_dir.clone(),
+                    Arc::clone(&managed_bridge),
+                    Arc::clone(&bridge_start_in_flight),
+                    Arc::clone(&shutdown_flag),
+                    event_tx.clone(),
+                    egui_ctx.clone(),
+                    true,
+                );
             }
             WorkerCommand::BridgeCreateFullJob {
                 url,
@@ -684,8 +756,182 @@ fn open_store() -> Result<ModelStore, String> {
     ModelStore::new(install_dir, data_dir).map_err(|e| e.to_string())
 }
 
+fn resolve_local_launch_spec(
+    url: &str,
+    explicit_dir: Option<&Path>,
+) -> Result<BackendLaunchSpec, String> {
+    let target = parse_local_bridge_target(url).ok_or_else(|| {
+        "Auto-start is only supported for local http://127.0.0.1 or http://localhost URLs."
+            .to_string()
+    })?;
+    let root = resolve_python_backend_root(explicit_dir).ok_or_else(|| {
+        "Could not locate local splat_studio backend directory (set SPLAT_STUDIO_ROOT or python_bridge_dir in config.json)."
+            .to_string()
+    })?;
+    resolve_backend_launch_spec(&root, &target).ok_or_else(|| {
+        format!(
+            "Found backend at {}, but neither .venv Python nor uv was found.",
+            root.display()
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_start_and_wait_for_bridge(
+    url: &str,
+    spec: &BackendLaunchSpec,
+    data_dir: &Path,
+    managed_bridge: &ManagedBridgeProcess,
+    shutdown_flag: &AtomicBool,
+    cancel: &AtomicBool,
+    emit: &(dyn Fn(WorkerEvent) + Sync),
+) -> Option<splat_bridge::BridgeStatus> {
+    if shutdown_flag.load(Ordering::Relaxed) {
+        return None;
+    }
+    emit(WorkerEvent::BridgeStarting {
+        url: url.to_string(),
+    });
+    let log_path = data_dir.join("python_bridge.log");
+    if let Err(error) = managed_bridge.spawn(spec, &log_path) {
+        emit(WorkerEvent::BridgeStartFailed {
+            url: url.to_string(),
+            error,
+        });
+        return None;
+    }
+
+    let client = match BridgeClient::new(url) {
+        Ok(c) => c,
+        Err(e) => {
+            managed_bridge.stop();
+            emit(WorkerEvent::BridgeStartFailed {
+                url: url.to_string(),
+                error: e.to_string(),
+            });
+            return None;
+        }
+    };
+
+    for _ in 0..BRIDGE_START_MAX_POLLS {
+        if shutdown_flag.load(Ordering::Relaxed) {
+            managed_bridge.stop();
+            return None;
+        }
+        if cancel.load(Ordering::Relaxed) {
+            managed_bridge.stop();
+            emit(WorkerEvent::BridgeStartFailed {
+                url: url.to_string(),
+                error: "Python backend startup cancelled.".to_string(),
+            });
+            return None;
+        }
+        if let Some(status) = managed_bridge.try_exit_status() {
+            let tail = read_log_tail(&log_path, 8)
+                .map(|t| format!("\n{t}"))
+                .unwrap_or_default();
+            emit(WorkerEvent::BridgeStartFailed {
+                url: url.to_string(),
+                error: format!("Python backend exited early ({status}).{tail}"),
+            });
+            return None;
+        }
+        if let Ok(st) = client.check_status() {
+            if st.ready {
+                emit(WorkerEvent::BridgeStatusChecked {
+                    url: url.to_string(),
+                    status: Some(st.clone()),
+                });
+                return Some(st);
+            }
+        }
+        std::thread::sleep(BRIDGE_START_POLL_INTERVAL);
+    }
+
+    let tail = read_log_tail(&log_path, 8)
+        .map(|t| format!("\n{t}"))
+        .unwrap_or_default();
+    emit(WorkerEvent::BridgeStartFailed {
+        url: url.to_string(),
+        error: format!("Timed out waiting for Python backend at {url}.{tail}"),
+    });
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_bridge_starter_thread(
+    url: String,
+    explicit_dir: Option<PathBuf>,
+    data_dir: PathBuf,
+    managed_bridge: Arc<ManagedBridgeProcess>,
+    in_flight: Arc<AtomicBool>,
+    shutdown_flag: Arc<AtomicBool>,
+    event_tx: mpsc::Sender<WorkerEvent>,
+    egui_ctx: Option<egui::Context>,
+    emit_missing_error: bool,
+) {
+    if in_flight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let in_flight_bg = Arc::clone(&in_flight);
+    let spawn_res = std::thread::Builder::new()
+        .name("splat-bridge-starter".to_string())
+        .spawn(move || {
+            let _guard = BridgeStartGuard(in_flight_bg);
+            let emit = |event: WorkerEvent| {
+                let _ = event_tx.send(event);
+                if let Some(ctx) = &egui_ctx {
+                    ctx.request_repaint();
+                }
+            };
+            if let Ok(st) = BridgeClient::new(&url).and_then(|c| c.check_status()) {
+                if st.ready {
+                    emit(WorkerEvent::BridgeStatusChecked {
+                        url,
+                        status: Some(st),
+                    });
+                    return;
+                }
+            }
+            let spec = match resolve_local_launch_spec(&url, explicit_dir.as_deref()) {
+                Ok(s) => s,
+                Err(error) => {
+                    if emit_missing_error {
+                        emit(WorkerEvent::BridgeStartFailed { url, error });
+                    } else {
+                        emit(WorkerEvent::BridgeStatusChecked { url, status: None });
+                    }
+                    return;
+                }
+            };
+            let never_cancel = AtomicBool::new(false);
+            let _ = try_start_and_wait_for_bridge(
+                &url,
+                &spec,
+                &data_dir,
+                &managed_bridge,
+                &shutdown_flag,
+                &never_cancel,
+                &emit,
+            );
+        });
+    if spawn_res.is_err() {
+        in_flight.store(false, Ordering::Release);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_check_or_download(
     skip_auto_download_if_bridge_ready: bool,
+    data_dir: &Path,
+    managed_bridge: &Arc<ManagedBridgeProcess>,
+    bridge_start_in_flight: &Arc<AtomicBool>,
+    shutdown_flag: &Arc<AtomicBool>,
+    event_tx: &mpsc::Sender<WorkerEvent>,
+    egui_ctx: Option<&egui::Context>,
     emit: &(dyn Fn(WorkerEvent) + Sync),
     cancel: &AtomicBool,
 ) -> Option<String> {
@@ -716,18 +962,56 @@ fn handle_check_or_download(
     let compute_device = cfg.compute_device;
     let bridge_url = cfg.python_bridge_url.clone();
     let bridge_enabled = cfg.python_bridge_enabled;
+    let bridge_auto_start = cfg.python_bridge_auto_start;
+    let bridge_dir = cfg.python_bridge_dir.as_deref().map(PathBuf::from);
     emit(WorkerEvent::ConfigLoaded(cfg));
 
+    let mut deferred_async_start = false;
     let bridge_ready_url = if skip_auto_download_if_bridge_ready && bridge_enabled {
         let status = BridgeClient::new(&bridge_url)
             .ok()
             .and_then(|c| c.check_status().ok());
         let is_ready = status.as_ref().is_some_and(|s| s.ready);
-        emit(WorkerEvent::BridgeStatusChecked {
-            url: bridge_url.clone(),
-            status,
-        });
-        is_ready.then_some(bridge_url)
+        if is_ready {
+            emit(WorkerEvent::BridgeStatusChecked {
+                url: bridge_url.clone(),
+                status,
+            });
+            Some(bridge_url.clone())
+        } else if all_ready && bridge_auto_start {
+            // Local ONNX models are ready: open the studio immediately and boot the local backend asynchronously.
+            emit(WorkerEvent::BridgeStatusChecked {
+                url: bridge_url.clone(),
+                status: None,
+            });
+            deferred_async_start = true;
+            None
+        } else if !all_ready && bridge_auto_start {
+            if let Ok(spec) = resolve_local_launch_spec(&bridge_url, bridge_dir.as_deref()) {
+                try_start_and_wait_for_bridge(
+                    &bridge_url,
+                    &spec,
+                    data_dir,
+                    managed_bridge,
+                    shutdown_flag,
+                    cancel,
+                    emit,
+                )
+                .map(|_| bridge_url.clone())
+            } else {
+                emit(WorkerEvent::BridgeStatusChecked {
+                    url: bridge_url.clone(),
+                    status: None,
+                });
+                None
+            }
+        } else {
+            emit(WorkerEvent::BridgeStatusChecked {
+                url: bridge_url.clone(),
+                status,
+            });
+            None
+        }
     } else {
         None
     };
@@ -742,6 +1026,20 @@ fn handle_check_or_download(
         config_path,
         compute_device,
     });
+
+    if deferred_async_start {
+        spawn_bridge_starter_thread(
+            bridge_url,
+            bridge_dir,
+            data_dir.to_path_buf(),
+            Arc::clone(managed_bridge),
+            Arc::clone(bridge_start_in_flight),
+            Arc::clone(shutdown_flag),
+            event_tx.clone(),
+            egui_ctx.cloned(),
+            false,
+        );
+    }
 
     if all_ready || has_unconfigured_urls || bridge_ready_url.is_some() {
         return bridge_ready_url;

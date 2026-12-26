@@ -292,6 +292,14 @@ pub fn render_top_bar(
                             &format!("BRIDGE · {dev}"),
                             "Connected to local Python/CUDA backend bridge (SAM 3, gs-refine, SAM 3D, Effects unlocked).",
                         );
+                    } else if state.bridge_starting {
+                        status_pill(
+                            ui,
+                            pal,
+                            pal.signal_warn,
+                            "BRIDGE · STARTING…",
+                            "Starting local Python/CUDA backend (cold PyTorch/CUDA startup takes ~15–25s)…",
+                        );
                     } else {
                         let (dot, lbl, tip) = device_badge_copy(&state.device);
                         status_pill(ui, pal, dot, &lbl, &tip);

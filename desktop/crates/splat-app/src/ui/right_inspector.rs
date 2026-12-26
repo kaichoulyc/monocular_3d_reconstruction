@@ -275,6 +275,16 @@ fn render_photo_inspector(
         if ui.checkbox(&mut state.bridge_enabled, "Enabled").changed() {
             worker.send(WorkerCommand::SaveUserConfig(state.to_user_config()));
         }
+        if ui
+            .add_enabled(
+                state.bridge_enabled,
+                egui::Checkbox::new(&mut state.bridge_auto_start, "Auto-start"),
+            )
+            .on_hover_text("Automatically launch local splat_studio backend on app start")
+            .changed()
+        {
+            worker.send(WorkerCommand::SaveUserConfig(state.to_user_config()));
+        }
     });
     ui.add(
         egui::TextEdit::singleline(&mut state.bridge_url)
@@ -282,13 +292,35 @@ fn render_photo_inspector(
             .hint_text("http://127.0.0.1:8765"),
     );
     ui.add_space(4.0);
-    if ui.button("Probe Bridge").clicked() {
-        worker.send(WorkerCommand::SaveUserConfig(state.to_user_config()));
-        worker.send(WorkerCommand::ProbePythonBridge {
-            url: state.bridge_url.clone(),
-        });
-    }
-    if let Some(st) = &state.bridge_status {
+    ui.horizontal(|ui| {
+        if ui.button("Probe Bridge").clicked() {
+            worker.send(WorkerCommand::SaveUserConfig(state.to_user_config()));
+            worker.send(WorkerCommand::ProbePythonBridge {
+                url: state.bridge_url.clone(),
+            });
+        }
+        if ui
+            .add_enabled(
+                state.bridge_enabled && !state.bridge_ready() && !state.bridge_starting,
+                Button::new("Start Backend"),
+            )
+            .on_hover_text("Start local Python/CUDA backend (uvicorn splat_studio.server:app)")
+            .clicked()
+        {
+            worker.send(WorkerCommand::SaveUserConfig(state.to_user_config()));
+            worker.send(WorkerCommand::StartPythonBridge {
+                url: state.bridge_url.clone(),
+                explicit_dir: state.bridge_dir.as_deref().map(std::path::PathBuf::from),
+            });
+        }
+    });
+    if state.bridge_starting {
+        ui.label(
+            RichText::new("Starting local Python/CUDA backend…")
+                .size(10.0)
+                .color(pal.signal_warn),
+        );
+    } else if let Some(st) = &state.bridge_status {
         let col = if st.ready {
             pal.signal_ok
         } else {

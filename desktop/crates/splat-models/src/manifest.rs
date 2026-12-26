@@ -135,8 +135,12 @@ pub struct UserConfig {
     pub autosave_enabled: bool,
     #[serde(default = "default_true")]
     pub python_bridge_enabled: bool,
+    #[serde(default = "default_true")]
+    pub python_bridge_auto_start: bool,
     #[serde(default = "default_bridge_url")]
     pub python_bridge_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub python_bridge_dir: Option<String>,
     #[serde(default)]
     pub models: HashMap<ModelId, ModelOverride>,
 }
@@ -151,7 +155,9 @@ impl Default for UserConfig {
             right_inspector_open: true,
             autosave_enabled: true,
             python_bridge_enabled: true,
+            python_bridge_auto_start: true,
             python_bridge_url: default_bridge_url(),
+            python_bridge_dir: None,
             models: HashMap::new(),
         }
     }
@@ -313,5 +319,24 @@ impl Manifest {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_user_config_defaults_bridge_auto_start_fields() {
+        let legacy = r#"{
+            "compute_device": "auto",
+            "theme": "dark",
+            "accent": "amber",
+            "python_bridge_enabled": true,
+            "python_bridge_url": "http://127.0.0.1:8765"
+        }"#;
+        let cfg: UserConfig = serde_json::from_str(legacy).unwrap();
+        assert!(cfg.python_bridge_auto_start);
+        assert_eq!(cfg.python_bridge_dir, None);
     }
 }

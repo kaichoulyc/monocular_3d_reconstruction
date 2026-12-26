@@ -336,6 +336,10 @@ pub enum WorkerCommand {
         url: String,
         scene_ref: String,
     },
+    StartPythonBridge {
+        url: String,
+        explicit_dir: Option<PathBuf>,
+    },
     BridgeSamPoints {
         url: String,
         job_id: String,
@@ -493,6 +497,13 @@ pub enum WorkerEvent {
         kind: ExportKind,
         path: PathBuf,
     },
+    BridgeStarting {
+        url: String,
+    },
+    BridgeStartFailed {
+        url: String,
+        error: String,
+    },
     BridgeStatusChecked {
         url: String,
         status: Option<BridgeStatus>,
@@ -606,7 +617,10 @@ pub struct AppState {
     pub camera_preview_prev_playing: Option<bool>,
     pub show_path_overlay: bool,
     pub bridge_enabled: bool,
+    pub bridge_auto_start: bool,
     pub bridge_url: String,
+    pub bridge_dir: Option<String>,
+    pub bridge_starting: bool,
     pub bridge_status: Option<BridgeStatus>,
     pub bridge_job_id: Option<String>,
     pub model_statuses: Vec<(ModelEntry, ModelState)>,
@@ -700,7 +714,10 @@ impl AppState {
             camera_preview_prev_playing: None,
             show_path_overlay: true,
             bridge_enabled: true,
+            bridge_auto_start: true,
             bridge_url: DEFAULT_PYTHON_BRIDGE_URL.to_string(),
+            bridge_dir: None,
+            bridge_starting: false,
             bridge_status: None,
             bridge_job_id: None,
             model_statuses: Vec::new(),
@@ -741,7 +758,9 @@ impl AppState {
             right_inspector_open: self.right_inspector_open,
             autosave_enabled: self.autosave_enabled,
             python_bridge_enabled: self.bridge_enabled,
+            python_bridge_auto_start: self.bridge_auto_start,
             python_bridge_url: self.bridge_url.clone(),
+            python_bridge_dir: self.bridge_dir.clone(),
             models: HashMap::new(),
         }
     }
@@ -755,6 +774,8 @@ impl AppState {
         self.right_inspector_open = cfg.right_inspector_open;
         self.autosave_enabled = cfg.autosave_enabled;
         self.bridge_enabled = cfg.python_bridge_enabled;
+        self.bridge_auto_start = cfg.python_bridge_auto_start;
+        self.bridge_dir = cfg.python_bridge_dir.clone();
         if !cfg.python_bridge_url.trim().is_empty() {
             self.bridge_url = cfg.python_bridge_url.clone();
         }
@@ -1913,8 +1934,24 @@ impl AppState {
                 self.info_banner = Some(format!("Saved {label} to {}", path.display()));
                 self.status_message = "Export complete.".to_string();
             }
+            WorkerEvent::BridgeStarting { url } => {
+                if self.bridge_url.trim_end_matches('/') == url.trim_end_matches('/') {
+                    self.bridge_starting = true;
+                    self.status_message = "Starting local Python/CUDA backend…".to_string();
+                }
+            }
+            WorkerEvent::BridgeStartFailed { url, error } => {
+                if self.bridge_url.trim_end_matches('/') == url.trim_end_matches('/') {
+                    self.bridge_starting = false;
+                    self.bridge_status = None;
+                    self.info_banner = Some(error);
+                    self.status_message =
+                        "Python/CUDA backend offline — running standalone.".to_string();
+                }
+            }
             WorkerEvent::BridgeStatusChecked { url, status } => {
                 if self.bridge_url.trim_end_matches('/') == url.trim_end_matches('/') {
+                    self.bridge_starting = false;
                     self.bridge_status = status;
                     if self.bridge_ready()
                         && self.stage == StageView::ModelSetup

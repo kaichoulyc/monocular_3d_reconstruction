@@ -1,5 +1,6 @@
 //! Native desktop application crate (`splat-app`) for Splat Studio (Windows & macOS).
 
+pub mod bridge_launcher;
 pub mod flow_brush;
 pub mod mask_canvas;
 pub mod state;

@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `e96f11e (merged with a7109e1)`
+Verified against: `6d2e4d3 (+ bridge auto-start)`
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -810,3 +810,14 @@ Verified against: `e96f11e (merged with a7109e1)`
   - **Final-review fix wave (2 Critical + 5 Important + 7 Minor)**:
     - Fixed Focus Mask Editor recovery (`focal`/`coverage` `segment_result` retained for local ONNX fallback on mid-session failure/cancel + `Back to Photo` for bridge-only users), startup bridge-first `CheckOrDownloadModels` skipping auto-download when connected + `can_run_pipeline()` `ModelSetup` exits (`auto_download_skipped: bool` keeps `DownloadingModels` active on manual retry while bridge-connected), `SourceItem` `bridge_scene_ref`/`local_autosave_dir` persistence across source switches, error-propagating server autosave loading with `.splat`-only fallback, `SavedScenesListed { include_server }` merge preserving server entries on local refresh, `AI Flow` auto-import enablement + `BridgeFetchEffectsMeta` on `BridgeSceneRefBound`, Bridge Full Scene telemetry during `Switch to Full Scene`, `sam_pending_fetches`, `"bin"` hybrid extension, URL-encoded `hybrid_scene_json_url_for_ref`, `Escape` clearing SAM chip selection, shared `splat_core::saved_at_sort_key`, stale timing/error cleanup on `SceneImported`/`AutosaveLoaded`, and 3-tier timeout docs wording.
   - Verification (Windows x64): `cargo fmt --all --check` passed; `cargo clippy --workspace --all-targets -- -D warnings` passed (0 warnings); `cargo test --workspace` passed **`244 passed, 0 failed, 1 ignored`** (`splat-app`: 24 unit + 51 `mask_canvas`, `splat-bridge`: 10, `splat-core`: 58 unit + 7 `golden_parity`, `splat-infer`: 16 + 1 ignored, `splat-models`: 2 unit + 11 `downloader`, `splat-render`: 7 unit + 45 `camera_and_offscreen`, `splat-video`: 2 unit + 11 `orbit_and_encode`).
+
+## 2026-12-26 — Auto-Start Local Python/CUDA Backend in Desktop App (`desktop/`)
+- **Changes**:
+  - Extended `UserConfig` (`splat-models/src/manifest.rs`) with backwards-compatible `python_bridge_auto_start: bool` (default `true`) and `python_bridge_dir: Option<String>`.
+  - Added `desktop/crates/splat-app/src/bridge_launcher.rs` (`parse_local_bridge_target` loopback-only guard, `resolve_python_backend_root` checking `python_bridge_dir` → `SPLAT_STUDIO_ROOT` → exe/cwd ancestors → compile-time repo root, `resolve_backend_launch_spec` preferring `.venv` Python then `uv run --no-sync python`, `ManagedBridgeProcess` with Windows `CREATE_NO_WINDOW`, `python_bridge.log`, clean `Drop`/shutdown termination of app-owned child only, and `read_log_tail`).
+  - Wired `WorkerCommand::StartPythonBridge`, `WorkerEvent::{BridgeStarting, BridgeStartFailed}`, non-blocking async startup when local ONNX models are already ready, synchronous pre-download launch when models are missing and a local backend is available, `BRIDGE · STARTING…` top-bar pill (`top_bar.rs`), and `Auto-start` checkbox + `Start Backend` button (`right_inspector.rs`).
+  - Added unit tests for loopback parsing, backend root priority, launch spec, log tail, legacy `UserConfig` defaults, and `BridgeStarting`/`BridgeStartFailed`/`BridgeStatusChecked` state transitions.
+- **Verification (Windows x64)**:
+  - `cargo fmt --manifest-path desktop/Cargo.toml --all --check`: **passed**.
+  - `cargo clippy --workspace --all-targets --manifest-path desktop/Cargo.toml -- -D warnings`: **passed (0 warnings)**.
+  - `cargo test --workspace --manifest-path desktop/Cargo.toml`: **`250 passed, 0 failed, 1 ignored`**.

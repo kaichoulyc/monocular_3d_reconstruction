@@ -2607,7 +2607,6 @@ fn test_autosave_loaded_sets_server_vs_local_bridge_refs_and_reconstruct_layered
 
 #[test]
 fn test_bridge_status_checked_exits_model_setup_and_mid_session_failure_keeps_mask() {
-    use splat_bridge::BridgeStatus;
     use splat_infer::StageTiming;
 
     let mut state = AppState::new();
@@ -2620,7 +2619,7 @@ fn test_bridge_status_checked_exits_model_setup_and_mid_session_failure_keeps_ma
     let bridge_url = state.bridge_url.clone();
     state.handle_worker_event(WorkerEvent::BridgeStatusChecked {
         url: bridge_url,
-        status: Some(BridgeStatus {
+        status: Some(splat_bridge::BridgeStatus {
             ready: true,
             device: Some("cuda".to_string()),
             gs_refine_available: true,
@@ -3231,7 +3230,6 @@ fn test_is_autosave_or_hybrid_dir_detection() {
 
 #[test]
 fn test_phase5_final_review_behavioral_regressions() {
-    use splat_bridge::BridgeStatus;
     use splat_infer::StageTiming;
 
     // Critical #2: ModelsChecked { all_ready: false } keeps studio open when bridge_ready() is true.
@@ -3240,7 +3238,7 @@ fn test_phase5_final_review_behavioral_regressions() {
     state.busy_task = Some(ActiveTask::CheckingModels);
     state.handle_worker_event(WorkerEvent::BridgeStatusChecked {
         url: state.bridge_url.clone(),
-        status: Some(BridgeStatus {
+        status: Some(splat_bridge::BridgeStatus {
             ready: true,
             device: Some("cuda".to_string()),
             gs_refine_available: true,
@@ -3476,4 +3474,55 @@ fn test_sam_pending_fetches_keeps_busy_until_last_ready() {
     state.handle_worker_event(WorkerEvent::SamInstanceMaskReady { index: 1, mask });
     assert_eq!(state.sam_pending_fetches, 0);
     assert!(!state.sam_busy);
+}
+
+#[test]
+fn test_bridge_auto_start_state_transitions_and_config_roundtrip() {
+    let mut state = AppState::new();
+    assert!(state.bridge_auto_start);
+    assert!(!state.bridge_starting);
+    assert_eq!(state.bridge_dir, None);
+
+    let url = state.bridge_url.clone();
+    state.handle_worker_event(WorkerEvent::BridgeStarting { url: url.clone() });
+    assert!(state.bridge_starting);
+
+    state.handle_worker_event(WorkerEvent::BridgeStartFailed {
+        url: url.clone(),
+        error: "exit 1".to_string(),
+    });
+    assert!(!state.bridge_starting);
+    assert!(state.bridge_status.is_none());
+    assert_eq!(state.info_banner.as_deref(), Some("exit 1"));
+
+    state.handle_worker_event(WorkerEvent::BridgeStarting { url: url.clone() });
+    assert!(state.bridge_starting);
+    state.handle_worker_event(WorkerEvent::BridgeStatusChecked {
+        url,
+        status: Some(splat_bridge::BridgeStatus {
+            ready: true,
+            device: Some("cuda".to_string()),
+            gs_refine_available: true,
+            sam3d_available: true,
+            sam3_available: true,
+            sam3_detail: None,
+            ai_water_flow_available: false,
+            ffmpeg_available: true,
+        }),
+    });
+    assert!(!state.bridge_starting);
+    assert!(state.bridge_ready());
+
+    state.bridge_auto_start = false;
+    state.bridge_dir = Some("C:/custom/splat_studio".to_string());
+    let cfg = state.to_user_config();
+    let json = serde_json::to_string(&cfg).unwrap();
+    let decoded: splat_models::UserConfig = serde_json::from_str(&json).unwrap();
+    let mut restored = AppState::new();
+    restored.apply_user_config(&decoded);
+    assert!(!restored.bridge_auto_start);
+    assert_eq!(
+        restored.bridge_dir.as_deref(),
+        Some("C:/custom/splat_studio")
+    );
 }
