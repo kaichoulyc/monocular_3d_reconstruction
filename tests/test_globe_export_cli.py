@@ -307,6 +307,90 @@ def test_pack_places_median_gps_miss_skip_and_force(tmp_path: Path) -> None:
     assert calls == []
 
 
+def test_pack_places_rebuilds_on_option_change_without_force(
+    tmp_path: Path,
+) -> None:
+    """Changing mini_points, full_points, or max_edge rebuilds GLP1 outputs."""
+    img = tmp_path / "scene.jpg"
+    Image.new("RGB", (32, 24), (30, 50, 70)).save(img)
+    out_dir = tmp_path / "out"
+    cache_dir = tmp_path / "cache"
+    edge_calls: list[int] = []
+
+    def _mock_extract(_path: Path, max_edge: int) -> Mgp1Cloud:
+        edge_calls.append(max_edge)
+        return _make_sample_mgp1(
+            width=max_edge, height=max(1, max_edge * 3 // 4)
+        )
+
+    cfg = GlobeExportConfig(
+        places=(
+            PlaceSpec(
+                id="opt-spot",
+                name="Option Spot",
+                region="Test",
+                lat=35.0,
+                lon=135.7,
+                sources=(img,),
+            ),
+        )
+    )
+    base_opts = PackOptions(
+        out_dir=out_dir,
+        mgp1_cache_dir=cache_dir,
+        max_edge=512,
+        mini_points=12,
+        full_points=24,
+    )
+    manifest_path = pack_places(cfg, base_opts, extractor=_mock_extract)
+    assert edge_calls == [512]
+    photo = json.loads(manifest_path.read_text(encoding="utf-8"))["places"][0][
+        "photos"
+    ][0]
+    assert (
+        len(parse_glp1((out_dir / photo["mini_cloud"]).read_bytes()).points_xyz)
+        == 12
+    )
+    assert (
+        len(parse_glp1((out_dir / photo["full_cloud"]).read_bytes()).points_xyz)
+        == 24
+    )
+
+    # Higher mini_points/full_points without force=True rebuilds from cache.
+    edge_calls.clear()
+    bigger_opts = PackOptions(
+        out_dir=out_dir,
+        mgp1_cache_dir=cache_dir,
+        max_edge=512,
+        mini_points=20,
+        full_points=48,
+    )
+    pack_places(cfg, bigger_opts, extractor=_mock_extract)
+    assert edge_calls == []
+    assert (
+        len(parse_glp1((out_dir / photo["mini_cloud"]).read_bytes()).points_xyz)
+        == 20
+    )
+    assert (
+        len(parse_glp1((out_dir / photo["full_cloud"]).read_bytes()).points_xyz)
+        == 48
+    )
+
+    # Different max_edge without force=True re-extracts and updates GLP1s.
+    edge_calls.clear()
+    resized_opts = PackOptions(
+        out_dir=out_dir,
+        mgp1_cache_dir=cache_dir,
+        max_edge=1024,
+        mini_points=20,
+        full_points=48,
+    )
+    pack_places(cfg, resized_opts, extractor=_mock_extract)
+    assert edge_calls == [1024]
+    rebuilt_full = parse_glp1((out_dir / photo["full_cloud"]).read_bytes())
+    assert rebuilt_full.width == 1024
+
+
 def test_cli_demo_mode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """CLI --demo emits manifest and respects custom point counts."""
     out_dir = tmp_path / "demo_out"

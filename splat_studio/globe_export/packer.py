@@ -50,8 +50,27 @@ from splat_studio.layered.moge3 import MoGe3InferOptions, MoGe3Model
 from splat_studio.model import device_for
 
 _MIN_DEPTH_M = 1e-4
+_PACK_STATE_FILENAME = ".pack_state.json"
 _SLUG_RE = re.compile(r"[^a-z0-9_-]+")
 ExtractorFn = Callable[[Path, int], Mgp1Cloud]
+
+
+@dataclass(frozen=True)
+class _PackContext:
+    """Shared packing state passed across place and photo helpers."""
+
+    options: PackOptions
+    extractor: ExtractorFn
+    state: dict[str, dict[str, Any]]
+
+
+@dataclass(frozen=True)
+class _PhotoTarget:
+    """Identity and source path for one photo being packed."""
+
+    place_id: str
+    photo_id: str
+    source_path: Path
 
 
 @dataclass(frozen=True)
@@ -225,46 +244,81 @@ def _resolve_place_coords(place: PlaceSpec) -> tuple[float, float]:
     return (float(statistics.median(lats)), float(statistics.median(lons)))
 
 
+def _load_pack_state(out_dir: Path) -> dict[str, dict[str, Any]]:
+    """Load previous pack parameters from ``.pack_state.json`` if valid."""
+    state_path = out_dir / _PACK_STATE_FILENAME
+    if not state_path.is_file():
+        return {}
+    try:
+        raw = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k): v for k, v in raw.items() if isinstance(v, dict)}
+
+
+def _save_pack_state(
+    out_dir: Path,
+    state: dict[str, dict[str, Any]],
+) -> None:
+    """Atomically write ``.pack_state.json`` recording pack parameters."""
+    state_path = out_dir / _PACK_STATE_FILENAME
+    payload = json.dumps(state, indent=2, sort_keys=True) + "\n"
+    write_bytes_atomic(state_path, payload.encode("utf-8"))
+
+
+def _state_matches(
+    entry: dict[str, Any] | None,
+    hash16: str,
+    options: PackOptions,
+) -> bool:
+    """Return whether stored pack state matches hash and target options."""
+    if entry is None:
+        return False
+    return (
+        entry.get("hash16") == hash16
+        and entry.get("max_edge") == options.max_edge
+        and entry.get("mini_points") == options.mini_points
+        and entry.get("full_points") == options.full_points
+    )
+
+
 def _try_reuse_glp1(
     mini_path: Path,
     full_path: Path,
-    source_path: Path,
+    hash16: str,
+    entry: dict[str, Any] | None,
     options: PackOptions,
 ) -> Glp1Cloud | None:
-    """Return parsed full GLP1 if existing outputs are fresh and valid."""
+    """Return parsed full GLP1 if existing outputs match pack parameters."""
     if options.force or not (mini_path.is_file() and full_path.is_file()):
         return None
-    src_mtime = source_path.stat().st_mtime
-    if mini_path.stat().st_mtime < src_mtime:
-        return None
-    if full_path.stat().st_mtime < src_mtime:
+    if not _state_matches(entry, hash16, options):
         return None
     try:
-        mini = parse_glp1(mini_path.read_bytes())
-        full = parse_glp1(full_path.read_bytes())
+        parse_glp1(mini_path.read_bytes())
+        return parse_glp1(full_path.read_bytes())
     except ValueError:
         return None
-    if len(mini.points_xyz) > options.mini_points:
-        return None
-    if len(full.points_xyz) > options.full_points:
-        return None
-    return full
 
 
 def _pack_single_photo(
-    place_id: str,
-    photo_id: str,
-    source_path: Path,
-    options: PackOptions,
-    extractor: ExtractorFn,
+    target: _PhotoTarget,
+    ctx: _PackContext,
 ) -> tuple[dict[str, Any], str, str]:
     """Pack one photo into mini/full GLP1 binaries and return manifest meta."""
-    mini_rel = f"places/{place_id}/{photo_id}_mini.glp1"
-    full_rel = f"places/{place_id}/{photo_id}_full.glp1"
+    options = ctx.options
+    mini_rel = f"places/{target.place_id}/{target.photo_id}_mini.glp1"
+    full_rel = f"places/{target.place_id}/{target.photo_id}_full.glp1"
     mini_path = options.out_dir / mini_rel
     full_path = options.out_dir / full_rel
+    state_key = f"{target.place_id}/{target.photo_id}"
+    hash16 = photo_cache_hash(target.source_path.read_bytes())
 
-    reused = _try_reuse_glp1(mini_path, full_path, source_path, options)
+    reused = _try_reuse_glp1(
+        mini_path, full_path, hash16, ctx.state.get(state_key), options
+    )
     if reused is not None:
         meta = {
             "width": reused.width,
@@ -274,16 +328,21 @@ def _pack_single_photo(
         return meta, mini_rel, full_rel
 
     cache_dir = options.mgp1_cache_dir or default_mgp1_cache_dir()
-    hash16 = photo_cache_hash(source_path.read_bytes())
     mgp1 = lookup_cached_mgp1(cache_dir, hash16, options.max_edge)
     if mgp1 is None:
-        mgp1 = extractor(source_path, options.max_edge)
+        mgp1 = ctx.extractor(target.source_path, options.max_edge)
         write_mgp1_atomic(cache_dir, hash16, options.max_edge, mgp1)
 
     mini_cloud = build_glp1_from_mgp1(mgp1, options.mini_points)
     full_cloud = build_glp1_from_mgp1(mgp1, options.full_points)
     write_bytes_atomic(mini_path, pack_glp1(mini_cloud))
     write_bytes_atomic(full_path, pack_glp1(full_cloud))
+    ctx.state[state_key] = {
+        "hash16": hash16,
+        "max_edge": options.max_edge,
+        "mini_points": options.mini_points,
+        "full_points": options.full_points,
+    }
     meta = {
         "width": full_cloud.width,
         "height": full_cloud.height,
@@ -323,8 +382,7 @@ def _arcs_list(
 
 def _pack_place(
     place: PlaceSpec,
-    options: PackOptions,
-    extractor: ExtractorFn,
+    ctx: _PackContext,
 ) -> dict[str, Any]:
     """Validate and pack all photos belonging to one place."""
     count = len(place.sources)
@@ -338,9 +396,8 @@ def _pack_place(
     photos: list[dict[str, Any]] = []
     for src in place.sources:
         photo_id, title = _photo_id_and_title(src, seen_ids)
-        meta, mini_rel, full_rel = _pack_single_photo(
-            place.id, photo_id, src, options, extractor
-        )
+        target = _PhotoTarget(place.id, photo_id, src)
+        meta, mini_rel, full_rel = _pack_single_photo(target, ctx)
         photos.append(
             {
                 "id": photo_id,
@@ -395,9 +452,12 @@ def pack_places(
 
     active_extractor = extractor or _LazyMoGe3Extractor()
     options.out_dir.mkdir(parents=True, exist_ok=True)
-    place_entries = [
-        _pack_place(place, options, active_extractor) for place in config.places
-    ]
+    ctx = _PackContext(
+        options=options,
+        extractor=active_extractor,
+        state=_load_pack_state(options.out_dir),
+    )
+    place_entries = [_pack_place(place, ctx) for place in config.places]
     manifest = {
         "version": 1,
         "generated_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -405,6 +465,7 @@ def pack_places(
         "arcs": _arcs_list(config, place_entries),
         "places": place_entries,
     }
+    _save_pack_state(options.out_dir, ctx.state)
     manifest_path = options.out_dir / "manifest.json"
     payload = json.dumps(manifest, indent=2) + "\n"
     write_bytes_atomic(manifest_path, payload.encode("utf-8"))
