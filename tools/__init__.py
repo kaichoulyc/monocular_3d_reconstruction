@@ -1,1 +1,1 @@
-"""Developer tooling for ONNX model export and parity verification."""
+"""Developer tooling for Splat Studio reconstruction and media helpers."""

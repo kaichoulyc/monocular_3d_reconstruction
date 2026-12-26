@@ -589,8 +589,14 @@ fn test_device_badge_copy_covers_cuda_cpu_and_offline() {
         "unexpected CUDA tooltip: {tooltip}"
     );
 
+    let (_color, label, tooltip) = splat_app::ui::device_badge_copy(&BackendDevice::Mps);
+    assert_eq!(label, "BRIDGE · MPS");
+    assert!(!label.contains("CUDA"));
+    assert!(tooltip.contains("MPS") && !tooltip.contains("CUDA"));
+
     let (_color, label, tooltip) = splat_app::ui::device_badge_copy(&BackendDevice::Cpu);
     assert_eq!(label, "BRIDGE · CPU");
+    assert!(!label.contains("CUDA"));
     assert!(tooltip.contains("CPU"), "unexpected CPU tooltip: {tooltip}");
 
     let (_color, label, tooltip) = splat_app::ui::device_badge_copy(&BackendDevice::Offline);
@@ -605,6 +611,10 @@ fn test_device_badge_copy_covers_cuda_cpu_and_offline() {
         BackendDevice::Cuda
     );
     assert_eq!(
+        BackendDevice::from_bridge_device(Some(" mps "), true),
+        BackendDevice::Mps
+    );
+    assert_eq!(
         BackendDevice::from_bridge_device(Some("cpu"), true),
         BackendDevice::Cpu
     );
@@ -612,6 +622,28 @@ fn test_device_badge_copy_covers_cuda_cpu_and_offline() {
         BackendDevice::from_bridge_device(Some("cuda"), false),
         BackendDevice::Offline
     );
+
+    let rocm = BackendDevice::from_bridge_device(Some("rocm"), true);
+    assert_eq!(rocm, BackendDevice::Other("ROCM".to_string()));
+    let (_color, label, tooltip) = splat_app::ui::device_badge_copy(&rocm);
+    assert_eq!(label, "BRIDGE · ROCM");
+    assert!(!label.contains("CUDA") && !tooltip.contains("CUDA"));
+
+    for empty in [None, Some("   ")] {
+        let ready = BackendDevice::from_bridge_device(empty, true);
+        assert_eq!(ready, BackendDevice::Other("READY".to_string()));
+        let (_color, label, tooltip) = splat_app::ui::device_badge_copy(&ready);
+        assert_eq!(label, "BRIDGE · READY");
+        assert!(!label.contains("CUDA") && !tooltip.contains("CUDA"));
+    }
+
+    // Dropping from connected to None reports bridge disconnect.
+    let mut state = AppState::new();
+    let url = state.bridge_url.clone();
+    state.device = BackendDevice::Mps;
+    state.handle_worker_event(WorkerEvent::BridgeStatusChecked { url, status: None });
+    assert_eq!(state.device, BackendDevice::Offline);
+    assert_eq!(state.status_message, "Python/CUDA bridge disconnected.");
 }
 
 #[test]

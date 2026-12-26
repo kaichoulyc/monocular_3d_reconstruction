@@ -6,7 +6,9 @@ use splat_core::{GrayImage, RgbImage};
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum BackendDevice {
     Cuda,
+    Mps,
     Cpu,
+    Other(String),
     #[default]
     Offline,
 }
@@ -17,18 +19,29 @@ impl BackendDevice {
         if !bridge_ready {
             return Self::Offline;
         }
-        match device.map(str::trim) {
-            Some(d) if d.to_ascii_lowercase().contains("cpu") => Self::Cpu,
-            Some(_) | None => Self::Cuda,
+        let Some(trimmed) = device.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Self::Other("READY".to_string());
+        };
+        let lower = trimmed.to_ascii_lowercase();
+        if lower == "cuda" || lower.starts_with("cuda:") {
+            Self::Cuda
+        } else if lower == "mps" || lower.starts_with("mps:") {
+            Self::Mps
+        } else if lower == "cpu" || lower.starts_with("cpu:") {
+            Self::Cpu
+        } else {
+            Self::Other(trimmed.to_ascii_uppercase())
         }
     }
 
     /// Return the short status label displayed for this backend state.
-    pub fn label(&self) -> &'static str {
+    pub fn label(&self) -> String {
         match self {
-            Self::Cuda => "BRIDGE · CUDA",
-            Self::Cpu => "BRIDGE · CPU",
-            Self::Offline => "Offline",
+            Self::Cuda => "BRIDGE · CUDA".to_string(),
+            Self::Mps => "BRIDGE · MPS".to_string(),
+            Self::Cpu => "BRIDGE · CPU".to_string(),
+            Self::Other(name) => format!("BRIDGE · {name}"),
+            Self::Offline => "Offline".to_string(),
         }
     }
 }

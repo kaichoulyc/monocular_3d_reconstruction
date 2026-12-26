@@ -1428,6 +1428,8 @@ impl AppState {
             }
             WorkerEvent::BridgeStatusChecked { url, status } => {
                 if self.bridge_url.trim_end_matches('/') == url.trim_end_matches('/') {
+                    let was_connected = self.device != BackendDevice::Offline;
+                    let dropped_offline = status.is_none() && was_connected;
                     self.bridge_starting = false;
                     self.bridge_status = status;
                     let ready = self.bridge_ready();
@@ -1438,6 +1440,8 @@ impl AppState {
                     self.device = BackendDevice::from_bridge_device(dev, ready);
                     if ready && self.busy_task.is_none() {
                         self.status_message = "Python/CUDA bridge connected and ready.".to_string();
+                    } else if dropped_offline {
+                        self.status_message = "Python/CUDA bridge disconnected.".to_string();
                     }
                 }
             }

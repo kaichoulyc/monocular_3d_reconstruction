@@ -629,18 +629,29 @@ pub fn device_badge_copy(device: &BackendDevice) -> (Color32, String, String) {
     match device {
         BackendDevice::Cuda => (
             Color32::from_rgb(52, 211, 153),
-            device.label().to_string(),
+            device.label(),
             "Connected to local Python/CUDA backend bridge (SAM 3, gs-refine, SAM 3D, Effects unlocked)."
+                .to_string(),
+        ),
+        BackendDevice::Mps => (
+            Color32::from_rgb(56, 189, 248),
+            device.label(),
+            "Connected to local Python backend bridge running on Apple Silicon (MPS / Metal)."
                 .to_string(),
         ),
         BackendDevice::Cpu => (
             Color32::from_rgb(96, 165, 250),
-            device.label().to_string(),
+            device.label(),
             "Connected to local Python backend bridge running on CPU.".to_string(),
+        ),
+        BackendDevice::Other(_) => (
+            Color32::from_rgb(96, 165, 250),
+            device.label(),
+            "Connected to local Python backend bridge.".to_string(),
         ),
         BackendDevice::Offline => (
             Color32::from_rgb(139, 147, 161),
-            device.label().to_string(),
+            device.label(),
             "Offline viewer & import mode. Start the Python/CUDA backend to reconstruct new 3D scenes."
                 .to_string(),
         ),

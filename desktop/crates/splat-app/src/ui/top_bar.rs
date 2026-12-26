@@ -251,7 +251,7 @@ pub fn render_top_bar(
                     }
 
                     // Device / Bridge pill
-                    if state.bridge_starting {
+                    if state.bridge_starting && state.bridge_enabled {
                         status_pill(
                             ui,
                             pal,

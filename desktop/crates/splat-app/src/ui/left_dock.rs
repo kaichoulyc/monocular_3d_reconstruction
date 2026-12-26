@@ -476,6 +476,10 @@ pub fn render_left_dock(
                         };
                         let gen_tip = if state.active_photo_path.is_none() {
                             "Open a photo first"
+                        } else if state.stage == StageView::MaskEditor
+                            && (use_bridge_focus || use_bridge_full)
+                        {
+                            "Finish or exit Mask Editor to start a new job"
                         } else if state.mode == AppMode::FullScene && !gs_ok {
                             "Requires connected Python/CUDA backend with gs-refine"
                         } else {
