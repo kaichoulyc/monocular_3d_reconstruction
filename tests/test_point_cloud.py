@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import struct
+import threading
 import time
 from pathlib import Path
 from typing import Any, ClassVar
@@ -11,8 +13,10 @@ from typing import Any, ClassVar
 import numpy as np
 import pytest
 import torch
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from PIL import Image
+from starlette.datastructures import FormData
 
 from splat_studio import point_cloud, server
 from splat_studio.point_cloud import (
@@ -393,3 +397,130 @@ def test_birefnet_refine_unloads_point_cloud_extractor(
     out = server._run_birefnet_refine(_StubState(), source, mask_buf.getvalue())
     assert out.startswith(b"\x89PNG")
     assert unloaded[0] == 1
+
+
+def test_is_idle_returns_false_without_blocking_when_locked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _FakeGeometryModel.instances.clear()
+    clock = [100.0]
+    monkeypatch.setattr(
+        point_cloud, "ForegroundGeometryModel", _FakeGeometryModel
+    )
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+
+    extractor = PointCloudExtractor()
+    extractor.extract(_jpeg_bytes(), max_edge=256, moge_version=3)
+    result: list[bool] = []
+    assert extractor._lock.acquire(blocking=False)
+    try:
+        start = time.perf_counter()
+        probe = threading.Thread(
+            target=lambda: result.append(extractor.is_idle(200.0)),
+            daemon=True,
+        )
+        probe.start()
+        probe.join(timeout=0.3)
+        elapsed = time.perf_counter() - start
+        assert not probe.is_alive(), "is_idle() blocked on held _lock"
+        assert result == [False]
+        assert elapsed < 0.3
+    finally:
+        extractor._lock.release()
+    assert extractor.is_idle(200.0) is True
+
+
+def test_failed_first_predict_arms_idle_ttl(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FailingModel:
+        last: ClassVar[_FailingModel | None] = None
+
+        def __init__(self, moge_version: int | None = None) -> None:
+            del moge_version
+            self.unload_count = 0
+            _FailingModel.last = self
+
+        def predict(
+            self,
+            rgb: np.ndarray,
+            focal_px: float,
+            device: torch.device,
+        ) -> tuple[np.ndarray, np.ndarray]:
+            del rgb, focal_px, device
+            raise RuntimeError("CUDA OOM")
+
+        def unload(self) -> None:
+            self.unload_count += 1
+
+    clock = [100.0]
+    monkeypatch.setattr(point_cloud, "ForegroundGeometryModel", _FailingModel)
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+
+    extractor = PointCloudExtractor()
+    with pytest.raises(RuntimeError, match="CUDA OOM"):
+        extractor.extract(_jpeg_bytes(), max_edge=256, moge_version=3)
+
+    assert _FailingModel.last is not None
+    assert extractor.last_used_monotonic == pytest.approx(100.0)
+    assert extractor.is_idle(100.0 + extractor.IDLE_TTL_SECONDS - 1.0) is False
+    assert extractor.is_idle(100.0 + extractor.IDLE_TTL_SECONDS + 1.0) is True
+    extractor.maybe_unload_idle(100.0 + extractor.IDLE_TTL_SECONDS + 1.0)
+    assert _FailingModel.last.unload_count == 1
+
+
+def test_multipart_form_closed_on_success_and_oversized(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    closed = [0]
+    orig_close = FormData.close
+
+    async def _tracking_close(self: FormData) -> None:
+        closed[0] += 1
+        await orig_close(self)
+
+    monkeypatch.setattr(FormData, "close", _tracking_close)
+    monkeypatch.setattr(
+        PointCloudExtractor,
+        "extract",
+        lambda self, image_bytes, max_edge=1024, moge_version=3: (
+            b"MGP1" + b"\x00" * 60
+        ),
+    )
+
+    img_bytes = _jpeg_bytes()
+    with TestClient(server.app) as client:
+        ok = client.post(
+            "/api/pointcloud/moge3",
+            files={"file": ("ok.jpg", img_bytes, "image/jpeg")},
+        )
+        assert ok.status_code == 200
+        assert closed[0] == 1
+
+        missing = client.post(
+            "/api/pointcloud/moge3",
+            files={"other": ("ok.jpg", img_bytes, "image/jpeg")},
+        )
+        assert missing.status_code == 400
+        assert closed[0] == 2
+
+        monkeypatch.setattr(server, "MAX_UPLOAD", 16)
+        big = client.post(
+            "/api/pointcloud/moge3",
+            files={"file": ("big.jpg", b"x" * 17, "image/jpeg")},
+        )
+        assert big.status_code == 413
+        assert closed[0] == 3
+
+    class _OversizedRequest:
+        headers: ClassVar[dict[str, str]] = {
+            "content-type": "multipart/form-data; boundary=abc",
+            "content-length": str(16 + 64 * 1024 + 1),
+        }
+
+        async def form(self) -> Any:
+            raise AssertionError("request.form() should not be called")
+
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(server._read_point_cloud_upload(_OversizedRequest()))  # type: ignore[arg-type]
+    assert exc_info.value.status_code == 413

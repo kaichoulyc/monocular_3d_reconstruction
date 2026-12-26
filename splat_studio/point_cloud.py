@@ -371,8 +371,12 @@ class PointCloudExtractor:
         height, width = rgb.shape[:2]
         with self._lock:
             model = self._ensure_model_locked(moge_version)
-            points_hw, normals_hw = model.predict(rgb, focal_px, device_for())
-            self.last_used_monotonic = time.monotonic()
+            try:
+                points_hw, normals_hw = model.predict(
+                    rgb, focal_px, device_for()
+                )
+            finally:
+                self.last_used_monotonic = time.monotonic()
 
         pts, cols, nrms, edges, center_depth = _filter_valid_cloud(
             points_hw, normals_hw, rgb
@@ -394,12 +398,20 @@ class PointCloudExtractor:
             self._unload_locked()
 
     def is_idle(self, now: float | None = None) -> bool:
-        """Return ``True`` when a cached model exceeded ``IDLE_TTL_SECONDS``."""
+        """Return ``True`` when a cached model exceeded ``IDLE_TTL_SECONDS``.
+
+        Uses a non-blocking lock acquire so callers on the event loop never
+        stall behind an in-flight ``extract()`` call.
+        """
         current = time.monotonic() if now is None else now
-        with self._lock:
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
             if self._model is None or self.last_used_monotonic is None:
                 return False
             return (current - self.last_used_monotonic) > self.IDLE_TTL_SECONDS
+        finally:
+            self._lock.release()
 
     def maybe_unload_idle(self, now: float | None = None) -> None:
         """Unload the cached model if idle beyond ``IDLE_TTL_SECONDS``."""

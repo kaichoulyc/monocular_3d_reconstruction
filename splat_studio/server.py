@@ -921,11 +921,24 @@ async def _read_point_cloud_upload(request: Request) -> bytes:
     """Read raw body or multipart ``file`` upload within upload limits."""
     content_type = request.headers.get("content-type", "")
     if "multipart/form-data" in content_type:
+        raw_length = request.headers.get("content-length")
+        if raw_length is not None:
+            try:
+                declared_len = int(raw_length)
+            except ValueError:
+                declared_len = -1
+            if declared_len > MAX_UPLOAD + 64 * 1024:
+                raise HTTPException(413, "Choose an image under 20 MB.")
         form = await request.form()
-        upload = form.get("file")
-        if upload is None or not hasattr(upload, "read"):
-            raise HTTPException(400, "Choose an image file field named 'file'.")
-        data = await upload.read(MAX_UPLOAD + 1)
+        try:
+            upload = form.get("file")
+            if upload is None or not hasattr(upload, "read"):
+                raise HTTPException(
+                    400, "Choose an image file field named 'file'."
+                )
+            data = await upload.read(MAX_UPLOAD + 1)
+        finally:
+            await form.close()
         if len(data) > MAX_UPLOAD:
             raise HTTPException(413, "Choose an image under 20 MB.")
         if not data:
