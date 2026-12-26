@@ -4,6 +4,7 @@
 pub mod camera;
 pub mod hybrid;
 pub mod hybrid_types;
+pub mod point_cloud;
 pub mod point_cloud_types;
 pub mod renderer;
 pub mod sort;
@@ -29,6 +30,7 @@ pub use hybrid_types::{
     OverlayTransitionData, SceneEffects, WaterEffect, DEFAULT_LOOP_DURATION_S,
     EFFECTS_SCHEMA_VERSION,
 };
+pub use point_cloud::{PointCloudFrameParams, PointCloudRenderer};
 pub use point_cloud_types::{
     builtin_point_cloud_presets, DecimateParams, LeakParams, ModifierSlot, MorphParams,
     MotionEnvelope, NoiseParams, PointCloudBlendMode, PointCloudModifierKind, PointCloudPreset,
