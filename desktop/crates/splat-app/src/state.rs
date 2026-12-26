@@ -457,6 +457,7 @@ pub struct AppState {
     pub video_options: ExportVideoOptions,
     pub video_source_hybrid: bool,
     pub camera_preview_active: bool,
+    pub camera_preview_started_at: Option<f64>,
     pub show_path_overlay: bool,
     pub bridge_enabled: bool,
     pub bridge_url: String,
@@ -542,6 +543,7 @@ impl AppState {
             video_options: ExportVideoOptions::default(),
             video_source_hybrid: false,
             camera_preview_active: false,
+            camera_preview_started_at: None,
             show_path_overlay: true,
             bridge_enabled: true,
             bridge_url: DEFAULT_PYTHON_BRIDGE_URL.to_string(),
@@ -766,6 +768,8 @@ impl AppState {
         self.mask_editor = None;
         self.segment_result = None;
         self.camera = CameraState::default();
+        self.camera_preview_active = false;
+        self.camera_preview_started_at = None;
         if item.hybrid_scene_json.is_some() {
             self.view_tab = ViewTab::Hybrid;
             self.stage = StageView::Viewport3D;
@@ -1320,6 +1324,8 @@ impl AppState {
                 self.scene_id = self.scene_id.wrapping_add(1);
                 self.camera = CameraState::default();
                 self.camera_mode = CameraMode::Framed;
+                self.camera_preview_active = false;
+                self.camera_preview_started_at = None;
                 self.free_camera = self.home_free_camera();
                 self.viewing_photo_in_scene = false;
                 self.stage = StageView::Viewport3D;
@@ -1351,6 +1357,8 @@ impl AppState {
                 self.preview_photo = None;
                 self.scene_id = self.scene_id.wrapping_add(1);
                 self.camera = CameraState::default();
+                self.camera_preview_active = false;
+                self.camera_preview_started_at = None;
                 self.free_camera = self.home_free_camera();
                 self.camera_mode = if free_cam {
                     CameraMode::Free3D
@@ -1415,6 +1423,8 @@ impl AppState {
                 } else {
                     ViewTab::Scene
                 };
+                self.camera_preview_active = false;
+                self.camera_preview_started_at = None;
                 self.free_camera = self.home_free_camera();
                 self.register_source(SourceItem {
                     id: 0,
@@ -1486,6 +1496,8 @@ impl AppState {
                     self.view_tab = ViewTab::Scene;
                 }
                 self.stage = StageView::Viewport3D;
+                self.camera_preview_active = false;
+                self.camera_preview_started_at = None;
                 self.free_camera = self.home_free_camera();
                 self.scene_id = self.scene_id.wrapping_add(1);
                 self.status_message = format!("CUDA reconstruction ready for {source_name}.");

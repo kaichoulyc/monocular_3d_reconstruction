@@ -2,7 +2,10 @@
 //! and `VideoExportPanel.jsx`.
 
 use egui::{Align, Button, CornerRadius, Frame as EguiFrame, Layout, Margin, RichText, Stroke};
-use splat_render::{free_orbit_camera_pose, CameraKeyframeData, CameraPose};
+use splat_render::{
+    cv_to_gltf_pos, free_orbit_camera_pose, gltf_to_cv_pos, CameraKeyframeData, CameraMode,
+    CameraPose,
+};
 use splat_video::{resolve_motion_timeline, CameraMotionSampler};
 
 use crate::state::{ActiveTask, AppState, WorkerCommand};
@@ -29,6 +32,22 @@ fn current_camera_pose(state: &AppState) -> CameraPose {
         position: pos,
         target: state.free_camera.target,
         fov_deg: state.free_camera.fov_deg,
+    }
+}
+
+fn pose_cv_to_gltf(pose: CameraPose) -> CameraPose {
+    CameraPose {
+        position: cv_to_gltf_pos(pose.position),
+        target: cv_to_gltf_pos(pose.target),
+        fov_deg: pose.fov_deg,
+    }
+}
+
+fn pose_gltf_to_cv(pose: CameraPose) -> CameraPose {
+    CameraPose {
+        position: gltf_to_cv_pos(pose.position),
+        target: gltf_to_cv_pos(pose.target),
+        fov_deg: pose.fov_deg,
     }
 }
 
@@ -69,8 +88,13 @@ pub fn render_video_panel(
 ) {
     let mut fx_dirty = false;
     let motion_dur = state.video_options.duration_sec.max(1) as f32;
-    let cur_pose = current_camera_pose(state);
+    let cur_pose_gltf = pose_cv_to_gltf(current_camera_pose(state));
     let home_free = state.home_free_camera();
+    let home_gltf = pose_cv_to_gltf(CameraPose {
+        position: [0.0, 0.0, 0.0],
+        target: home_free.target,
+        fov_deg: home_free.fov_deg,
+    });
     let motion = &mut state.hybrid_ui.effects.camera_motion;
 
     dock_label(ui, pal, "Camera Motion");
@@ -169,9 +193,9 @@ pub fn render_video_panel(
                 let id = next_keyframe_id(&motion.keyframes);
                 motion.keyframes.push(CameraKeyframeData {
                     id,
-                    position: cur_pose.position,
-                    target: cur_pose.target,
-                    fov: cur_pose.fov_deg,
+                    position: cur_pose_gltf.position,
+                    target: cur_pose_gltf.target,
+                    fov: cur_pose_gltf.fov_deg,
                 });
                 fx_dirty = true;
             }
@@ -252,9 +276,9 @@ pub fn render_video_panel(
         }
 
         if let Some(i) = update_idx {
-            motion.keyframes[i].position = cur_pose.position;
-            motion.keyframes[i].target = cur_pose.target;
-            motion.keyframes[i].fov = cur_pose.fov_deg;
+            motion.keyframes[i].position = cur_pose_gltf.position;
+            motion.keyframes[i].target = cur_pose_gltf.target;
+            motion.keyframes[i].fov = cur_pose_gltf.fov_deg;
             fx_dirty = true;
         }
         if let Some(i) = delete_idx {
@@ -297,7 +321,7 @@ pub fn render_video_panel(
         ui.checkbox(&mut state.show_path_overlay, "Show path overlay");
 
         if let Some((p, t, f)) = jump_to {
-            jump_free_camera_to(state, p, t, f);
+            jump_free_camera_to(state, gltf_to_cv_pos(p), gltf_to_cv_pos(t), f);
         }
     }
 
@@ -382,9 +406,9 @@ pub fn render_video_panel(
                 0,
                 CameraKeyframeData {
                     id: next_keyframe_id(&motion.keyframes),
-                    position: [0.0, 0.0, 0.0],
-                    target: home_free.target,
-                    fov: home_free.fov_deg,
+                    position: home_gltf.position,
+                    target: home_gltf.target,
+                    fov: home_gltf.fov_deg,
                 },
             );
             fx_dirty = true;
@@ -413,6 +437,7 @@ pub fn render_video_panel(
 
     ui.add_space(6.0);
     // Preview Motion toggle & Export Settings
+    let now_s = ui.input(|i| i.time);
     ui.horizontal(|ui| {
         let preview_lbl = if state.camera_preview_active {
             "Stop Preview"
@@ -421,17 +446,46 @@ pub fn render_video_panel(
         };
         if ui.button(preview_lbl).clicked() {
             state.camera_preview_active = !state.camera_preview_active;
+            if state.camera_preview_active {
+                state.camera_preview_started_at = Some(now_s);
+                if !is_hybrid && state.camera_mode == CameraMode::Framed {
+                    state.camera_mode = CameraMode::Free3D;
+                }
+            } else {
+                state.camera_preview_started_at = None;
+                state.free_camera = state.home_free_camera();
+                if state
+                    .hybrid_ui
+                    .effects
+                    .camera_motion
+                    .overlay_transition
+                    .enabled
+                {
+                    state.compare_opacity = 0.0;
+                }
+            }
         }
     });
     if state.camera_preview_active {
+        let started = *state.camera_preview_started_at.get_or_insert(now_s);
         let sampler = CameraMotionSampler::new(
             state.hybrid_ui.effects.camera_motion.clone(),
-            current_camera_pose(state),
+            home_gltf,
             motion_dur,
         );
-        let t = (ui.input(|i| i.time) as f32) % sampler.timeline.total_duration_s.max(0.5);
-        let p = sampler.evaluate_at_time(t);
-        jump_free_camera_to(state, p.position, p.target, p.fov_deg);
+        let t = ((now_s - started).max(0.0) as f32)
+            .rem_euclid(sampler.timeline.total_duration_s.max(0.5));
+        let p_cv = pose_gltf_to_cv(sampler.evaluate_at_time(t));
+        jump_free_camera_to(state, p_cv.position, p_cv.target, p_cv.fov_deg);
+        if state
+            .hybrid_ui
+            .effects
+            .camera_motion
+            .overlay_transition
+            .enabled
+        {
+            state.compare_opacity = sampler.overlay_opacity_at_time(t);
+        }
         ui.ctx().request_repaint();
     }
 

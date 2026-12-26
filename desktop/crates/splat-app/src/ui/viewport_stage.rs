@@ -915,10 +915,15 @@ fn render_hybrid_stage(
             ui.ctx().request_repaint();
         }
         if state.show_path_overlay {
-            let home = hyb.home_camera_pose();
+            let home_cv = hyb.home_camera_pose();
+            let home_gltf = CameraPose {
+                position: splat_render::cv_to_gltf_pos(home_cv.position),
+                target: splat_render::cv_to_gltf_pos(home_cv.target),
+                fov_deg: home_cv.fov_deg,
+            };
             hyb.camera_path_points = splat_video::sample_camera_path_positions(
                 &state.hybrid_ui.effects.camera_motion,
-                &home,
+                &home_gltf,
                 64,
             );
         } else {
@@ -998,6 +1003,33 @@ fn render_hybrid_stage(
                 txt,
                 egui::FontId::monospace(10.5),
                 col,
+            );
+        }
+    }
+
+    // Photo compare / transition fade overlay over Hybrid 3D.
+    if state.compare_opacity > 0.01 {
+        res.sync_preview_texture(ui.ctx(), state);
+        if let Some(tex) = &res.preview_texture {
+            let tint = Color32::from_rgba_unmultiplied(
+                255,
+                255,
+                255,
+                (state.compare_opacity.clamp(0.0, 1.0) * 255.0) as u8,
+            );
+            let ts = tex.resolution_vec2();
+            let fit = fit_scale(
+                ts.x as u32,
+                ts.y as u32,
+                rect.width() as u32,
+                rect.height() as u32,
+            );
+            let dr = Rect::from_center_size(rect.center(), ts * fit);
+            ui.painter().image(
+                tex.id(),
+                dr,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                tint,
             );
         }
     }
