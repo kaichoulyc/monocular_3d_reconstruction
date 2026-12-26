@@ -20,9 +20,8 @@ use splat_render::{
 };
 
 use crate::mask_canvas::{MaskInteractionMode, MaskTool, MaskView};
-use crate::state::{AppState, StageView, ViewTab, WorkerCommand};
+use crate::state::{AppState, ViewTab, WorkerCommand};
 use crate::theme::{glass_pill_frame, paint_viewfinder_ticks, stroke_inside, StudioPalette};
-use crate::ui::model_setup::render_model_setup;
 use crate::ui::telemetry_bar::{format_splat_count, hybrid_telemetry_parts};
 use crate::worker::WorkerHandle;
 
@@ -579,11 +578,6 @@ pub fn render_viewport_stage(
         .frame(EguiFrame::new().fill(pal.bg))
         .show(ui, |ui| {
             let stage_rect = ui.max_rect();
-            if state.stage == StageView::ModelSetup {
-                ui.add_space(20.0);
-                render_model_setup(ui, pal, state, worker);
-                return;
-            }
 
             // Corner viewfinder ticks
             paint_viewfinder_ticks(ui.painter(), stage_rect, pal.tick);
@@ -718,7 +712,7 @@ fn render_photo_stage(
         });
         ui.add_space(12.0);
         ui.label(
-            RichText::new("Standalone Rust · Zero Python/CUDA required")
+            RichText::new("Native Rust wgpu viewer · Python/CUDA backend for reconstruction")
                 .size(10.0)
                 .color(pal.muted),
         );
@@ -2149,21 +2143,16 @@ mod tests {
 
     #[test]
     fn test_switch_splat_camera_mode_wraps_yaw_before_clamp() {
-        let g = splat_core::Gaussians3D {
-            means: vec![[0.0, 0.0, 4.0]],
-            scales: vec![[0.1, 0.1, 0.1]],
-            quats: vec![[1.0, 0.0, 0.0, 0.0]],
-            colors_lin: vec![[0.5, 0.5, 0.5]],
-            opacities: vec![0.9],
-        };
-        let mut spv = splat_core::pack_gaussians_to_spv1(
-            &g,
-            1000,
-            1000,
-            1000.0,
-            splat_core::DEFAULT_SPV1_LIMIT,
-        )
-        .unwrap();
+        let mut bytes = Vec::with_capacity(32);
+        bytes.extend_from_slice(&0.0_f32.to_le_bytes());
+        bytes.extend_from_slice(&0.0_f32.to_le_bytes());
+        bytes.extend_from_slice(&4.0_f32.to_le_bytes());
+        for _ in 0..3 {
+            bytes.extend_from_slice(&0.1_f32.to_le_bytes());
+        }
+        bytes.extend_from_slice(&[180, 180, 180, 230]);
+        bytes.extend_from_slice(&[255, 128, 128, 128]);
+        let mut spv = splat_core::convert_splat_bytes_to_spv1(&bytes, 1000, 1000, 1000.0).unwrap();
         spv.max_tilt_deg = Some(20.0);
 
         let mut state = AppState::new();

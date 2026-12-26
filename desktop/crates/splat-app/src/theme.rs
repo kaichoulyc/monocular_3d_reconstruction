@@ -5,7 +5,7 @@ use egui::{
     Align, Button, Color32, CornerRadius, Frame as EguiFrame, Layout, Margin, RichText, Stroke,
     StrokeKind, Ui, Vec2,
 };
-use splat_models::{AccentPreset, ThemeMode};
+use splat_core::{AccentPreset, ThemeMode};
 
 /// Complete Optical Darkroom palette for the active `(ThemeMode, AccentPreset)`.
 #[derive(Debug, Clone, Copy)]

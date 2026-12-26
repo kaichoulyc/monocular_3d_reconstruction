@@ -1,14 +1,12 @@
 //! 248px collapsible Optical Darkroom LeftDock matching `frontend/src/components/studio/LeftDock.jsx`.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Instant;
 
 use egui::{
     Align, Button, CornerRadius, Frame as EguiFrame, Layout, Margin, RichText, Stroke, Vec2,
 };
 use splat_bridge::BridgeJobOptions;
-use splat_models::ComputeDevice;
 
 use crate::state::{
     resolve_export_uses_hybrid, ActiveTask, AppMode, AppState, SavedSceneOrigin, StageView,
@@ -432,41 +430,11 @@ pub fn render_left_dock(
                             RichText::new(if gs_ok {
                                 "MoGe-3 · Full-SH 3DGS · Tiled Difix (Bridge)"
                             } else {
-                                "Standalone ONNX MoGe-2 (start Python server for gs-refine)"
+                                "Requires local Python/CUDA backend with gs-refine"
                             })
                             .size(10.0)
                             .color(pal.muted),
                         );
-                    }
-
-                    ui.add_space(6.0);
-                    dock_label(ui, pal, "Compute Device");
-                    ui.add_space(3.0);
-                    let mut dev = state.compute_device;
-                    seg_track_frame(pal).show(ui, |ui| {
-                        ui.columns(2, |cols| {
-                            segmented_option(
-                                &mut cols[0],
-                                pal,
-                                &mut dev,
-                                ComputeDevice::Auto,
-                                "Auto GPU",
-                                idle,
-                            );
-                            segmented_option(
-                                &mut cols[1],
-                                pal,
-                                &mut dev,
-                                ComputeDevice::Cpu,
-                                "CPU Only",
-                                idle,
-                            );
-                        });
-                    });
-                    if dev != state.compute_device {
-                        if let Some(cmd) = state.set_compute_device(dev) {
-                            worker.send(cmd);
-                        }
                     }
 
                     ui.add_space(8.0);
@@ -500,13 +468,23 @@ pub fn render_left_dock(
                         let use_bridge_full = state.mode == AppMode::FullScene && gs_ok;
                         let can_gen = state.active_photo_path.is_some()
                             && state.stage != StageView::MaskEditor
-                            && (use_bridge_focus || use_bridge_full || state.models_ready);
+                            && (use_bridge_focus || use_bridge_full);
                         let cta_label = if use_bridge_full || use_bridge_focus {
                             "Generate (CUDA Bridge)"
                         } else {
                             "Generate Scene"
                         };
-                        if accent_button(ui, pal, cta_label, can_gen, true).clicked() {
+                        let gen_tip = if state.active_photo_path.is_none() {
+                            "Open a photo first"
+                        } else if state.mode == AppMode::FullScene && !gs_ok {
+                            "Requires connected Python/CUDA backend with gs-refine"
+                        } else {
+                            "Requires connected Python/CUDA backend"
+                        };
+                        if accent_button(ui, pal, cta_label, can_gen, true)
+                            .on_disabled_hover_text(gen_tip)
+                            .clicked()
+                        {
                             if use_bridge_focus {
                                 if let Some(photo_path) = state.active_photo_path.clone() {
                                     let filename = photo_path
@@ -517,7 +495,6 @@ pub fn render_left_dock(
                                         .unwrap_or_else(|| state.active_photo_name.clone());
                                     state.error_banner = None;
                                     state.info_banner = None;
-                                    state.scene_result = None;
                                     state.imported_spv1 = None;
                                     state.mask_editor = None;
                                     state.segment_result = None;
@@ -576,8 +553,6 @@ pub fn render_left_dock(
                                         cache_dir,
                                     });
                                 }
-                            } else if let Some(cmd) = state.generate_scene_command() {
-                                worker.send(cmd);
                             }
                         }
                     }
@@ -589,62 +564,6 @@ pub fn render_left_dock(
                         ui.add_space(8.0);
                         dock_label(ui, pal, "Exports");
                         ui.add_space(4.0);
-                        let stem = state
-                            .active_photo_path
-                            .as_ref()
-                            .and_then(|p| p.file_stem())
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("scene");
-
-                        if let Some(scene) = state.scene_result.clone() {
-                            if ui
-                                .add_enabled(
-                                    idle,
-                                    Button::new("Download .splat")
-                                        .min_size(Vec2::new(ui.available_width(), 26.0)),
-                                )
-                                .clicked()
-                            {
-                                if let Some(out) = rfd::FileDialog::new()
-                                    .set_file_name(format!("{stem}.splat"))
-                                    .add_filter("3D Splat", &["splat"])
-                                    .save_file()
-                                {
-                                    state.busy_task = Some(ActiveTask::ExportingSplat);
-                                    worker.send(WorkerCommand::ExportSplat {
-                                        scene: Arc::new(scene.packed.clone()),
-                                        out_path: out,
-                                    });
-                                }
-                            }
-                            if ui
-                                .add_enabled(
-                                    idle,
-                                    Button::new("Download .ply")
-                                        .min_size(Vec2::new(ui.available_width(), 26.0)),
-                                )
-                                .clicked()
-                            {
-                                if let Some(out) = rfd::FileDialog::new()
-                                    .set_file_name(format!("{stem}.ply"))
-                                    .add_filter("3DGS PLY", &["ply"])
-                                    .save_file()
-                                {
-                                    state.busy_task = Some(ActiveTask::ExportingPly);
-                                    worker.send(WorkerCommand::ExportPly {
-                                        merged: Arc::new(scene.merged.clone()),
-                                        width: scene.packed.width,
-                                        height: scene.packed.height,
-                                        focal: scene.packed.focal,
-                                        out_path: out,
-                                    });
-                                }
-                            }
-                        }
-
-                        if state.has_hybrid() && state.active_spv1().is_some() {
-                            ui.add_space(4.0);
-                        }
                         render_export_source_toggle(ui, pal, state, idle);
 
                         let uses_hybrid = resolve_export_uses_hybrid(state);

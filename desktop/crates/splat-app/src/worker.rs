@@ -1,5 +1,5 @@
-//! Background worker thread for downloads, ONNX inference, autosave, scene import,
-//! C2 camera-path / Hybrid MP4 encoding, and optional local Python/CUDA bridge RPCs.
+//! Background worker thread for photo decoding, autosave, scene import,
+//! C2 camera-path / Hybrid MP4 encoding, and local Python/CUDA bridge RPCs.
 
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
@@ -18,15 +18,11 @@ use splat_bridge::{
     BridgeJob, BridgeJobOptions,
 };
 use splat_core::{
-    autosave_scene, convert_splat_bytes_to_spv1, export_metric_ply, import_scene_file,
-    list_autosaves, load_autosave_folder, read_image, read_image_bytes, render_focus_png_bytes,
-    resolve_autosave_dir, saved_at_sort_key, validate_autosave_folder_name,
-    validate_image_header as core_validate_image_header, AutosaveWriteRequest, DefocusSettings,
-    GrayImage, LoadedAutosave, MaskSettings, RgbImage, Spv1Scene, DEFAULT_SPV1_LIMIT,
-};
-use splat_infer::{InferError, InferenceEngine, StageTiming};
-use splat_models::{
-    ComputeDevice, DownloadProgress, ModelError, ModelId, ModelState, ModelStore, UserConfig,
+    convert_splat_bytes_to_spv1, import_scene_file, list_autosaves, load_autosave_folder,
+    read_image, read_image_bytes, render_focus_png_bytes, resolve_autosave_dir, saved_at_sort_key,
+    validate_autosave_folder_name, validate_image_header as core_validate_image_header,
+    DefocusSettings, GrayImage, LoadedAutosave, MaskSettings, RgbImage, Spv1Scene, UserConfig,
+    DEFAULT_SPV1_LIMIT,
 };
 use splat_render::{
     create_headless_device, CameraPose, HybridRenderSnapshot, HybridRenderer, SceneEffects,
@@ -39,73 +35,15 @@ use crate::bridge_launcher::{
     resolve_python_backend_root, BackendLaunchSpec, ManagedBridgeProcess,
 };
 use crate::mask_canvas::downscale_rgb_preview;
+use crate::pipeline_types::{PipelineEvent, StageTiming};
 use crate::state::{
-    ActiveTask, AppMode, ExportKind, SavedSceneEntry, SavedSceneOrigin, WorkerCommand, WorkerEvent,
-    DEFAULT_SPLAT_LIMIT, EXAMPLE_WEBP_BYTES, PREVIEW_MAX_EDGE,
+    ActiveTask, ExportKind, SavedSceneEntry, SavedSceneOrigin, WorkerCommand, WorkerEvent,
+    EXAMPLE_WEBP_BYTES, PREVIEW_MAX_EDGE,
 };
 
 /// Fast header-only validation rejecting unsupported formats and >32 MP photos before queuing.
 pub fn validate_image_header(path: &Path) -> Result<(u32, u32), String> {
     core_validate_image_header(path).map_err(|e| e.to_string())
-}
-
-/// Resolve the directory containing `manifest.json` relative to an executable directory.
-pub fn resolve_manifest_dir_from_exe(exe_dir: &Path) -> Option<PathBuf> {
-    if exe_dir.join("manifest.json").is_file() {
-        return Some(exe_dir.to_path_buf());
-    }
-    if let Some(resources_dir) = exe_dir.parent().map(|p| p.join("Resources")) {
-        if resources_dir.join("manifest.json").is_file() {
-            return Some(resources_dir);
-        }
-    }
-    None
-}
-
-/// Resolve `(install_dir, data_dir)` for `ModelStore`, staging `manifest.json` in dev `cargo run`.
-pub fn resolve_storage_paths() -> Result<(PathBuf, PathBuf), String> {
-    let data_dir = resolve_data_dir();
-    fs::create_dir_all(&data_dir).map_err(|e| {
-        format!(
-            "Failed to create app data folder {}: {e}",
-            data_dir.display()
-        )
-    })?;
-
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            if let Some(manifest_dir) = resolve_manifest_dir_from_exe(exe_dir) {
-                return Ok((manifest_dir, data_dir));
-            }
-        }
-    }
-
-    for dir in dev_installer_candidate_dirs() {
-        let src = dir.join("manifest.json");
-        if src.is_file() {
-            let staged_dir = data_dir.join("dev-manifest");
-            fs::create_dir_all(&staged_dir).map_err(|e| {
-                format!(
-                    "Failed to create staged manifest dir {}: {e}",
-                    staged_dir.display()
-                )
-            })?;
-            let dst = staged_dir.join("manifest.json");
-            fs::copy(&src, &dst).map_err(|e| {
-                format!(
-                    "Failed to stage manifest from {} to {}: {e}",
-                    src.display(),
-                    dst.display()
-                )
-            })?;
-            return Ok((staged_dir, data_dir));
-        }
-    }
-
-    Err(
-        "Could not locate manifest.json next to executable, in app bundle Resources/, or in desktop/installer/."
-            .to_string(),
-    )
 }
 
 /// Ensure the embedded sample photo is staged inside `data_dir` and return its path.
@@ -145,32 +83,6 @@ fn resolve_data_dir() -> PathBuf {
 
 fn autosaves_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("autosaves")
-}
-
-fn dev_installer_candidate_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    dirs.push(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("installer"),
-    );
-    if let Ok(cwd) = std::env::current_dir() {
-        dirs.push(cwd.join("desktop").join("installer"));
-        dirs.push(cwd.join("installer"));
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        let mut cur = exe.parent().map(Path::to_path_buf);
-        for _ in 0..6 {
-            let Some(dir) = cur else {
-                break;
-            };
-            dirs.push(dir.join("desktop").join("installer"));
-            dirs.push(dir.join("installer"));
-            cur = dir.parent().map(Path::to_path_buf);
-        }
-    }
-    dirs
 }
 
 /// Handle to the dedicated background worker thread.
@@ -370,11 +282,8 @@ fn worker_loop(
 
     while let Ok((cmd, cancel)) = cmd_rx.recv() {
         match cmd {
-            WorkerCommand::CheckOrDownloadModels {
-                skip_auto_download_if_bridge_ready,
-            } => {
-                let bridge_url = handle_check_or_download(
-                    skip_auto_download_if_bridge_ready,
+            WorkerCommand::StartupBridgeAndAutosaves => {
+                let bridge_url = handle_startup_bridge_and_autosaves(
                     &data_dir,
                     &managed_bridge,
                     &bridge_start_in_flight,
@@ -382,64 +291,17 @@ fn worker_loop(
                     &event_tx,
                     egui_ctx.as_ref(),
                     &emit,
-                    &cancel,
                 );
                 handle_refresh_autosaves(&data_dir, bridge_url.as_deref(), &emit);
             }
-            WorkerCommand::SetComputeDevice(device) => handle_set_compute_device(device, &emit),
             WorkerCommand::SaveUserConfig(cfg) => handle_save_user_config(cfg, &data_dir, &emit),
-            WorkerCommand::ImportModelsFolder(folder) => handle_import_folder(&folder, &emit),
             WorkerCommand::LoadPreview(path) => handle_load_preview(&path, &emit),
-            WorkerCommand::SegmentPhoto {
-                path,
-                compute_device,
-            } => handle_segment_photo(&path, compute_device, &emit, &cancel),
-            WorkerCommand::RefineBiRefNet {
-                source_rgb,
-                current_mask,
-                compute_device,
-            } => handle_refine_birefnet(&source_rgb, &current_mask, compute_device, &emit, &cancel),
             WorkerCommand::ExportFocusPng {
                 source_rgb,
                 mask,
                 settings,
                 out_path,
             } => handle_export_focus_png(&source_rgb, &mask, &settings, &out_path, &emit),
-            WorkerCommand::ReconstructLayered {
-                segment,
-                edited_mask,
-                settings,
-                splat_limit,
-                compute_device,
-                autosave_enabled,
-                source_filename,
-                source_path,
-            } => handle_reconstruct_layered(
-                &segment,
-                &edited_mask,
-                &settings,
-                splat_limit,
-                compute_device,
-                autosave_enabled,
-                &source_filename,
-                source_path.as_deref(),
-                &data_dir,
-                &emit,
-                &cancel,
-            ),
-            WorkerCommand::ReconstructFull {
-                path,
-                compute_device,
-                autosave_enabled,
-            } => handle_reconstruct_full(
-                &path,
-                DEFAULT_SPLAT_LIMIT,
-                compute_device,
-                autosave_enabled,
-                &data_dir,
-                &emit,
-                &cancel,
-            ),
             WorkerCommand::ImportSceneFile(path) => handle_import_scene(&path, &emit),
             WorkerCommand::RefreshAutosaves { bridge_url } => {
                 handle_refresh_autosaves(&data_dir, bridge_url.as_deref(), &emit);
@@ -450,16 +312,6 @@ fn worker_loop(
                 folder,
                 cache_dir,
             } => handle_load_server_autosave(&url, &folder, &cache_dir, &emit),
-            WorkerCommand::ExportSplat { scene, out_path } => {
-                handle_export_splat(&scene, &out_path, &emit)
-            }
-            WorkerCommand::ExportPly {
-                merged,
-                width,
-                height,
-                focal,
-                out_path,
-            } => handle_export_ply(&merged, width, height, focal, &out_path, &emit),
             WorkerCommand::ExportCameraPathMp4 {
                 spv1,
                 home_pose,
@@ -751,11 +603,6 @@ fn worker_loop(
     }
 }
 
-fn open_store() -> Result<ModelStore, String> {
-    let (install_dir, data_dir) = resolve_storage_paths()?;
-    ModelStore::new(install_dir, data_dir).map_err(|e| e.to_string())
-}
-
 fn resolve_local_launch_spec(
     url: &str,
     explicit_dir: Option<&Path>,
@@ -924,8 +771,7 @@ fn spawn_bridge_starter_thread(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn handle_check_or_download(
-    skip_auto_download_if_bridge_ready: bool,
+fn handle_startup_bridge_and_autosaves(
     data_dir: &Path,
     managed_bridge: &Arc<ManagedBridgeProcess>,
     bridge_start_in_flight: &Arc<AtomicBool>,
@@ -933,101 +779,35 @@ fn handle_check_or_download(
     event_tx: &mpsc::Sender<WorkerEvent>,
     egui_ctx: Option<&egui::Context>,
     emit: &(dyn Fn(WorkerEvent) + Sync),
-    cancel: &AtomicBool,
 ) -> Option<String> {
-    let store = match open_store() {
-        Ok(s) => s,
-        Err(error) => {
-            emit(WorkerEvent::TaskFailed {
-                task: ActiveTask::CheckingModels,
-                error,
-                media_feature_pack_missing: false,
-            });
-            return None;
-        }
-    };
-
-    let statuses = store.status();
-    let all_ready = statuses.iter().all(|(_, st)| *st == ModelState::Ready);
-    let has_unconfigured_urls = statuses
-        .iter()
-        .any(|(entry, st)| *st != ModelState::Ready && !entry.has_download_url());
-    let download_urls: Vec<(ModelId, String)> = ModelId::all()
-        .into_iter()
-        .map(|id| (id, store.browser_download_url(id)))
-        .collect();
-    let models_dir = store.models_dir();
-    let config_path = store.data_dir().join("config.json");
-    let cfg = store.load_user_config().unwrap_or_default();
-    let compute_device = cfg.compute_device;
+    let cfg = UserConfig::load(data_dir).unwrap_or_default();
     let bridge_url = cfg.python_bridge_url.clone();
     let bridge_enabled = cfg.python_bridge_enabled;
     let bridge_auto_start = cfg.python_bridge_auto_start;
     let bridge_dir = cfg.python_bridge_dir.as_deref().map(PathBuf::from);
     emit(WorkerEvent::ConfigLoaded(cfg));
 
-    let mut deferred_async_start = false;
-    let bridge_ready_url = if skip_auto_download_if_bridge_ready && bridge_enabled {
-        let status = BridgeClient::new(&bridge_url)
-            .ok()
-            .and_then(|c| c.check_status().ok());
-        let is_ready = status.as_ref().is_some_and(|s| s.ready);
-        if is_ready {
-            emit(WorkerEvent::BridgeStatusChecked {
-                url: bridge_url.clone(),
-                status,
-            });
-            Some(bridge_url.clone())
-        } else if all_ready && bridge_auto_start {
-            // Local ONNX models are ready: open the studio immediately and boot the local backend asynchronously.
-            emit(WorkerEvent::BridgeStatusChecked {
-                url: bridge_url.clone(),
-                status: None,
-            });
-            deferred_async_start = true;
-            None
-        } else if !all_ready && bridge_auto_start {
-            if let Ok(spec) = resolve_local_launch_spec(&bridge_url, bridge_dir.as_deref()) {
-                try_start_and_wait_for_bridge(
-                    &bridge_url,
-                    &spec,
-                    data_dir,
-                    managed_bridge,
-                    shutdown_flag,
-                    cancel,
-                    emit,
-                )
-                .map(|_| bridge_url.clone())
-            } else {
-                emit(WorkerEvent::BridgeStatusChecked {
-                    url: bridge_url.clone(),
-                    status: None,
-                });
-                None
-            }
-        } else {
-            emit(WorkerEvent::BridgeStatusChecked {
-                url: bridge_url.clone(),
-                status,
-            });
-            None
-        }
-    } else {
-        None
-    };
+    if !bridge_enabled {
+        return None;
+    }
 
-    emit(WorkerEvent::ModelsChecked {
-        statuses,
-        all_ready,
-        download_urls,
-        has_unconfigured_urls,
-        auto_download_skipped: bridge_ready_url.is_some(),
-        models_dir,
-        config_path,
-        compute_device,
+    let status = BridgeClient::new(&bridge_url)
+        .ok()
+        .and_then(|c| c.check_status().ok());
+    let is_ready = status.as_ref().is_some_and(|s| s.ready);
+    if is_ready {
+        emit(WorkerEvent::BridgeStatusChecked {
+            url: bridge_url.clone(),
+            status,
+        });
+        return Some(bridge_url);
+    }
+
+    emit(WorkerEvent::BridgeStatusChecked {
+        url: bridge_url.clone(),
+        status: None,
     });
-
-    if deferred_async_start {
+    if bridge_auto_start {
         spawn_bridge_starter_thread(
             bridge_url,
             bridge_dir,
@@ -1040,119 +820,18 @@ fn handle_check_or_download(
             false,
         );
     }
-
-    if all_ready || has_unconfigured_urls || bridge_ready_url.is_some() {
-        return bridge_ready_url;
-    }
-
-    let last_emit = Mutex::new((None::<ModelId>, Instant::now() - Duration::from_secs(1)));
-    let res = store.download_missing(
-        |prog: DownloadProgress| {
-            let mut guard = last_emit.lock().expect("progress lock");
-            let now = Instant::now();
-            let model_changed = guard.0 != Some(prog.model);
-            let done = prog.total_bytes > 0 && prog.downloaded_bytes >= prog.total_bytes;
-            if model_changed || done || now.duration_since(guard.1) >= Duration::from_millis(100) {
-                *guard = (Some(prog.model), now);
-                drop(guard);
-                emit(WorkerEvent::DownloadProgress(prog));
-            }
-        },
-        cancel,
-    );
-
-    let updated_statuses = store.status();
-    let updated_ready = updated_statuses
-        .iter()
-        .all(|(_, st)| *st == ModelState::Ready);
-    match res {
-        Ok(()) => emit(WorkerEvent::ModelsDownloadFinished {
-            statuses: updated_statuses,
-            all_ready: updated_ready,
-            error: None,
-            cancelled: false,
-        }),
-        Err(ModelError::Cancelled) => emit(WorkerEvent::ModelsDownloadFinished {
-            statuses: updated_statuses,
-            all_ready: updated_ready,
-            error: None,
-            cancelled: true,
-        }),
-        Err(err) => emit(WorkerEvent::ModelsDownloadFinished {
-            statuses: updated_statuses,
-            all_ready: updated_ready,
-            error: Some(err.to_string()),
-            cancelled: false,
-        }),
-    }
     None
 }
 
-fn handle_set_compute_device(device: ComputeDevice, emit: &(dyn Fn(WorkerEvent) + Sync)) {
-    let data_dir = resolve_data_dir();
-    let save_res = (|| -> Result<(), ModelError> {
-        let mut cfg = UserConfig::load(&data_dir)?;
-        cfg.compute_device = device;
-        cfg.save(&data_dir)
-    })();
-    if let Err(err) = save_res {
-        emit(WorkerEvent::ConfigSaveFailed(format!(
-            "Failed to save compute device setting: {err}"
-        )));
-    }
-}
-
 fn handle_save_user_config(
-    mut incoming: UserConfig,
+    incoming: UserConfig,
     data_dir: &Path,
     emit: &(dyn Fn(WorkerEvent) + Sync),
 ) {
-    let res: Result<(), ModelError> = {
-        let existing = UserConfig::load(data_dir).unwrap_or_default();
-        incoming.models = existing.models;
-        incoming.save(data_dir)
-    };
-    if let Err(err) = res {
+    if let Err(err) = incoming.save(data_dir) {
         emit(WorkerEvent::ConfigSaveFailed(format!(
             "Failed to save preferences: {err}"
         )));
-    }
-}
-
-fn handle_import_folder(folder: &Path, emit: &(dyn Fn(WorkerEvent) + Sync)) {
-    let store = match open_store() {
-        Ok(s) => s,
-        Err(error) => {
-            emit(WorkerEvent::TaskFailed {
-                task: ActiveTask::ImportingModels,
-                error,
-                media_feature_pack_missing: false,
-            });
-            return;
-        }
-    };
-
-    match store.import_local_folder(folder) {
-        Ok(imported) => {
-            let statuses = store.status();
-            let all_ready = statuses.iter().all(|(_, st)| *st == ModelState::Ready);
-            emit(WorkerEvent::ModelsImported {
-                imported,
-                statuses,
-                all_ready,
-                error: None,
-            });
-        }
-        Err(err) => {
-            let statuses = store.status();
-            let all_ready = statuses.iter().all(|(_, st)| *st == ModelState::Ready);
-            emit(WorkerEvent::ModelsImported {
-                imported: Vec::new(),
-                statuses,
-                all_ready,
-                error: Some(err.to_string()),
-            });
-        }
     }
 }
 
@@ -1170,73 +849,6 @@ fn handle_load_preview(path: &Path, emit: &(dyn Fn(WorkerEvent) + Sync)) {
             });
         }
         Err(err) => emit(WorkerEvent::PreviewFailed(err.to_string())),
-    }
-}
-
-fn handle_segment_photo(
-    path: &Path,
-    compute_device: ComputeDevice,
-    emit: &(dyn Fn(WorkerEvent) + Sync),
-    cancel: &AtomicBool,
-) {
-    let store = match open_store() {
-        Ok(s) => s,
-        Err(error) => {
-            emit(WorkerEvent::TaskFailed {
-                task: ActiveTask::Segmenting,
-                error,
-                media_feature_pack_missing: false,
-            });
-            return;
-        }
-    };
-    let engine = InferenceEngine::new(store).with_compute_device(compute_device);
-    match engine.segment(path, &|ev| emit(WorkerEvent::Pipeline(ev)), cancel) {
-        Ok(result) => emit(WorkerEvent::SegmentFinished {
-            photo_path: path.to_path_buf(),
-            result,
-        }),
-        Err(InferError::Cancelled) => emit(WorkerEvent::TaskCancelled(ActiveTask::Segmenting)),
-        Err(err) => emit(WorkerEvent::TaskFailed {
-            task: ActiveTask::Segmenting,
-            error: err.to_string(),
-            media_feature_pack_missing: false,
-        }),
-    }
-}
-
-fn handle_refine_birefnet(
-    source_rgb: &splat_core::RgbImage,
-    current_mask: &GrayImage,
-    compute_device: ComputeDevice,
-    emit: &(dyn Fn(WorkerEvent) + Sync),
-    cancel: &AtomicBool,
-) {
-    let store = match open_store() {
-        Ok(s) => s,
-        Err(error) => {
-            emit(WorkerEvent::TaskFailed {
-                task: ActiveTask::RefiningEdges,
-                error,
-                media_feature_pack_missing: false,
-            });
-            return;
-        }
-    };
-    let engine = InferenceEngine::new(store).with_compute_device(compute_device);
-    match engine.refine_mask_with_birefnet(
-        source_rgb,
-        current_mask,
-        &|ev| emit(WorkerEvent::Pipeline(ev)),
-        cancel,
-    ) {
-        Ok(mask) => emit(WorkerEvent::BiRefNetRefineFinished(mask)),
-        Err(InferError::Cancelled) => emit(WorkerEvent::TaskCancelled(ActiveTask::RefiningEdges)),
-        Err(err) => emit(WorkerEvent::TaskFailed {
-            task: ActiveTask::RefiningEdges,
-            error: err.to_string(),
-            media_feature_pack_missing: false,
-        }),
     }
 }
 
@@ -1266,143 +878,6 @@ fn handle_export_focus_png(
         Err(err) => emit(WorkerEvent::TaskFailed {
             task: ActiveTask::ExportingFocusPng,
             error: err,
-            media_feature_pack_missing: false,
-        }),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn handle_reconstruct_layered(
-    segment: &splat_infer::SegmentResult,
-    edited_mask: &GrayImage,
-    settings: &splat_core::MaskSettings,
-    splat_limit: usize,
-    compute_device: ComputeDevice,
-    autosave_enabled: bool,
-    source_filename: &str,
-    source_path: Option<&Path>,
-    data_dir: &Path,
-    emit: &(dyn Fn(WorkerEvent) + Sync),
-    cancel: &AtomicBool,
-) {
-    let store = match open_store() {
-        Ok(s) => s,
-        Err(error) => {
-            emit(WorkerEvent::TaskFailed {
-                task: ActiveTask::Reconstructing,
-                error,
-                media_feature_pack_missing: false,
-            });
-            return;
-        }
-    };
-    let engine = InferenceEngine::new(store).with_compute_device(compute_device);
-    match engine.reconstruct_layered(
-        segment,
-        edited_mask,
-        settings,
-        splat_limit,
-        &|ev| emit(WorkerEvent::Pipeline(ev)),
-        cancel,
-    ) {
-        Ok(result) => {
-            let timing_pairs: Vec<(String, f32)> = result
-                .timings
-                .iter()
-                .map(|t| (t.stage.clone(), t.seconds))
-                .collect();
-            if autosave_enabled {
-                if let Some(root) = resolve_autosave_dir(&autosaves_dir(data_dir)) {
-                    let _ = autosave_scene(&AutosaveWriteRequest {
-                        autosave_root: &root,
-                        mode: "layered",
-                        source_filename,
-                        source_path,
-                        mask: Some(edited_mask),
-                        packed: &result.packed,
-                        spv1: &result.spv1,
-                        merged: &result.merged,
-                        stage_timings: &timing_pairs,
-                    });
-                    handle_refresh_autosaves(data_dir, None, emit);
-                }
-            }
-            emit(WorkerEvent::SceneFinished {
-                mode: AppMode::SubjectFocus,
-                result,
-            });
-        }
-        Err(InferError::Cancelled) => emit(WorkerEvent::TaskCancelled(ActiveTask::Reconstructing)),
-        Err(err) => emit(WorkerEvent::TaskFailed {
-            task: ActiveTask::Reconstructing,
-            error: err.to_string(),
-            media_feature_pack_missing: false,
-        }),
-    }
-}
-
-fn handle_reconstruct_full(
-    path: &Path,
-    splat_limit: usize,
-    compute_device: ComputeDevice,
-    autosave_enabled: bool,
-    data_dir: &Path,
-    emit: &(dyn Fn(WorkerEvent) + Sync),
-    cancel: &AtomicBool,
-) {
-    let store = match open_store() {
-        Ok(s) => s,
-        Err(error) => {
-            emit(WorkerEvent::TaskFailed {
-                task: ActiveTask::Reconstructing,
-                error,
-                media_feature_pack_missing: false,
-            });
-            return;
-        }
-    };
-    let engine = InferenceEngine::new(store).with_compute_device(compute_device);
-    match engine.reconstruct_full(
-        path,
-        splat_limit,
-        &|ev| emit(WorkerEvent::Pipeline(ev)),
-        cancel,
-    ) {
-        Ok(result) => {
-            let fname = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("full_scene");
-            let timing_pairs: Vec<(String, f32)> = result
-                .timings
-                .iter()
-                .map(|t| (t.stage.clone(), t.seconds))
-                .collect();
-            if autosave_enabled {
-                if let Some(root) = resolve_autosave_dir(&autosaves_dir(data_dir)) {
-                    let _ = autosave_scene(&AutosaveWriteRequest {
-                        autosave_root: &root,
-                        mode: "full",
-                        source_filename: fname,
-                        source_path: Some(path),
-                        mask: None,
-                        packed: &result.packed,
-                        spv1: &result.spv1,
-                        merged: &result.merged,
-                        stage_timings: &timing_pairs,
-                    });
-                    handle_refresh_autosaves(data_dir, None, emit);
-                }
-            }
-            emit(WorkerEvent::SceneFinished {
-                mode: AppMode::FullScene,
-                result,
-            });
-        }
-        Err(InferError::Cancelled) => emit(WorkerEvent::TaskCancelled(ActiveTask::Reconstructing)),
-        Err(err) => emit(WorkerEvent::TaskFailed {
-            task: ActiveTask::Reconstructing,
-            error: err.to_string(),
             media_feature_pack_missing: false,
         }),
     }
@@ -1831,24 +1306,6 @@ pub(crate) fn apply_loaded_autosave_metadata(spv: &mut Spv1Scene, loaded: &Loade
     );
 }
 
-fn handle_export_splat(
-    scene: &splat_core::PackedScene,
-    out_path: &Path,
-    emit: &(dyn Fn(WorkerEvent) + Sync),
-) {
-    match write_bytes_atomic(&scene.splat_bytes, out_path) {
-        Ok(()) => emit(WorkerEvent::ExportFinished {
-            kind: ExportKind::Splat,
-            path: out_path.to_path_buf(),
-        }),
-        Err(err) => emit(WorkerEvent::TaskFailed {
-            task: ActiveTask::ExportingSplat,
-            error: err,
-            media_feature_pack_missing: false,
-        }),
-    }
-}
-
 fn write_bytes_atomic(bytes: &[u8], out_path: &Path) -> Result<(), String> {
     if let Some(parent) = out_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -1874,53 +1331,6 @@ fn write_bytes_atomic(bytes: &[u8], out_path: &Path) -> Result<(), String> {
     fs::rename(&tmp_path, out_path).map_err(|e| format!("Rename failed: {e}"))?;
     guard.disarm();
     Ok(())
-}
-
-fn handle_export_ply(
-    merged: &splat_core::Gaussians3D,
-    width: u32,
-    height: u32,
-    focal: f32,
-    out_path: &Path,
-    emit: &(dyn Fn(WorkerEvent) + Sync),
-) {
-    if let Some(parent) = out_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            if let Err(e) = fs::create_dir_all(parent) {
-                emit(WorkerEvent::TaskFailed {
-                    task: ActiveTask::ExportingPly,
-                    error: e.to_string(),
-                    media_feature_pack_missing: false,
-                });
-                return;
-            }
-        }
-    }
-    let tmp_path = temp_path_for(out_path);
-    let _ = fs::remove_file(&tmp_path);
-    let mut guard = TempGuard::new(tmp_path.clone());
-    match export_metric_ply(merged, focal, width, height, &tmp_path) {
-        Ok(()) => {
-            if let Err(e) = fs::rename(&tmp_path, out_path) {
-                emit(WorkerEvent::TaskFailed {
-                    task: ActiveTask::ExportingPly,
-                    error: e.to_string(),
-                    media_feature_pack_missing: false,
-                });
-            } else {
-                guard.disarm();
-                emit(WorkerEvent::ExportFinished {
-                    kind: ExportKind::Ply,
-                    path: out_path.to_path_buf(),
-                });
-            }
-        }
-        Err(e) => emit(WorkerEvent::TaskFailed {
-            task: ActiveTask::ExportingPly,
-            error: e.to_string(),
-            media_feature_pack_missing: false,
-        }),
-    }
 }
 
 fn load_full_res_overlay_photo(
@@ -2140,13 +1550,13 @@ fn poll_bridge_job(
         {
             if last_stage.as_deref() != Some(current) {
                 last_stage = Some(current.to_string());
-                emit(WorkerEvent::Pipeline(
-                    splat_infer::PipelineEvent::StageStarted(current.to_string()),
-                ));
+                emit(WorkerEvent::Pipeline(PipelineEvent::StageStarted(
+                    current.to_string(),
+                )));
             }
         }
         if let Some(p) = job.progress {
-            emit(WorkerEvent::Pipeline(splat_infer::PipelineEvent::Progress(
+            emit(WorkerEvent::Pipeline(PipelineEvent::Progress(
                 p.clamp(0.0, 100.0) as u8,
             )));
         }
@@ -2932,15 +2342,8 @@ mod tests {
     }
 
     fn dummy_spv1(sh_degree: u8, ewa_filter: f32) -> Spv1Scene {
-        let g = splat_core::Gaussians3D {
-            means: vec![[0.0, 0.0, 2.0]],
-            scales: vec![[0.1, 0.1, 0.1]],
-            quats: vec![[1.0, 0.0, 0.0, 0.0]],
-            colors_lin: vec![[0.5, 0.5, 0.5]],
-            opacities: vec![0.9],
-        };
         let mut spv =
-            splat_core::pack_gaussians_to_spv1(&g, 640, 480, 500.0, DEFAULT_SPV1_LIMIT).unwrap();
+            convert_splat_bytes_to_spv1(&make_one_splat_bytes(), 640, 480, 500.0).unwrap();
         spv.sh_degree = sh_degree;
         spv.ewa_filter = ewa_filter;
         spv.is_lifted = false;
