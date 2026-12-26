@@ -391,3 +391,127 @@ fn test_preset_motion_stays_bounded_around_home_pose_in_gltf_and_cv() {
         }
     }
 }
+
+#[test]
+fn test_one_way_sampler_reaches_exact_end_and_outro_opacity() {
+    use splat_render::{CameraMotionData, CameraPose, OverlayTransitionData};
+    use splat_video::CameraMotionSampler;
+
+    let home = CameraPose {
+        position: [0.0, 0.0, 5.0],
+        target: [0.0, 0.0, 0.0],
+        fov_deg: 45.0,
+    };
+    let motion = CameraMotionData {
+        mode: "preset".into(),
+        preset: "ken_burns".into(),
+        loop_mode: "one_way".into(),
+        start_hold_s: 0.0,
+        end_hold_s: 0.0,
+        overlay_transition: OverlayTransitionData {
+            enabled: true,
+            intro_s: 1.0,
+            outro_enabled: true,
+            outro_s: 1.0,
+        },
+        ..Default::default()
+    };
+    let sampler = CameraMotionSampler::new(motion, home, 6.0);
+    assert!(sampler.is_one_way());
+    let fps = 30u32;
+    let total_frames = ((sampler.timeline.total_duration_s * fps as f32).round() as u32).max(1);
+    let t_first = sampler.sample_frame_time_sec(0, total_frames, fps);
+    let t_last = sampler.sample_frame_time_sec(total_frames - 1, total_frames, fps);
+    assert_eq!(t_first, 0.0);
+    assert_eq!(t_last, sampler.timeline.total_duration_s);
+    assert!(
+        sampler.overlay_opacity_at_time(t_last) > 0.999,
+        "expected final outro opacity > 0.999 at t_last={t_last}, got {}",
+        sampler.overlay_opacity_at_time(t_last)
+    );
+
+    let loop_sampler = CameraMotionSampler::new(
+        CameraMotionData {
+            loop_mode: "ping_pong".into(),
+            ..Default::default()
+        },
+        home,
+        6.0,
+    );
+    assert!(!loop_sampler.is_one_way());
+    let t_loop_last = loop_sampler.sample_frame_time_sec(total_frames - 1, total_frames, fps);
+    assert!((t_loop_last - (total_frames - 1) as f32 / fps as f32).abs() < 1e-6);
+}
+
+#[test]
+fn test_resolve_export_dimensions_upscales_and_downscales_even() {
+    use splat_video::resolve_export_dimensions;
+
+    assert_eq!(resolve_export_dimensions(1280, 720, 3840), (3840, 2160));
+    assert_eq!(resolve_export_dimensions(1280, 720, 2560), (2560, 1440));
+    assert_eq!(resolve_export_dimensions(4000, 3000, 1920), (1920, 1440));
+
+    for (w, h, max_edge) in [
+        (1281, 721, 3840),
+        (1, 1, 1280),
+        (3, 3, 1),
+        (1501, 3001, 2560),
+    ] {
+        let (ow, oh) = resolve_export_dimensions(w, h, max_edge);
+        assert!(ow >= 2 && oh >= 2, "dims must be >= 2: ({ow}, {oh})");
+        assert!(
+            ow.is_multiple_of(2) && oh.is_multiple_of(2),
+            "dims must be even: ({ow}, {oh})"
+        );
+    }
+}
+
+#[test]
+fn test_fit_photo_overlay_bilinear_interpolates_smoothly() {
+    use splat_video::fit_photo_overlay_rgba;
+
+    // 2x2 step photo: left column black (0), right column white (255).
+    let photo = splat_core::RgbImage {
+        width: 2,
+        height: 2,
+        data: vec![
+            0, 0, 0, 255, 255, 255, // row 0
+            0, 0, 0, 255, 255, 255, // row 1
+        ],
+    };
+    let out = fit_photo_overlay_rgba(&photo, 4, 4);
+    assert_eq!(out.len(), 4 * 4 * 4);
+    for dy in 0..4 {
+        let px1 = out[(dy * 4 + 1) * 4];
+        let px2 = out[(dy * 4 + 2) * 4];
+        assert!(
+            px1 > 0 && px1 < 255,
+            "expected smooth interior pixel at ({}, {}), got {px1}",
+            1,
+            dy
+        );
+        assert!(
+            px2 > 0 && px2 < 255,
+            "expected smooth interior pixel at ({}, {}), got {px2}",
+            2,
+            dy
+        );
+        assert!(
+            px1 < px2,
+            "expected monotonic ramp across step edge: {px1} vs {px2}"
+        );
+        assert_eq!(out[(dy * 4 + 1) * 4 + 3], 255);
+    }
+}
+
+#[test]
+fn test_target_bitrate_capped_at_50_mbps_at_4k_60fps() {
+    use splat_video::{ExportVideoOptions, MAX_H264_BITRATE_BPS};
+
+    assert_eq!(MAX_H264_BITRATE_BPS, 50_000_000);
+    let opts = ExportVideoOptions {
+        fps: 60,
+        ..Default::default()
+    };
+    assert_eq!(opts.target_bitrate(3840, 2160), 50_000_000);
+}

@@ -3,7 +3,7 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use windows::core::{Error as WinError, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{E_FAIL, REGDB_E_CLASSNOTREG, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
@@ -212,6 +212,9 @@ pub(crate) struct MfH264Writer {
     fps: u32,
     frame_index: u64,
     stream_index: u32,
+    hw_enabled: bool,
+    tmp_path: PathBuf,
+    cfg: VideoConfig,
     writer: Option<IMFSinkWriter>,
     // Drop guard AFTER COM writer so COM objects are released before MFShutdown / CoUninitialize.
     _mf_guard: ComMfGuard,
@@ -227,13 +230,16 @@ impl MfH264Writer {
         validate_dimensions_and_config(width, height, cfg)?;
         let mf_guard = ComMfGuard::init()?;
 
-        let (writer, stream_index) = match open_sink_writer(tmp_path, width, height, cfg, true) {
-            Ok(ok) => ok,
-            Err(_) => {
-                let _ = fs::remove_file(tmp_path);
-                open_sink_writer(tmp_path, width, height, cfg, false)?
-            }
-        };
+        let (writer, stream_index, hw_enabled) =
+            match open_sink_writer(tmp_path, width, height, cfg, true) {
+                Ok((writer, stream_index)) => (writer, stream_index, true),
+                Err(_) => {
+                    let _ = fs::remove_file(tmp_path);
+                    let (writer, stream_index) =
+                        open_sink_writer(tmp_path, width, height, cfg, false)?;
+                    (writer, stream_index, false)
+                }
+            };
 
         Ok(Self {
             width,
@@ -241,6 +247,9 @@ impl MfH264Writer {
             fps: cfg.fps,
             frame_index: 0,
             stream_index,
+            hw_enabled,
+            tmp_path: tmp_path.to_path_buf(),
+            cfg: *cfg,
             writer: Some(writer),
             _mf_guard: mf_guard,
         })
@@ -310,16 +319,27 @@ impl MfH264Writer {
         let next_time = (next_idx * HNS_PER_SECOND) / fps_i64;
         let sample_duration = (next_time - sample_time).max(1);
 
-        unsafe {
+        let write_res = unsafe {
             sample
                 .SetSampleTime(sample_time)
                 .map_err(|e| win_err("IMFSample::SetSampleTime", e))?;
             sample
                 .SetSampleDuration(sample_duration)
                 .map_err(|e| win_err("IMFSample::SetSampleDuration", e))?;
-            writer
-                .WriteSample(self.stream_index, &sample)
-                .map_err(|e| win_err("IMFSinkWriter::WriteSample", e))?;
+            writer.WriteSample(self.stream_index, &sample)
+        };
+        if let Err(err) = write_res {
+            if self.frame_index == 0 && self.hw_enabled {
+                drop(self.writer.take());
+                let _ = fs::remove_file(&self.tmp_path);
+                self.hw_enabled = false;
+                let (sw_writer, sw_stream) =
+                    open_sink_writer(&self.tmp_path, self.width, self.height, &self.cfg, false)?;
+                self.stream_index = sw_stream;
+                self.writer = Some(sw_writer);
+                return self.write_rgba_frame(rgba);
+            }
+            return Err(win_err("IMFSinkWriter::WriteSample", err));
         }
 
         self.frame_index += 1;

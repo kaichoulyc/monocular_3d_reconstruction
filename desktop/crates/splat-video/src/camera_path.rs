@@ -712,6 +712,19 @@ impl CameraMotionSampler {
         )
     }
 
+    pub fn is_one_way(&self) -> bool {
+        self.effective_mode == PathLoopMode::OneWay
+    }
+
+    pub fn sample_frame_time_sec(&self, frame_idx: u32, total_frames: u32, fps: u32) -> f32 {
+        if self.is_one_way() {
+            let denom = total_frames.saturating_sub(1).max(1) as f32;
+            (frame_idx as f32 / denom) * self.timeline.total_duration_s
+        } else {
+            frame_idx as f32 / fps.max(1) as f32
+        }
+    }
+
     pub fn evaluate_at_time(&self, t_sec: f32) -> CameraPose {
         self.evaluate_at_u(remap_hold_time_to_camera_u(t_sec, &self.timeline))
     }
