@@ -167,7 +167,8 @@ const CONTAINER_VERTEX_SHADER = /* glsl */ `
 
       // Smooth anchor convergence onto exact uTargetPinWorld.
       float easeT = smoothstep(0.0, 1.0, localT);
-      float pullT = mix(easeT, pow(localT, 1.55), 0.55);
+      float safeT = max(localT, 1e-6);
+      float pullT = mix(easeT, localT > 0.0 ? pow(safeT, 1.55) : 0.0, 0.55);
       vec3 rel = worldPos - uTargetPinWorld;
 
       // Envelope that peaks mid-flight and strictly hits 0 at localT == 1.
@@ -180,7 +181,8 @@ const CONTAINER_VERTEX_SHADER = /* glsl */ `
 
       // Phase 2: curved orbital vortex rotation around pin axis.
       float swirlTurns = mix(1.35, 2.35, aSeed) * TWO_PI * 0.65;
-      float swirlAngle = swirlTurns * pow(localT, 0.88) + photoFrac * 0.85 * swirlBell;
+      float swirlEase = localT > 0.0 ? pow(safeT, 0.88) : 0.0;
+      float swirlAngle = swirlTurns * swirlEase + photoFrac * 0.85 * swirlBell;
       vec2 spun = rot2(swirlAngle) * vec2(rU, rV);
 
       // Expand into a graceful orbital ribbon mid-flight, then funnel in.
@@ -213,7 +215,7 @@ const CONTAINER_VERTEX_SHADER = /* glsl */ `
 
       // Enhance luminous trail energy, then avoid harsh blowout at the exact pin point.
       glow = mix(glow, 1.0, swirlBell * 0.75 + localT * 0.45);
-      float tipFade = smoothstep(1.0, 0.93, mergeP);
+      float tipFade = 1.0 - smoothstep(0.93, 1.0, mergeP);
       float sparkAlpha = mix(0.95, 0.34, smoothstep(0.75, 1.0, localT));
       alpha *= mix(1.0, sparkAlpha, smoothstep(0.1, 0.6, localT)) * mix(1.0, tipFade, step(0.92, mergeP));
 
@@ -253,8 +255,8 @@ const CONTAINER_FRAGMENT_SHADER = /* glsl */ `
       discard;
     }
 
-    float disc = smoothstep(0.5, 0.14, dist);
-    float core = smoothstep(0.28, 0.0, dist);
+    float disc = 1.0 - smoothstep(0.14, 0.5, dist);
+    float core = 1.0 - smoothstep(0.0, 0.28, dist);
     vec3 color = vColor + vec3(0.08, 0.14, 0.11) * core * vGlow;
     float alpha = disc * vAlpha;
     if (alpha <= 0.004) {

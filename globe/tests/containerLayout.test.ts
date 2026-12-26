@@ -285,3 +285,44 @@ describe("FullCloudLayer", () => {
     layer.dispose();
   });
 });
+
+function assertValidGlslSafety(label: string, glsl: string): void {
+  const smoothstepRe = /smoothstep\(\s*(-?\d*\.?\d+)\s*,\s*(-?\d*\.?\d+)\s*,/g;
+  for (const match of glsl.matchAll(smoothstepRe)) {
+    const edge0 = Number.parseFloat(match[1]);
+    const edge1 = Number.parseFloat(match[2]);
+    expect(edge0, `${label}: inverted smoothstep(${edge0}, ${edge1}, ...)`).toBeLessThan(edge1);
+  }
+
+  expect(glsl, `${label}: unguarded pow(localT, ...)`).not.toMatch(
+    /\bpow\(\s*localT\s*,/,
+  );
+}
+
+describe("GLSL ES portability safety", () => {
+  it("contains no inverted smoothstep edges or unguarded pow(localT, ...)", () => {
+    const container = new ContainerLayer();
+    const containerMat = container.getObject().material;
+    assertValidGlslSafety("ContainerLayer vertex", containerMat.vertexShader);
+    assertValidGlslSafety(
+      "ContainerLayer fragment",
+      containerMat.fragmentShader,
+    );
+    container.dispose();
+
+    const full = new FullCloudLayer();
+    const fullPoints = full.getObject().children[0] as THREE.Points<
+      THREE.BufferGeometry,
+      THREE.ShaderMaterial
+    >;
+    assertValidGlslSafety(
+      "FullCloudLayer vertex",
+      fullPoints.material.vertexShader,
+    );
+    assertValidGlslSafety(
+      "FullCloudLayer fragment",
+      fullPoints.material.fragmentShader,
+    );
+    full.dispose();
+  });
+});
