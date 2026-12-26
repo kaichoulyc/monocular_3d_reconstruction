@@ -703,11 +703,13 @@ fn test_splat_renderer_srgb_and_unorm_targets_match_brightness() {
         &spv,
         wgpu::TextureFormat::Bgra8UnormSrgb,
     );
-    let diff = (px_unorm[0] as i32 - px_srgb[0] as i32).abs();
-    assert!(
-        diff <= 6,
-        "double-gamma mismatch: unorm={px_unorm:?} srgb={px_srgb:?}"
-    );
+    for ch in 0..3 {
+        let diff = (px_unorm[ch] as i32 - px_srgb[ch] as i32).abs();
+        assert!(
+            diff <= 6,
+            "double-gamma mismatch on channel {ch}: unorm={px_unorm:?} srgb={px_srgb:?}"
+        );
+    }
 }
 
 #[test]
@@ -860,6 +862,136 @@ fn test_clamp_scene_tilt_respects_max_tilt_deg_and_caps_at_30() {
 
     let (y_cap, _) = clamp_scene_tilt(1.0, 0.0, 1000, 1000, 1000.0, Some(60.0));
     assert!((y_cap - 30.0_f32.to_radians()).abs() < 1e-5);
+}
+
+#[test]
+fn test_opencv_look_at_rot_no_roll_flip_at_yaw_pi_and_top_orbit() {
+    // At yaw = PI, forward.z < 0: right must remain near (-1, 0, 0) up to MAX_FREE_PITCH (89 deg).
+    let mut prev_right = None;
+    for deg in (0..=89).step_by(2) {
+        let r = (deg as f32).to_radians();
+        let target = [0.0, r.sin(), -r.cos()];
+        let rot = opencv_look_at_rot([0.0, 0.0, 0.0], target);
+        let right = rot.row(0);
+        assert!(
+            right.x < -0.9,
+            "expected right.x near -1 at yaw=PI pitch={deg} deg, got {right:?}"
+        );
+        if let Some(pr) = prev_right {
+            assert!(
+                right.dot(pr) > 0.9,
+                "roll flip at yaw=PI pitch={deg} deg: prev={pr:?} cur={right:?}"
+            );
+        }
+        prev_right = Some(right);
+    }
+    // Horizontal orbit at AxisPreset::Top (81.88 deg) must stay continuous with no pole snap.
+    let top = apply_axis_preset(AxisPreset::Top, [0.0, 0.0, 5.0], 4.0);
+    let mut prev_orbit_right = None;
+    for step in 0..=72 {
+        let yaw = (step as f32) * (2.0 * PI / 72.0);
+        let state = FreeCameraState { yaw, ..top };
+        let (_, pos, dir) = free_orbit_camera_pose(&state);
+        let target = [pos[0] + dir[0], pos[1] + dir[1], pos[2] + dir[2]];
+        let rot = opencv_look_at_rot(pos, target);
+        let right = rot.row(0);
+        if let Some(pr) = prev_orbit_right {
+            assert!(
+                right.dot(pr) > 0.9,
+                "roll snap while orbiting at Top preset yaw={yaw}: prev={pr:?} cur={right:?}"
+            );
+        }
+        prev_orbit_right = Some(right);
+    }
+}
+
+#[test]
+fn test_upload_spv1_with_mode_applies_lifted_ewa_override() {
+    let (device, queue) = headless_device_queue();
+    let packed = pack_scene(
+        &Gaussians3D {
+            means: vec![[0.0, 0.0, 2.0]],
+            scales: vec![[0.02, 0.02, 0.02]],
+            quats: vec![[1.0, 0.0, 0.0, 0.0]],
+            colors_lin: vec![[1.0, 1.0, 1.0]],
+            opacities: vec![0.99],
+        },
+        10,
+        (1.0, 1.0),
+        (64, 64, 64.0),
+    );
+    let mut spv = splat_core::convert_packed_splat_to_spv1(&packed).expect("convert to spv1");
+    spv.is_lifted = false;
+    spv.sh_degree = 0;
+    spv.ewa_filter = 2.0;
+    spv.antialiased = true;
+
+    let mut renderer = SplatRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    let center_idx = (32 * 64 + 32) * 4;
+
+    renderer.upload_spv1_with_mode(&device, &queue, &spv, None);
+    let unlifted = renderer
+        .render_offscreen_rgba(&device, &queue, &CameraState::default(), (64, 64))
+        .expect("unlifted render");
+    renderer.upload_spv1_with_mode(&device, &queue, &spv, Some("layered"));
+    let lifted = renderer
+        .render_offscreen_rgba(&device, &queue, &CameraState::default(), (64, 64))
+        .expect("lifted render");
+
+    assert!(
+        lifted[center_idx] > 70 && unlifted[center_idx] < 40,
+        "expected mode_hint=Some(\"layered\") to disable MIP comp & clamp EWA: unlifted={:?} lifted={:?}",
+        &unlifted[center_idx..center_idx + 4],
+        &lifted[center_idx..center_idx + 4]
+    );
+
+    // Also verify mode_hint=Some("full") with SH0 and ewa_filter <= 0.2 triggers lifted override.
+    spv.ewa_filter = 0.15;
+    renderer.upload_spv1_with_mode(&device, &queue, &spv, Some("full"));
+    let full_sh0 = renderer
+        .render_offscreen_rgba(&device, &queue, &CameraState::default(), (64, 64))
+        .expect("full sh0 lifted render");
+    assert!(
+        full_sh0[center_idx] > 70,
+        "expected full SH0 with ewa<=0.2 to apply lifted override, got {:?}",
+        &full_sh0[center_idx..center_idx + 4]
+    );
+}
+
+#[test]
+fn test_update_sort_async_no_stale_wake_when_returning_to_initial_pose() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let (device, queue) = headless_device_queue();
+    let mut renderer = SplatRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    let packed = pack_scene(
+        &Gaussians3D {
+            means: vec![[0.0, 0.0, 2.0], [0.5, 0.0, 4.0]],
+            scales: vec![[0.1, 0.1, 0.1]; 2],
+            quats: vec![[1.0, 0.0, 0.0, 0.0]; 2],
+            colors_lin: vec![[0.8, 0.2, 0.2]; 2],
+            opacities: vec![0.9; 2],
+        },
+        10,
+        (1.0, 1.0),
+        (64, 64, 64.0),
+    );
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_cb = Arc::clone(&wakes);
+    renderer.set_sort_wake_callback(Some(Arc::new(move || {
+        wakes_cb.fetch_add(1, Ordering::SeqCst);
+    })));
+    renderer.upload_scene(&device, &queue, &packed);
+
+    // Calling with the already-sorted initial pose must not dispatch a sort or wake callback.
+    renderer.update_sort_async(&device, &queue, [0.0, 0.0, 1.0], [0.0, 0.0, 0.0], 1.0);
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert_eq!(
+        wakes.load(Ordering::SeqCst),
+        0,
+        "returning to or staying at initial sorted pose should not schedule async sort"
+    );
 }
 
 #[test]

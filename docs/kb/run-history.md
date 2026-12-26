@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `1fb4e15` (+ Phase 1 Task 5: 3D Axis Gizmo, centered HUD, Hybrid telemetry)
+Verified against: `b10d065` (+ Phase 1 final review fixes)
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -683,9 +683,21 @@ Verified against: `1fb4e15` (+ Phase 1 Task 5: 3D Axis Gizmo, centered HUD, Hybr
   - **Zero-copy sharing, AA & world framing (`1183d2f`, `c11caf0`)**: Stored `SceneResult.spv1` as `Arc<Spv1Scene>`, added `AppState::active_spv1()` with cached outlier-resistant `world_framing()` (median center + `2.2 * p90` distance, skipped when metadata overrides both `focus_center` and `orbit_distance`), persisted optional framing/AA fields in autosave `metadata.json`, and added lifted-scene `effective_ewa_and_aa`.
   - **Import parity (`3d7494c`)**: Routed `.splat` through `import_scene_file` keeping negative-Z finite splats with isotropic proportions and `default_free_camera = true`; added ASCII `intrinsic`/`image_size` parsing, trailing `list`/element offset handling, and `90%` positive-Z & `5th/95th` opacity-filtered framing in `ply_import.rs`.
   - **Async sort wake-up, coalescing & sRGB targets (`c3b368d`)**: Added repaint wake callback + single-flight pose coalescing to `AsyncSplatSorter` / `SplatRenderer` / `HybridRenderer` (`street_splats`, `fused_splats`, `object_splats`), `target_is_srgb` -> `srgb_to_linear` conversion in `shader.wgsl`, and sRGB-aware `StudioPalette::wgpu_clear_color(target_is_srgb)`.
-  - **Camera & overlay parity (`1fb4e15`)**: Added `AxisPreset::{Top, Left, Right}`, steep-pitch-safe `opencv_look_at_rot`, `wrap_angle_delta`, camera-relative `pan_free_camera`, `clamp_scene_tilt`, `Framed↔Free` focal/zoom parity, `dt`-scaled `WASD`/`QE`, `framed_photo_rect`, and height-matched `compare_overlay_rect` for Hybrid 3D.
+  - **Camera & overlay parity (`1fb4e15`)**: Fixed `AxisPreset::{Top, Left, Right}` and added `Bottom`, steep-pitch-safe `opencv_look_at_rot`, `wrap_angle_delta`, camera-relative `pan_free_camera`, `clamp_scene_tilt`, `Framed↔Free` focal/zoom parity, `dt`-scaled `WASD`/`QE`, `framed_photo_rect`, and height-matched `compare_overlay_rect` for Hybrid 3D.
   - **3D Axis Gizmo, centered HUD & Hybrid telemetry (Task 5)**: Added `project_axis_gizmo_axes` and interactive `render_axis_gizmo_3d` (OpenCV depth-sorted painter order `.rev()`, front-to-back hit-testing, smooth `fly_anim` snap preserving `fov_deg`), anchored bottom HUD centered inside `stage_rect` (`Framed | Free 3D`, `- / 100% / +`, `Overlay %`, `Wire`, `Focus`, `Reset`, `Fullscreen`), changed `HybridUiState::fps` to `f32` updated via EMA (`0.85 * old + 0.15 * inst_fps`), and rendered Hybrid telemetry (`f≈XXmm`, splat count, object count, live FPS) via `telemetry_bar.rs` + `viewport_stage.rs`.
 - **Quality gates (Windows x64)**:
   - `cargo fmt --manifest-path desktop/Cargo.toml --all --check`: **passed**.
   - `cargo clippy --workspace --all-targets --manifest-path desktop/Cargo.toml -- -D warnings`: **passed (0 warnings)**.
   - `cargo test --workspace --manifest-path desktop/Cargo.toml`: **`140 passed, 0 failed, 1 ignored`** (`splat-app`: 4 unit + 23 `mask_canvas`, `splat-bridge`: 2, `splat-core`: 46 unit + 7 `golden_parity`, `splat-infer`: 16 + 1 ignored, `splat-models`: 2 unit + 11 `downloader`, `splat-render`: 1 unit + 19 `camera_and_offscreen`, `splat-video`: 2 unit + 7 `orbit_and_encode`).
+
+## 2026-12-26 — Phase 1 Final Review Fixes & Hybrid `WASD` Shortcut Gating (`desktop/`)
+- **Fixes**:
+  - **Legacy autosave `is_lifted` (`worker.rs`)**: Extracted `apply_loaded_autosave_metadata(spv, loaded)` and derived `spv.is_lifted` when `loaded.is_lifted` is `None` (`mode == "layered"` or `mode == "full" && sh_degree == 0 && ewa_filter <= 0.2`) after applying validated metadata.
+  - **Hybrid shortcut conflict & `PanFree` hazard (`ui/{mod, viewport_stage, shortcuts}.rs`)**: Guarded plain-key Hybrid `W`/`S`/`M`/`H`/`F` shortcuts to `!shift && !RMB && !ctrl && !command && !alt`, gated Hybrid `WASD`/`QE` flight to `(shift || RMB) && !ctrl && !command && !alt` (keeping `Free 3D` unmodified), updated `shortcuts.rs`, and shifted `ViewportDrag::PanFree::start_target` by the `fly_move_free_camera` delta.
+  - **`opencv_look_at_rot` pole guard & `pending_sort` (`splat-render/src/renderer.rs`)**: Raised pole guard from `0.96` to `0.9999` (above `MAX_FREE_PITCH = 89°`) and cleared `pending_sort = None` whenever `!is_in_flight()` and `!need_sort`.
+  - **`fly_anim`, `switch_splat_camera_mode` & wake callback (`viewport_stage.rs`, `right_inspector.rs`)**: Added Euclidean `target` and `fov_deg` terms to `step_fly_anim`, cancelled `fly_anim` on pointer drag start / scroll / arrow / zoom / `WASD`/`QE`, made `switch_splat_camera_mode` `pub(crate)` wrapping `yaw` before `clamp_scene_tilt` (removing the duplicate in `right_inspector.rs`), and cached the sort wake `Arc` on `ViewportResources` / `SplatGpuResource`.
+  - **PLY / SPV1 / telemetry minors (`ply_import.rs`, `spv1.rs`, `telemetry_bar.rs`, `viewport_stage.rs`)**: Always consumed all `image_size` rows in `parse_ascii_meta` (tracking `valid`), switched Binary LE trailing metadata loop to `checked_mul`/`checked_add`, guarded infinite `orbit_dist` in `world_framing()`, used unique PID+UUID temp path with drop guard in `test_import_scene_file_routes_splat_to_isotropic_importer`, added `.is_finite()` check on `hybrid_fps` in `telemetry_bar.rs`, and switched Hybrid FPS EMA to `stable_dt`.
+- **Quality gates (Windows x64)**:
+  - `cargo fmt --manifest-path desktop/Cargo.toml --all --check`: **passed**.
+  - `cargo clippy --workspace --all-targets --manifest-path desktop/Cargo.toml -- -D warnings`: **passed (0 warnings)**.
+  - `cargo test --workspace --manifest-path desktop/Cargo.toml`: **`154 passed, 0 failed, 1 ignored`** (`splat-app`: 11 unit + 23 `mask_canvas`, `splat-bridge`: 2, `splat-core`: 49 unit + 7 `golden_parity`, `splat-infer`: 16 + 1 ignored, `splat-models`: 2 unit + 11 `downloader`, `splat-render`: 2 unit + 22 `camera_and_offscreen`, `splat-video`: 2 unit + 7 `orbit_and_encode`).

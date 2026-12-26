@@ -70,6 +70,7 @@ impl SplatStudioApp {
                 .insert(SplatGpuResource {
                     renderer: SplatRenderer::new(&rs.device, rs.target_format),
                     uploaded_scene_id: None,
+                    sort_wake_cb: None,
                 });
             (
                 Some((rs.device.clone(), rs.queue.clone())),
@@ -212,7 +213,9 @@ impl SplatStudioApp {
                     0.5
                 };
             }
-            if self.state.view_tab == ViewTab::Hybrid {
+            if self.state.view_tab == ViewTab::Hybrid
+                && is_plain_hybrid_shortcut_input(i.modifiers, i.pointer.secondary_down())
+            {
                 if i.key_pressed(Key::W) {
                     self.state.hybrid_ui.wireframe = !self.state.hybrid_ui.wireframe;
                 }
@@ -564,6 +567,14 @@ fn cpu_fallback_label() -> &'static str {
     {
         "CPU fallback — GPU unavailable"
     }
+}
+
+/// Return `true` when plain Hybrid viewport shortcuts (`W`/`S`/`M`/`H`/`F`) should fire.
+pub(crate) fn is_plain_hybrid_shortcut_input(
+    modifiers: egui::Modifiers,
+    secondary_down: bool,
+) -> bool {
+    !modifiers.shift && !secondary_down && !modifiers.ctrl && !modifiers.command && !modifiers.alt
 }
 
 fn cpu_fallback_tooltip(reason: &str) -> String {

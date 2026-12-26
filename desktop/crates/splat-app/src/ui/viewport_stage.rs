@@ -86,6 +86,7 @@ pub fn compare_overlay_rect(
 pub struct SplatGpuResource {
     pub renderer: SplatRenderer,
     pub uploaded_scene_id: Option<u64>,
+    pub sort_wake_cb: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 struct SplatViewportCallback {
@@ -113,13 +114,21 @@ impl egui_wgpu::CallbackTrait for SplatViewportCallback {
             callback_resources.insert(SplatGpuResource {
                 renderer: SplatRenderer::new(device, self.target_format),
                 uploaded_scene_id: None,
+                sort_wake_cb: None,
             });
         }
         if let Some(resource) = callback_resources.get_mut::<SplatGpuResource>() {
             if let Some(cb) = &self.sort_wake_cb {
-                resource
-                    .renderer
-                    .set_sort_wake_callback(Some(Arc::clone(cb)));
+                let needs_set = resource
+                    .sort_wake_cb
+                    .as_ref()
+                    .is_none_or(|cur| !Arc::ptr_eq(cur, cb));
+                if needs_set {
+                    resource
+                        .renderer
+                        .set_sort_wake_callback(Some(Arc::clone(cb)));
+                    resource.sort_wake_cb = Some(Arc::clone(cb));
+                }
             }
             resource.renderer.set_clear_color(self.clear_color);
             if let Some(spv) = &self.spv1 {
@@ -231,6 +240,7 @@ pub struct ViewportResources {
     pub hybrid_tex_size: (u32, u32),
     pub fly_anim: Option<(FreeCameraState, f64)>,
     pub egui_ctx: Option<egui::Context>,
+    pub sort_wake_cb: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl ViewportResources {
@@ -247,24 +257,24 @@ impl ViewportResources {
             hybrid_tex_size: (0, 0),
             fly_anim: None,
             egui_ctx: None,
+            sort_wake_cb: None,
         }
     }
 
     pub fn set_egui_ctx(&mut self, ctx: &egui::Context) {
         if self.egui_ctx.is_none() {
             self.egui_ctx = Some(ctx.clone());
-            let cb = self.sort_wake_callback();
-            if let (Some(hyb), Some(cb)) = (&mut self.hybrid, cb) {
+            let wake_ctx = ctx.clone();
+            let cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || wake_ctx.request_repaint());
+            self.sort_wake_cb = Some(Arc::clone(&cb));
+            if let Some(hyb) = &mut self.hybrid {
                 hyb.set_sort_wake_callback(Some(cb));
             }
         }
     }
 
     fn sort_wake_callback(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
-        self.egui_ctx
-            .as_ref()
-            .cloned()
-            .map(|ctx| Arc::new(move || ctx.request_repaint()) as Arc<dyn Fn() + Send + Sync>)
+        self.sort_wake_cb.as_ref().map(Arc::clone)
     }
 
     pub fn sync_preview_texture(&mut self, ctx: &egui::Context, state: &AppState) {
@@ -414,24 +424,11 @@ pub fn render_viewport_stage(
     res.set_egui_ctx(ui.ctx());
     // Advance smooth fly-to animation if active.
     if let Some((goal, _)) = res.fly_anim {
-        let dt = ui.input(|i| i.stable_dt).clamp(0.001, 0.1);
-        let alpha = (dt * 7.5).clamp(0.0, 1.0);
-        let fc = &mut state.free_camera;
-        for k in 0..3 {
-            fc.target[k] += (goal.target[k] - fc.target[k]) * alpha;
-        }
-        fc.distance += (goal.distance - fc.distance) * alpha;
-        let yaw_delta = wrap_angle_delta(fc.yaw, goal.yaw);
-        fc.yaw += yaw_delta * alpha;
-        fc.pitch += (goal.pitch - fc.pitch) * alpha;
-        fc.fov_deg += (goal.fov_deg - fc.fov_deg) * alpha;
-        let err =
-            (goal.distance - fc.distance).abs() + yaw_delta.abs() + (goal.pitch - fc.pitch).abs();
-        if err < 0.005 {
-            *fc = goal;
-            res.fly_anim = None;
-        } else {
+        let dt = ui.input(|i| i.stable_dt);
+        if step_fly_anim(&mut state.free_camera, goal, dt) {
             ui.ctx().request_repaint();
+        } else {
+            res.fly_anim = None;
         }
     }
 
@@ -704,11 +701,79 @@ fn render_mask_stage(
     }
 }
 
-fn handle_free_fly_keys(ui: &egui::Ui, free: &mut FreeCameraState) {
+pub(crate) fn step_fly_anim(fc: &mut FreeCameraState, goal: FreeCameraState, dt: f32) -> bool {
+    let dt = dt.clamp(0.001, 0.1);
+    let alpha = (dt * 7.5).clamp(0.0, 1.0);
+    for k in 0..3 {
+        fc.target[k] += (goal.target[k] - fc.target[k]) * alpha;
+    }
+    fc.distance += (goal.distance - fc.distance) * alpha;
+    let yaw_delta = wrap_angle_delta(fc.yaw, goal.yaw);
+    fc.yaw += yaw_delta * alpha;
+    fc.pitch += (goal.pitch - fc.pitch) * alpha;
+    fc.fov_deg += (goal.fov_deg - fc.fov_deg) * alpha;
+    let target_err = ((goal.target[0] - fc.target[0]).powi(2)
+        + (goal.target[1] - fc.target[1]).powi(2)
+        + (goal.target[2] - fc.target[2]).powi(2))
+    .sqrt();
+    let rem_yaw = wrap_angle_delta(fc.yaw, goal.yaw).abs();
+    let err = target_err
+        + (goal.distance - fc.distance).abs()
+        + rem_yaw
+        + (goal.pitch - fc.pitch).abs()
+        + (goal.fov_deg - fc.fov_deg).abs();
+    if err < 0.005 {
+        *fc = goal;
+        false
+    } else {
+        true
+    }
+}
+
+pub(crate) fn is_hybrid_fly_input(modifiers: egui::Modifiers, secondary_down: bool) -> bool {
+    (modifiers.shift || secondary_down) && !modifiers.ctrl && !modifiers.command && !modifiers.alt
+}
+
+pub(crate) fn apply_free_fly_delta(
+    free: &mut FreeCameraState,
+    res: &mut ViewportResources,
+    fwd: f32,
+    right: f32,
+    up: f32,
+    dt: f32,
+) -> bool {
+    if fwd == 0.0 && right == 0.0 && up == 0.0 {
+        return false;
+    }
+    res.fly_anim = None;
+    let prev_target = free.target;
+    splat_render::fly_move_free_camera(free, fwd, right, up, dt);
+    let delta = [
+        free.target[0] - prev_target[0],
+        free.target[1] - prev_target[1],
+        free.target[2] - prev_target[2],
+    ];
+    if let Some(ViewportDrag::PanFree { start_target, .. }) = &mut res.drag {
+        for k in 0..3 {
+            start_target[k] += delta[k];
+        }
+    }
+    true
+}
+
+fn handle_free_fly_keys(
+    ui: &egui::Ui,
+    free: &mut FreeCameraState,
+    res: &mut ViewportResources,
+    require_fly_gate: bool,
+) {
     if ui.ctx().egui_wants_keyboard_input() {
         return;
     }
     let (fwd, right, up, dt) = ui.input(|i| {
+        if require_fly_gate && !is_hybrid_fly_input(i.modifiers, i.pointer.secondary_down()) {
+            return (0.0_f32, 0.0_f32, 0.0_f32, i.stable_dt);
+        }
         let mut fwd = 0.0_f32;
         let mut right = 0.0_f32;
         let mut up = 0.0_f32;
@@ -732,8 +797,7 @@ fn handle_free_fly_keys(ui: &egui::Ui, free: &mut FreeCameraState) {
         }
         (fwd, right, up, i.stable_dt)
     });
-    if fwd != 0.0 || right != 0.0 || up != 0.0 {
-        splat_render::fly_move_free_camera(free, fwd, right, up, dt);
+    if apply_free_fly_delta(free, res, fwd, right, up, dt) {
         ui.ctx().request_repaint();
     }
 }
@@ -780,6 +844,7 @@ fn handle_splat_keyboard(
         return;
     }
     if dyaw != 0.0 || dpitch != 0.0 {
+        res.fly_anim = None;
         match state.camera_mode {
             CameraMode::Framed => {
                 let (y, p) = clamp_scene_tilt(
@@ -801,6 +866,7 @@ fn handle_splat_keyboard(
         }
     }
     if (zoom_factor - 1.0).abs() > 1e-4 {
+        res.fly_anim = None;
         match state.camera_mode {
             CameraMode::Framed => {
                 let (z, p) =
@@ -815,7 +881,7 @@ fn handle_splat_keyboard(
         }
     }
     if state.camera_mode == CameraMode::Free3D {
-        handle_free_fly_keys(ui, &mut state.free_camera);
+        handle_free_fly_keys(ui, &mut state.free_camera, res, false);
     }
 }
 
@@ -850,6 +916,7 @@ fn render_splat_stage(
     // Pointer interactions
     if resp.drag_started_by(PointerButton::Primary) {
         if let Some(origin) = resp.interact_pointer_pos() {
+            res.fly_anim = None;
             let shift = ui.input(|i| i.modifiers.shift);
             res.drag = Some(match (state.camera_mode, shift) {
                 (CameraMode::Framed, false) => ViewportDrag::Tilt {
@@ -876,6 +943,7 @@ fn render_splat_stage(
         || resp.drag_started_by(PointerButton::Middle)
     {
         if let Some(origin) = resp.interact_pointer_pos() {
+            res.fly_anim = None;
             res.drag = Some(match state.camera_mode {
                 CameraMode::Framed => ViewportDrag::PanFramed {
                     origin_pos: origin,
@@ -965,6 +1033,7 @@ fn render_splat_stage(
     if resp.hovered() {
         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
         if scroll.abs() > 0.1 {
+            res.fly_anim = None;
             let factor = (scroll * 0.002).exp();
             match state.camera_mode {
                 CameraMode::Framed => {
@@ -1061,6 +1130,7 @@ fn render_hybrid_stage(
     // Orbit / pan / zoom controls
     if resp.drag_started_by(PointerButton::Primary) {
         if let Some(origin) = resp.interact_pointer_pos() {
+            res.fly_anim = None;
             res.drag = Some(if ui.input(|i| i.modifiers.shift) {
                 ViewportDrag::PanFree {
                     origin_pos: origin,
@@ -1078,6 +1148,7 @@ fn render_hybrid_stage(
         || resp.drag_started_by(PointerButton::Middle)
     {
         if let Some(origin) = resp.interact_pointer_pos() {
+            res.fly_anim = None;
             res.drag = Some(ViewportDrag::PanFree {
                 origin_pos: origin,
                 start_target: state.free_camera.target,
@@ -1120,11 +1191,12 @@ fn render_hybrid_stage(
     if resp.hovered() {
         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
         if scroll.abs() > 0.1 {
+            res.fly_anim = None;
             let factor = (scroll * 0.002).exp();
             state.free_camera.distance = (state.free_camera.distance / factor).clamp(0.05, 2000.0);
         }
     }
-    handle_free_fly_keys(ui, &mut state.free_camera);
+    handle_free_fly_keys(ui, &mut state.free_camera, res, true);
 
     let dpr = clamp_dpr(ui.ctx().pixels_per_point());
     let px_w = ((rect.width() * dpr).round() as u32).max(16);
@@ -1176,7 +1248,7 @@ fn render_hybrid_stage(
         if let Ok(view) =
             hyb.render_to_color_view(&rs.device, &rs.queue, &pose, (px_w, px_h), false)
         {
-            let dt = ui.input(|i| i.predicted_dt);
+            let dt = ui.input(|i| i.stable_dt);
             if dt.is_finite() && dt > 1e-4 {
                 let inst_fps = (1.0 / dt).clamp(0.0, 1000.0);
                 state.hybrid_ui.fps =
@@ -1460,7 +1532,7 @@ fn render_axis_gizmo_3d(
         });
 }
 
-fn switch_splat_camera_mode(state: &mut AppState, target: CameraMode) {
+pub(crate) fn switch_splat_camera_mode(state: &mut AppState, target: CameraMode) {
     if target == state.camera_mode {
         return;
     }
@@ -1481,8 +1553,9 @@ fn switch_splat_camera_mode(state: &mut AppState, target: CameraMode) {
             .filter(|c| c.iter().all(|v| v.is_finite()))
             .unwrap_or([0.0, 0.0, spv.center_depth.max(0.05)]);
         let mut next = free_to_framed(&state.free_camera, fc, spv.width, spv.height, spv.focal);
+        let wrapped_yaw = wrap_angle_delta(0.0, state.free_camera.yaw);
         let (y, p) = clamp_scene_tilt(
-            state.free_camera.yaw,
+            wrapped_yaw,
             state.free_camera.pitch,
             spv.width,
             spv.height,
@@ -1725,4 +1798,166 @@ fn render_bottom_hud(
                 });
             });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::is_plain_hybrid_shortcut_input;
+
+    #[test]
+    fn test_step_fly_anim_converges_on_target_and_fov_only() {
+        let start = FreeCameraState {
+            target: [0.0, 0.0, 5.0],
+            distance: 5.0,
+            yaw: 0.0,
+            pitch: 0.0,
+            fov_deg: 45.0,
+        };
+        let target_only = FreeCameraState {
+            target: [2.0, 0.0, 5.0],
+            ..start
+        };
+        let mut fc = start;
+        assert!(
+            step_fly_anim(&mut fc, target_only, 0.016),
+            "target-only recenter must animate smoothly instead of snapping on frame 1"
+        );
+        assert!(fc.target[0] > 0.0 && fc.target[0] < 2.0);
+        for _ in 0..200 {
+            if !step_fly_anim(&mut fc, target_only, 0.016) {
+                break;
+            }
+        }
+        assert_eq!(fc, target_only);
+
+        let fov_only = FreeCameraState {
+            fov_deg: 30.0,
+            ..start
+        };
+        let mut fc_fov = start;
+        assert!(
+            step_fly_anim(&mut fc_fov, fov_only, 0.016),
+            "fov-only change must animate smoothly instead of snapping on frame 1"
+        );
+        assert!(fc_fov.fov_deg < 45.0 && fc_fov.fov_deg > 30.0);
+    }
+
+    #[test]
+    fn test_apply_free_fly_delta_cancels_fly_anim_and_shifts_pan_start_target() {
+        let mut free = FreeCameraState {
+            target: [0.0, 0.0, 5.0],
+            distance: 5.0,
+            yaw: 0.0,
+            pitch: 0.0,
+            fov_deg: 45.0,
+        };
+        let mut res = ViewportResources::new(wgpu::TextureFormat::Bgra8Unorm);
+        res.fly_anim = Some((FreeCameraState::default(), 0.0));
+        res.drag = Some(ViewportDrag::PanFree {
+            origin_pos: Pos2::ZERO,
+            start_target: [0.0, 0.0, 5.0],
+        });
+
+        assert!(apply_free_fly_delta(
+            &mut free, &mut res, 1.0, 0.0, 0.0, 0.05
+        ));
+        assert!(
+            res.fly_anim.is_none(),
+            "WASD/QE must cancel active fly_anim"
+        );
+        let dz = free.target[2] - 5.0;
+        assert!(dz > 0.0);
+        match res.drag {
+            Some(ViewportDrag::PanFree { start_target, .. }) => {
+                assert!(
+                    (start_target[2] - (5.0 + dz)).abs() < 1e-5,
+                    "PanFree start_target must track fly delta: start_target={start_target:?} dz={dz}"
+                );
+            }
+            other => panic!("expected PanFree drag, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_switch_splat_camera_mode_wraps_yaw_before_clamp() {
+        let g = splat_core::Gaussians3D {
+            means: vec![[0.0, 0.0, 4.0]],
+            scales: vec![[0.1, 0.1, 0.1]],
+            quats: vec![[1.0, 0.0, 0.0, 0.0]],
+            colors_lin: vec![[0.5, 0.5, 0.5]],
+            opacities: vec![0.9],
+        };
+        let mut spv = splat_core::pack_gaussians_to_spv1(
+            &g,
+            1000,
+            1000,
+            1000.0,
+            splat_core::DEFAULT_SPV1_LIMIT,
+        )
+        .unwrap();
+        spv.max_tilt_deg = Some(20.0);
+
+        let mut state = AppState::new();
+        state.imported_spv1 = Some(Arc::new(spv));
+        state.camera_mode = CameraMode::Free3D;
+        state.free_camera.yaw = 2.0 * PI + 0.05;
+        state.free_camera.pitch = -0.04;
+
+        switch_splat_camera_mode(&mut state, CameraMode::Framed);
+        assert_eq!(state.camera_mode, CameraMode::Framed);
+        assert!(
+            (state.camera.yaw - 0.05).abs() < 1e-4,
+            "yaw should wrap to +0.05 before clamping, got {}",
+            state.camera.yaw
+        );
+        assert!(
+            (state.camera.pitch + 0.04).abs() < 1e-4,
+            "pitch should remain preserved after yaw wrap, got {}",
+            state.camera.pitch
+        );
+    }
+
+    #[test]
+    fn test_hybrid_shortcut_and_fly_gating() {
+        let none = egui::Modifiers::NONE;
+        let shift = egui::Modifiers {
+            shift: true,
+            ..none
+        };
+        let ctrl = egui::Modifiers { ctrl: true, ..none };
+        let cmd = egui::Modifiers {
+            command: true,
+            ..none
+        };
+        let alt = egui::Modifiers { alt: true, ..none };
+        let shift_ctrl = egui::Modifiers {
+            shift: true,
+            ctrl: true,
+            ..none
+        };
+
+        assert!(is_plain_hybrid_shortcut_input(none, false));
+        assert!(!is_plain_hybrid_shortcut_input(shift, false));
+        assert!(!is_plain_hybrid_shortcut_input(none, true));
+        assert!(!is_plain_hybrid_shortcut_input(ctrl, false));
+        assert!(!is_plain_hybrid_shortcut_input(cmd, false));
+        assert!(!is_plain_hybrid_shortcut_input(alt, false));
+
+        assert!(!is_hybrid_fly_input(none, false));
+        assert!(is_hybrid_fly_input(shift, false));
+        assert!(is_hybrid_fly_input(none, true));
+        assert!(!is_hybrid_fly_input(shift_ctrl, false));
+        assert!(!is_hybrid_fly_input(
+            egui::Modifiers {
+                command: true,
+                ..none
+            },
+            true
+        ));
+        assert!(!is_hybrid_fly_input(
+            egui::Modifiers { alt: true, ..none },
+            true
+        ));
+    }
 }

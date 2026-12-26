@@ -169,6 +169,11 @@ impl Spv1Scene {
             })
             .collect();
         let orbit_dist = (2.2 * percentile_f64(&dists, 90.0)).max(0.5) as f32;
+        let orbit_dist = if orbit_dist.is_finite() {
+            orbit_dist
+        } else {
+            1.0
+        };
         (center, orbit_dist)
     }
 
@@ -1203,5 +1208,25 @@ mod tests {
         assert!((parsed.focal - 13962.77).abs() < 1e-2);
         assert!((parsed.center_depth - 60.25).abs() < 1e-3);
         assert!((parsed.vertical_fov_deg() - 18.628).abs() < 0.05);
+    }
+
+    #[test]
+    fn test_world_framing_guards_infinite_orbit_distance() {
+        let g = Gaussians3D {
+            means: vec![[0.0, 0.0, 1.0], [1.0, 0.0, 1.0]],
+            scales: vec![[0.05, 0.05, 0.05]; 2],
+            quats: vec![[1.0, 0.0, 0.0, 0.0]; 2],
+            colors_lin: vec![[0.5, 0.5, 0.5]; 2],
+            opacities: vec![0.9, 0.9],
+        };
+        let mut spv = pack_gaussians_to_spv1(&g, 64, 64, 64.0, DEFAULT_SPV1_LIMIT).unwrap();
+        // Force extreme finite f32 coordinates whose spread * 2.2 overflows f32::MAX.
+        spv.pos_alpha[0] = [3e38, 0.0, 1.0, 0.9];
+        spv.pos_alpha[1] = [-3e38, 0.0, 1.0, 0.9];
+        let (_center, orbit_dist) = spv.world_framing();
+        assert!(
+            orbit_dist.is_finite() && (orbit_dist - 1.0).abs() < 1e-6,
+            "expected finite fallback orbit_dist=1.0, got {orbit_dist}"
+        );
     }
 }

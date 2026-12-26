@@ -422,17 +422,17 @@ pub fn import_ply_bytes_to_spv1(data: &[u8], limit: usize) -> Result<Spv1Scene, 
                     }
                     continue;
                 }
-                let el_len = el.count.saturating_mul(el.stride);
-                if data.len() < cursor + el_len {
+                let Some(el_len) = el.count.checked_mul(el.stride) else {
+                    break;
+                };
+                let Some(next) = cursor.checked_add(el_len) else {
+                    break;
+                };
+                if data.len() < next {
                     break;
                 }
-                read_le_camera_meta_element(
-                    el,
-                    &data[cursor..cursor + el_len],
-                    &mut intrinsic_f,
-                    &mut img_wh,
-                );
-                cursor += el_len;
+                read_le_camera_meta_element(el, &data[cursor..next], &mut intrinsic_f, &mut img_wh);
+                cursor = next;
             }
         }
         PlyFormat::Ascii => {
@@ -492,6 +492,7 @@ pub fn import_ply_bytes_to_spv1(data: &[u8], limit: usize) -> Result<Spv1Scene, 
                     }
                 } else if el.name == "image_size" && el.count == 2 && el.props.len() == 1 {
                     let mut vals = [0_u32; 2];
+                    let mut valid = true;
                     for slot in &mut vals {
                         let Some(line) = lines.next() else {
                             if required {
@@ -501,16 +502,19 @@ pub fn import_ply_bytes_to_spv1(data: &[u8], limit: usize) -> Result<Spv1Scene, 
                             }
                             return Ok(());
                         };
-                        let Some(v) = line
+                        match line
                             .split_whitespace()
                             .next()
                             .and_then(|t| t.parse::<f64>().ok())
-                        else {
-                            return Ok(());
-                        };
-                        *slot = v.max(0.0).round() as u32;
+                            .filter(|v| v.is_finite())
+                        {
+                            Some(v) => *slot = v.max(0.0).round() as u32,
+                            None => valid = false,
+                        }
                     }
-                    *img_wh = Some((vals[0], vals[1]));
+                    if valid {
+                        *img_wh = Some((vals[0], vals[1]));
+                    }
                 } else {
                     for _ in 0..el.count {
                         if lines.next().is_none() {
@@ -746,11 +750,21 @@ mod tests {
 
     #[test]
     fn test_import_scene_file_routes_splat_to_isotropic_importer() {
+        struct RemoveOnDrop(std::path::PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
         let bytes = make_raw_splat_records(&[[-1.0, 0.5, -2.0], [1.0, -0.5, 3.0]]);
-        let path = std::env::temp_dir().join("splat_core_import_route_test.splat");
+        let path = std::env::temp_dir().join(format!(
+            "splat_core_import_route_{}_{}.splat",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let _guard = RemoveOnDrop(path.clone());
         fs::write(&path, &bytes).unwrap();
         let spv = import_scene_file(&path, DEFAULT_SPV1_LIMIT).unwrap();
-        let _ = fs::remove_file(&path);
         assert_eq!(spv.count, 2);
         assert_eq!((spv.width, spv.height), (1024, 1024));
         assert!((spv.focal - 512.0).abs() < 1e-4);
@@ -846,6 +860,67 @@ end_header
         assert_eq!((spv.width, spv.height), (800, 600));
         assert!((spv.focal - 1800.0).abs() < 1e-3);
         assert!(!spv.default_free_camera);
+        assert!((spv.pos_alpha[0][2] - 3.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_ascii_ply_malformed_image_size_still_consumes_rows() {
+        let ascii = "\
+ply
+format ascii 1.0
+element image_size 2
+property int image_size
+element vertex 2
+property float x
+property float y
+property float z
+property float f_dc_0
+property float f_dc_1
+property float f_dc_2
+property float opacity
+property float scale_0
+property float scale_1
+property float scale_2
+property float rot_0
+property float rot_1
+property float rot_2
+property float rot_3
+end_header
+bad_width
+600
+0.0 0.0 3.0 0.0 0.0 0.0 2.0 -2.0 -2.0 -2.0 1.0 0.0 0.0 0.0
+0.2 -0.1 4.0 0.0 0.0 0.0 2.0 -2.0 -2.0 -2.0 1.0 0.0 0.0 0.0
+";
+        let spv = import_ply_bytes_to_spv1(ascii.as_bytes(), DEFAULT_SPV1_LIMIT)
+            .expect("malformed image_size row must still consume all rows");
+        assert_eq!(spv.count, 2);
+        assert!((spv.pos_alpha[0][2] - 3.0).abs() < 1e-4);
+        assert!((spv.pos_alpha[1][2] - 4.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_binary_ply_trailing_element_overflow_does_not_panic() {
+        let header = "ply\n\
+            format binary_little_endian 1.0\n\
+            element vertex 1\n\
+            property float x\nproperty float y\nproperty float z\n\
+            property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n\
+            property float opacity\n\
+            property float scale_0\nproperty float scale_1\nproperty float scale_2\n\
+            property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n\
+            element trailing_huge 18446744073709551615\n\
+            property float pad\n\
+            end_header\n";
+        let mut bytes = header.as_bytes().to_vec();
+        let row = [
+            0.0_f32, 0.0, 3.0, 0.0, 0.0, 0.0, 2.0, -2.0, -2.0, -2.0, 1.0, 0.0, 0.0, 0.0,
+        ];
+        for v in row {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let spv = import_ply_bytes_to_spv1(&bytes, DEFAULT_SPV1_LIMIT)
+            .expect("huge trailing element must break safely without overflow");
+        assert_eq!(spv.count, 1);
         assert!((spv.pos_alpha[0][2] - 3.0).abs() < 1e-4);
     }
 }

@@ -13,9 +13,7 @@ pub fn render_telemetry_bar(ui: &mut egui::Ui, pal: &StudioPalette, state: &mut 
     let display_mode = state.last_pipeline_mode.unwrap_or(state.mode);
     let stages = AppState::stage_definitions(display_mode);
     let total_s: f32 = state.stage_timings.iter().map(|t| t.seconds).sum();
-    let hybrid_fps =
-        (state.view_tab == ViewTab::Hybrid && state.has_hybrid() && state.hybrid_ui.fps > 0.0)
-            .then_some(state.hybrid_ui.fps);
+    let hybrid_fps = active_hybrid_fps(state);
     let slowest_stage = state
         .stage_timings
         .iter()
@@ -236,6 +234,14 @@ pub fn format_splat_count(count: u32) -> String {
     }
 }
 
+pub(crate) fn active_hybrid_fps(state: &AppState) -> Option<f32> {
+    (state.view_tab == ViewTab::Hybrid
+        && state.has_hybrid()
+        && state.hybrid_ui.fps.is_finite()
+        && state.hybrid_ui.fps > 0.0)
+        .then_some(state.hybrid_ui.fps)
+}
+
 /// Build the telemetry segments shown in the Hybrid 3D viewport pill.
 pub fn hybrid_telemetry_parts(
     fov_y_deg: f32,
@@ -252,4 +258,25 @@ pub fn hybrid_telemetry_parts(
         parts.push(format!("{:.0} FPS", fps.round()));
     }
     parts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_hybrid_fps_rejects_nan_and_non_positive() {
+        let mut state = AppState::new();
+        state.view_tab = ViewTab::Hybrid;
+        state.hybrid_ui.scene_json_path = Some(std::path::PathBuf::from("scene.json"));
+
+        state.hybrid_ui.fps = f32::NAN;
+        assert_eq!(active_hybrid_fps(&state), None);
+        state.hybrid_ui.fps = f32::INFINITY;
+        assert_eq!(active_hybrid_fps(&state), None);
+        state.hybrid_ui.fps = 0.0;
+        assert_eq!(active_hybrid_fps(&state), None);
+        state.hybrid_ui.fps = 59.4;
+        assert_eq!(active_hybrid_fps(&state), Some(59.4));
+    }
 }

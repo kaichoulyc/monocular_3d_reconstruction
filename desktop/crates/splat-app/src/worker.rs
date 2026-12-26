@@ -16,7 +16,7 @@ use splat_core::{
     autosave_scene, convert_splat_bytes_to_spv1, export_metric_ply, import_scene_file,
     list_autosaves, load_autosave_folder, read_image, read_image_bytes, render_focus_png_bytes,
     validate_image_header as core_validate_image_header, AutosaveWriteRequest, GrayImage,
-    DEFAULT_SPV1_LIMIT,
+    LoadedAutosave, Spv1Scene, DEFAULT_SPV1_LIMIT,
 };
 use splat_infer::{InferError, InferenceEngine};
 use splat_models::{
@@ -986,33 +986,38 @@ fn handle_load_autosave(dir: &Path, emit: &(dyn Fn(WorkerEvent) + Sync)) {
         None
     };
     if let Some(ref mut s) = spv1 {
-        s.apply_camera_metadata(loaded.width, loaded.height, loaded.focal, loaded.depth);
-        if let Some(fc) = loaded
-            .focus_center
-            .filter(|c| c.iter().all(|v| v.is_finite()))
-        {
-            s.focus_center = Some(fc);
-        }
-        if let Some(od) = loaded.orbit_distance.filter(|v| v.is_finite() && *v > 0.05) {
-            s.orbit_distance = Some(od);
-        }
-        if let Some(mt) = loaded.max_tilt_deg.filter(|v| v.is_finite() && *v > 0.0) {
-            s.max_tilt_deg = Some(mt);
-        }
-        if let Some(ef) = loaded.ewa_filter.filter(|v| v.is_finite() && *v >= 0.0) {
-            s.ewa_filter = ef;
-        }
-        if let Some(aa) = loaded.antialiased {
-            s.antialiased = aa;
-        }
-        if let Some(il) = loaded.is_lifted {
-            s.is_lifted = il;
-        }
+        apply_loaded_autosave_metadata(s, &loaded);
     }
     emit(WorkerEvent::AutosaveLoaded {
         loaded: Box::new(loaded),
         preview_rgb,
         spv1,
+    });
+}
+
+pub(crate) fn apply_loaded_autosave_metadata(spv: &mut Spv1Scene, loaded: &LoadedAutosave) {
+    spv.apply_camera_metadata(loaded.width, loaded.height, loaded.focal, loaded.depth);
+    if let Some(fc) = loaded
+        .focus_center
+        .filter(|c| c.iter().all(|v| v.is_finite()))
+    {
+        spv.focus_center = Some(fc);
+    }
+    if let Some(od) = loaded.orbit_distance.filter(|v| v.is_finite() && *v > 0.05) {
+        spv.orbit_distance = Some(od);
+    }
+    if let Some(mt) = loaded.max_tilt_deg.filter(|v| v.is_finite() && *v > 0.0) {
+        spv.max_tilt_deg = Some(mt);
+    }
+    if let Some(ef) = loaded.ewa_filter.filter(|v| v.is_finite() && *v >= 0.0) {
+        spv.ewa_filter = ef;
+    }
+    if let Some(aa) = loaded.antialiased {
+        spv.antialiased = aa;
+    }
+    spv.is_lifted = loaded.is_lifted.unwrap_or_else(|| {
+        loaded.mode == "layered"
+            || (loaded.mode == "full" && spv.sh_degree == 0 && spv.ewa_filter <= 0.2)
     });
 }
 
@@ -1530,5 +1535,112 @@ mod tests {
     fn idle_worker_shutdown_joins_cleanly() {
         let mut handle = WorkerHandle::spawn(None, None);
         assert!(handle.shutdown_with_timeout(Duration::from_secs(1)));
+    }
+
+    fn dummy_spv1(sh_degree: u8, ewa_filter: f32) -> Spv1Scene {
+        let g = splat_core::Gaussians3D {
+            means: vec![[0.0, 0.0, 2.0]],
+            scales: vec![[0.1, 0.1, 0.1]],
+            quats: vec![[1.0, 0.0, 0.0, 0.0]],
+            colors_lin: vec![[0.5, 0.5, 0.5]],
+            opacities: vec![0.9],
+        };
+        let mut spv =
+            splat_core::pack_gaussians_to_spv1(&g, 640, 480, 500.0, DEFAULT_SPV1_LIMIT).unwrap();
+        spv.sh_degree = sh_degree;
+        spv.ewa_filter = ewa_filter;
+        spv.is_lifted = false;
+        spv.focus_center = Some([1.0, 2.0, 3.0]);
+        spv.orbit_distance = Some(5.0);
+        spv.max_tilt_deg = Some(15.0);
+        spv
+    }
+
+    fn dummy_loaded(mode: &str) -> LoadedAutosave {
+        LoadedAutosave {
+            folder: "test".to_string(),
+            dir: PathBuf::from("test"),
+            name: "test".to_string(),
+            mode: mode.to_string(),
+            saved_at: None,
+            source_path: None,
+            mask_path: None,
+            spv1_path: None,
+            splat_path: None,
+            ply_path: None,
+            hybrid_scene_json: None,
+            width: None,
+            height: None,
+            focal: None,
+            depth: None,
+            focus_center: None,
+            orbit_distance: None,
+            max_tilt_deg: None,
+            ewa_filter: None,
+            antialiased: None,
+            is_lifted: None,
+        }
+    }
+
+    #[test]
+    fn apply_loaded_autosave_metadata_derives_legacy_is_lifted() {
+        let mut spv = dummy_spv1(3, 0.3);
+        apply_loaded_autosave_metadata(&mut spv, &dummy_loaded("layered"));
+        assert!(
+            spv.is_lifted,
+            "legacy layered autosave must derive is_lifted=true"
+        );
+
+        let mut spv_explicit_false = dummy_spv1(0, 0.1);
+        let mut loaded_false = dummy_loaded("layered");
+        loaded_false.is_lifted = Some(false);
+        apply_loaded_autosave_metadata(&mut spv_explicit_false, &loaded_false);
+        assert!(!spv_explicit_false.is_lifted);
+
+        let mut spv_full_sh0 = dummy_spv1(0, 0.3);
+        let mut loaded_full_sh0 = dummy_loaded("full");
+        loaded_full_sh0.ewa_filter = Some(0.15);
+        apply_loaded_autosave_metadata(&mut spv_full_sh0, &loaded_full_sh0);
+        assert!(
+            spv_full_sh0.is_lifted,
+            "legacy full SH0 with loaded ewa_filter<=0.2 must derive is_lifted=true"
+        );
+
+        let mut spv_full_sh3 = dummy_spv1(3, 0.1);
+        apply_loaded_autosave_metadata(&mut spv_full_sh3, &dummy_loaded("full"));
+        assert!(
+            !spv_full_sh3.is_lifted,
+            "full SH3 must stay is_lifted=false"
+        );
+
+        let mut spv_full_sh0_wide = dummy_spv1(0, 0.3);
+        apply_loaded_autosave_metadata(&mut spv_full_sh0_wide, &dummy_loaded("full"));
+        assert!(
+            !spv_full_sh0_wide.is_lifted,
+            "full SH0 with ewa_filter > 0.2 must stay is_lifted=false"
+        );
+    }
+
+    #[test]
+    fn apply_loaded_autosave_metadata_enforces_finite_and_range_guards() {
+        let mut spv = dummy_spv1(0, 0.25);
+        let mut bad = dummy_loaded("full");
+        bad.focus_center = Some([f32::NAN, 0.0, 1.0]);
+        bad.orbit_distance = Some(0.05);
+        bad.max_tilt_deg = Some(0.0);
+        bad.ewa_filter = Some(-0.1);
+        apply_loaded_autosave_metadata(&mut spv, &bad);
+        assert_eq!(spv.focus_center, Some([1.0, 2.0, 3.0]));
+        assert_eq!(spv.orbit_distance, Some(5.0));
+        assert_eq!(spv.max_tilt_deg, Some(15.0));
+        assert!((spv.ewa_filter - 0.25).abs() < 1e-6);
+
+        bad.orbit_distance = Some(f32::NAN);
+        bad.max_tilt_deg = Some(f32::NAN);
+        bad.ewa_filter = Some(f32::NAN);
+        apply_loaded_autosave_metadata(&mut spv, &bad);
+        assert_eq!(spv.orbit_distance, Some(5.0));
+        assert_eq!(spv.max_tilt_deg, Some(15.0));
+        assert!((spv.ewa_filter - 0.25).abs() < 1e-6);
     }
 }

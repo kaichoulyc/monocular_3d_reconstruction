@@ -595,18 +595,10 @@ impl SplatRenderer {
             self.pending_sort = need_sort.then_some((view_dir, camera_pos));
             return;
         }
-        let next = if need_sort {
-            self.pending_sort = None;
-            Some((view_dir, camera_pos))
-        } else {
-            self.pending_sort.take().filter(|&(pd, pp)| {
-                view_dir_changed(pd, self.last_sort_dir)
-                    || camera_pos_changed(pp, self.last_sort_pos, eff_orbit)
-            })
-        };
-        if let Some((dir, pos)) = next {
+        self.pending_sort = None;
+        if need_sort {
             self.async_sorter
-                .request_sort(self.scene_generation, dir, pos);
+                .request_sort(self.scene_generation, view_dir, camera_pos);
         }
     }
 
@@ -1041,7 +1033,7 @@ impl SplatRenderer {
 /// Build an OpenCV camera-space (`+X` right, `+Y` down, `+Z` forward) world-to-camera rotation matrix.
 pub fn opencv_look_at_rot(position: [f32; 3], target: [f32; 3]) -> Mat3 {
     let forward = (Vec3::from_array(target) - Vec3::from_array(position)).normalize_or(Vec3::Z);
-    let world_down = if forward.y.abs() > 0.96 {
+    let world_down = if forward.y.abs() > 0.9999 {
         if forward.y > 0.0 {
             -Vec3::Z
         } else {
@@ -1111,6 +1103,42 @@ mod tests {
         assert!(
             (framed_lit - free_lit).abs() * 20 <= framed_lit,
             "zoom jump on 400x900 portrait: framed_lit={framed_lit} free_lit={free_lit}"
+        );
+    }
+
+    #[test]
+    fn test_update_sort_async_clears_pending_sort_when_not_needed() {
+        let (device, queue) = create_headless_device().expect("headless wgpu device");
+        let mut renderer = SplatRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        let packed = pack_scene(
+            &Gaussians3D {
+                means: vec![[0.0, 0.0, 4.0], [0.5, 0.0, 6.0]],
+                scales: vec![[0.1, 0.1, 0.1]; 2],
+                quats: vec![[1.0, 0.0, 0.0, 0.0]; 2],
+                colors_lin: vec![[0.8, 0.2, 0.2]; 2],
+                opacities: vec![0.9; 2],
+            },
+            10,
+            (1.0, 1.0),
+            (64, 64, 64.0),
+        );
+        renderer.upload_scene(&device, &queue, &packed);
+        assert!(!renderer.async_sorter.is_in_flight());
+
+        // Seed a stale queued sort pose from an earlier frame while camera is back at initial pose.
+        let initial_dir = renderer.last_sort_dir;
+        let initial_pos = renderer.last_sort_pos;
+        renderer.pending_sort = Some(([1.0, 0.0, 0.0], [10.0, 0.0, 0.0]));
+
+        renderer.update_sort_async(&device, &queue, initial_dir, initial_pos, 1.0);
+
+        assert!(
+            renderer.pending_sort.is_none(),
+            "stale pending_sort should be cleared when !is_in_flight && !need_sort"
+        );
+        assert!(
+            !renderer.async_sorter.is_in_flight(),
+            "stale pending_sort must not trigger a sort when camera no longer needs one"
         );
     }
 }
