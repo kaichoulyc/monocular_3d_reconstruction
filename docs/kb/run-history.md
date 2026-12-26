@@ -676,3 +676,19 @@ Verified against: `7f397d8` (+ Optical Darkroom native Rust desktop overhaul)
   - `video_panel.rs` previously passed `current_camera_pose(state)` (the already-animated `free_camera`) back into `CameraMotionSampler::new(...)` every frame, causing a runaway 60 FPS feedback loop. Anchored preview strictly to fixed `state.home_free_camera()`, recorded `camera_preview_started_at`, switched `Framed -> Free3D` on preview start, restored home on stop, and reset preview state on scene changes.
   - Aligned camera motion and keyframe storage/jumping/overlay/MP4 export to **glTF Y-up** (`cv_to_gltf_pos` / `gltf_to_cv_pos`) matching web-saved `effects.json` and `camera_path.rs`, and added live Photo → Scene Fade overlay compositing over Hybrid 3D.
 - **Regression test added**: `test_preset_motion_stays_bounded_around_home_pose_in_gltf_and_cv` (`splat-video`).
+
+## 2026-12-26 — Open / Export Hybrid Scene in Blender
+- **Implementation**:
+  - Added self-contained Blender importer template [open_in_blender.py.tmpl](../../splat_studio/scene_objects/templates/open_in_blender.py.tmpl) (Blender `3.6–5.x` compatible, pure-Python coordinate/camera/light/PLY helpers + `bpy` scene builder with `SplatStudio_Hybrid` collections, matched vertical-fit camera & optional `custom_path` keyframes, `POINT`/`SPOT` lights, linked hero instances, unlit/`Principled BSDF` shading, KIRI 3DGS auto-detection, and zero-addon Geometry Nodes `Mesh to Points` + `Emission` 3DGS fallback).
+  - Added [blender_export.py](../../splat_studio/scene_objects/blender_export.py) (Blender binary discovery with `SPLAT_BLENDER_BIN`/`BLENDER_PATH` and strict `blender*` stem validation, script renderer/writer, headless `.blend` builder, detached GUI launcher, combined visible-mesh `hybrid_meshes.glb` packer, and CLI entrypoint).
+  - Exposed `blender_available`/`blender_path`/`blender_detail` in `GET /api/status`, `.py`/`.blend` MIME & `no-cache` handling in `_serve_hybrid_file`, and `/api/scenes/{scene_ref}/blender/{status,export,script,blend,meshes.glb}` endpoints in `splat_studio/scene_effects/routes.py`.
+  - Added **Blender** export section (**Open in Blender**, **`.py Script`**, **`.blend`**, **`Meshes .glb`**) to `RightInspector.jsx`, API helpers in `frontend/src/lib/api.js`, and `hybridActions.exportToBlender` in `frontend/src/state/useStudioStore.js`.
+  - Added `tests/test_blender_export.py` (9 tests covering script compilation/defaults, OpenCV/glTF→Blender coordinate/camera/light math, binary 3DGS PLY parsing & capping, env/override executable validation, mocked `build_blend_file`/`launch_in_blender`, `export_combined_glb`, CLI, and FastAPI routes).
+- **Quality gates**:
+  - `uv run --no-sync ruff format --check splat_studio tests tools/export_desktop_onnx.py`: **`72 files already formatted`**.
+  - `uv run --no-sync ruff check splat_studio tests tools/export_desktop_onnx.py`: **`All checks passed!`**.
+  - `uv run --no-sync mypy splat_studio tests tools/export_desktop_onnx.py`: **`Success: no issues found in 72 source files`**.
+  - `uv run --no-sync pytest -v`: **`194 passed, 2 skipped in 31.97s`**.
+  - `npm --prefix frontend run build`: succeeded (`1774 modules`, `4.42s`) and synced to `web/`.
+  - `node --test` (all 8 `.mjs` suites): **`69 passed, 0 failed`**.
+  - Note: Blender is not installed locally in this environment, so live Blender GUI / headless `.blend` execution was verified via mocked subprocess tests and pure-Python script execution.

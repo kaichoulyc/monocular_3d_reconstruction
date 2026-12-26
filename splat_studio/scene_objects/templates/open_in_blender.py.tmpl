@@ -1,0 +1,896 @@
+"""Self-contained Blender importer script for Splat Studio hybrid scenes.
+
+Run directly inside Blender (3.6–5.x):
+    blender --python open_in_blender.py -- --scene-dir /path/to/hybrid
+
+Or build a standalone ``.blend`` headlessly:
+    blender --background --factory-startup --python open_in_blender.py -- \\
+        --scene-dir /path/to/hybrid --save-blend /path/to/hybrid_scene.blend
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import sys
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+# Defaults substituted by splat_studio.scene_objects.blender_export.
+DEFAULT_HYBRID_DIR: str = __DEFAULT_HYBRID_DIR__
+DEFAULT_SHADING: str = __DEFAULT_SHADING__
+DEFAULT_INCLUDE_SPLATS: bool = __DEFAULT_INCLUDE_SPLATS__
+DEFAULT_INCLUDE_FUSED: bool = __DEFAULT_INCLUDE_FUSED__
+DEFAULT_MAX_SPLATS: int = __DEFAULT_MAX_SPLATS__
+DEFAULT_SPLAT_MODE: str = __DEFAULT_SPLAT_MODE__
+DEFAULT_CLEAR_SCENE: bool = __DEFAULT_CLEAR_SCENE__
+
+SH_C0 = 0.28209479177387814
+_PLY_DTYPE_MAP: dict[str, str] = {
+    "char": "<i1",
+    "int8": "<i1",
+    "uchar": "<u1",
+    "uint8": "<u1",
+    "short": "<i2",
+    "int16": "<i2",
+    "ushort": "<u2",
+    "uint16": "<u2",
+    "int": "<i4",
+    "int32": "<i4",
+    "uint": "<u4",
+    "uint32": "<u4",
+    "float": "<f4",
+    "float32": "<f4",
+    "double": "<f8",
+    "float64": "<f8",
+}
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python math & PLY helpers (no bpy dependency; directly unit-testable)
+# ---------------------------------------------------------------------------
+
+
+def cv_to_blender(
+    pos: tuple[float, float, float] | list[float],
+) -> tuple[float, float, float]:
+    """Map OpenCV (+X right, +Y down, +Z fwd) to Blender (+X, +Y fwd, +Z up)."""
+    return (float(pos[0]), float(pos[2]), -float(pos[1]))
+
+
+def gltf_to_blender(
+    pos: tuple[float, float, float] | list[float],
+) -> tuple[float, float, float]:
+    """Map glTF (+X right, +Y up, -Z fwd) to Blender (+X, +Y fwd, +Z up)."""
+    return (float(pos[0]), -float(pos[2]), float(pos[1]))
+
+
+def instance_transform_to_blender(
+    pos_gltf: tuple[float, float, float] | list[float],
+    scale_gltf: tuple[float, float, float] | list[float],
+    rot_y: float,
+) -> tuple[
+    tuple[float, float, float],
+    tuple[float, float, float],
+    tuple[float, float, float],
+]:
+    """Convert glTF instance transform to Blender (location, scale, euler)."""
+    loc_b = gltf_to_blender(pos_gltf)
+    sx, sy, sz = (
+        float(scale_gltf[0]),
+        float(scale_gltf[1]),
+        float(scale_gltf[2]),
+    )
+    return (loc_b, (sx, sz, sy), (0.0, 0.0, float(rot_y)))
+
+
+def compute_camera_lens_mm(
+    focal_px: float | None,
+    image_hw: tuple[int, int] | list[int] | None,
+    fov_y_deg: float,
+    sensor_height: float = 24.0,
+) -> float:
+    """Compute Blender focal length (mm) for ``sensor_fit='VERTICAL'``."""
+    if (
+        focal_px is not None
+        and focal_px > 0.0
+        and image_hw is not None
+        and len(image_hw) == 2
+        and float(image_hw[0]) > 0.0
+    ):
+        return float(sensor_height) * float(focal_px) / float(image_hw[0])
+    clamped_fov = max(5.0, min(140.0, float(fov_y_deg)))
+    half_rad = math.radians(clamped_fov) * 0.5
+    return float(sensor_height) / (2.0 * max(math.tan(half_rad), 1e-6))
+
+
+def compute_beam_direction_blender(
+    light: dict[str, Any],
+) -> tuple[float, float, float]:
+    """Match ``computeBeamDirectionGltf`` in lightFx.js, mapped to Blender."""
+    kind = str(light.get("kind", ""))
+    preset = str(light.get("preset", ""))
+    is_headlight = kind == "headlight" or preset == "headlight_flare"
+    yaw_input = float(light.get("cone_yaw_deg", 0.0) or 0.0)
+    pitch_input = float(light.get("cone_pitch_deg", 0.0) or 0.0)
+    if is_headlight:
+        yaw_rad = math.radians(yaw_input)
+        pitch_deg = max(-70.0, min(70.0, -10.0 + pitch_input))
+        pitch_rad = math.radians(pitch_deg)
+        cp = math.cos(pitch_rad)
+        dx, dy, dz = (
+            math.sin(yaw_rad) * cp,
+            math.sin(pitch_rad),
+            math.cos(yaw_rad) * cp,
+        )
+    else:
+        yaw_rad = math.radians(max(-75.0, min(75.0, yaw_input)))
+        pitch_rad = math.radians(max(-75.0, min(75.0, pitch_input)))
+        dx = math.sin(yaw_rad) * math.cos(pitch_rad)
+        dy = -math.cos(pitch_rad) * math.cos(yaw_rad)
+        dz = math.sin(pitch_rad)
+    norm = math.sqrt(dx * dx + dy * dy + dz * dz) or 1.0
+    return gltf_to_blender((dx / norm, dy / norm, dz / norm))
+
+
+def srgb_to_linear(rgb: np.ndarray) -> np.ndarray:
+    """Convert sRGB floats in [0, 1] to linear RGB floats."""
+    clipped = np.clip(rgb, 0.0, 1.0).astype(np.float32)
+    low = clipped / 12.92
+    high = np.power((clipped + 0.055) / 1.055, 2.4)
+    return np.where(clipped <= 0.04045, low, high).astype(np.float32)
+
+
+def _parse_ply_header(raw_fp: Any) -> tuple[int, list[tuple[str, str]], str]:
+    fmt = ""
+    count = 0
+    props: list[tuple[str, str]] = []
+    in_vertex = False
+    while True:
+        line_bytes = raw_fp.readline()
+        if not line_bytes:
+            raise ValueError("Unexpected EOF while reading PLY header.")
+        line = line_bytes.decode("ascii", errors="replace").strip()
+        if line == "end_header":
+            break
+        parts = line.split()
+        if not parts:
+            continue
+        if parts[0] == "format" and len(parts) >= 2:
+            fmt = parts[1]
+        elif parts[0] == "element" and len(parts) >= 3:
+            in_vertex = parts[1] == "vertex"
+            if in_vertex:
+                count = int(parts[2])
+        elif parts[0] == "property" and in_vertex and len(parts) >= 3:
+            if parts[1] == "list":
+                raise ValueError("List properties unsupported in vertex PLY.")
+            props.append((parts[2], parts[1]))
+    if fmt != "binary_little_endian":
+        raise ValueError(f"Unsupported PLY format: {fmt!r}.")
+    if count < 0 or not props:
+        raise ValueError("PLY header is missing vertex element/properties.")
+    return count, props, fmt
+
+
+def _extract_colors_and_alpha(
+    verts: np.ndarray, names: set[str]
+) -> tuple[np.ndarray, np.ndarray]:
+    n = int(verts.shape[0])
+    if {"f_dc_0", "f_dc_1", "f_dc_2"} <= names:
+        dc = np.column_stack(
+            [verts["f_dc_0"], verts["f_dc_1"], verts["f_dc_2"]]
+        ).astype(np.float32)
+        rgb_srgb = np.clip(0.5 + SH_C0 * dc, 0.0, 1.0)
+        rgb_lin = srgb_to_linear(rgb_srgb)
+    elif {"red", "green", "blue"} <= names:
+        rgb_raw = np.column_stack(
+            [verts["red"], verts["green"], verts["blue"]]
+        ).astype(np.float32)
+        if float(rgb_raw.max(initial=0.0)) > 1.0:
+            rgb_raw = rgb_raw / 255.0
+        rgb_lin = srgb_to_linear(rgb_raw)
+    else:
+        rgb_lin = np.full((n, 3), 0.7, dtype=np.float32)
+
+    if "opacity" in names:
+        op = np.clip(verts["opacity"].astype(np.float32), -20.0, 20.0)
+        alpha = (1.0 / (1.0 + np.exp(-op))).astype(np.float32)
+    else:
+        alpha = np.ones((n,), dtype=np.float32)
+    return rgb_lin, alpha
+
+
+def _extract_radii(verts: np.ndarray, names: set[str]) -> np.ndarray:
+    n = int(verts.shape[0])
+    if {"scale_0", "scale_1", "scale_2"} <= names:
+        log_mean = (
+            verts["scale_0"].astype(np.float32)
+            + verts["scale_1"].astype(np.float32)
+            + verts["scale_2"].astype(np.float32)
+        ) / 3.0
+        radii = np.exp(np.clip(log_mean, -10.0, 2.0))
+        return np.clip(radii, 0.002, 0.25).astype(np.float32)
+    return np.full((n,), 0.015, dtype=np.float32)
+
+
+def parse_3dgs_ply_to_blender_arrays(
+    ply_path: Path,
+    max_splats: int = 400_000,
+    min_opacity: float = 0.05,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Load binary little-endian 3DGS PLY into Blender-space NumPy arrays.
+
+    Returns ``(positions_b, colors_linear_rgba, radii_m)`` in ``float32``.
+    """
+    with ply_path.open("rb") as fp:
+        count, props, _ = _parse_ply_header(fp)
+        dtype = np.dtype(
+            [(name, _PLY_DTYPE_MAP[ptype]) for name, ptype in props]
+        )
+        raw = fp.read(count * dtype.itemsize)
+    if len(raw) < count * dtype.itemsize:
+        raise ValueError(f"Truncated PLY vertex data in {ply_path}.")
+    verts = np.frombuffer(raw, dtype=dtype, count=count)
+    names = {name for name, _ in props}
+    if not {"x", "y", "z"} <= names:
+        raise ValueError(f"PLY missing x/y/z coordinates: {ply_path}.")
+
+    pos_cv = np.column_stack(
+        [verts["x"], verts["y"], verts["z"]]
+    ).astype(np.float32)
+    rgb_lin, alpha = _extract_colors_and_alpha(verts, names)
+    radii = _extract_radii(verts, names)
+
+    keep = (
+        np.isfinite(pos_cv).all(axis=1)
+        & np.isfinite(alpha)
+        & (alpha >= float(min_opacity))
+    )
+    pos_cv = pos_cv[keep]
+    rgb_lin = rgb_lin[keep]
+    alpha = alpha[keep]
+    radii = radii[keep]
+
+    if max_splats > 0 and pos_cv.shape[0] > max_splats:
+        score = alpha * radii
+        idx = np.argpartition(score, -max_splats)[-max_splats:]
+        pos_cv = pos_cv[idx]
+        rgb_lin = rgb_lin[idx]
+        alpha = alpha[idx]
+        radii = radii[idx]
+
+    # OpenCV (x, y, z) -> Blender (x, z, -y)
+    pos_b = np.empty_like(pos_cv)
+    pos_b[:, 0] = pos_cv[:, 0]
+    pos_b[:, 1] = pos_cv[:, 2]
+    pos_b[:, 2] = -pos_cv[:, 1]
+    rgba = np.column_stack([rgb_lin, alpha]).astype(np.float32)
+    return pos_b, rgba, radii
+
+
+# ---------------------------------------------------------------------------
+# Blender scene builder (imports bpy/mathutils lazily inside functions)
+# ---------------------------------------------------------------------------
+
+
+def parse_blender_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse arguments passed after ``--`` on the Blender command line."""
+    raw_argv = list(sys.argv if argv is None else argv)
+    script_args = raw_argv[raw_argv.index("--") + 1 :] if "--" in raw_argv else []
+    parser = argparse.ArgumentParser(prog="open_in_blender.py")
+    parser.add_argument("--scene-dir", type=str, default="")
+    parser.add_argument("--save-blend", type=str, default="")
+    parser.add_argument(
+        "--shading", choices=("unlit", "lit"), default=DEFAULT_SHADING
+    )
+    parser.add_argument("--max-splats", type=int, default=DEFAULT_MAX_SPLATS)
+    parser.add_argument(
+        "--no-splats", action="store_true", default=not DEFAULT_INCLUDE_SPLATS
+    )
+    parser.add_argument(
+        "--include-fused", action="store_true", default=DEFAULT_INCLUDE_FUSED
+    )
+    parser.add_argument(
+        "--splat-mode",
+        choices=("auto", "points", "kiri", "none"),
+        default=DEFAULT_SPLAT_MODE,
+    )
+    parser.add_argument(
+        "--keep-scene", action="store_true", default=not DEFAULT_CLEAR_SCENE
+    )
+    return parser.parse_args(script_args)
+
+
+def resolve_hybrid_dir(cli_dir: str) -> Path:
+    """Resolve hybrid bundle directory from CLI arg, sibling dir, or default."""
+    if cli_dir:
+        candidate = Path(cli_dir).expanduser().resolve()
+        if (candidate / "scene.json").is_file():
+            return candidate
+        raise FileNotFoundError(f"scene.json not found in {candidate}")
+    try:
+        sibling = Path(__file__).resolve().parent
+        if (sibling / "scene.json").is_file():
+            return sibling
+    except NameError:
+        pass
+    if DEFAULT_HYBRID_DIR:
+        fallback = Path(DEFAULT_HYBRID_DIR).expanduser().resolve()
+        if (fallback / "scene.json").is_file():
+            return fallback
+        raise FileNotFoundError(f"scene.json not found in {fallback}")
+    raise FileNotFoundError("Could not locate hybrid scene.json directory.")
+
+
+def _entry_display_mode(entry: dict[str, Any]) -> str:
+    raw = entry.get("display")
+    if isinstance(raw, str) and raw.lower() in ("mesh", "splat", "off"):
+        return raw.lower()
+    if entry.get("visible") is False:
+        return "off"
+    return "mesh"
+
+
+def _make_collection(name: str, parent: Any) -> Any:
+    import bpy
+
+    coll = bpy.data.collections.new(name)
+    parent.children.link(coll)
+    return coll
+
+
+def _move_to_collection(obj: Any, coll: Any) -> None:
+    for old in list(obj.users_collection):
+        old.objects.unlink(obj)
+    coll.objects.link(obj)
+
+
+def _rewire_material_lit(mat: Any) -> None:
+    if not mat or not mat.use_nodes or mat.node_tree is None:
+        return
+    nt = mat.node_tree
+    tex_node = next(
+        (n for n in nt.nodes if n.type == "TEX_IMAGE" and n.image is not None),
+        None,
+    )
+    out_node = next((n for n in nt.nodes if n.type == "OUTPUT_MATERIAL"), None)
+    if tex_node is None or out_node is None:
+        return
+    bsdf = next((n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"), None)
+    if bsdf is None:
+        bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+    nt.links.new(tex_node.outputs["Color"], bsdf.inputs["Base Color"])
+    if "Roughness" in bsdf.inputs:
+        bsdf.inputs["Roughness"].default_value = 0.85
+    if "Metallic" in bsdf.inputs:
+        bsdf.inputs["Metallic"].default_value = 0.0
+    if "Specular IOR Level" in bsdf.inputs:
+        bsdf.inputs["Specular IOR Level"].default_value = 0.25
+    elif "Specular" in bsdf.inputs:
+        bsdf.inputs["Specular"].default_value = 0.25
+    nt.links.new(bsdf.outputs["BSDF"], out_node.inputs["Surface"])
+
+
+def _apply_shading_to_objects(objs: list[Any], shading: str) -> None:
+    if shading != "lit":
+        return
+    seen_mats: set[int] = set()
+    for obj in objs:
+        if obj.type != "MESH" or obj.data is None:
+            continue
+        for mat in obj.data.materials:
+            if mat is None or id(mat) in seen_mats:
+                continue
+            seen_mats.add(id(mat))
+            _rewire_material_lit(mat)
+
+
+def _import_glb_diff(filepath: Path) -> list[Any]:
+    import bpy
+
+    before = set(bpy.data.objects)
+    bpy.ops.import_scene.gltf(filepath=str(filepath))
+    return [obj for obj in bpy.data.objects if obj not in before]
+
+
+def _clear_default_scene() -> None:
+    import bpy
+
+    for obj in list(bpy.data.objects):
+        bpy.data.objects.remove(obj, do_unlink=True)
+    for mesh in list(bpy.data.meshes):
+        bpy.data.meshes.remove(mesh, do_unlink=True)
+    for mat in list(bpy.data.materials):
+        bpy.data.materials.remove(mat, do_unlink=True)
+
+
+def _get_or_create_splat_material() -> Any:
+    import bpy
+
+    name = "SplatStudio_SplatMat"
+    existing = bpy.data.materials.get(name)
+    if existing is not None:
+        return existing
+    mat = bpy.data.materials.new(name=name)
+    mat.use_nodes = True
+    nt = mat.node_tree
+    nt.nodes.clear()
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    emit = nt.nodes.new("ShaderNodeEmission")
+    attr = nt.nodes.new("ShaderNodeAttribute")
+    attr.attribute_name = "Col"
+    nt.links.new(attr.outputs["Color"], emit.inputs["Color"])
+    nt.links.new(emit.outputs["Emission"], out.inputs["Surface"])
+    return mat
+
+
+def _get_or_create_point_splat_nodes() -> Any:
+    import bpy
+
+    name = "SplatStudio_PointSplats"
+    existing = bpy.data.node_groups.get(name)
+    if existing is not None:
+        return existing
+    ng = bpy.data.node_groups.new(name=name, type="GeometryNodeTree")
+    if hasattr(ng, "interface"):
+        ng.interface.new_socket(
+            name="Geometry", in_out="INPUT", socket_type="NodeSocketGeometry"
+        )
+        rad_sock = ng.interface.new_socket(
+            name="Radius Scale", in_out="INPUT", socket_type="NodeSocketFloat"
+        )
+        rad_sock.default_value = 1.0
+        ng.interface.new_socket(
+            name="Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry"
+        )
+    else:
+        ng.inputs.new("NodeSocketGeometry", "Geometry")
+        rad_in = ng.inputs.new("NodeSocketFloat", "Radius Scale")
+        rad_in.default_value = 1.0
+        ng.outputs.new("NodeSocketGeometry", "Geometry")
+
+    nodes = ng.nodes
+    links = ng.links
+    n_in = nodes.new("NodeGroupInput")
+    n_out = nodes.new("NodeGroupOutput")
+    n_attr = nodes.new("GeometryNodeInputNamedAttribute")
+    n_attr.data_type = "FLOAT"
+    n_attr.inputs["Name"].default_value = "splat_radius"
+    n_mul = nodes.new("ShaderNodeMath")
+    n_mul.operation = "MULTIPLY"
+    n_m2p = nodes.new("GeometryNodeMeshToPoints")
+    n_set_mat = nodes.new("GeometryNodeSetMaterial")
+    n_set_mat.inputs["Material"].default_value = _get_or_create_splat_material()
+
+    links.new(n_in.outputs["Geometry"], n_m2p.inputs["Mesh"])
+    links.new(n_attr.outputs["Attribute"], n_mul.inputs[0])
+    links.new(n_in.outputs["Radius Scale"], n_mul.inputs[1])
+    links.new(n_mul.outputs["Value"], n_m2p.inputs["Radius"])
+    links.new(n_m2p.outputs["Points"], n_set_mat.inputs["Geometry"])
+    links.new(n_set_mat.outputs["Geometry"], n_out.inputs["Geometry"])
+    return ng
+
+
+def _try_kiri_import(ply_path: Path, coll: Any) -> Any | None:
+    import bpy
+
+    op_group = getattr(bpy.ops, "sna", None)
+    if op_group is None:
+        return None
+    for op_name in ("import_3dgs", "import_ply_3dgs"):
+        op = getattr(op_group, op_name, None)
+        if op is None:
+            continue
+        before = set(bpy.data.objects)
+        try:
+            op(filepath=str(ply_path))
+        except Exception:
+            return None
+        new_objs = [o for o in bpy.data.objects if o not in before]
+        if not new_objs:
+            continue
+        for obj in new_objs:
+            _move_to_collection(obj, coll)
+            obj.rotation_euler = (-math.pi * 0.5, 0.0, 0.0)
+            obj["splat_ply_path"] = str(ply_path)
+            obj["splat_opencv_rotation_deg"] = [-90.0, 0.0, 0.0]
+        return new_objs[0]
+    return None
+
+
+def import_splat_ply(
+    ply_path: Path,
+    name: str,
+    coll: Any,
+    args: argparse.Namespace,
+    hidden: bool = False,
+) -> Any | None:
+    """Import a 3DGS PLY via KIRI add-on (if available) or native points."""
+    import bpy
+
+    if args.splat_mode == "none" or not ply_path.is_file():
+        return None
+    if args.splat_mode in ("auto", "kiri"):
+        kiri_obj = _try_kiri_import(ply_path, coll)
+        if kiri_obj is not None:
+            kiri_obj.name = name
+            kiri_obj.hide_viewport = hidden
+            kiri_obj.hide_render = hidden
+            return kiri_obj
+        if args.splat_mode == "kiri":
+            print(f"[splat-studio] KIRI add-on not found for {ply_path}")
+            return None
+
+    pos_b, rgba, radii = parse_3dgs_ply_to_blender_arrays(
+        ply_path, max_splats=int(args.max_splats)
+    )
+    if pos_b.shape[0] == 0:
+        return None
+
+    mesh = bpy.data.meshes.new(name)
+    mesh.vertices.add(int(pos_b.shape[0]))
+    mesh.vertices.foreach_set("co", pos_b.ravel())
+    mesh.update()
+
+    col_attr = mesh.color_attributes.new(
+        name="Col", type="FLOAT_COLOR", domain="POINT"
+    )
+    col_attr.data.foreach_set("color", rgba.ravel())
+
+    rad_attr = mesh.attributes.new(
+        name="splat_radius", type="FLOAT", domain="POINT"
+    )
+    rad_attr.data.foreach_set("value", radii)
+
+    obj = bpy.data.objects.new(name, mesh)
+    obj["splat_ply_path"] = str(ply_path)
+    obj["splat_opencv_rotation_deg"] = [-90.0, 0.0, 0.0]
+    coll.objects.link(obj)
+
+    mod = obj.modifiers.new(name="SplatPoints", type="NODES")
+    mod.node_group = _get_or_create_point_splat_nodes()
+    obj.hide_viewport = hidden
+    obj.hide_render = hidden
+    return obj
+
+
+def import_glb_objects(
+    manifest: dict[str, Any],
+    hybrid_dir: Path,
+    colls: dict[str, Any],
+    args: argparse.Namespace,
+) -> None:
+    """Import unique GLB objects (and splat fallbacks when selected)."""
+    import bpy
+
+    for entry in manifest.get("objects", []):
+        if not isinstance(entry, dict):
+            continue
+        obj_id = str(entry.get("id", "object"))
+        mode = _entry_display_mode(entry)
+        glb_rel = entry.get("glb_file")
+        if glb_rel:
+            glb_path = hybrid_dir / str(glb_rel)
+            if glb_path.is_file():
+                imported = _import_glb_diff(glb_path)
+                _apply_shading_to_objects(imported, args.shading)
+                parent = bpy.data.objects.new(obj_id, None)
+                colls["objects"].objects.link(parent)
+                parent["hybrid_id"] = obj_id
+                parent["hybrid_label"] = str(entry.get("label", "object"))
+                parent["hybrid_display"] = mode
+                hidden = mode != "mesh"
+                parent.hide_viewport = hidden
+                parent.hide_render = hidden
+                for child in imported:
+                    _move_to_collection(child, colls["objects"])
+                    if child.parent is None:
+                        child.parent = parent
+                    child.hide_viewport = hidden
+                    child.hide_render = hidden
+        splat_rel = entry.get("splat_file")
+        if not args.no_splats and mode == "splat" and splat_rel:
+            import_splat_ply(
+                hybrid_dir / str(splat_rel),
+                f"{obj_id}_splat",
+                colls["splats"],
+                args,
+                hidden=False,
+            )
+
+
+def import_instanced_props(
+    manifest: dict[str, Any],
+    hybrid_dir: Path,
+    colls: dict[str, Any],
+    args: argparse.Namespace,
+) -> None:
+    """Import unique hero GLBs once and place linked duplicates."""
+    import bpy
+
+    hero_templates: dict[str, list[Any]] = {}
+    for entry in manifest.get("instances", []):
+        if not isinstance(entry, dict):
+            continue
+        hero_rel = entry.get("hero_glb")
+        if not hero_rel:
+            continue
+        hero_key = str(hero_rel)
+        if hero_key not in hero_templates:
+            hero_path = hybrid_dir / hero_key
+            if not hero_path.is_file():
+                hero_templates[hero_key] = []
+                continue
+            imported = _import_glb_diff(hero_path)
+            _apply_shading_to_objects(imported, args.shading)
+            for tmpl in imported:
+                for old in list(tmpl.users_collection):
+                    old.objects.unlink(tmpl)
+            hero_templates[hero_key] = imported
+
+        templates = hero_templates.get(hero_key, [])
+        if not templates:
+            continue
+        inst_id = str(entry.get("id", "instance"))
+        mode = _entry_display_mode(entry)
+        loc_b, scale_b, euler_b = instance_transform_to_blender(
+            entry.get("position_gltf", [0.0, 0.0, -20.0]),
+            entry.get("scale", [1.0, 1.0, 1.0]),
+            float(entry.get("rotation_y", 0.0) or 0.0),
+        )
+        parent = bpy.data.objects.new(inst_id, None)
+        parent.location = loc_b
+        parent.scale = scale_b
+        parent.rotation_euler = euler_b
+        parent["hybrid_id"] = inst_id
+        parent["hybrid_label"] = str(entry.get("label", "prop"))
+        parent["hybrid_display"] = mode
+        colls["instances"].objects.link(parent)
+        hidden = mode != "mesh"
+        parent.hide_viewport = hidden
+        parent.hide_render = hidden
+        for tmpl in templates:
+            dup = tmpl.copy()
+            dup.hide_viewport = hidden
+            dup.hide_render = hidden
+            colls["instances"].objects.link(dup)
+            dup.parent = parent
+
+    # Remove orphan template objects not linked into any scene collection.
+    for templates in hero_templates.values():
+        for tmpl in templates:
+            if not tmpl.users_collection:
+                bpy.data.objects.remove(tmpl, do_unlink=True)
+
+
+def _sample_camera_keyframes(
+    effects: dict[str, Any],
+) -> tuple[list[dict[str, Any]], float, str]:
+    cam_motion = effects.get("camera_motion")
+    if not isinstance(cam_motion, dict):
+        return [], float(effects.get("loop_duration_s", 4.0) or 4.0), "one_way"
+    if str(cam_motion.get("mode", "preset")) != "custom_path":
+        return [], float(effects.get("loop_duration_s", 4.0) or 4.0), "one_way"
+    kfs = cam_motion.get("keyframes")
+    if not isinstance(kfs, list) or len(kfs) < 2:
+        return [], float(effects.get("loop_duration_s", 4.0) or 4.0), "one_way"
+    valid = [k for k in kfs if isinstance(k, dict)]
+    dur = max(0.5, float(effects.get("loop_duration_s", 4.0) or 4.0))
+    loop_mode = str(cam_motion.get("loop_mode", "ping_pong"))
+    return valid, dur, loop_mode
+
+
+def setup_camera_and_animation(
+    manifest: dict[str, Any],
+    effects: dict[str, Any],
+    coll: Any,
+) -> None:
+    """Create matched Blender camera, pivot empty, and optional keyframes."""
+    import bpy
+    from mathutils import Vector
+
+    cam_meta = manifest.get("camera") or {}
+    fov_y_deg = float(cam_meta.get("fov_y_deg", 45.0) or 45.0)
+    focal_px = cam_meta.get("focal_px")
+    image_hw = cam_meta.get("image_hw")
+    pivot_depth_m = float(cam_meta.get("pivot_depth_m", 20.0) or 20.0)
+
+    scene = bpy.context.scene
+    if isinstance(image_hw, list) and len(image_hw) == 2:
+        scene.render.resolution_y = max(1, int(image_hw[0]))
+        scene.render.resolution_x = max(1, int(image_hw[1]))
+    scene.render.resolution_percentage = 100
+    scene.render.fps = 30
+
+    cam_data = bpy.data.cameras.new("SplatStudio_Camera")
+    cam_data.sensor_fit = "VERTICAL"
+    cam_data.sensor_height = 24.0
+    cam_data.lens = compute_camera_lens_mm(
+        float(focal_px) if focal_px is not None else None,
+        image_hw,
+        fov_y_deg,
+        24.0,
+    )
+    cam_data.clip_start = 0.05
+    cam_data.clip_end = max(1000.0, pivot_depth_m * 50.0)
+
+    cam_obj = bpy.data.objects.new("SplatStudio_Camera", cam_data)
+    cam_obj.location = (0.0, 0.0, 0.0)
+    cam_obj.rotation_euler = (math.pi * 0.5, 0.0, 0.0)
+    coll.objects.link(cam_obj)
+    scene.camera = cam_obj
+
+    pivot = bpy.data.objects.new("Camera_Pivot", None)
+    pivot.location = (0.0, pivot_depth_m, 0.0)
+    coll.objects.link(pivot)
+
+    kfs, dur_s, loop_mode = _sample_camera_keyframes(effects)
+    if len(kfs) < 2:
+        return
+    seq = list(kfs)
+    if loop_mode == "ping_pong" and len(seq) > 2:
+        seq = seq + list(reversed(seq[1:-1]))
+    elif loop_mode == "closed":
+        seq = seq + [seq[0]]
+
+    total_frames = max(2, round(dur_s * 30.0))
+    scene.frame_start = 1
+    scene.frame_end = total_frames
+    step = float(total_frames - 1) / float(max(1, len(seq) - 1))
+    for idx, kf in enumerate(seq):
+        frame = int(round(1.0 + idx * step))
+        pos_b = Vector(gltf_to_blender(kf.get("position", [0.0, 0.0, 0.0])))
+        tgt_b = Vector(gltf_to_blender(kf.get("target", [0.0, 0.0, -20.0])))
+        direction = tgt_b - pos_b
+        cam_obj.location = pos_b
+        if direction.length > 1e-6:
+            cam_obj.rotation_euler = direction.to_track_quat(
+                "-Z", "Y"
+            ).to_euler()
+        kf_fov = float(kf.get("fov", fov_y_deg) or fov_y_deg)
+        cam_data.lens = compute_camera_lens_mm(None, None, kf_fov, 24.0)
+        cam_obj.keyframe_insert(data_path="location", frame=frame)
+        cam_obj.keyframe_insert(data_path="rotation_euler", frame=frame)
+        cam_data.keyframe_insert(data_path="lens", frame=frame)
+
+
+def setup_lights(effects: dict[str, Any], coll: Any) -> None:
+    """Create Blender POINT/SPOT lights from ``effects.json``."""
+    import bpy
+    from mathutils import Vector
+
+    raw_lights = effects.get("lights")
+    if not isinstance(raw_lights, list):
+        return
+    boost = float(effects.get("light_boost", 1.0) or 1.0)
+    for idx, item in enumerate(raw_lights):
+        if not isinstance(item, dict):
+            continue
+        lid = str(item.get("id", f"light_{idx:02d}"))
+        is_spot = bool(item.get("cone", False))
+        ldata = bpy.data.lights.new(
+            name=lid, type="SPOT" if is_spot else "POINT"
+        )
+        col = item.get("color_rgb", [1.0, 0.85, 0.65])
+        ldata.color = (float(col[0]), float(col[1]), float(col[2]))
+        intensity = max(0.0, float(item.get("intensity", 1.0) or 1.0))
+        radius_m = max(0.05, float(item.get("radius_m", 0.8) or 0.8))
+        ldata.energy = intensity * boost * 40.0
+        ldata.shadow_soft_size = max(0.05, radius_m * 0.25)
+
+        lobj = bpy.data.objects.new(lid, ldata)
+        lobj.location = cv_to_blender(item.get("position_cv", [0.0, 0.0, 10.0]))
+        if is_spot:
+            cone_rad = float(item.get("cone_angle_rad", 0.35) or 0.35)
+            ldata.spot_size = min(math.pi, max(0.05, 2.0 * cone_rad))
+            ldata.spot_blend = 0.45
+            dir_b = Vector(compute_beam_direction_blender(item))
+            if dir_b.length > 1e-6:
+                lobj.rotation_euler = dir_b.to_track_quat("-Z", "Y").to_euler()
+        enabled = bool(item.get("enabled", True))
+        lobj.hide_viewport = not enabled
+        lobj.hide_render = not enabled
+        coll.objects.link(lobj)
+
+
+def configure_viewport_and_save(args: argparse.Namespace) -> None:
+    """Set dark world background, viewport shading, and optionally save."""
+    import bpy
+
+    scene = bpy.context.scene
+    if scene.world is None:
+        scene.world = bpy.data.worlds.new("SplatStudio_World")
+    scene.world.use_nodes = True
+    bg = next(
+        (n for n in scene.world.node_tree.nodes if n.type == "BACKGROUND"),
+        None,
+    )
+    if bg is not None:
+        bg.inputs[0].default_value = (0.03, 0.035, 0.045, 1.0)
+        bg.inputs[1].default_value = 0.6
+
+    if not bpy.app.background and bpy.context.window_manager is not None:
+        for window in bpy.context.window_manager.windows:
+            for area in window.screen.areas:
+                if area.type != "VIEW_3D":
+                    continue
+                for space in area.spaces:
+                    if space.type != "VIEW_3D":
+                        continue
+                    space.shading.type = "MATERIAL"
+                    space.region_3d.view_perspective = "CAMERA"
+
+    if args.save_blend:
+        target = Path(args.save_blend).expanduser().resolve()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            bpy.ops.file.pack_all()
+        except Exception as exc:
+            print(f"[splat-studio] pack_all skipped: {exc}")
+        bpy.ops.wm.save_as_mainfile(filepath=str(target))
+        print(f"[splat-studio] Saved {target}")
+
+
+def build_scene(args: argparse.Namespace) -> None:
+    """Load ``scene.json`` + optional ``effects.json`` into Blender."""
+    import bpy
+
+    hybrid_dir = resolve_hybrid_dir(args.scene_dir)
+    manifest_path = hybrid_dir / "scene.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    fx_path = hybrid_dir / "effects.json"
+    effects: dict[str, Any] = {}
+    if fx_path.is_file():
+        loaded = json.loads(fx_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            effects = loaded
+
+    if not args.keep_scene:
+        _clear_default_scene()
+
+    root_coll = _make_collection(
+        "SplatStudio_Hybrid", bpy.context.scene.collection
+    )
+    colls = {
+        "camera": _make_collection("Camera", root_coll),
+        "objects": _make_collection("Objects", root_coll),
+        "instances": _make_collection("Instances", root_coll),
+        "splats": _make_collection("Splats", root_coll),
+        "lights": _make_collection("Lights", root_coll),
+    }
+
+    setup_camera_and_animation(manifest, effects, colls["camera"])
+    import_glb_objects(manifest, hybrid_dir, colls, args)
+    import_instanced_props(manifest, hybrid_dir, colls, args)
+    setup_lights(effects, colls["lights"])
+
+    if not args.no_splats:
+        street_rel = manifest.get("street_ply")
+        if street_rel:
+            import_splat_ply(
+                hybrid_dir / str(street_rel),
+                "street_3dgs",
+                colls["splats"],
+                args,
+                hidden=False,
+            )
+        fused_rel = manifest.get("fused_ply")
+        if args.include_fused and fused_rel:
+            import_splat_ply(
+                hybrid_dir / str(fused_rel),
+                "fused_3dgs",
+                colls["splats"],
+                args,
+                hidden=True,
+            )
+
+    configure_viewport_and_save(args)
+    print(f"[splat-studio] Loaded hybrid scene from {hybrid_dir}")
+
+
+if __name__ == "__main__":
+    build_scene(parse_blender_cli_args())

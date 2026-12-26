@@ -6,6 +6,7 @@ import {
   Cpu,
   Crosshair,
   Eraser,
+  ExternalLink,
   ImageDown,
   Layers3,
   Loader2,
@@ -54,6 +55,9 @@ function HybridInspector({ studio }) {
     (o) => o.source === "prompt" || o.isInstance,
   );
   const effectsBusy = Boolean(hybridState.effectsBusyTask);
+  const blenderAvailable = Boolean(server?.blender_available);
+  const blenderStandalone = Boolean(server?.standalone);
+  const blenderBusy = hybridState.effectsBusyTask === "blender";
 
   return (
     <div className="flex flex-1 flex-col gap-2 overflow-hidden">
@@ -478,6 +482,77 @@ function HybridInspector({ studio }) {
             )}
           </div>
         )}
+
+        {/* Blender Export */}
+        <div className="flex flex-col gap-1.5 border-t border-[var(--studio-border)] pt-2">
+          <div className="flex items-center justify-between">
+            <span className="dock-label">Blender</span>
+            <span className="text-[9.5px] text-[var(--studio-muted)]">
+              {blenderStandalone
+                ? "CLI only"
+                : blenderAvailable
+                  ? "Detected"
+                  : "Script mode"}
+            </span>
+          </div>
+          <button
+            type="button"
+            disabled={effectsBusy || blenderStandalone}
+            title={
+              blenderStandalone
+                ? "Run python -m splat_studio.scene_objects.blender_export <hybrid_dir>"
+                : blenderAvailable
+                  ? `Launch ${server?.blender_path || "Blender"} with this hybrid scene`
+                  : "Blender not detected locally — downloads open_in_blender.py"
+            }
+            onClick={() => hybridActions.exportToBlender("auto")}
+            className="flex h-7 w-full items-center justify-center gap-1.5 rounded border border-[var(--accent-border)] bg-[var(--accent-soft)] text-[11px] font-medium text-[var(--accent)] transition-opacity hover:opacity-90 disabled:opacity-45"
+          >
+            {blenderBusy ? (
+              <Loader2 className="size-3 animate-spin" />
+            ) : (
+              <ExternalLink className="size-3" />
+            )}
+            Open in Blender
+          </button>
+          <div className="grid grid-cols-3 gap-1">
+            <button
+              type="button"
+              disabled={effectsBusy || blenderStandalone}
+              title="Download standalone open_in_blender.py importer script"
+              onClick={() => hybridActions.exportToBlender("script")}
+              className="h-6 rounded border border-[var(--studio-border)] bg-[var(--studio-elevated)] text-[10px] font-medium text-[var(--studio-text)] hover:border-[var(--studio-border-strong)] disabled:opacity-45"
+            >
+              .py Script
+            </button>
+            <button
+              type="button"
+              disabled={effectsBusy || blenderStandalone || !blenderAvailable}
+              title={
+                blenderAvailable
+                  ? "Build hybrid_scene.blend headlessly and download"
+                  : "Requires local Blender (set SPLAT_BLENDER_BIN)"
+              }
+              onClick={() => hybridActions.exportToBlender("build_blend")}
+              className="h-6 rounded border border-[var(--studio-border)] bg-[var(--studio-elevated)] text-[10px] font-medium text-[var(--studio-text)] hover:border-[var(--studio-border-strong)] disabled:opacity-45"
+            >
+              .blend
+            </button>
+            <button
+              type="button"
+              disabled={
+                effectsBusy ||
+                blenderStandalone ||
+                hybridState.objects.length === 0
+              }
+              title="Export all visible meshes & instances as one hybrid_meshes.glb"
+              onClick={() => hybridActions.exportToBlender("glb")}
+              className="h-6 rounded border border-[var(--studio-border)] bg-[var(--studio-elevated)] text-[10px] font-medium text-[var(--studio-text)] hover:border-[var(--studio-border-strong)] disabled:opacity-45"
+            >
+              Meshes .glb
+            </button>
+          </div>
+        </div>
       </div>
         </div>
       )}

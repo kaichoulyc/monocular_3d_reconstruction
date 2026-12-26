@@ -21,6 +21,7 @@ import {
   deleteJob,
   exportFocusImageJson,
   exportFocusImageMultipart,
+  exportSceneToBlender,
   fetchAutosaveFolder,
   fetchAutosaves,
   fetchExampleManifest,
@@ -28,6 +29,9 @@ import {
   fetchMaskBlob,
   fetchSceneEffects,
   fetchStatus,
+  getBlenderBlendUrl,
+  getBlenderGlbUrl,
+  getBlenderScriptUrl,
   importSplatFile,
   patchPropsVisibility,
   predictSamPoints,
@@ -263,6 +267,9 @@ export function useStudioStore() {
     sam3d_detail: null,
     sam3_available: false,
     sam3_detail: null,
+    blender_available: false,
+    blender_path: null,
+    blender_detail: null,
   });
   const [autosaves, setAutosaves] = useState({
     enabled: false,
@@ -2666,6 +2673,86 @@ export function useStudioStore() {
       },
       exportHybridLoopMp4: () => {
         void downloadVideo();
+      },
+      exportToBlender: async (requestedAction = "auto") => {
+        const ref = resolveCurrentSceneRef();
+        if (!ref) {
+          setHybridState((prev) => ({
+            ...prev,
+            status:
+              "Standalone mode: run `uv run --no-sync python -m splat_studio.scene_objects.blender_export <hybrid_dir>`",
+            statusError: false,
+          }));
+          return;
+        }
+        const action =
+          requestedAction === "auto"
+            ? serverRef.current.blender_available
+              ? "launch"
+              : "script"
+            : requestedAction;
+        const shading = hybridEngineRef.current?.state?.shading || "unlit";
+        const triggerDownload = (url, filename) => {
+          const link = document.createElement("a");
+          link.href = url;
+          link.download = filename;
+          document.body.appendChild(link);
+          link.click();
+          link.remove();
+        };
+        setHybridState((prev) => ({
+          ...prev,
+          effectsBusyTask: "blender",
+          status:
+            action === "launch"
+              ? "Opening hybrid scene in Blender…"
+              : action === "build_blend"
+                ? "Building hybrid_scene.blend in Blender…"
+                : action === "glb"
+                  ? "Exporting combined hybrid_meshes.glb…"
+                  : "Generating open_in_blender.py…",
+          statusError: false,
+        }));
+        try {
+          await exportSceneToBlender(ref, { action, shading });
+          if (action === "launch") {
+            setHybridState((prev) => ({
+              ...prev,
+              status: "Opened hybrid scene in Blender",
+              statusError: false,
+            }));
+          } else if (action === "script") {
+            triggerDownload(getBlenderScriptUrl(ref), "open_in_blender.py");
+            setHybridState((prev) => ({
+              ...prev,
+              status:
+                "Downloaded open_in_blender.py — run in Blender or set SPLAT_BLENDER_BIN",
+              statusError: false,
+            }));
+          } else if (action === "build_blend") {
+            triggerDownload(getBlenderBlendUrl(ref), "hybrid_scene.blend");
+            setHybridState((prev) => ({
+              ...prev,
+              status: "Built & downloaded hybrid_scene.blend",
+              statusError: false,
+            }));
+          } else if (action === "glb") {
+            triggerDownload(getBlenderGlbUrl(ref), "hybrid_meshes.glb");
+            setHybridState((prev) => ({
+              ...prev,
+              status: "Exported combined hybrid_meshes.glb",
+              statusError: false,
+            }));
+          }
+        } catch (err) {
+          setHybridState((prev) => ({
+            ...prev,
+            status: `Blender export failed: ${err.message}`,
+            statusError: true,
+          }));
+        } finally {
+          setHybridState((prev) => ({ ...prev, effectsBusyTask: null }));
+        }
       },
     }),
     [downloadVideo, queueVisibilityPersist, resolveCurrentSceneRef],
