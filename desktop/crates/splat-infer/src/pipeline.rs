@@ -7,14 +7,15 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use splat_core::{
-    align_moge_background, clean_foreground_edge_depth, compute_coverage, compute_tilt_border_pad,
-    decontaminate_edge_colors, dilate_inpaint_mask, dilate_mask_ellipse, erode_mask_ellipse,
-    gaussian_blur_sigma_f32, is_no_subject, lift_gaussians, merge_gaussians, moge_postprocess,
-    moge_preprocess, pack_budgeted_scene, pack_gaussians_to_spv1, pack_scene, pad_for_outpaint,
+    align_moge_background, clean_foreground_edge_depth, compute_coverage,
+    compute_edge_weight_from_depth_rgb, compute_tilt_border_pad, decontaminate_edge_colors,
+    dilate_inpaint_mask, dilate_mask_ellipse, erode_mask_ellipse, gaussian_blur_sigma_f32,
+    is_no_subject, lift_gaussians, merge_gaussians, moge_postprocess, moge_preprocess,
+    pack_budgeted_scene, pack_gaussians_to_spv1, pack_scene, pad_for_outpaint,
     pad_to_multiple_8_gray, pad_to_multiple_8_rgb, postprocess_mask, push_in_hole_bg_behind_fg,
     read_image, unpad_rgb, CoreError, Gaussians3D, GrayImage, LiftConfig, MaskF32, MaskSettings,
-    NormalMap, PackedScene, PointMap, RgbImage, Spv1Scene, DEFAULT_SPV1_LIMIT, FG_BUDGET_FRACTION,
-    MOGE_DEFAULT_TOKENS,
+    NormalMap, PackedScene, PointCloudData, PointCloudPoint, PointMap, RgbImage, Spv1Scene,
+    DEFAULT_SPV1_LIMIT, FG_BUDGET_FRACTION, MOGE_DEFAULT_TOKENS,
 };
 use splat_models::{ComputeDevice, ModelId, ModelStore};
 
@@ -26,6 +27,8 @@ use crate::session::{
 
 const BIREFNET_INPUT_SIZE: u32 = 1024;
 const MAX_INPAINT_DIM: u32 = 1536;
+const POINTCLOUD_MIN_EDGE: u32 = 256;
+const POINTCLOUD_MAX_EDGE: u32 = 1536;
 const IMAGENET_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
 const IMAGENET_STD: [f32; 3] = [0.229, 0.224, 0.225];
 
@@ -924,6 +927,47 @@ impl InferenceEngine {
         })
     }
 
+    /// Extract a single-pass MoGe-2 point cloud from an RGB image using local ONNX inference.
+    ///
+    /// Downscales images exceeding `max_edge` (clamped to `256..=1536`) preserving aspect ratio
+    /// and scales `focal_px` to keep EXIF horizontal FOV invariant. Reuses the engine's
+    /// `ModelEpPolicy` and GPU-to-CPU fallback path.
+    pub fn extract_moge2_point_cloud(
+        &self,
+        rgb: &RgbImage,
+        focal_px: f32,
+        max_edge: u32,
+        cancel: &AtomicBool,
+    ) -> Result<PointCloudData, InferError> {
+        check_cancel(cancel)?;
+        validate_rgb_image(rgb)?;
+        if !focal_px.is_finite() || focal_px <= 0.0 {
+            return Err(
+                CoreError::InvalidInput("focal_px must be finite and positive".into()).into(),
+            );
+        }
+
+        let work_rgb = resize_rgb_for_max_edge(rgb, max_edge);
+        let scaled_focal = focal_px * (work_rgb.width as f32 / rgb.width as f32);
+        let fov_x_deg = fov_x_from_focal(work_rgb.width, scaled_focal);
+
+        let mut device = self.initial_device();
+        let noop = |_ev: PipelineEvent| {};
+        let mut sess = Some(self.open_moge_session(&mut device, &noop, cancel)?);
+        let res = self.predict_moge_with_sess(
+            &mut sess,
+            work_rgb.as_ref(),
+            fov_x_deg,
+            &mut device,
+            &noop,
+            cancel,
+        );
+        drop(sess);
+        let (pts, nrm) = res?;
+        check_cancel(cancel)?;
+        build_point_cloud_from_moge_output(&pts, &nrm, work_rgb.as_ref(), scaled_focal)
+    }
+
     fn run_stage_with_fallback<T, F>(
         &self,
         model: ModelId,
@@ -1549,5 +1593,369 @@ fn unpack_lama_output(pred_nchw: &[f32], width: u32, height: u32) -> RgbImage {
         width,
         height,
         data,
+    }
+}
+
+/// Pack MoGe-2 camera-space points, normals, and RGB into a [`PointCloudData`] (`model_tag = 2`).
+///
+/// Filters non-finite and non-positive-depth pixels, computes silhouette `edge_weight` from
+/// depth discontinuities and RGB luminance gradients, and rejects clouds with no valid depths.
+pub fn build_point_cloud_from_moge_output(
+    pts: &PointMap,
+    nrm: &NormalMap,
+    rgb: &RgbImage,
+    focal_px: f32,
+) -> Result<PointCloudData, InferError> {
+    validate_rgb_image(rgb)?;
+    if !focal_px.is_finite() || focal_px <= 0.0 {
+        return Err(CoreError::InvalidInput("focal_px must be finite and positive".into()).into());
+    }
+    let width = rgb.width;
+    let height = rgb.height;
+    let pixels = (width as usize) * (height as usize);
+    if pts.width != width || pts.height != height || pts.xyz.len() != pixels {
+        return Err(CoreError::InvalidInput(format!(
+            "PointMap ({}x{}, {} elems) does not match RGB ({width}x{height})",
+            pts.width,
+            pts.height,
+            pts.xyz.len()
+        ))
+        .into());
+    }
+    if nrm.width != width || nrm.height != height || nrm.nrm.len() != pixels {
+        return Err(CoreError::InvalidInput(format!(
+            "NormalMap ({}x{}, {} elems) does not match RGB ({width}x{height})",
+            nrm.width,
+            nrm.height,
+            nrm.nrm.len()
+        ))
+        .into());
+    }
+
+    let mut depths = vec![0.0_f32; pixels];
+    let mut valid_count = 0usize;
+    for (i, p) in pts.xyz.iter().enumerate() {
+        if is_valid_point_xyz(*p) {
+            depths[i] = p[2];
+            valid_count += 1;
+        }
+    }
+    if valid_count == 0 {
+        return Err(CoreError::InvalidInput(
+            "MoGe-2 point cloud has no valid positive-depth points".into(),
+        )
+        .into());
+    }
+
+    let edge_weights = compute_edge_weight_from_depth_rgb(&depths, rgb);
+    let mut points = Vec::with_capacity(valid_count);
+    let mut valid_depths = Vec::with_capacity(valid_count);
+    for i in 0..pixels {
+        let p = pts.xyz[i];
+        if !is_valid_point_xyz(p) {
+            continue;
+        }
+        let base = i * 3;
+        valid_depths.push(p[2]);
+        points.push(PointCloudPoint {
+            pos: p,
+            rgb: [rgb.data[base], rgb.data[base + 1], rgb.data[base + 2]],
+            edge_weight: edge_weights[i],
+            normal: quantize_normal_i8(nrm.nrm[i]),
+        });
+    }
+
+    let center_depth_m = median_positive_depth(&mut valid_depths);
+    if !center_depth_m.is_finite() || center_depth_m <= 0.0 {
+        return Err(CoreError::InvalidInput(
+            "MoGe-2 point cloud median depth must be finite and positive".into(),
+        )
+        .into());
+    }
+
+    Ok(PointCloudData {
+        width,
+        height,
+        focal_px,
+        center_depth_m,
+        model_tag: 2,
+        flags: 0,
+        points,
+    })
+}
+
+fn validate_rgb_image(rgb: &RgbImage) -> Result<(), InferError> {
+    if rgb.width == 0 || rgb.height == 0 {
+        return Err(CoreError::InvalidInput("rgb image has zero dimensions".into()).into());
+    }
+    let expected = (rgb.width as usize)
+        .checked_mul(rgb.height as usize)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or_else(|| CoreError::InvalidInput("rgb image dimensions overflow".into()))?;
+    if rgb.data.len() != expected {
+        return Err(CoreError::InvalidInput(format!(
+            "rgb buffer length {} does not match {}x{}x3",
+            rgb.data.len(),
+            rgb.width,
+            rgb.height
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+fn resize_rgb_for_max_edge(rgb: &RgbImage, max_edge: u32) -> Cow<'_, RgbImage> {
+    let target_max = max_edge.clamp(POINTCLOUD_MIN_EDGE, POINTCLOUD_MAX_EDGE);
+    let src_max = rgb.width.max(rgb.height);
+    if src_max <= target_max {
+        return Cow::Borrowed(rgb);
+    }
+    let scale = f64::from(target_max) / f64::from(src_max);
+    let work_w = ((f64::from(rgb.width) * scale).round_ties_even() as u32).max(1);
+    let work_h = ((f64::from(rgb.height) * scale).round_ties_even() as u32).max(1);
+    Cow::Owned(resize_rgb_area(rgb, work_w, work_h))
+}
+
+fn is_valid_point_xyz(p: [f32; 3]) -> bool {
+    p[0].is_finite() && p[1].is_finite() && p[2].is_finite() && p[2] > 0.0
+}
+
+fn quantize_normal_i8(n: [f32; 3]) -> [i8; 3] {
+    if !n[0].is_finite() || !n[1].is_finite() || !n[2].is_finite() {
+        return [0, 0, 127];
+    }
+    let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+    if len <= 1e-6 {
+        return [0, 0, 127];
+    }
+    let inv = 1.0 / len;
+    [
+        (n[0] * inv * 127.0).clamp(-127.0, 127.0).round_ties_even() as i8,
+        (n[1] * inv * 127.0).clamp(-127.0, 127.0).round_ties_even() as i8,
+        (n[2] * inv * 127.0).clamp(-127.0, 127.0).round_ties_even() as i8,
+    ]
+}
+
+fn median_positive_depth(depths: &mut [f32]) -> f32 {
+    depths.sort_unstable_by(f32::total_cmp);
+    let mid = depths.len() / 2;
+    if depths.len().is_multiple_of(2) {
+        0.5 * (depths[mid - 1] + depths[mid])
+    } else {
+        depths[mid]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_build_moge2_point_cloud_filters_invalid_z_and_sets_model_tag_2() {
+        let rgb = RgbImage {
+            width: 2,
+            height: 2,
+            data: vec![
+                10, 20, 30, // (0,0) valid z=2.0
+                40, 50, 60, // (1,0) invalid z<=0
+                200, 210, 220, // (0,1) valid z=4.0
+                70, 80, 90, // (1,1) valid z=6.0
+            ],
+        };
+        let pts = PointMap {
+            width: 2,
+            height: 2,
+            xyz: vec![
+                [-0.5, -0.5, 2.0],
+                [0.0, 0.0, 0.0],
+                [-1.0, 1.0, 4.0],
+                [1.5, 1.5, 6.0],
+            ],
+        };
+        let nrm = NormalMap {
+            width: 2,
+            height: 2,
+            nrm: vec![
+                [0.0, 0.0, -1.0],
+                [f32::NAN, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 2.0, 0.0],
+            ],
+        };
+
+        let cloud = build_point_cloud_from_moge_output(&pts, &nrm, &rgb, 800.0).unwrap();
+        assert_eq!(cloud.model_tag, 2);
+        assert_eq!(cloud.width, 2);
+        assert_eq!(cloud.height, 2);
+        assert!((cloud.focal_px - 800.0).abs() < 1e-5);
+        assert!((cloud.center_depth_m - 4.0).abs() < 1e-5);
+        assert_eq!(cloud.points.len(), 3);
+        assert_eq!(cloud.points[0].pos, [-0.5, -0.5, 2.0]);
+        assert_eq!(cloud.points[0].rgb, [10, 20, 30]);
+        assert_eq!(cloud.points[0].normal, [0, 0, -127]);
+        // Neighboring invalid pixel (1,0) forces silhouette edge weight to 255.
+        assert_eq!(cloud.points[0].edge_weight, 255);
+        assert_eq!(cloud.points[1].pos, [-1.0, 1.0, 4.0]);
+        assert_eq!(cloud.points[1].normal, [127, 0, 0]);
+        assert_eq!(cloud.points[2].pos, [1.5, 1.5, 6.0]);
+        assert_eq!(cloud.points[2].normal, [0, 127, 0]);
+    }
+
+    #[test]
+    fn test_build_moge2_point_cloud_rejects_all_invalid_depths() {
+        let rgb = RgbImage {
+            width: 2,
+            height: 1,
+            data: vec![0; 6],
+        };
+        let pts = PointMap {
+            width: 2,
+            height: 1,
+            xyz: vec![[0.0, 0.0, -1.0], [f32::NAN, 0.0, 2.0]],
+        };
+        let nrm = NormalMap {
+            width: 2,
+            height: 1,
+            nrm: vec![[0.0, 0.0, 1.0]; 2],
+        };
+
+        assert!(build_point_cloud_from_moge_output(&pts, &nrm, &rgb, 500.0).is_err());
+    }
+
+    #[test]
+    fn test_extract_moge2_point_cloud_resizes_scales_focal_and_falls_back() {
+        struct RecordingRunner {
+            attempts: Arc<std::sync::Mutex<Vec<(EpBackend, u32, u32)>>>,
+        }
+        struct RecordingSession {
+            attempts: Arc<std::sync::Mutex<Vec<(EpBackend, u32, u32)>>>,
+            backend: EpBackend,
+        }
+        impl ModelSession for RecordingSession {
+            fn run_birefnet(
+                &mut self,
+                _: &[f32],
+                _: u32,
+                _: u32,
+                _: &AtomicBool,
+            ) -> Result<Vec<f32>, InferError> {
+                Err(InferError::Runtime("unused".into()))
+            }
+            fn run_lama(
+                &mut self,
+                _: &[f32],
+                _: &[f32],
+                _: u32,
+                _: u32,
+                _: &AtomicBool,
+            ) -> Result<Vec<f32>, InferError> {
+                Err(InferError::Runtime("unused".into()))
+            }
+            fn run_moge2(
+                &mut self,
+                _: &[f32],
+                height: u32,
+                width: u32,
+                _: u32,
+                _: &AtomicBool,
+            ) -> Result<crate::session::MogeRawOutput, InferError> {
+                self.attempts
+                    .lock()
+                    .unwrap()
+                    .push((self.backend, width, height));
+                if self.backend.is_gpu() {
+                    return Err(InferError::Runtime("simulated GPU error".into()));
+                }
+                let n = (width * height) as usize;
+                let mut points = Vec::with_capacity(n * 3);
+                let mut normals = Vec::with_capacity(n * 3);
+                for y in 0..height {
+                    let py = ((y as f32 + 0.5) - height as f32 * 0.5) * (3.0 / 250.0);
+                    for x in 0..width {
+                        let px = ((x as f32 + 0.5) - width as f32 * 0.5) * (3.0 / 250.0);
+                        points.extend_from_slice(&[px, py, 3.0]);
+                        normals.extend_from_slice(&[0.0, 0.0, -1.0]);
+                    }
+                }
+                Ok(crate::session::MogeRawOutput {
+                    points,
+                    normals,
+                    mask: vec![1.0; n],
+                    raw_hw: (height, width),
+                    metric_scale: 1.0,
+                })
+            }
+        }
+        impl SessionRunner for RecordingRunner {
+            fn open_session(
+                &self,
+                model: ModelId,
+                _: &Path,
+                backend: EpBackend,
+                _: &AtomicBool,
+            ) -> Result<Box<dyn ModelSession>, InferError> {
+                assert_eq!(model, ModelId::MoGe2);
+                Ok(Box::new(RecordingSession {
+                    attempts: Arc::clone(&self.attempts),
+                    backend,
+                }))
+            }
+        }
+
+        let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let runner = Arc::new(RecordingRunner {
+            attempts: Arc::clone(&attempts),
+        });
+        let tmp_dir =
+            std::env::temp_dir().join(format!("splat_infer_pc_test_{}", std::process::id()));
+        let install_dir = tmp_dir.join("install");
+        let data_dir = tmp_dir.join("data");
+        std::fs::create_dir_all(&install_dir).unwrap();
+        std::fs::create_dir_all(data_dir.join("models")).unwrap();
+        let manifest = r#"{
+  "version": 1,
+  "models": [
+    {"id": "birefnet", "filename": "birefnet.onnx", "bytes": 0, "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "url": ""},
+    {"id": "lama", "filename": "lama.onnx", "bytes": 0, "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "url": ""},
+    {"id": "moge2", "filename": "moge2.onnx", "bytes": 0, "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "url": ""}
+  ]
+}"#;
+        std::fs::write(install_dir.join("manifest.json"), manifest).unwrap();
+        std::fs::write(data_dir.join("models/moge2.onnx"), b"").unwrap();
+        let store = ModelStore::new(install_dir, data_dir).unwrap();
+        let engine = InferenceEngine::with_runner(store, runner)
+            .with_model_policy(ModelId::MoGe2, ModelEpPolicy::GpuWithCpuFallback)
+            .with_compute_device(ComputeDevice::Auto);
+
+        let rgb = RgbImage {
+            width: 600,
+            height: 300,
+            data: vec![120; 600 * 300 * 3],
+        };
+        let cancel = AtomicBool::new(false);
+        let cloud = engine
+            .extract_moge2_point_cloud(&rgb, 500.0, 300, &cancel)
+            .unwrap();
+
+        assert_eq!(cloud.model_tag, 2);
+        assert_eq!(cloud.width, 300);
+        assert_eq!(cloud.height, 150);
+        assert!((cloud.focal_px - 250.0).abs() < 1e-4);
+        assert!((cloud.center_depth_m - 3.0).abs() < 1e-3);
+        assert_eq!(cloud.points.len(), 300 * 150);
+
+        let recorded = attempts.lock().unwrap().clone();
+        if EpBackend::platform_gpu().is_gpu() {
+            assert_eq!(
+                recorded,
+                vec![
+                    (EpBackend::platform_gpu(), 300, 150),
+                    (EpBackend::Cpu, 300, 150),
+                ]
+            );
+        } else {
+            assert_eq!(recorded, vec![(EpBackend::Cpu, 300, 150)]);
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

@@ -11,12 +11,15 @@ use std::time::Duration;
 
 use reqwest::blocking::{multipart, Body, Client};
 use serde::{Deserialize, Serialize};
+use splat_core::{parse_mgp1_bytes, PointCloudData};
 use splat_render::{HybridSceneManifest, SceneEffects};
 use thiserror::Error;
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 const OP_TIMEOUT: Duration = Duration::from_secs(30);
 const LONG_TIMEOUT: Duration = Duration::from_secs(600);
+const POINTCLOUD_MIN_EDGE: u32 = 256;
+const POINTCLOUD_MAX_EDGE: u32 = 1536;
 
 const ALLOWED_TOP_LEVEL_AUTOSAVE_FILES: &[&str] = &[
     "metadata.json",
@@ -614,6 +617,28 @@ impl BridgeClient {
         parse_json(resp)
     }
 
+    /// Extract a single-pass MoGe-3 point cloud from raw image bytes via the local Python/CUDA bridge.
+    ///
+    /// Clamps `max_edge` to `256..=1536`, posts raw bytes to
+    /// `POST /api/pointcloud/moge3?max_edge={clamped}&moge_version=3` (with optional `filename`)
+    /// using [`LONG_TIMEOUT`], and validates the returned `MGP1` binary payload.
+    pub fn extract_moge3_point_cloud(
+        &self,
+        image_bytes: Vec<u8>,
+        filename: &str,
+        max_edge: u32,
+    ) -> Result<PointCloudData, BridgeError> {
+        let path = pointcloud_moge3_url(max_edge, filename);
+        let resp = self
+            .long_http
+            .post(self.url(&path))
+            .body(image_bytes)
+            .send()?;
+        let bytes = parse_bytes(resp)?;
+        parse_mgp1_bytes(&bytes)
+            .map_err(|e| BridgeError::InvalidResponse(format!("invalid MGP1 response: {e}")))
+    }
+
     pub fn get_effects(&self, scene_ref: &str) -> Result<EffectsEnvelope, BridgeError> {
         let sr = scene_ref_path_segment(scene_ref)?;
         let resp = self
@@ -922,6 +947,19 @@ pub fn resolve_safe_dest(base_dir: &Path, rel: &str) -> Result<PathBuf, BridgeEr
         }
     }
     Ok(base_dir.join(rel_path))
+}
+
+fn pointcloud_moge3_url(max_edge: u32, filename: &str) -> String {
+    let clamped = max_edge.clamp(POINTCLOUD_MIN_EDGE, POINTCLOUD_MAX_EDGE);
+    let trimmed = filename.trim();
+    if trimmed.is_empty() {
+        format!("/api/pointcloud/moge3?max_edge={clamped}&moge_version=3")
+    } else {
+        format!(
+            "/api/pointcloud/moge3?max_edge={clamped}&moge_version=3&filename={}",
+            urlencode(trimmed)
+        )
+    }
 }
 
 fn urlencode(s: &str) -> String {
@@ -1612,5 +1650,93 @@ mod tests {
             offline.check_status(),
             Err(BridgeError::Offline(_))
         ));
+    }
+
+    #[test]
+    fn test_pointcloud_moge3_url_clamps_max_edge() {
+        assert_eq!(
+            pointcloud_moge3_url(0, ""),
+            "/api/pointcloud/moge3?max_edge=256&moge_version=3"
+        );
+        assert_eq!(
+            pointcloud_moge3_url(128, "   "),
+            "/api/pointcloud/moge3?max_edge=256&moge_version=3"
+        );
+        assert_eq!(
+            pointcloud_moge3_url(1024, "photo.jpg"),
+            "/api/pointcloud/moge3?max_edge=1024&moge_version=3&filename=photo.jpg"
+        );
+        assert_eq!(
+            pointcloud_moge3_url(4096, "door way #1.jpg"),
+            "/api/pointcloud/moge3?max_edge=1536&moge_version=3&filename=door%20way%20%231.jpg"
+        );
+    }
+
+    #[test]
+    fn test_pointcloud_moge3_roundtrip_and_truncated_response() {
+        let sample = splat_core::PointCloudData {
+            width: 2,
+            height: 1,
+            focal_px: 500.0,
+            center_depth_m: 3.5,
+            model_tag: 3,
+            flags: 0,
+            points: vec![
+                splat_core::PointCloudPoint {
+                    pos: [-0.2, 0.1, 3.0],
+                    rgb: [10, 20, 30],
+                    edge_weight: 128,
+                    normal: [0, 0, -127],
+                },
+                splat_core::PointCloudPoint {
+                    pos: [0.3, -0.1, 4.0],
+                    rgb: [200, 210, 220],
+                    edge_weight: 255,
+                    normal: [64, 0, -110],
+                },
+            ],
+        };
+        let valid_bytes = splat_core::serialize_mgp1_bytes(&sample).unwrap();
+        let valid_resp = valid_bytes.clone();
+        let truncated_resp = valid_bytes[..valid_bytes.len() - 5].to_vec();
+
+        let call_idx = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let call_idx_bg = std::sync::Arc::clone(&call_idx);
+        let (base, captured, srv) = spawn_capture_mock(2, move |_req| {
+            let idx = call_idx_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if idx == 0 {
+                ("200 OK", "application/octet-stream", valid_resp.clone())
+            } else {
+                ("200 OK", "application/octet-stream", truncated_resp.clone())
+            }
+        });
+
+        let client = BridgeClient::new(&base).unwrap();
+        let raw_img = b"\xff\xd8\xff\xe0MOCKJPEG".to_vec();
+        let decoded = client
+            .extract_moge3_point_cloud(raw_img.clone(), "door way.jpg", 4096)
+            .unwrap();
+        assert_eq!(decoded, sample);
+
+        let err = client
+            .extract_moge3_point_cloud(raw_img.clone(), "", 100)
+            .unwrap_err();
+        assert!(matches!(err, BridgeError::InvalidResponse(_)));
+        srv.join().unwrap();
+
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].method, "POST");
+        assert_eq!(
+            reqs[0].target,
+            "/api/pointcloud/moge3?max_edge=1536&moge_version=3&filename=door%20way.jpg"
+        );
+        assert_eq!(reqs[0].body, raw_img);
+        assert_eq!(reqs[1].method, "POST");
+        assert_eq!(
+            reqs[1].target,
+            "/api/pointcloud/moge3?max_edge=256&moge_version=3"
+        );
+        assert_eq!(reqs[1].body, raw_img);
     }
 }
