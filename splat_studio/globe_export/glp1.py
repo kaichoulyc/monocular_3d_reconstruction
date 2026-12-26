@@ -10,14 +10,19 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-import cv2
 import numpy as np
 from numpy.typing import NDArray
 
-MGP1_MAGIC = b"MGP1"
-MGP1_VERSION = 1
-MGP1_HEADER_BYTES = 64
-MGP1_POINT_STRIDE = 20
+from splat_studio.point_cloud import (
+    MGP1_HEADER_BYTES,
+    MGP1_MAGIC,
+    MGP1_POINT_STRIDE,
+    MGP1_VERSION,
+    compute_edge_weight,
+)
+from splat_studio.point_cloud import (
+    pack_mgp1 as _pack_mgp1_raw,
+)
 
 GLP1_MAGIC = b"GLP1"
 GLP1_VERSION = 1
@@ -48,6 +53,31 @@ _GLP1_RECORD_DTYPE = np.dtype(
 )
 
 Vec3f = tuple[float, float, float]
+
+__all__ = [
+    "CANONICAL_STAGE_DEPTH_M",
+    "GLP1_HEADER_BYTES",
+    "GLP1_MAGIC",
+    "GLP1_POINT_STRIDE",
+    "GLP1_VERSION",
+    "MGP1_HEADER_BYTES",
+    "MGP1_MAGIC",
+    "MGP1_POINT_STRIDE",
+    "MGP1_VERSION",
+    "Glp1Cloud",
+    "Mgp1Cloud",
+    "build_glp1_from_mgp1",
+    "compute_edge_weight",
+    "lookup_cached_mgp1",
+    "normalize_and_convert_to_threejs",
+    "pack_glp1",
+    "pack_mgp1",
+    "parse_glp1",
+    "parse_mgp1",
+    "photo_cache_hash",
+    "stratified_downsample_indices",
+    "write_mgp1_atomic",
+]
 
 
 @dataclass(frozen=True)
@@ -84,56 +114,6 @@ class Glp1Cloud:
 def photo_cache_hash(image_bytes: bytes) -> str:
     """Return the 16-char lowercase SHA-256 hex prefix of photo bytes."""
     return hashlib.sha256(image_bytes).hexdigest()[:16]
-
-
-def _sobel_magnitude(field: NDArray[np.float32]) -> NDArray[np.float32]:
-    """Compute Sobel gradient magnitude on a 2D float32 field."""
-    gx = cv2.Sobel(field, cv2.CV_32F, 1, 0, ksize=3)
-    gy = cv2.Sobel(field, cv2.CV_32F, 0, 1, ksize=3)
-    return np.hypot(gx, gy).astype(np.float32)
-
-
-def compute_edge_weight(
-    depth_map: NDArray[np.float32],
-    rgb: NDArray[np.uint8],
-) -> NDArray[np.float32]:
-    """Combine log-depth and luminance Sobel gradients into [0, 1] weights.
-
-    Args:
-        depth_map: Metric depth array of shape ``(H, W)``.
-        rgb: sRGB uint8 image array of shape ``(H, W, 3)``.
-
-    Returns:
-        Normalized float32 edge weight map of shape ``(H, W)`` in ``[0, 1]``.
-
-    Raises:
-        ValueError: If input dimensions or shapes do not match.
-    """
-    if depth_map.ndim != 2:
-        raise ValueError("depth_map must be 2D")
-    if rgb.ndim != 3 or rgb.shape[:2] != depth_map.shape or rgb.shape[2] != 3:
-        raise ValueError("rgb must have shape (H, W, 3) matching depth_map")
-    if depth_map.size == 0:
-        return np.empty(depth_map.shape, dtype=np.float32)
-
-    safe_depth = np.nan_to_num(depth_map, nan=1.0, posinf=1.0, neginf=1.0)
-    log_depth = np.log(np.maximum(safe_depth, np.float32(1e-3))).astype(
-        np.float32
-    )
-    rgb_f = rgb.astype(np.float32) / np.float32(255.0)
-    luma = (
-        np.float32(0.299) * rgb_f[..., 0]
-        + np.float32(0.587) * rgb_f[..., 1]
-        + np.float32(0.114) * rgb_f[..., 2]
-    ).astype(np.float32)
-
-    depth_grad = _sobel_magnitude(log_depth)
-    luma_grad = _sobel_magnitude(luma)
-    combined = depth_grad + np.float32(0.5) * luma_grad
-    peak = float(combined.max())
-    if peak <= 1e-6 or not math.isfinite(peak):
-        return np.zeros(depth_map.shape, dtype=np.float32)
-    return np.clip(combined / np.float32(peak), 0.0, 1.0).astype(np.float32)
 
 
 def _require_positive_finite(name: str, value: float) -> float:
@@ -195,48 +175,30 @@ def _validate_dimensions(width: int, height: int, focal_px: float) -> None:
 
 
 def pack_mgp1(cloud: Mgp1Cloud) -> bytes:
-    """Serialize an Mgp1Cloud into MGP1 v1 binary bytes.
+    """Serialize an Mgp1Cloud via the shared ``splat_studio.point_cloud`` codec.
 
     Args:
         cloud: Input metric OpenCV-space point cloud.
 
     Returns:
-        Serialized MGP1 byte payload.
+        Serialized MGP1 byte payload (64-byte header + 20 bytes/point).
 
     Raises:
         ValueError: If metadata, depth, or point arrays are invalid.
     """
-    _validate_dimensions(cloud.width, cloud.height, cloud.focal_px)
-    _require_positive_finite("center_depth_m", cloud.center_depth_m)
-    if cloud.model_tag < 0:
-        raise ValueError("model_tag must be non-negative")
     pts = np.asarray(cloud.points_xyz, dtype=np.float32)
     count = _validate_base_arrays(pts, cloud.colors_rgb, cloud.edge_weight)
     _validate_array("normals", cloud.normals, (count, 3))
-
-    header = struct.pack(
-        _MGP1_HEADER_FMT,
-        MGP1_MAGIC,
-        MGP1_VERSION,
-        count,
-        cloud.width,
-        cloud.height,
+    return _pack_mgp1_raw(
+        pts,
+        cloud.colors_rgb,
+        cloud.normals,
+        cloud.edge_weight,
+        (cloud.height, cloud.width),
         cloud.focal_px,
         cloud.center_depth_m,
-        cloud.model_tag,
-        0,
+        model_tag=cloud.model_tag,
     )
-    records = np.empty(count, dtype=_MGP1_RECORD_DTYPE)
-    records["xyz"] = pts
-    records["rgb"] = cloud.colors_rgb.astype(np.uint8, copy=False)
-    records["edge"] = np.rint(
-        np.clip(cloud.edge_weight, 0.0, 1.0) * 255.0
-    ).astype(np.uint8)
-    records["nrm"] = np.rint(np.clip(cloud.normals, -1.0, 1.0) * 127.0).astype(
-        np.int8
-    )
-    records["pad"] = 0
-    return header + records.tobytes()
 
 
 def _unpack_mgp1_header(

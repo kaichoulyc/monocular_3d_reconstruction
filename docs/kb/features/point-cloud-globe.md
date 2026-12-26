@@ -1,6 +1,6 @@
 # Interactive 3D Point-Cloud Globe Web App & Packer CLI
 
-Verified against: `a0bbfd3`
+Verified against: `main` merge (`a1086db`) + unified `PointCloudExtractor` (`apply_mask=True`, EXIF auto-FOV)
 
 ## Purpose
 
@@ -46,11 +46,12 @@ The app implements a deterministic 3-level state machine (`TransitionController`
 - **Point record (`12` bytes, `<3H3BBH`):** quantized `u16` `(x, y, z)`, sRGB `u8` `(r, g, b)`, Sobel edge weight `u8`, deterministic seed `u16`.
 - `parseGlp1` (`globe/src/data/glp1.ts`) validates magic, version, finite header floats, positive `width`/`height`/`focalPx`/`centerDepthM`, non-negative bounds scale, and exact buffer length, throwing `Glp1ParseError` on corrupt/truncated payloads. `computePhotoFovYDeg` rejects non-positive or non-finite inputs with `RangeError`.
 
-### `MGP1` v1 (Self-Contained Cache Interop Format)
+### `MGP1` v1 (Shared Cache Interop Format)
 
 - **Header (`64` bytes, `<4sIIIIffII28x`):** magic `b"MGP1"`, `version=1`, `point_count`, `width`, `height`, `focal_px`, `center_depth_m`, `model_tag`, reserved flags/padding.
-- **Point record (`20` bytes):** `xyz` (`3×f32` OpenCV metric), `rgb` (`3×u8`), `edge` (`u8`), `nrm` (`3×i8`), `pad` (`u8`).
-- Cached atomically by photo content hash (`photo_cache_hash`, 16-char SHA-256 hex prefix) under the platform-default `%LOCALAPPDATA%\SplatStudio\point_clouds` (Windows), `~/Library/Application Support/SplatStudio/point_clouds` (macOS), or `$XDG_CACHE_HOME/SplatStudio/point_clouds` (Linux). Corrupt, truncated, or non-finite `.mgp1` cache files are rejected cleanly and trigger transparent re-extraction.
+- **Point record (`20` bytes):** `xyz` (`3×f32` OpenCV metric), `rgb` (`3×u8`), `edge` (`u8`, BT.709 `compute_edge_weight` from `splat_studio.point_cloud`), `nrm` (`3×i8`, unit-normalized with `[0, 0, -127]` fallback), `pad` (`u8`).
+- `glp1.py` reuses `MGP1_*` constants, `compute_edge_weight`, and `pack_mgp1` directly from `splat_studio.point_cloud`, and `packer.py` delegates extraction to the shared `PointCloudExtractor` (clamping `max_edge` to `256..1536`, `apply_mask=True`, EXIF `41989 → 37386 → None` auto-recovered FOV, `cv2.INTER_AREA` resize, unloading in `finally`).
+- Cached atomically by photo content hash (`photo_cache_hash`, 16-char SHA-256 hex prefix) under the platform-default `%LOCALAPPDATA%\SplatStudio\point_clouds` (Windows), `~/Library/Application Support/SplatStudio/point_clouds` (macOS), or `$XDG_DATA_HOME/SplatStudio/point_clouds` (`~/.local/share/...`, Linux — matching Rust `BaseDirs::data_local_dir()`). Corrupt, truncated, or non-finite `.mgp1` cache files are rejected cleanly and trigger transparent re-extraction.
 
 ### `EDOT` v1 (Natural Earth Dot Matrix)
 
@@ -59,7 +60,7 @@ The app implements a deterministic 3-level state machine (`TransitionController`
 
 ### CLI (`python -m splat_studio.globe_export`)
 
-- **Real mode (`places.yaml`):** Validates `1..12` photos per place (`MAX_PHOTOS_PER_PLACE = 12`), extracts EXIF GPS (with S/W negation and zero-denominator rational guards in `exif_gps.py`) and EXIF focal length/FOV, reuses cached `MGP1` clouds, or runs `MoGe3Model.infer` directly (no `gs-refine` or BiRefNet dependency).
+- **Real mode (`places.yaml`):** Validates `1..12` photos per place (`MAX_PHOTOS_PER_PLACE = 12`), extracts EXIF GPS (with S/W negation and zero-denominator rational guards in `exif_gps.py`), reuses cached `MGP1` clouds, or delegates to the shared `splat_studio.point_cloud.PointCloudExtractor` (`max_edge` clamped `256..1536`, `apply_mask=True`, auto-recovered FOV when EXIF focal tags are absent; no `gs-refine` or BiRefNet dependency).
 - **Cache invalidation (`.pack_state.json`, `2252614`):** Existing `GLP1` outputs are reused only when source hash, `max_edge`, `mini_points`, and `full_points` match `.pack_state.json`; pass `--force` to rebuild unconditionally.
 - **Demo mode (`--demo`):** Fast CPU procedural generator (`demo.py`) writing 6 places × 10 scenes = 120 `.glp1` files plus `manifest.json` (`mini=2000`, `full=12000` by default).
 

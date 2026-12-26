@@ -173,12 +173,27 @@ def test_empty_or_non_positive_depth_rejected() -> None:
 
 
 def test_compute_edge_weight_highlights_depth_step() -> None:
+    from splat_studio import point_cloud as shared_pc
+
+    assert compute_edge_weight is shared_pc.compute_edge_weight
     depth = np.full((16, 16), 2.0, dtype=np.float32)
     depth[:, 8:] = 10.0
     rgb = np.full((16, 16, 3), 120, dtype=np.uint8)
     w = compute_edge_weight(depth, rgb)
     assert w.shape == (16, 16) and float(w[:, 7:9].max()) > 0.7
     assert float(w[:, 0:3].mean()) < 0.1
+
+
+def test_pack_mgp1_normalizes_normals_and_zero_fallback() -> None:
+    pts = np.array([[0.1, 0.2, 3.0], [0.2, 0.1, 4.0]], dtype=np.float32)
+    rgb = np.array([[10, 20, 30], [40, 50, 60]], dtype=np.uint8)
+    edge = np.array([0.2, 0.8], dtype=np.float32)
+    nrm = np.array([[0.0, 0.0, 0.0], [3.0, 0.0, 4.0]], dtype=np.float32)
+    decoded = parse_mgp1(
+        pack_mgp1(Mgp1Cloud(64, 64, 80.0, 3.5, 3, pts, rgb, edge, nrm))
+    )
+    np.testing.assert_allclose(decoded.normals[0], [0.0, 0.0, -1.0], atol=1e-2)
+    np.testing.assert_allclose(decoded.normals[1], [0.6, 0.0, 0.8], atol=1e-2)
 
 
 def test_stratified_downsample_and_glp1_validation() -> None:

@@ -2,20 +2,20 @@
 
 from __future__ import annotations
 
+import io
 import math
 import struct
-import tempfile
 import threading
 import time
-from pathlib import Path
+from typing import cast
 
 import cv2
 import numpy as np
 import numpy.typing as npt
-from PIL import UnidentifiedImageError
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 from splat_studio.layered.foreground import ForegroundGeometryModel
-from splat_studio.model import device_for, read_image
+from splat_studio.model import MAX_PIXELS, SUPPORTED_FORMATS, device_for
 
 MGP1_MAGIC: bytes = b"MGP1"
 MGP1_VERSION: int = 1
@@ -244,24 +244,75 @@ def pack_mgp1(
     return header + records.tobytes()
 
 
+def _exif_rational_to_float(raw: object) -> float | None:
+    """Safely coerce an EXIF focal tag value or IFDRational to float."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    den = getattr(raw, "denominator", None)
+    if den is not None:
+        try:
+            den_f = float(cast(int | float | str, den))
+            num_f = float(cast(int | float | str, getattr(raw, "numerator", 0)))
+        except (TypeError, ValueError):
+            return None
+        if not (math.isfinite(num_f) and math.isfinite(den_f)) or den_f == 0.0:
+            return None
+        val = num_f / den_f
+        return val if math.isfinite(val) else None
+    try:
+        val = float(cast(int | float | str, raw))
+    except (TypeError, ValueError, ZeroDivisionError):
+        return None
+    return val if math.isfinite(val) else None
+
+
+def _read_optional_exif_focal_px(
+    image: Image.Image,
+    width: int,
+    height: int,
+) -> float | None:
+    """Return EXIF-derived focal_px from tag 41989/37386, or ``None``.
+
+    Falls back from 35mm-equivalent tag ``41989`` to physical focal tag
+    ``37386`` (applying ``* 8.4`` when ``< 10 mm``). Returns ``None`` when
+    neither tag is present and valid so MoGe auto-recovers intrinsics instead
+    of guessing a hardcoded focal length.
+    """
+    exif = image.getexif()
+    photo = exif.get_ifd(0x8769)
+    raw_35 = photo.get(41989, exif.get(41989))
+    focal_35 = _exif_rational_to_float(raw_35)
+    if focal_35 is None or focal_35 < 1.0:
+        raw_fl = photo.get(37386, exif.get(37386))
+        focal_35 = _exif_rational_to_float(raw_fl)
+        if focal_35 is None or focal_35 <= 0.0:
+            return None
+        if focal_35 < 10.0:
+            focal_35 *= 8.4
+    focal_px = focal_35 * math.hypot(width, height) / math.hypot(36.0, 24.0)
+    return focal_px if math.isfinite(focal_px) and focal_px > 0.0 else None
+
+
 def _decode_and_resize(
     image_bytes: bytes,
     max_edge: int,
-) -> tuple[npt.NDArray[np.uint8], float]:
-    """Decode image bytes via ``read_image`` and cap longest edge."""
+) -> tuple[npt.NDArray[np.uint8], float | None]:
+    """Decode EXIF-oriented RGB, read optional EXIF focal_px, and resize."""
     if not image_bytes:
         raise ValueError("Choose an image to upload.")
-    with tempfile.TemporaryDirectory(prefix="splat-pc-") as tmpdir:
-        path = Path(tmpdir) / "input.img"
-        path.write_bytes(image_bytes)
-        try:
-            rgb, focal_px = read_image(path)
-        except (UnidentifiedImageError, OSError) as exc:
-            raise ValueError(
-                "Choose a valid JPEG, PNG, or WebP image."
-            ) from exc
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as image:
+            if image.format not in SUPPORTED_FORMATS:
+                raise ValueError("Choose a JPEG, PNG, or WebP image.")
+            if image.width * image.height > MAX_PIXELS:
+                raise ValueError("Choose an image under 32 megapixels.")
+            corrected = ImageOps.exif_transpose(image).convert("RGB")
+            width, height = corrected.size
+            focal_px = _read_optional_exif_focal_px(image, width, height)
+            rgb = np.asarray(corrected, dtype=np.uint8)
+    except (UnidentifiedImageError, OSError) as exc:
+        raise ValueError("Choose a valid JPEG, PNG, or WebP image.") from exc
 
-    height, width = rgb.shape[:2]
     limit = clamp_max_edge(max_edge)
     long_edge = max(height, width)
     if long_edge <= limit:
@@ -273,13 +324,17 @@ def _decode_and_resize(
         cv2.resize(rgb, (new_w, new_h), interpolation=cv2.INTER_AREA),
         dtype=np.uint8,
     )
-    return resized, focal_px * (new_w / float(width))
+    scaled_focal = (
+        focal_px * (new_w / float(width)) if focal_px is not None else None
+    )
+    return resized, scaled_focal
 
 
 def _filter_valid_cloud(
     points_hw: npt.NDArray[np.float32],
     normals_hw: npt.NDArray[np.float32],
     rgb: npt.NDArray[np.uint8],
+    mask_hw: npt.NDArray[np.bool_] | None = None,
 ) -> tuple[
     npt.NDArray[np.float32],
     npt.NDArray[np.uint8],
@@ -287,11 +342,18 @@ def _filter_valid_cloud(
     npt.NDArray[np.float32],
     float,
 ]:
-    """Filter invalid/non-positive depth pixels and return median depth."""
+    """Filter masked/invalid depth pixels and return median center depth."""
     depth_map = np.asarray(points_hw[..., 2], dtype=np.float32)
-    edge_hw = compute_edge_weight(depth_map, rgb)
+    mask_valid = (
+        np.asarray(mask_hw, dtype=bool)
+        if mask_hw is not None
+        else np.ones(depth_map.shape, dtype=bool)
+    )
+    masked_depth = np.where(mask_valid, depth_map, np.nan).astype(np.float32)
+    edge_hw = compute_edge_weight(masked_depth, rgb)
     valid = (
-        np.isfinite(points_hw).all(axis=-1)
+        mask_valid
+        & np.isfinite(points_hw).all(axis=-1)
         & (depth_map > _MIN_DEPTH)
         & np.isfinite(normals_hw).all(axis=-1)
     )
@@ -372,14 +434,14 @@ class PointCloudExtractor:
         with self._lock:
             model = self._ensure_model_locked(moge_version)
             try:
-                points_hw, normals_hw = model.predict(
-                    rgb, focal_px, device_for()
+                points_hw, normals_hw, mask_hw, resolved_focal = (
+                    model.predict_point_cloud(rgb, focal_px, device_for())
                 )
             finally:
                 self.last_used_monotonic = time.monotonic()
 
         pts, cols, nrms, edges, center_depth = _filter_valid_cloud(
-            points_hw, normals_hw, rgb
+            points_hw, normals_hw, rgb, mask_hw
         )
         return pack_mgp1(
             pts,
@@ -387,7 +449,7 @@ class PointCloudExtractor:
             nrms,
             edges,
             (height, width),
-            focal_px,
+            resolved_focal,
             center_depth,
             model_tag=moge_version,
         )

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import math
 import os
 import re
 import statistics
@@ -15,41 +14,26 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-import numpy as np
-import torch
-from numpy.typing import NDArray
-from PIL import Image
-
 from splat_studio.autosave import SOURCE_CANDIDATE_NAMES
 from splat_studio.globe_export.config import (
     MAX_PHOTOS_PER_PLACE,
     GlobeExportConfig,
     PlaceSpec,
 )
-from splat_studio.globe_export.exif_gps import (
-    extract_exif_fov_x,
-    extract_exif_gps,
-    load_oriented_rgb,
-)
+from splat_studio.globe_export.exif_gps import extract_exif_gps
 from splat_studio.globe_export.glp1 import (
     Glp1Cloud,
     Mgp1Cloud,
     build_glp1_from_mgp1,
-    compute_edge_weight,
     lookup_cached_mgp1,
     pack_glp1,
     parse_glp1,
+    parse_mgp1,
     photo_cache_hash,
     write_mgp1_atomic,
 )
-from splat_studio.layered.foreground import (
-    MOGE3_MODEL_ID,
-    resolve_moge_refine_steps,
-)
-from splat_studio.layered.moge3 import MoGe3InferOptions, MoGe3Model
-from splat_studio.model import device_for
+from splat_studio.point_cloud import PointCloudExtractor, clamp_max_edge
 
-_MIN_DEPTH_M = 1e-4
 _PACK_STATE_FILENAME = ".pack_state.json"
 _SLUG_RE = re.compile(r"[^a-z0-9_-]+")
 ExtractorFn = Callable[[Path, int], Mgp1Cloud]
@@ -87,7 +71,7 @@ class PackOptions:
 
 def default_mgp1_cache_dir() -> Path:
     """Return the platform-default SplatStudio MGP1 point-cloud cache dir."""
-    if os.name == "nt":
+    if sys.platform == "win32":
         root = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData")
         if root.name == "AppData":
             root = root / "Local"
@@ -100,7 +84,7 @@ def default_mgp1_cache_dir() -> Path:
             / "SplatStudio"
             / "point_clouds"
         )
-    xdg = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    xdg = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
     return xdg / "SplatStudio" / "point_clouds"
 
 
@@ -119,93 +103,22 @@ def write_bytes_atomic(target: Path, data: bytes) -> None:
         tmp_path.unlink(missing_ok=True)
 
 
-def _resize_long_edge(image: Image.Image, max_edge: int) -> Image.Image:
-    """Downscale ``image`` preserving aspect ratio when exceeding max_edge."""
-    width, height = image.size
-    long_edge = max(width, height)
-    if long_edge <= max_edge:
-        return image
-    scale = float(max_edge) / float(long_edge)
-    new_w = max(1, round(width * scale))
-    new_h = max(1, round(height * scale))
-    return image.resize((new_w, new_h), Image.Resampling.LANCZOS)
-
-
-def _build_mgp1_from_infer(
-    rgb: NDArray[np.uint8],
-    out: dict[str, torch.Tensor],
-) -> Mgp1Cloud:
-    """Convert raw ``MoGe3Model.infer`` outputs into a validated Mgp1Cloud."""
-    height, width = rgb.shape[:2]
-    points = out["points"].detach().float().cpu().numpy()
-    normals = out["normal"].detach().float().cpu().numpy()
-    mask = out["mask"].detach().cpu().numpy().astype(bool)
-    depth = out["depth"].detach().float().cpu().numpy().astype(np.float32)
-    intrinsics = out["intrinsics"].detach().float().cpu().numpy()
-
-    valid = (
-        mask
-        & np.isfinite(points).all(axis=-1)
-        & np.isfinite(normals).all(axis=-1)
-        & (points[..., 2] > _MIN_DEPTH_M)
-    )
-    if not np.any(valid):
-        raise ValueError("MoGe-3 returned no valid finite depth points")
-    center_depth_m = float(np.median(points[valid, 2]))
-    if not math.isfinite(center_depth_m) or center_depth_m <= 0.0:
-        raise ValueError(f"Invalid center_depth_m: {center_depth_m}")
-    focal_px = float(intrinsics[1, 1]) * float(height)
-    edge_map = compute_edge_weight(depth, rgb)
-    return Mgp1Cloud(
-        width=width,
-        height=height,
-        focal_px=focal_px,
-        center_depth_m=center_depth_m,
-        model_tag=3,
-        points_xyz=np.asarray(points[valid], dtype=np.float32),
-        colors_rgb=np.asarray(rgb[valid], dtype=np.uint8),
-        edge_weight=np.asarray(edge_map[valid], dtype=np.float32),
-        normals=np.asarray(normals[valid], dtype=np.float32),
-    )
-
-
-class _LazyMoGe3Extractor:
-    """Lazy wrapper calling ``MoGe3Model.infer`` directly on cache misses."""
+class _SharedPointCloudExtractor:
+    """Adapter delegating extraction to ``splat_studio.point_cloud``."""
 
     def __init__(self) -> None:
-        self._model: MoGe3Model | None = None
-        self._device: torch.device | None = None
-        self._refine_steps = resolve_moge_refine_steps(None)
-
-    def _ensure_model(self) -> tuple[MoGe3Model, torch.device]:
-        if self._model is None or self._device is None:
-            device = device_for()
-            model = MoGe3Model.from_pretrained(MOGE3_MODEL_ID)
-            model.eval()
-            model.to(device)
-            self._model = model
-            self._device = device
-        return self._model, self._device
+        self._extractor = PointCloudExtractor()
 
     def __call__(self, source_path: Path, max_edge: int) -> Mgp1Cloud:
-        model, device = self._ensure_model()
-        pil_rgb = _resize_long_edge(load_oriented_rgb(source_path), max_edge)
-        rgb = np.asarray(pil_rgb, dtype=np.uint8)
-        height, width = rgb.shape[:2]
-        fov_x = extract_exif_fov_x(source_path, width, height)
-        tensor = (
-            torch.from_numpy(np.transpose(rgb, (2, 0, 1)).astype(np.float32))
-            .div(255.0)
-            .to(device)
+        clamped_edge = clamp_max_edge(max_edge)
+        blob = self._extractor.extract(
+            source_path.read_bytes(), max_edge=clamped_edge, moge_version=3
         )
-        opts = MoGe3InferOptions(
-            apply_mask=True,
-            fov_x=fov_x,
-            refine_steps=self._refine_steps,
-            use_fp16=(device.type == "cuda"),
-        )
-        out = model.infer(tensor, opts)
-        return _build_mgp1_from_infer(rgb, out)
+        return parse_mgp1(blob)
+
+    def unload(self) -> None:
+        """Release any warm MoGe model weights held by the shared extractor."""
+        self._extractor.unload()
 
 
 def _photo_id_and_title(source_path: Path, seen: set[str]) -> tuple[str, str]:
@@ -450,14 +363,31 @@ def pack_places(
     if not config.places:
         raise ValueError("Config must contain at least one place")
 
-    active_extractor = extractor or _LazyMoGe3Extractor()
-    options.out_dir.mkdir(parents=True, exist_ok=True)
-    ctx = _PackContext(
-        options=options,
-        extractor=active_extractor,
-        state=_load_pack_state(options.out_dir),
+    shared_extractor: _SharedPointCloudExtractor | None = None
+    if extractor is None:
+        shared_extractor = _SharedPointCloudExtractor()
+        active_extractor: ExtractorFn = shared_extractor
+    else:
+        active_extractor = extractor
+    clamped_options = PackOptions(
+        out_dir=options.out_dir,
+        mgp1_cache_dir=options.mgp1_cache_dir,
+        max_edge=clamp_max_edge(options.max_edge),
+        mini_points=options.mini_points,
+        full_points=options.full_points,
+        force=options.force,
     )
-    place_entries = [_pack_place(place, ctx) for place in config.places]
+    clamped_options.out_dir.mkdir(parents=True, exist_ok=True)
+    ctx = _PackContext(
+        options=clamped_options,
+        extractor=active_extractor,
+        state=_load_pack_state(clamped_options.out_dir),
+    )
+    try:
+        place_entries = [_pack_place(place, ctx) for place in config.places]
+    finally:
+        if shared_extractor is not None:
+            shared_extractor.unload()
     manifest = {
         "version": 1,
         "generated_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -465,8 +395,8 @@ def pack_places(
         "arcs": _arcs_list(config, place_entries),
         "places": place_entries,
     }
-    _save_pack_state(options.out_dir, ctx.state)
-    manifest_path = options.out_dir / "manifest.json"
+    _save_pack_state(clamped_options.out_dir, ctx.state)
+    manifest_path = clamped_options.out_dir / "manifest.json"
     payload = json.dumps(manifest, indent=2) + "\n"
     write_bytes_atomic(manifest_path, payload.encode("utf-8"))
     return manifest_path

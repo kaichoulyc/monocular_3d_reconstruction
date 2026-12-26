@@ -34,13 +34,17 @@ def _jpeg_bytes(
     width: int = 32,
     height: int = 24,
     focal_35mm: int | None = None,
+    focal_mm: float | None = None,
 ) -> bytes:
-    """Create a valid in-memory JPEG with optional EXIF 35mm focal length."""
+    """Create a valid in-memory JPEG with optional EXIF focal tags."""
     buf = io.BytesIO()
     img = Image.new("RGB", (width, height), color=(100, 120, 140))
+    exif = img.getexif()
     if focal_35mm is not None:
-        exif = img.getexif()
         exif[41989] = focal_35mm
+    if focal_mm is not None:
+        exif[37386] = focal_mm
+    if focal_35mm is not None or focal_mm is not None:
         img.save(buf, format="JPEG", exif=exif)
     else:
         img.save(buf, format="JPEG")
@@ -54,28 +58,38 @@ class _FakeGeometryModel:
 
     def __init__(self, moge_version: int | None = None) -> None:
         self.moge_version = moge_version
-        self.calls: list[tuple[tuple[int, int, int], float]] = []
+        self.calls: list[tuple[tuple[int, int, int], float | None]] = []
         self.unload_count = 0
         self.next_points: np.ndarray | None = None
         self.next_normals: np.ndarray | None = None
+        self.next_mask: np.ndarray | None = None
+        self.auto_focal_px = 420.0
         self.instances.append(self)
 
-    def predict(
+    def predict_point_cloud(
         self,
         rgb: np.ndarray,
-        focal_px: float,
+        focal_px: float | None,
         device: torch.device,
-    ) -> tuple[np.ndarray, np.ndarray]:
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
         del device
         self.calls.append((rgb.shape, focal_px))
         h, w = rgb.shape[:2]
         if self.next_points is not None and self.next_normals is not None:
-            return self.next_points, self.next_normals
-        pts = np.zeros((h, w, 3), dtype=np.float32)
-        pts[..., 2] = 3.0
-        nrm = np.zeros((h, w, 3), dtype=np.float32)
-        nrm[..., 2] = -1.0
-        return pts, nrm
+            pts = self.next_points
+            nrm = self.next_normals
+        else:
+            pts = np.zeros((h, w, 3), dtype=np.float32)
+            pts[..., 2] = 3.0
+            nrm = np.zeros((h, w, 3), dtype=np.float32)
+            nrm[..., 2] = -1.0
+        mask = (
+            self.next_mask
+            if self.next_mask is not None
+            else np.ones((h, w), dtype=bool)
+        )
+        resolved = focal_px if focal_px is not None else self.auto_focal_px
+        return pts, nrm, mask, float(resolved)
 
     def unload(self) -> None:
         self.unload_count += 1
@@ -180,6 +194,31 @@ def test_extractor_resizes_uses_exif_fov_filters_and_unloads(
     assert (count, w, h, tag) == (320 * 240, 320, 240, 3)
     assert hdr_focal == pytest.approx(expected_focal, rel=1e-3)
     assert center_z == pytest.approx(3.0)
+
+    # Mask filtering & auto-FOV when EXIF focal tags are absent.
+    mask = np.ones((240, 320), dtype=bool)
+    mask[:10, :] = False
+    fake.next_mask = mask
+    fake.next_points = None
+    fake.next_normals = None
+    fake.auto_focal_px = 515.25
+    raw_no_exif = _jpeg_bytes(width=640, height=480)
+    blob_auto = extractor.extract(raw_no_exif, max_edge=320, moge_version=3)
+    assert fake.calls[-1][1] is None
+    _, _, count_auto, _, _, focal_auto, *_ = struct.unpack_from(
+        "<4sIIIIffII", blob_auto, 0
+    )
+    assert count_auto == 320 * (240 - 10)
+    assert focal_auto == pytest.approx(515.25)
+
+    # EXIF tag 37386 (< 10mm * 8.4) fallback works when tag 41989 is absent.
+    fake.next_mask = None
+    raw_fl = _jpeg_bytes(width=640, height=480, focal_mm=5.0)
+    extractor.extract(raw_fl, max_edge=320, moge_version=3)
+    expected_fl = (
+        (5.0 * 8.4) * (320**2 + 240**2) ** 0.5 / (36**2 + 24**2) ** 0.5
+    )
+    assert fake.calls[-1][1] == pytest.approx(expected_fl, rel=1e-3)
 
     # Inject invalid pixels and verify filtering + warm model reuse.
     bad_pts = np.ones((240, 320, 3), dtype=np.float32) * 4.0
@@ -441,12 +480,12 @@ def test_failed_first_predict_arms_idle_ttl(
             self.unload_count = 0
             _FailingModel.last = self
 
-        def predict(
+        def predict_point_cloud(
             self,
             rgb: np.ndarray,
-            focal_px: float,
+            focal_px: float | None,
             device: torch.device,
-        ) -> tuple[np.ndarray, np.ndarray]:
+        ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
             del rgb, focal_px, device
             raise RuntimeError("CUDA OOM")
 
@@ -524,3 +563,56 @@ def test_multipart_form_closed_on_success_and_oversized(
     with pytest.raises(HTTPException) as exc_info:
         asyncio.run(server._read_point_cloud_upload(_OversizedRequest()))  # type: ignore[arg-type]
     assert exc_info.value.status_code == 413
+
+
+def test_foreground_predict_point_cloud_uses_mask_and_auto_fov(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from splat_studio.layered import foreground as fg_mod
+
+    seen_opts: list[Any] = []
+
+    class _StubMoGe3:
+        def eval(self) -> _StubMoGe3:
+            return self
+
+        def to(self, _device: torch.device) -> _StubMoGe3:
+            return self
+
+        def infer(self, _tensor: torch.Tensor, opts: Any) -> dict[str, Any]:
+            seen_opts.append(opts)
+            pts = torch.full((24, 32, 3), 3.0, dtype=torch.float32)
+            nrm = torch.zeros((24, 32, 3), dtype=torch.float32)
+            nrm[..., 2] = -1.0
+            mask = torch.ones((24, 32), dtype=torch.bool)
+            mask[0, :] = False
+            intrinsics = torch.tensor(
+                [[1.2, 0.0, 0.5], [0.0, 1.5, 0.5], [0.0, 0.0, 1.0]],
+                dtype=torch.float32,
+            )
+            return {
+                "points": pts,
+                "normal": nrm,
+                "mask": mask,
+                "intrinsics": intrinsics,
+            }
+
+    from splat_studio.layered import moge3 as moge3_mod
+
+    monkeypatch.setattr(
+        moge3_mod.MoGe3Model,
+        "from_pretrained",
+        staticmethod(lambda _id: _StubMoGe3()),
+    )
+    model = fg_mod.ForegroundGeometryModel(moge_version=3)
+    rgb = np.full((24, 32, 3), 128, dtype=np.uint8)
+    pts, nrms, mask, focal_px = model.predict_point_cloud(
+        rgb, None, torch.device("cpu")
+    )
+    assert len(seen_opts) == 1
+    assert seen_opts[0].apply_mask is True
+    assert seen_opts[0].fov_x is None
+    assert focal_px == pytest.approx(1.5 * 24.0)
+    assert pts.shape == (24, 32, 3)
+    assert nrms.shape == (24, 32, 3)
+    assert int(mask.sum()) == 24 * 32 - 32

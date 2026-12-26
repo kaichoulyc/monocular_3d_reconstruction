@@ -410,3 +410,77 @@ def test_cli_demo_mode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     )
     assert globe_cli.main() == 0
     assert (out_dir / "manifest.json").is_file()
+
+
+def test_packer_delegates_to_shared_extractor_and_clamps_max_edge(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Default packer delegates to PointCloudExtractor, clamps edge, unloads."""
+    from splat_studio.globe_export import packer as packer_mod
+
+    events: list[tuple[str, int]] = []
+    sample = _make_sample_mgp1(width=256, height=192)
+    from splat_studio.globe_export.glp1 import pack_mgp1 as pack_mgp1_fn
+
+    sample_blob = pack_mgp1_fn(sample)
+
+    class _StubSharedExtractor:
+        def extract(
+            self,
+            image_bytes: bytes,
+            max_edge: int = 1024,
+            moge_version: int = 3,
+        ) -> bytes:
+            assert image_bytes
+            assert moge_version == 3
+            events.append(("extract", max_edge))
+            return sample_blob
+
+        def unload(self) -> None:
+            events.append(("unload", 0))
+
+    monkeypatch.setattr(packer_mod, "PointCloudExtractor", _StubSharedExtractor)
+    img = tmp_path / "photo.jpg"
+    Image.new("RGB", (32, 24), (10, 20, 30)).save(img)
+    cache_dir = tmp_path / "cache"
+    out_dir = tmp_path / "out"
+    cfg = GlobeExportConfig(
+        places=(
+            PlaceSpec(
+                id="shared",
+                name="Shared",
+                region="Test",
+                lat=35.0,
+                lon=135.7,
+                sources=(img,),
+            ),
+        )
+    )
+    pack_places(
+        cfg,
+        PackOptions(
+            out_dir=out_dir,
+            mgp1_cache_dir=cache_dir,
+            max_edge=4096,
+            mini_points=16,
+            full_points=32,
+        ),
+    )
+    assert events == [("extract", 1536), ("unload", 0)]
+    h = photo_cache_hash(img.read_bytes())
+    assert (cache_dir / f"{h}_m3_e1536.mgp1").read_bytes() == sample_blob
+
+
+def test_default_mgp1_cache_dir_linux_uses_xdg_data_home(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Linux default cache dir matches Rust data_local_dir (XDG_DATA_HOME)."""
+    from splat_studio.globe_export import packer as packer_mod
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg_data"))
+    assert packer_mod.default_mgp1_cache_dir() == (
+        tmp_path / "xdg_data" / "SplatStudio" / "point_clouds"
+    )

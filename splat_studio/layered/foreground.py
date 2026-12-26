@@ -443,6 +443,26 @@ def resolve_moge_refine_steps(override: int | None = None) -> int:
     return steps
 
 
+def _resolve_predicted_focal_px(
+    focal_px: float | None,
+    out: dict[str, torch.Tensor],
+    height: int,
+) -> float:
+    """Return supplied focal_px or auto-recovered ``intrinsics[1, 1] * H``."""
+    if focal_px is not None:
+        if not math.isfinite(focal_px) or focal_px <= 0.0:
+            raise ValueError(f"focal_px must be finite and > 0: {focal_px}")
+        return float(focal_px)
+    intrinsics = out.get("intrinsics")
+    if intrinsics is None:
+        raise ValueError("MoGe did not return intrinsics for auto-FOV.")
+    mat = intrinsics.detach().float().cpu().numpy()
+    recovered = float(mat[1, 1]) * float(height)
+    if not math.isfinite(recovered) or recovered <= 0.0:
+        raise ValueError(f"Invalid auto-recovered focal_px: {recovered}")
+    return recovered
+
+
 class ForegroundGeometryModel:
     """Lazy-loading MoGe-3 / MoGe-2 wrapper for metric points and normals."""
 
@@ -480,25 +500,28 @@ class ForegroundGeometryModel:
         self,
         model: Any,
         tensor: torch.Tensor,
-        fov_x: float,
+        fov_x: float | None,
         use_fp16: bool,
+        *,
+        apply_mask: bool = False,
     ) -> dict[str, torch.Tensor]:
         if self._version == 3:
             opts = MoGe3InferOptions(
-                apply_mask=False,
+                apply_mask=apply_mask,
                 fov_x=fov_x,
                 refine_steps=self._refine_steps,
                 use_fp16=use_fp16,
             )
             return cast(dict[str, torch.Tensor], model.infer(tensor, opts))
+        kwargs: dict[str, object] = {
+            "apply_mask": apply_mask,
+            "use_fp16": use_fp16,
+        }
+        if fov_x is not None:
+            kwargs["fov_x"] = fov_x
         return cast(
             dict[str, torch.Tensor],
-            model.infer(
-                tensor,
-                fov_x=fov_x,
-                apply_mask=False,
-                use_fp16=use_fp16,
-            ),
+            model.infer(tensor, **kwargs),
         )
 
     def predict(
@@ -525,6 +548,57 @@ class ForegroundGeometryModel:
             np.asarray(points, dtype=np.float32),
             np.asarray(normals, dtype=np.float32),
         )
+
+    def predict_point_cloud(
+        self,
+        rgb: npt.NDArray[np.uint8],
+        focal_px: float | None,
+        device: torch.device,
+    ) -> tuple[
+        npt.NDArray[np.float32],
+        npt.NDArray[np.float32],
+        npt.NDArray[np.bool_],
+        float,
+    ]:
+        """Predict masked metric points, normals, valid mask, and focal px.
+
+        When ``focal_px`` is ``None``, omits ``fov_x`` so MoGe auto-recovers
+        intrinsics and derives ``resolved_focal_px`` from
+        ``intrinsics[1, 1] * height``.
+        """
+        height, width = rgb.shape[:2]
+        fov_x = (
+            2.0 * math.degrees(math.atan(width / (2.0 * max(focal_px, 1e-3))))
+            if focal_px is not None
+            else None
+        )
+        tensor = (
+            torch.from_numpy(np.transpose(rgb, (2, 0, 1)).astype(np.float32))
+            .div(255.0)
+            .to(device)
+        )
+        model = self._ensure_loaded(device)
+        with torch.no_grad():
+            out = self._infer_raw(
+                model,
+                tensor,
+                fov_x,
+                device.type == "cuda",
+                apply_mask=True,
+            )
+        points = np.asarray(
+            out["points"].detach().float().cpu().numpy(), dtype=np.float32
+        )
+        normals = np.asarray(
+            out["normal"].detach().float().cpu().numpy(), dtype=np.float32
+        )
+        mask = (
+            np.asarray(out["mask"].detach().cpu().numpy(), dtype=bool)
+            if "mask" in out
+            else np.ones((height, width), dtype=bool)
+        )
+        resolved_focal = _resolve_predicted_focal_px(focal_px, out, height)
+        return points, normals, mask, resolved_focal
 
     def unload(self) -> None:
         """Release the MoGe model from memory and clear CUDA cache."""

@@ -1,6 +1,6 @@
 # MoGe-3 Point-Cloud Presentation & Transitions (`desktop/`, `splat_studio/`)
 
-Verified against: `ebc9bcd (+ moge3_photo_point_cloud merge)`
+Verified against: `main` merge (`a1086db`) + unified `PointCloudExtractor` (`apply_mask=True`, EXIF auto-FOV)
 
 ## Purpose
 
@@ -75,6 +75,8 @@ Implemented identically in Python ([point_cloud.py](../../../splat_studio/point_
 - **Bridge endpoint (`splat_studio/server.py`, `splat_studio/point_cloud.py`):**
   - `POST /api/pointcloud/moge3?max_edge=<256..1536>&moge_version=<2|3>&filename=<optional>` accepts either a raw image body or multipart `file` field up to `MAX_UPLOAD` (20 MB, rejecting oversized `Content-Length` headers and bodies with HTTP `413` and empty/invalid payloads with `400`).
   - Returns `application/octet-stream` `MGP1` bytes with `Cache-Control: private, no-store`.
+  - Runs `ForegroundGeometryModel.predict_point_cloud` with `apply_mask=True` (filtering masked sky/invalid pixels before `compute_edge_weight` and packing). EXIF focal resolution checks tag `41989` → tag `37386` (`* 8.4` when `< 10 mm`) → `None` (no hardcoded `30mm` fallback), letting MoGe auto-recover intrinsics (`intrinsics[1, 1] * height`) when EXIF focal tags are absent. Existing `ForegroundGeometryModel.predict` remains unchanged for Subject Focus / Full Scene callers.
+  - Shared directly by `splat_studio.globe_export` so desktop and globe caches produce byte-identical `.mgp1` entries.
   - `PointCloudExtractor` keeps a single warm `ForegroundGeometryModel` resident in memory across consecutive Slot A / Slot B / bookend requests, swaps cleanly if `moge_version` changes, and unloads after `IDLE_TTL_SECONDS = 60.0` via the background `_point_cloud_idle_loop` (15 s poll using a non-blocking lock acquire so the event loop never stalls behind an active `extract()`).
   - `_unload_point_cloud` releases the warm extractor before heavy GPU jobs (reconstruction, matting, SAM, or full-scene work) to prevent VRAM contention.
 - **Rust bridge client (`desktop/crates/splat-bridge/src/lib.rs`):**
