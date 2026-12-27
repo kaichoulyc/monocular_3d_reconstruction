@@ -16,7 +16,7 @@ use crate::theme::{
     accent_button, dock_label, paint_active_source_bar, seg_track_frame, segmented_option,
     StudioPalette,
 };
-use crate::ui::point_cloud_panel::assign_point_cloud_slot;
+use crate::ui::point_cloud_panel::{assign_point_cloud_server_slot, assign_point_cloud_slot};
 use crate::ui::video_panel::{dispatch_mp4_export, render_export_source_toggle};
 use crate::worker::WorkerHandle;
 
@@ -253,7 +253,7 @@ pub fn render_left_dock(
                         );
                     } else {
                         let mut load_origin: Option<SavedSceneOrigin> = None;
-                        let mut assign_pc_slot: Option<(u8, PathBuf)> = None;
+                        let mut assign_pc_slot: Option<(u8, SavedSceneOrigin, String)> = None;
                         let slot_a_busy = state.point_cloud_ui.slot_a.loading;
                         let slot_b_busy = state.point_cloud_ui.slot_b.loading;
                         egui::ScrollArea::vertical()
@@ -263,10 +263,6 @@ pub fn render_left_dock(
                                 for item in &state.autosaves {
                                     let is_server =
                                         matches!(item.origin, SavedSceneOrigin::Server { .. });
-                                    let saved_scene_dir = match &item.origin {
-                                        SavedSceneOrigin::Local(dir) => Some(dir.clone()),
-                                        SavedSceneOrigin::Server { .. } => None,
-                                    };
                                     let resp = EguiFrame::new()
                                         .fill(pal.elevated)
                                         .stroke(Stroke::new(1.0, pal.border))
@@ -325,47 +321,35 @@ pub fn render_left_dock(
                                                 ui.with_layout(
                                                     Layout::right_to_left(Align::Center),
                                                     |ui| {
-                                                        let tip_b = if is_server {
-                                                            "Open server scene locally first to assign"
-                                                        } else {
-                                                            "Assign saved 3DGS scene to Transition Studio Slot B"
-                                                        };
-                                                        let tip_a = if is_server {
-                                                            "Open server scene locally first to assign"
-                                                        } else {
-                                                            "Assign saved 3DGS scene to Transition Studio Slot A"
-                                                        };
+                                                        let tip_b = "Assign saved 3DGS scene to Transition Studio Slot B";
+                                                        let tip_a = "Assign saved 3DGS scene to Transition Studio Slot A";
                                                         if ui
                                                             .add_enabled(
-                                                                saved_scene_dir.is_some()
-                                                                    && !slot_b_busy,
+                                                                !slot_b_busy,
                                                                 Button::new("B").small(),
                                                             )
                                                             .on_hover_text(tip_b)
                                                             .clicked()
                                                         {
-                                                            if let Some(p) = &saved_scene_dir {
-                                                                assign_pc_slot = Some((
-                                                                    POINT_CLOUD_SLOT_B,
-                                                                    p.clone(),
-                                                                ));
-                                                            }
+                                                            assign_pc_slot = Some((
+                                                                POINT_CLOUD_SLOT_B,
+                                                                item.origin.clone(),
+                                                                item.name.clone(),
+                                                            ));
                                                         }
                                                         if ui
                                                             .add_enabled(
-                                                                saved_scene_dir.is_some()
-                                                                    && !slot_a_busy,
+                                                                !slot_a_busy,
                                                                 Button::new("A").small(),
                                                             )
                                                             .on_hover_text(tip_a)
                                                             .clicked()
                                                         {
-                                                            if let Some(p) = &saved_scene_dir {
-                                                                assign_pc_slot = Some((
-                                                                    POINT_CLOUD_SLOT_A,
-                                                                    p.clone(),
-                                                                ));
-                                                            }
+                                                            assign_pc_slot = Some((
+                                                                POINT_CLOUD_SLOT_A,
+                                                                item.origin.clone(),
+                                                                item.name.clone(),
+                                                            ));
                                                         }
                                                     },
                                                 );
@@ -379,8 +363,17 @@ pub fn render_left_dock(
                                     ui.add_space(2.0);
                                 }
                             });
-                        if let Some((slot_idx, path)) = assign_pc_slot {
-                            assign_point_cloud_slot(state, worker, slot_idx, path);
+                        if let Some((slot_idx, origin, name)) = assign_pc_slot {
+                            match origin {
+                                SavedSceneOrigin::Local(path) => {
+                                    assign_point_cloud_slot(state, worker, slot_idx, path);
+                                }
+                                SavedSceneOrigin::Server { folder } => {
+                                    assign_point_cloud_server_slot(
+                                        state, worker, slot_idx, folder, name,
+                                    );
+                                }
+                            }
                         } else {
                             match load_origin {
                                 Some(SavedSceneOrigin::Local(dir)) => {

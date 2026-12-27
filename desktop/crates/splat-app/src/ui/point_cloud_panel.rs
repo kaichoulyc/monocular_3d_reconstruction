@@ -239,6 +239,43 @@ pub fn assign_point_cloud_slot(
     }
 }
 
+/// Assign a server-saved autosave scene directly to Transition Studio Slot A (`0`) or Slot B (`1`).
+pub fn assign_point_cloud_server_slot(
+    state: &mut AppState,
+    worker: &mut WorkerHandle,
+    slot_index: u8,
+    folder: String,
+    display_name: String,
+) {
+    let url = state.bridge_url.trim().to_string();
+    let Some(slot) = state.point_cloud_ui.slot_mut(slot_index) else {
+        return;
+    };
+    if !state.bridge_enabled || url.is_empty() {
+        slot.loading = false;
+        slot.progress_text = None;
+        slot.error = Some(
+            "Local Python backend is disabled or unconfigured — enable it to load server scenes."
+                .to_string(),
+        );
+        return;
+    }
+    let cache_dir = worker.data_dir().join("bridge_cache");
+    slot.label = display_name.clone();
+    slot.source_path = None;
+    slot.loading = true;
+    slot.progress_text = Some("Loading server scene…".to_string());
+    slot.error = None;
+    state.switch_view_tab(ViewTab::PointCloud);
+    state.status_message = format!("Loading server 3DGS scene {display_name}…");
+    worker.send(WorkerCommand::LoadTransitionSlotServerScene {
+        slot_index,
+        url,
+        folder,
+        cache_dir,
+    });
+}
+
 fn format_point_budget(budget: usize) -> String {
     if budget >= 1_000_000 {
         format!("{:.1}M", budget as f32 / 1_000_000.0)
@@ -447,6 +484,7 @@ fn render_slot_card(
     };
     let (dot, badge_lbl, badge_tip) = point_cloud_model_badge(pal, badge.as_deref(), loading);
     let mut picked: Option<PathBuf> = None;
+    let mut picked_server: Option<(String, String)> = None;
     let mut clear_b = false;
     let autosaves = &state.autosaves;
 
@@ -466,9 +504,7 @@ fn render_slot_card(
         };
         ui.label(RichText::new(subtitle).size(10.5).color(pal.muted));
         if loading {
-            let status_txt = progress_text
-                .as_deref()
-                .unwrap_or("Reconstructing 3DGS…");
+            let status_txt = progress_text.as_deref().unwrap_or("Reconstructing 3DGS…");
             ui.label(RichText::new(status_txt).size(10.0).color(pal.signal_warn));
         }
         if let Some(err) = error {
@@ -487,17 +523,13 @@ fn render_slot_card(
                                     picked = Some(dir.clone());
                                 }
                             }
-                            SavedSceneOrigin::Server { .. } => {
-                                ui.add_enabled_ui(false, |ui| {
-                                    let _ = ui.selectable_label(
-                                        false,
-                                        format!("{} (Server)", entry.name),
-                                    );
-                                })
-                                .response
-                                .on_disabled_hover_text(
-                                    "Open server scene locally first to load into a transition slot",
-                                );
+                            SavedSceneOrigin::Server { folder } => {
+                                if ui
+                                    .selectable_label(false, format!("{} (Server)", entry.name))
+                                    .clicked()
+                                {
+                                    picked_server = Some((folder.clone(), entry.name.clone()));
+                                }
                             }
                         }
                     }
@@ -524,7 +556,9 @@ fn render_slot_card(
         });
     });
 
-    if let Some(path) = picked {
+    if let Some((folder, name)) = picked_server {
+        assign_point_cloud_server_slot(state, worker, slot_index, folder, name);
+    } else if let Some(path) = picked {
         assign_point_cloud_slot(state, worker, slot_index, path);
     } else if clear_b {
         clear_point_cloud_slot_b(&mut state.point_cloud_ui);

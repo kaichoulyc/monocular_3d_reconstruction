@@ -429,6 +429,12 @@ pub enum WorkerCommand {
         slot_index: u8,
         path: PathBuf,
     },
+    LoadTransitionSlotServerScene {
+        slot_index: u8,
+        url: String,
+        folder: String,
+        cache_dir: PathBuf,
+    },
     ReconstructTransitionSlotPhoto {
         slot_index: u8,
         path: PathBuf,

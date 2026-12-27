@@ -382,6 +382,14 @@ fn worker_loop(
             WorkerCommand::LoadTransitionSlotScene { slot_index, path } => {
                 handle_load_transition_slot_scene(slot_index, &path, &emit)
             }
+            WorkerCommand::LoadTransitionSlotServerScene {
+                slot_index,
+                url,
+                folder,
+                cache_dir,
+            } => handle_load_transition_slot_server_scene(
+                slot_index, &url, &folder, &cache_dir, &emit,
+            ),
             WorkerCommand::ReconstructTransitionSlotPhoto { slot_index, path } => {
                 handle_reconstruct_transition_slot_photo(
                     slot_index, &path, &data_dir, &emit, &cancel,
@@ -1043,6 +1051,81 @@ fn json_f32_array3(val: Option<&serde_json::Value>) -> Option<[f32; 3]> {
     ])
 }
 
+fn loaded_autosave_from_server_descriptor(
+    safe_folder: &str,
+    bundle_root: &Path,
+    descriptor: &serde_json::Value,
+    scene: &serde_json::Map<String, serde_json::Value>,
+) -> LoadedAutosave {
+    let name = descriptor
+        .get("name")
+        .or_else(|| descriptor.get("source_filename"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(safe_folder)
+        .to_string();
+    let mode = descriptor
+        .get("mode")
+        .or_else(|| scene.get("mode"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("full")
+        .to_string();
+    let saved_at = descriptor
+        .get("saved_at")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+
+    LoadedAutosave {
+        folder: safe_folder.to_string(),
+        dir: bundle_root.to_path_buf(),
+        name,
+        mode,
+        saved_at,
+        source_path: None,
+        mask_path: None,
+        spv1_path: None,
+        splat_path: None,
+        ply_path: None,
+        hybrid_scene_json: None,
+        width: scene
+            .get("width")
+            .and_then(|v| v.as_u64())
+            .and_then(|v| u32::try_from(v).ok()),
+        height: scene
+            .get("height")
+            .and_then(|v| v.as_u64())
+            .and_then(|v| u32::try_from(v).ok()),
+        focal: scene
+            .get("focal")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32),
+        depth: scene
+            .get("depth")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32),
+        focus_center: json_f32_array3(scene.get("focus_center")),
+        orbit_distance: scene
+            .get("orbit_distance")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32),
+        max_tilt_deg: scene
+            .get("max_tilt_deg")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32),
+        ewa_filter: scene
+            .get("ewa_filter")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32),
+        antialiased: scene.get("antialiased").and_then(|v| v.as_bool()),
+        is_lifted: scene.get("is_lifted").and_then(|v| v.as_bool()),
+        default_camera_mode: scene
+            .get("default_camera_mode")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+    }
+}
+
 fn handle_load_server_autosave(
     url: &str,
     folder: &str,
@@ -1091,74 +1174,9 @@ fn handle_load_server_autosave(
         return;
     };
 
-    let name = descriptor
-        .get("name")
-        .or_else(|| descriptor.get("source_filename"))
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&safe_folder)
-        .to_string();
-    let mode = descriptor
-        .get("mode")
-        .or_else(|| scene.get("mode"))
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("full")
-        .to_string();
-    let saved_at = descriptor
-        .get("saved_at")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
-
     let bundle_root = cache_dir.join(format!("autosave_{safe_folder}"));
-    let mut loaded = LoadedAutosave {
-        folder: safe_folder.clone(),
-        dir: bundle_root.clone(),
-        name,
-        mode,
-        saved_at,
-        source_path: None,
-        mask_path: None,
-        spv1_path: None,
-        splat_path: None,
-        ply_path: None,
-        hybrid_scene_json: None,
-        width: scene
-            .get("width")
-            .and_then(|v| v.as_u64())
-            .and_then(|v| u32::try_from(v).ok()),
-        height: scene
-            .get("height")
-            .and_then(|v| v.as_u64())
-            .and_then(|v| u32::try_from(v).ok()),
-        focal: scene
-            .get("focal")
-            .and_then(|v| v.as_f64())
-            .map(|v| v as f32),
-        depth: scene
-            .get("depth")
-            .and_then(|v| v.as_f64())
-            .map(|v| v as f32),
-        focus_center: json_f32_array3(scene.get("focus_center")),
-        orbit_distance: scene
-            .get("orbit_distance")
-            .and_then(|v| v.as_f64())
-            .map(|v| v as f32),
-        max_tilt_deg: scene
-            .get("max_tilt_deg")
-            .and_then(|v| v.as_f64())
-            .map(|v| v as f32),
-        ewa_filter: scene
-            .get("ewa_filter")
-            .and_then(|v| v.as_f64())
-            .map(|v| v as f32),
-        antialiased: scene.get("antialiased").and_then(|v| v.as_bool()),
-        is_lifted: scene.get("is_lifted").and_then(|v| v.as_bool()),
-        default_camera_mode: scene
-            .get("default_camera_mode")
-            .and_then(|v| v.as_str())
-            .map(str::to_string),
-    };
+    let mut loaded =
+        loaded_autosave_from_server_descriptor(&safe_folder, &bundle_root, &descriptor, scene);
 
     let mut spv1 = if let Some(u) = scene.get("viewer_url").and_then(|v| v.as_str()) {
         let bytes = match client.download_bytes(u) {
@@ -1910,6 +1928,83 @@ fn load_spv1_from_hybrid_scene_json(
         "No 3DGS splat scene found in {}.",
         scene_json_path.display()
     ))
+}
+
+fn handle_load_transition_slot_server_scene(
+    slot_index: u8,
+    url: &str,
+    folder: &str,
+    cache_dir: &Path,
+    emit: &(dyn Fn(WorkerEvent) + Sync),
+) {
+    let result = (|| -> Result<(PathBuf, String, Spv1Scene), String> {
+        let safe_folder = validate_autosave_folder_name(folder).map_err(|e| e.to_string())?;
+        let client = BridgeClient::new(url).map_err(|e| e.to_string())?;
+        emit(WorkerEvent::TransitionSlotProgress {
+            slot_index,
+            message: format!("Loading server scene {safe_folder}…"),
+        });
+        let descriptor = client
+            .load_server_autosave(safe_folder)
+            .map_err(|e| e.to_string())?;
+        let scene = descriptor
+            .get("scene")
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| {
+                format!("Server autosave {safe_folder:?} response missing scene descriptor")
+            })?;
+        let bundle_root = cache_dir.join(format!("autosave_{safe_folder}"));
+        let loaded =
+            loaded_autosave_from_server_descriptor(safe_folder, &bundle_root, &descriptor, scene);
+        let spv = if let Some(u) = scene.get("viewer_url").and_then(|v| v.as_str()) {
+            let bytes = client
+                .download_bytes(u)
+                .map_err(|e| format!("Failed to download server autosave preview: {e}"))?;
+            let mut parsed = splat_core::parse_spv1_bytes(&bytes)
+                .map_err(|e| format!("Failed to parse server autosave SPV1: {e}"))?;
+            apply_loaded_autosave_metadata(&mut parsed, &loaded);
+            parsed
+        } else if let Some(u) = scene.get("url").and_then(|v| v.as_str()) {
+            let bytes = client
+                .download_bytes(u)
+                .map_err(|e| format!("Failed to download server autosave .splat: {e}"))?;
+            let mut parsed = convert_splat_bytes_to_spv1(
+                &bytes,
+                loaded.width.unwrap_or(1280),
+                loaded.height.unwrap_or(720),
+                loaded.focal.unwrap_or(1280.0),
+            )
+            .map_err(|e| format!("Failed to decode server autosave .splat: {e}"))?;
+            apply_loaded_autosave_metadata(&mut parsed, &loaded);
+            parsed
+        } else if let Some(u) = scene.get("hybrid_scene_url").and_then(|v| v.as_str()) {
+            let dest = bundle_root.join("hybrid");
+            let scene_json_path = client
+                .download_hybrid_bundle(u, &dest)
+                .map_err(|e| format!("Failed to download server autosave hybrid bundle: {e}"))?;
+            load_spv1_from_hybrid_scene_json(&scene_json_path, None)?
+        } else {
+            return Err("Server autosave contains no loadable 3D scene.".to_string());
+        };
+        Ok((bundle_root, loaded.name, spv))
+    })();
+
+    match result {
+        Ok((source_path, label, spv)) => match normalize_spv1_for_morph(&spv) {
+            Ok(normalized) => emit(WorkerEvent::TransitionSlotReady {
+                slot_index,
+                source_path,
+                label,
+                scene: Arc::new(normalized),
+                badge: "3DGS · Server".to_string(),
+            }),
+            Err(err) => emit(WorkerEvent::TransitionSlotFailed {
+                slot_index,
+                error: format!("Failed to normalize server 3DGS scene: {err}"),
+            }),
+        },
+        Err(error) => emit(WorkerEvent::TransitionSlotFailed { slot_index, error }),
+    }
 }
 
 fn handle_load_transition_slot_scene(
@@ -4657,5 +4752,104 @@ mod tests {
             err.to_ascii_lowercase().contains("cancel"),
             "expected cancellation error message, got: {err}"
         );
+    }
+
+    #[test]
+    fn test_load_transition_slot_server_scene_downloads_normalizes_and_emits_ready() {
+        let root = std::env::temp_dir().join(format!(
+            "splat_app_srv_slot_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cache_dir = root.join("bridge_cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        let spv = make_worker_test_spv1(640, 480, 4.0);
+        let spv_bytes = splat_core::serialize_spv1_bytes(&spv);
+        let (base_url, _reqs, srv) = spawn_mock_bridge(2, move |_idx, req| {
+            if req.target == "/api/autosaves/srv_ok" {
+                (
+                    "200 OK",
+                    "application/json",
+                    br#"{"name":"Bridge Scene","mode":"full","scene":{"mode":"full","width":640,"height":480,"focal":640.0,"viewer_url":"/api/autosaves/srv_ok/viewer"}}"#.to_vec(),
+                )
+            } else {
+                ("200 OK", "application/octet-stream", spv_bytes.clone())
+            }
+        });
+
+        let evs = Mutex::new(Vec::new());
+        handle_load_transition_slot_server_scene(1, &base_url, "srv_ok", &cache_dir, &|ev| {
+            evs.lock().unwrap().push(ev);
+        });
+        srv.join().unwrap();
+
+        let captured = evs.into_inner().unwrap();
+        assert!(
+            captured.iter().any(|e| matches!(
+                e,
+                WorkerEvent::TransitionSlotReady {
+                    slot_index: 1,
+                    label,
+                    badge,
+                    scene,
+                    ..
+                } if label == "Bridge Scene" && badge == "3DGS · Server" && scene.scene.count == 2
+            )),
+            "unexpected events: {captured:?}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_load_transition_slot_server_scene_reports_failure_for_empty_or_invalid_folder() {
+        let root = std::env::temp_dir().join(format!(
+            "splat_app_srv_slot_err_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cache_dir = root.join("bridge_cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        // Path traversal rejected locally without contacting the server.
+        let bad_evs = Mutex::new(Vec::new());
+        handle_load_transition_slot_server_scene(
+            0,
+            "http://127.0.0.1:1",
+            "../evil",
+            &cache_dir,
+            &|ev| bad_evs.lock().unwrap().push(ev),
+        );
+        assert!(bad_evs
+            .into_inner()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, WorkerEvent::TransitionSlotFailed { slot_index: 0, .. })));
+
+        // Empty scene descriptor fails cleanly.
+        let (base_url, _reqs, srv) = spawn_mock_bridge(1, |_idx, _req| {
+            (
+                "200 OK",
+                "application/json",
+                br#"{"name":"Empty","scene":{"mode":"full"}}"#.to_vec(),
+            )
+        });
+        let empty_evs = Mutex::new(Vec::new());
+        handle_load_transition_slot_server_scene(1, &base_url, "empty_ok", &cache_dir, &|ev| {
+            empty_evs.lock().unwrap().push(ev);
+        });
+        srv.join().unwrap();
+        assert!(empty_evs.into_inner().unwrap().iter().any(|e| matches!(
+            e,
+            WorkerEvent::TransitionSlotFailed { slot_index: 1, error }
+                if error.contains("no loadable 3D scene")
+        )));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

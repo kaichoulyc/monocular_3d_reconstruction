@@ -88,7 +88,7 @@ Implemented in [splat_morph.rs](../../../desktop/crates/splat-render/src/splat_m
 ## Path 2 — Transition Studio Auto-3DGS & `splat_cache`
 
 - **Supported Inputs (`classify_transition_drop_path`):**
-  - **Saved Scenes Picker:** Per-slot `Saved Scene…` dropdown lists local autosaves (`SavedSceneOrigin::Local(dir)`); server-only scenes indicate they must be opened locally first.
+  - **Saved Scenes Picker:** Per-slot `Saved Scene…` dropdown and Left Dock `A`/`B` buttons load both local autosaves (`SavedSceneOrigin::Local(dir)` → `LoadTransitionSlotScene`) and server-saved autosaves (`SavedSceneOrigin::Server { folder }` → `LoadTransitionSlotServerScene`, downloading `viewer_url` / `url` / `hybrid_scene_url`, applying server metadata, normalizing via `normalize_spv1_for_morph`, and badging `"3DGS · Server"`).
   - **3DGS Files & Bundles:** `.spv1`, `.ply`, `.splat`, Hybrid `scene.json`, or autosave/hybrid folders (`LoadTransitionSlotScene`, preserving `scene.json` camera metadata and cutout/merged priority).
   - **Raw Photos (`ReconstructTransitionSlotPhoto`):**
     1. Computes `SHA-256` 16-hex prefix of image bytes and checks `<data_dir>/splat_cache/<hash16>_gsrefine_high.spv1`. On a valid, normalizable `SPV1` hit, loads immediately offline with badge `"3DGS · Cached"`.
@@ -112,7 +112,7 @@ Implemented in [splat_morph.rs](../../../desktop/crates/splat-render/src/splat_m
 ## Controls & UI (`desktop/crates/splat-app/src/ui/`)
 
 - **Path 2 Inspector ([point_cloud_panel.rs](../../../desktop/crates/splat-app/src/ui/point_cloud_panel.rs)):**
-  - **Scene Inputs (`Scene A`, optional `Scene B`):** `Saved Scene…` picker, `Pick A` / `Pick B` (`.spv1`/`.ply`/`.splat`/photos), `Clear B` for Single Scene Mode, provenance/cache badge (`3DGS · Cached`, `3DGS · gs-refine`, `3DGS · Saved Scene`, `3DGS · Hybrid`, `3DGS · Imported`), and live reconstruction progress text.
+  - **Scene Inputs (`Scene A`, optional `Scene B`):** `Saved Scene…` picker (local & server), `Pick A` / `Pick B` (`.spv1`/`.ply`/`.splat`/photos), `Clear B` for Single Scene Mode, provenance/cache badge (`3DGS · Cached`, `3DGS · gs-refine`, `3DGS · Saved Scene`, `3DGS · Server`, `3DGS · Hybrid`, `3DGS · Imported`), and live reconstruction progress text.
   - **Preset & Pairing (`100k–2.5M`, default `1.5M`):** `PairingStrategy` selector, `Splat Budget` slider (`100k–2.5M`, `50k` step), and `Camera Arc` (`0–25°`).
   - **Splat Style:** `Preview Quality` (`Fast (500k)` | `Balanced (1M)` | `Full`), `Soft Solid | Additive Glow`, `Size (Radius)`, `Motion Size`, `Softness`, **`Bokeh Blend` (`0.00–1.00`)**, `Bokeh Near`, `Glow Boost`, and background RGB picker.
   - **Modifiers (`N/8`) & Export Video:** 8-slot stack (`Morph`, `Leak`, `Noise`, `Wind`, `Decimate`) plus **Quality (`Standard | High | Master`)** and live `encoder_badge_label` (`H.264 · FFmpeg (High · CRF 15)` or `H.264 · Native (High)`).
