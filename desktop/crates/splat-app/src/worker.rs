@@ -1722,10 +1722,10 @@ pub(crate) fn resolve_or_reconstruct_transition_slot_photo(
         apply_scene_json_camera_meta(&mut spv, scene_map, "full");
     }
 
-    write_spv1_atomic(&spv, &cache_file)
-        .map_err(|e| format!("Failed to cache 3DGS scene in splat_cache: {e}"))?;
     let norm = normalize_spv1_for_morph(&spv)
         .map_err(|e| format!("Failed to normalize 3DGS scene for morphing: {e}"))?;
+    write_spv1_atomic(&spv, &cache_file)
+        .map_err(|e| format!("Failed to cache 3DGS scene in splat_cache: {e}"))?;
 
     handle_refresh_autosaves(data_dir, Some(client.base_url()), emit);
 
@@ -4449,6 +4449,76 @@ mod tests {
                 ..
             }
         )));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_raw_photo_slot_does_not_cache_unnormalizable_spv1() {
+        let root = std::env::temp_dir().join(format!(
+            "splat_app_splat_cache_invalid_spv1_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let data_dir = root.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let img_bytes = encode_test_png_rgb(8, 6, [12, 99, 34]);
+        let photo_path = root.join("bad.png");
+        fs::write(&photo_path, &img_bytes).unwrap();
+        let hash16 = point_cloud_cache_hash(&img_bytes);
+        let cache_dir = splat_cache_dir(&data_dir);
+        let cache_file = splat_cache_path(&cache_dir, &hash16);
+
+        let mut bad_spv = make_worker_test_spv1(640, 480, 5.0);
+        // Parses cleanly via parse_spv1_bytes, but fails normalize_spv1_for_morph.
+        bad_spv.pos_alpha[0][0] = f32::NAN;
+        let bad_spv_bytes = splat_core::serialize_spv1_bytes(&bad_spv);
+
+        let (base_url, _reqs, srv) = spawn_mock_bridge(4, move |_idx, req| {
+            if req.target == "/api/status" {
+                (
+                    "200 OK",
+                    "application/json",
+                    br#"{"ready":true,"device":"cuda","gs_refine_available":true}"#.to_vec(),
+                )
+            } else if req.target.starts_with("/api/jobs?") {
+                (
+                    "202 Accepted",
+                    "application/json",
+                    br#"{"id":"jbad","phase":"queued","progress":10}"#.to_vec(),
+                )
+            } else if req.target == "/api/jobs/jbad" {
+                (
+                    "200 OK",
+                    "application/json",
+                    br#"{"id":"jbad","phase":"ready","progress":100,"scene":{"mode":"full","viewer_url":"/api/jobs/jbad/viewer"}}"#.to_vec(),
+                )
+            } else {
+                ("200 OK", "application/octet-stream", bad_spv_bytes.clone())
+            }
+        });
+
+        let cancel = AtomicBool::new(false);
+        let err = resolve_or_reconstruct_transition_slot_photo(
+            &data_dir,
+            &photo_path,
+            Some(&base_url),
+            0,
+            &|_| {},
+            &cancel,
+        )
+        .expect_err("un-normalizable SPV1 must return an error");
+        srv.join().unwrap();
+        assert!(
+            err.to_ascii_lowercase().contains("normalize"),
+            "expected normalize failure, got: {err}"
+        );
+        assert!(
+            !cache_file.exists(),
+            "un-normalizable SPV1 must never be written to splat_cache"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

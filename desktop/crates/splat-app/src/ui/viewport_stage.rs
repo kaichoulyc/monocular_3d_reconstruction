@@ -10,7 +10,7 @@ use egui::{
     Align, Color32, ColorImage, CursorIcon, Frame as EguiFrame, Layout, PointerButton, Pos2, Rect,
     RichText, Sense, Stroke, TextureHandle, TextureOptions, Vec2,
 };
-use splat_core::{PairedSplatScenes, Spv1Scene, CANONICAL_STAGE_DEPTH_M};
+use splat_core::{PairedSplatScenes, Spv1Scene};
 use splat_render::{
     apply_axis_preset, clamp_dpr, clamp_pan, clamp_scene_tilt, clamp_zoom, compute_fly_to_pose,
     fit_scale, framed_to_free, free_orbit_camera_pose, free_to_framed, pan_free_camera,
@@ -456,6 +456,23 @@ impl PointCloudGpuResource {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HybridBookendPairKey {
+    scene_json_path: Option<PathBuf>,
+    local_autosave_dir: Option<PathBuf>,
+    point_budget: usize,
+}
+
+impl HybridBookendPairKey {
+    fn from_state(state: &AppState, point_budget: usize) -> Self {
+        Self {
+            scene_json_path: state.hybrid_ui.scene_json_path.clone(),
+            local_autosave_dir: state.hybrid_ui.local_autosave_dir.clone(),
+            point_budget,
+        }
+    }
+}
+
 /// Persistent GPU + texture state owned by `SplatStudioApp` for the viewport stage.
 pub struct ViewportResources {
     pub target_format: wgpu::TextureFormat,
@@ -469,7 +486,7 @@ pub struct ViewportResources {
     pub hybrid_tex_size: (u32, u32),
     pub point_cloud_gpu: Option<PointCloudGpuResource>,
     pub hybrid_bookend_gpu: Option<PointCloudGpuResource>,
-    hybrid_bookend_pair_key: Option<(Option<PathBuf>, usize)>,
+    hybrid_bookend_pair_key: Option<HybridBookendPairKey>,
     hybrid_bookend_pair: Option<Arc<PairedSplatScenes>>,
     pub fly_anim: Option<(FreeCameraState, f64)>,
     pub egui_ctx: Option<egui::Context>,
@@ -498,13 +515,21 @@ impl ViewportResources {
         }
     }
 
+    pub(crate) fn invalidate_hybrid_bookend_cache(&mut self) {
+        self.hybrid_bookend_pair = None;
+        self.hybrid_bookend_pair_key = None;
+        if let Some(gpu) = &mut self.hybrid_bookend_gpu {
+            gpu.uploaded_pair_revision = u64::MAX;
+        }
+    }
+
     fn resolve_hybrid_bookend_pair(
         &mut self,
         state: &AppState,
         preset: &PointCloudPreset,
     ) -> Option<Arc<PairedSplatScenes>> {
         let autosave_dir = state.hybrid_ui.local_autosave_dir.as_deref();
-        let key = (state.hybrid_ui.scene_json_path.clone(), preset.point_budget);
+        let key = HybridBookendPairKey::from_state(state, preset.point_budget);
         if self.hybrid_bookend_pair_key.as_ref() != Some(&key) {
             let spv1 = self
                 .hybrid
@@ -638,9 +663,13 @@ impl ViewportResources {
                     state.free_camera = hyb.home_free_camera();
                     self.hybrid = Some(hyb);
                     self.hybrid_tex_size = (0, 0);
+                    self.invalidate_hybrid_bookend_cache();
                 } else {
                     state.error_banner = Some("Failed to load hybrid/scene.json.".to_string());
+                    self.invalidate_hybrid_bookend_cache();
                 }
+            } else {
+                self.invalidate_hybrid_bookend_cache();
             }
             state.hybrid_ui.needs_reload = false;
         }
@@ -1722,23 +1751,8 @@ fn render_hybrid_stage(
         }
     }
 
-    // Live Hybrid Point Cloud bookend overlay preview during Preview Motion.
-    let hyb_fov_deg = res
-        .hybrid
-        .as_ref()
-        .map(|h| h.default_fov_deg)
-        .unwrap_or(state.hybrid_ui.home_fov_deg);
-    render_hybrid_bookend_overlay(
-        ui,
-        pal,
-        state,
-        worker,
-        res,
-        rs,
-        rect,
-        (px_w, px_h),
-        hyb_fov_deg,
-    );
+    // Live Hybrid 3DGS bookend overlay preview during Preview Motion.
+    render_hybrid_bookend_overlay(ui, pal, state, worker, res, rs, rect, (px_w, px_h), &pose);
 
     // Photo compare / transition fade overlay over Hybrid 3D.
     if state.compare_opacity > 0.01 {
@@ -1792,7 +1806,7 @@ fn render_hybrid_bookend_overlay(
     rs: &egui_wgpu::RenderState,
     rect: Rect,
     px_size: (u32, u32),
-    hyb_fov_deg: f32,
+    hyb_pose: &CameraPose,
 ) {
     let Some(t) = state
         .camera_preview_active
@@ -1841,18 +1855,13 @@ fn render_hybrid_bookend_overlay(
         gpu.renderer.upload_pair(&rs.device, &rs.queue, &pair);
         gpu.uploaded_pair_revision = 0;
     }
-    let pc_pose = CameraPose {
-        position: [0.0, 0.0, 0.0],
-        target: [0.0, 0.0, CANONICAL_STAGE_DEPTH_M],
-        fov_deg: hyb_fov_deg.clamp(5.0, 140.0),
-    };
     let frame = splat_video::compute_path1_bookend_frame_params(
         t,
         sampler.timeline.total_duration_s.max(0.5),
         weights.point_cloud_alpha,
         ov.point_cloud_continuous_leak,
     );
-    if let Ok(tex_id) = gpu.render_to_texture_id(rs, px_size, &pc_pose, &preset, &frame) {
+    if let Ok(tex_id) = gpu.render_to_texture_id(rs, px_size, hyb_pose, &preset, &frame) {
         let alpha_pc = hybrid_bookend_pc_overlay_alpha(
             has_photo,
             weights.photo_alpha,
@@ -3095,5 +3104,55 @@ mod tests {
         assert!((hybrid_bookend_pc_overlay_alpha(false, 0.8, 0.35) - 0.35).abs() < 1e-6);
         assert!((hybrid_bookend_pc_overlay_alpha(true, 0.5, 0.25) - 0.5).abs() < 1e-6);
         assert!((hybrid_bookend_pc_overlay_alpha(true, 0.0, 0.7) - 0.7).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_hybrid_bookend_cache_key_and_invalidation_on_reload() {
+        let mut state = AppState::new();
+        state.hybrid_ui.scene_json_path = Some(PathBuf::from("scene_a/hybrid/scene.json"));
+        state.hybrid_ui.local_autosave_dir = Some(PathBuf::from("scene_a"));
+        let key_a = HybridBookendPairKey::from_state(&state, 500_000);
+
+        // Changing local_autosave_dir produces a distinct cache key.
+        state.hybrid_ui.local_autosave_dir = Some(PathBuf::from("scene_b"));
+        let key_autosave = HybridBookendPairKey::from_state(&state, 500_000);
+        assert_ne!(key_a, key_autosave);
+
+        // Changing scene_json_path or point_budget produces a distinct cache key.
+        state.hybrid_ui.local_autosave_dir = Some(PathBuf::from("scene_a"));
+        state.hybrid_ui.scene_json_path = Some(PathBuf::from("scene_b/hybrid/scene.json"));
+        assert_ne!(key_a, HybridBookendPairKey::from_state(&state, 500_000));
+        state.hybrid_ui.scene_json_path = Some(PathBuf::from("scene_a/hybrid/scene.json"));
+        assert_ne!(key_a, HybridBookendPairKey::from_state(&state, 1_000_000));
+
+        // Explicit invalidation clears cached pair and key.
+        let mut res = ViewportResources::new(wgpu::TextureFormat::Bgra8Unorm);
+        res.hybrid_bookend_pair_key = Some(key_a);
+        res.hybrid_bookend_pair = Some(Arc::new(PairedSplatScenes {
+            count: 0,
+            width_a: 1,
+            height_a: 1,
+            focal_a: 1.0,
+            width_b: 1,
+            height_b: 1,
+            focal_b: 1.0,
+            sh_degree: 0,
+            sh_scales_a: [1.0; 3],
+            sh_scales_b: [1.0; 3],
+            ewa_filter_a: 0.3,
+            ewa_filter_b: 0.3,
+            antialiased_a: true,
+            antialiased_b: true,
+            a_pos_alpha: Vec::new(),
+            a_geom: Vec::new(),
+            b_pos_alpha: Vec::new(),
+            b_geom: Vec::new(),
+            pair_meta: Vec::new(),
+            a_sh_bands: Vec::new(),
+            b_sh_bands: Vec::new(),
+        }));
+        res.invalidate_hybrid_bookend_cache();
+        assert!(res.hybrid_bookend_pair_key.is_none());
+        assert!(res.hybrid_bookend_pair.is_none());
     }
 }
