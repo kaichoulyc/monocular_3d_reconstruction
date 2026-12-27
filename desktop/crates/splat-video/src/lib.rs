@@ -3,6 +3,7 @@
 #[cfg(target_os = "macos")]
 mod avf_writer;
 pub mod camera_path;
+pub mod ffmpeg_writer;
 #[cfg(target_os = "windows")]
 pub mod mf_writer;
 pub mod orbit;
@@ -89,6 +90,130 @@ mod unsupported_writer {
     }
 }
 
+/// Encoding quality tier for H.264 `.mp4` exports (DaVinci-Resolve-safe 8-bit `yuv420p` High Profile).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum VideoQuality {
+    Standard,
+    #[default]
+    High,
+    Master,
+}
+
+impl VideoQuality {
+    /// Target `libx264` CRF value (`18` / `15` / `12`).
+    pub fn crf(self) -> u8 {
+        match self {
+            Self::Standard => 18,
+            Self::High => 15,
+            Self::Master => 12,
+        }
+    }
+
+    /// Target `libx264` speed preset (`"medium"` / `"medium"` / `"slow"`).
+    pub fn x264_preset(self) -> &'static str {
+        match self {
+            Self::Standard => "medium",
+            Self::High => "medium",
+            Self::Master => "slow",
+        }
+    }
+
+    /// Display label for UI controls and encoder badges.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "Standard",
+            Self::High => "High",
+            Self::Master => "Master",
+        }
+    }
+}
+
+/// Active H.264 encoder backend detected on this machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveVideoEncoder {
+    FfmpegLibx264,
+    Native,
+}
+
+/// Return whether exports will prefer FFmpeg `libx264` or the platform-native encoder.
+pub fn active_video_encoder() -> ActiveVideoEncoder {
+    if ffmpeg_writer::probe_default_ffmpeg().is_some() {
+        ActiveVideoEncoder::FfmpegLibx264
+    } else {
+        ActiveVideoEncoder::Native
+    }
+}
+
+/// Format a human-readable encoder badge matching `active_video_encoder()` and `quality`.
+pub fn encoder_badge_label(quality: VideoQuality) -> String {
+    match active_video_encoder() {
+        ActiveVideoEncoder::FfmpegLibx264 => {
+            format!(
+                "H.264 · FFmpeg ({} · CRF {})",
+                quality.label(),
+                quality.crf()
+            )
+        }
+        ActiveVideoEncoder::Native => {
+            format!("H.264 · Native ({})", quality.label())
+        }
+    }
+}
+
+pub(crate) enum UnifiedVideoWriter {
+    Ffmpeg(ffmpeg_writer::FfmpegH264Writer),
+    Native(PlatformH264Writer),
+}
+
+impl UnifiedVideoWriter {
+    pub(crate) fn new(
+        tmp_path: &Path,
+        width: u32,
+        height: u32,
+        cfg: &VideoConfig,
+    ) -> Result<Self, VideoError> {
+        Self::new_with_ffmpeg_override(tmp_path, width, height, cfg, None)
+    }
+
+    pub(crate) fn new_with_ffmpeg_override(
+        tmp_path: &Path,
+        width: u32,
+        height: u32,
+        cfg: &VideoConfig,
+        ffmpeg_override: Option<&Path>,
+    ) -> Result<Self, VideoError> {
+        let ffmpeg_path = match ffmpeg_override {
+            Some(path) => ffmpeg_writer::probe_ffmpeg_path(path),
+            None => ffmpeg_writer::probe_default_ffmpeg(),
+        };
+        if let Some(path) = ffmpeg_path {
+            match ffmpeg_writer::FfmpegH264Writer::new(&path, tmp_path, width, height, cfg) {
+                Ok(writer) => return Ok(Self::Ffmpeg(writer)),
+                Err(_) => {
+                    let _ = fs::remove_file(tmp_path);
+                }
+            }
+        }
+        Ok(Self::Native(PlatformH264Writer::new(
+            tmp_path, width, height, cfg,
+        )?))
+    }
+
+    pub(crate) fn write_rgba_frame(&mut self, rgba: &[u8]) -> Result<(), VideoError> {
+        match self {
+            Self::Ffmpeg(w) => w.write_rgba_frame(rgba),
+            Self::Native(w) => w.write_rgba_frame(rgba),
+        }
+    }
+
+    pub(crate) fn finish(self) -> Result<(), VideoError> {
+        match self {
+            Self::Ffmpeg(w) => w.finish(),
+            Self::Native(w) => w.finish(),
+        }
+    }
+}
+
 /// Configuration for looping orbit H.264 `.mp4` export.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VideoConfig {
@@ -96,6 +221,7 @@ pub struct VideoConfig {
     pub fps: u32,
     pub max_edge: u32,
     pub bitrate: u32,
+    pub quality: VideoQuality,
 }
 
 impl Default for VideoConfig {
@@ -104,7 +230,8 @@ impl Default for VideoConfig {
             duration_ms: 4000,
             fps: 30,
             max_edge: 1280,
-            bitrate: 8_000_000,
+            bitrate: compute_target_bitrate(1280, 720, 30, VideoQuality::High),
+            quality: VideoQuality::default(),
         }
     }
 }
@@ -196,7 +323,7 @@ pub fn encode_rgba_frames_to_mp4(
     let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
 
     {
-        let mut writer = PlatformH264Writer::new(&tmp_path, width, height, cfg)?;
+        let mut writer = UnifiedVideoWriter::new(&tmp_path, width, height, cfg)?;
         for frame in frames {
             writer.write_rgba_frame(frame)?;
         }
@@ -256,7 +383,7 @@ pub fn export_loop_mp4(
     let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
 
     {
-        let mut writer = PlatformH264Writer::new(&tmp_path, width, height, cfg)?;
+        let mut writer = UnifiedVideoWriter::new(&tmp_path, width, height, cfg)?;
         for frame_idx in 0..total_frames {
             if cancel.load(Ordering::Relaxed) {
                 return Err(VideoError::Cancelled);
@@ -293,8 +420,8 @@ pub fn export_loop_mp4(
     Ok(())
 }
 
-/// Maximum H.264 target bitrate (bps) to stay within mainstream hardware/software encoder caps.
-pub const MAX_H264_BITRATE_BPS: u32 = 50_000_000;
+/// Maximum H.264 target bitrate (bps) for native high-quality DaVinci-ready fallback encoding.
+pub const MAX_H264_BITRATE_BPS: u32 = 120_000_000;
 
 /// Options for C2 camera-path and Hybrid 3D MP4 export (`1080p`/`1440p`/`4K`, `24`/`30`/`60 FPS`).
 #[derive(Debug, Clone)]
@@ -302,6 +429,7 @@ pub struct ExportVideoOptions {
     pub duration_sec: u32,
     pub max_edge: u32,
     pub fps: u32,
+    pub quality: VideoQuality,
     pub camera_motion: CameraMotionData,
     pub overlay_photo: Option<RgbImage>,
 }
@@ -312,29 +440,47 @@ impl Default for ExportVideoOptions {
             duration_sec: 6,
             max_edge: 1920,
             fps: 30,
+            quality: VideoQuality::default(),
             camera_motion: CameraMotionData::default(),
             overlay_photo: None,
         }
     }
 }
 
-pub(crate) fn compute_target_bitrate(width: u32, height: u32, fps: u32) -> u32 {
+pub(crate) fn compute_target_bitrate(
+    width: u32,
+    height: u32,
+    fps: u32,
+    quality: VideoQuality,
+) -> u32 {
     let px = f64::from(width) * f64::from(height);
     let base = if px >= 3840.0 * 2000.0 {
-        36_000_000.0
+        match quality {
+            VideoQuality::Standard => 50_000_000.0,
+            VideoQuality::High => 85_000_000.0,
+            VideoQuality::Master => 120_000_000.0,
+        }
     } else if px >= 2560.0 * 1400.0 {
-        20_000_000.0
+        match quality {
+            VideoQuality::Standard => 32_000_000.0,
+            VideoQuality::High => 55_000_000.0,
+            VideoQuality::Master => 85_000_000.0,
+        }
     } else {
-        12_000_000.0
+        match quality {
+            VideoQuality::Standard => 20_000_000.0,
+            VideoQuality::High => 35_000_000.0,
+            VideoQuality::Master => 55_000_000.0,
+        }
     };
     let fps_scale = (f64::from(fps.max(1)) / 30.0).clamp(0.75, 2.0);
     ((base * fps_scale).round() as u32).min(MAX_H264_BITRATE_BPS)
 }
 
 impl ExportVideoOptions {
-    /// Compute an auto-scaled H.264 bitrate matching output resolution and FPS.
+    /// Compute an auto-scaled H.264 bitrate matching output resolution, FPS, and quality tier.
     pub fn target_bitrate(&self, width: u32, height: u32) -> u32 {
-        compute_target_bitrate(width, height, self.fps)
+        compute_target_bitrate(width, height, self.fps, self.quality)
     }
 }
 
@@ -454,6 +600,7 @@ pub fn export_camera_path_mp4(
         fps,
         max_edge: opts.max_edge,
         bitrate: opts.target_bitrate(width, height),
+        quality: opts.quality,
     };
     let overlay_rgba = opts
         .overlay_photo
@@ -470,7 +617,7 @@ pub fn export_camera_path_mp4(
     let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
 
     {
-        let mut writer = PlatformH264Writer::new(&tmp_path, width, height, &cfg)?;
+        let mut writer = UnifiedVideoWriter::new(&tmp_path, width, height, &cfg)?;
         for frame_idx in 0..total_frames {
             if cancel.load(Ordering::Relaxed) {
                 return Err(VideoError::Cancelled);
@@ -609,6 +756,7 @@ pub fn export_hybrid_mp4_with_bookends(
         fps,
         max_edge: opts.max_edge,
         bitrate: opts.target_bitrate(width, height),
+        quality: opts.quality,
     };
     let overlay_rgba = opts
         .overlay_photo
@@ -639,7 +787,7 @@ pub fn export_hybrid_mp4_with_bookends(
     let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
 
     let result = (|| -> Result<(), VideoError> {
-        let mut writer = PlatformH264Writer::new(&tmp_path, width, height, &cfg)?;
+        let mut writer = UnifiedVideoWriter::new(&tmp_path, width, height, &cfg)?;
         for frame_idx in 0..total_frames {
             if cancel.load(Ordering::Relaxed) {
                 return Err(VideoError::Cancelled);
@@ -755,5 +903,30 @@ mod tests {
         assert_eq!(&frame[0..4], &[0, 100, 100, 255]);
         // Pixel 1 (outside photo): renormalized to 100% green PC, 0% red Hybrid bleed.
         assert_eq!(&frame[4..8], &[0, 200, 0, 255]);
+    }
+
+    #[test]
+    fn test_compute_target_bitrate_scales_with_quality_and_resolution() {
+        assert_eq!(
+            compute_target_bitrate(1920, 1080, 30, VideoQuality::Standard),
+            20_000_000
+        );
+        assert_eq!(
+            compute_target_bitrate(1920, 1080, 30, VideoQuality::High),
+            35_000_000
+        );
+        assert_eq!(
+            compute_target_bitrate(1920, 1080, 30, VideoQuality::Master),
+            55_000_000
+        );
+        assert_eq!(
+            compute_target_bitrate(3840, 2160, 30, VideoQuality::Master),
+            120_000_000
+        );
+        assert_eq!(MAX_H264_BITRATE_BPS, 120_000_000);
+        assert_eq!(
+            compute_target_bitrate(3840, 2160, 60, VideoQuality::Master),
+            120_000_000
+        );
     }
 }

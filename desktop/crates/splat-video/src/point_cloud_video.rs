@@ -11,8 +11,8 @@ use splat_render::{CameraPose, PointCloudFrameParams, PointCloudPreset, PointClo
 use crate::camera_path::smootherstep;
 use crate::orbit::resolve_export_dimensions;
 use crate::{
-    compute_target_bitrate, temp_mp4_path, PlatformH264Writer, TempFileGuard, VideoConfig,
-    VideoError,
+    compute_target_bitrate, temp_mp4_path, TempFileGuard, UnifiedVideoWriter, VideoConfig,
+    VideoError, VideoQuality,
 };
 
 const MAX_TRANSITION_ARC_DEG: f32 = 25.0;
@@ -38,6 +38,7 @@ pub struct PointCloudExportOptions {
     pub end_hold_s: f32,
     pub fps: u32,
     pub max_edge: u32,
+    pub quality: VideoQuality,
     pub aspect_mode: PointCloudAspectMode,
     pub preset: PointCloudPreset,
 }
@@ -50,6 +51,7 @@ impl Default for PointCloudExportOptions {
             end_hold_s: 0.0,
             fps: 30,
             max_edge: 1920,
+            quality: VideoQuality::default(),
             aspect_mode: PointCloudAspectMode::MatchA,
             preset: PointCloudPreset::default(),
         }
@@ -161,7 +163,8 @@ pub fn export_point_cloud_mp4(
         duration_ms: (total_s * 1000.0).round().max(1.0) as u32,
         fps,
         max_edge: opts.max_edge,
-        bitrate: compute_target_bitrate(width, height, fps),
+        bitrate: compute_target_bitrate(width, height, fps, opts.quality),
+        quality: opts.quality,
     };
 
     if let Some(parent) = out_path.parent() {
@@ -174,7 +177,7 @@ pub fn export_point_cloud_mp4(
     let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
 
     {
-        let mut writer = PlatformH264Writer::new(&tmp_path, width, height, &cfg)?;
+        let mut writer = UnifiedVideoWriter::new(&tmp_path, width, height, &cfg)?;
         for frame_idx in 0..total_frames {
             if cancel.load(Ordering::Relaxed) {
                 return Err(VideoError::Cancelled);

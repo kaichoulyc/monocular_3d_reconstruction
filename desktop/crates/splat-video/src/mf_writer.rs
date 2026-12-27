@@ -8,13 +8,17 @@ use std::path::{Path, PathBuf};
 use windows::core::{Error as WinError, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{E_FAIL, REGDB_E_CLASSNOTREG, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
 use windows::Win32::Media::MediaFoundation::{
-    IMFAttributes, IMFMediaBuffer, IMFMediaType, IMFSample, IMFSinkWriter, MFCreateAttributes,
-    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL,
-    MFMediaType_Video, MFShutdown, MFStartup, MFTranscodeContainerType_MPEG4, MFVideoFormat_H264,
-    MFVideoFormat_RGB32, MFVideoInterlace_Progressive, MFSTARTUP_NOSOCKET, MF_E_NO_MORE_TYPES,
-    MF_E_TOPO_CODEC_NOT_FOUND, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
-    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_PIXEL_ASPECT_RATIO,
-    MF_MT_SUBTYPE, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_TRANSCODE_CONTAINERTYPE, MF_VERSION,
+    eAVEncH264VProfile_High, IMFAttributes, IMFMediaBuffer, IMFMediaType, IMFSample, IMFSinkWriter,
+    MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+    MFCreateSinkWriterFromURL, MFMediaType_Video, MFNominalRange_16_235, MFShutdown, MFStartup,
+    MFTranscodeContainerType_MPEG4, MFVideoFormat_H264, MFVideoFormat_RGB32,
+    MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709,
+    MFVideoTransferMatrix_BT709, MFSTARTUP_NOSOCKET, MF_E_NO_MORE_TYPES, MF_E_TOPO_CODEC_NOT_FOUND,
+    MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
+    MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
+    MF_MT_YUV_MATRIX, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_TRANSCODE_CONTAINERTYPE,
+    MF_VERSION,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
@@ -120,6 +124,7 @@ fn create_h264_output_type(
     height: u32,
     fps: u32,
     bitrate: u32,
+    high_profile: bool,
 ) -> Result<IMFMediaType, VideoError> {
     let media_type =
         unsafe { MFCreateMediaType() }.map_err(|e| win_err("MFCreateMediaType(out)", e))?;
@@ -145,6 +150,23 @@ fn create_h264_output_type(
         media_type
             .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1))
             .map_err(|e| win_err("out.SetUINT64(PAR)", e))?;
+        if high_profile {
+            media_type
+                .SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)
+                .map_err(|e| win_err("out.SetUINT32(MPEG2_PROFILE)", e))?;
+        }
+        media_type
+            .SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)
+            .map_err(|e| win_err("out.SetUINT32(YUV_MATRIX)", e))?;
+        media_type
+            .SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)
+            .map_err(|e| win_err("out.SetUINT32(VIDEO_PRIMARIES)", e))?;
+        media_type
+            .SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)
+            .map_err(|e| win_err("out.SetUINT32(TRANSFER_FUNCTION)", e))?;
+        media_type
+            .SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)
+            .map_err(|e| win_err("out.SetUINT32(VIDEO_NOMINAL_RANGE)", e))?;
     }
     Ok(media_type)
 }
@@ -181,19 +203,20 @@ fn create_rgb32_input_type(width: u32, height: u32, fps: u32) -> Result<IMFMedia
     Ok(media_type)
 }
 
-fn open_sink_writer(
+fn open_sink_writer_with_profile(
     tmp_path: &Path,
     width: u32,
     height: u32,
     cfg: &VideoConfig,
     enable_hw: bool,
+    high_profile: bool,
 ) -> Result<(IMFSinkWriter, u32), VideoError> {
     let url = path_to_hstring(tmp_path);
     let attrs = create_sink_writer_attributes(enable_hw)?;
     let writer = unsafe { MFCreateSinkWriterFromURL(PCWSTR(url.as_ptr()), None, &attrs) }
         .map_err(|e| win_err("MFCreateSinkWriterFromURL", e))?;
 
-    let out_type = create_h264_output_type(width, height, cfg.fps, cfg.bitrate)?;
+    let out_type = create_h264_output_type(width, height, cfg.fps, cfg.bitrate, high_profile)?;
     let stream_index =
         unsafe { writer.AddStream(&out_type) }.map_err(|e| win_err("AddStream(H264)", e))?;
 
@@ -203,6 +226,22 @@ fn open_sink_writer(
 
     unsafe { writer.BeginWriting() }.map_err(|e| win_err("BeginWriting", e))?;
     Ok((writer, stream_index))
+}
+
+fn open_sink_writer(
+    tmp_path: &Path,
+    width: u32,
+    height: u32,
+    cfg: &VideoConfig,
+    enable_hw: bool,
+) -> Result<(IMFSinkWriter, u32), VideoError> {
+    match open_sink_writer_with_profile(tmp_path, width, height, cfg, enable_hw, true) {
+        Ok(res) => Ok(res),
+        Err(_) => {
+            let _ = fs::remove_file(tmp_path);
+            open_sink_writer_with_profile(tmp_path, width, height, cfg, enable_hw, false)
+        }
+    }
 }
 
 /// Streaming Media Foundation H.264 writer writing into a `.tmp.mp4` file.
@@ -363,7 +402,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    use crate::{encode_rgba_frames_to_mp4, TempFileGuard};
+    use crate::{TempFileGuard, VideoQuality};
     use windows::Win32::Media::MediaFoundation::{
         MFCreateSourceReaderFromURL, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
         MF_SOURCE_READER_FIRST_VIDEO_STREAM,
@@ -409,13 +448,18 @@ mod tests {
             fps: 30,
             max_edge: 1280,
             bitrate: 2_000_000,
+            quality: VideoQuality::High,
         };
 
-        match encode_rgba_frames_to_mp4(&frames, width, height, &out_path, &cfg) {
-            Ok(()) => {}
+        let mut writer = match MfH264Writer::new(&out_path, width, height, &cfg) {
+            Ok(w) => w,
             Err(VideoError::MediaFeaturePackMissing(_)) => return,
-            Err(other) => panic!("encode failed: {other}"),
+            Err(other) => panic!("MF writer init failed: {other}"),
+        };
+        for frame in &frames {
+            writer.write_rgba_frame(frame).expect("MF write frame");
         }
+        writer.finish().expect("MF finish");
 
         let _mf = ComMfGuard::init().expect("MF init for decode");
         let url = path_to_hstring(&out_path);

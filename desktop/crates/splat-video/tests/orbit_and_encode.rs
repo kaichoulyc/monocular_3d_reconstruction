@@ -185,6 +185,7 @@ fn test_mf_encodes_valid_ftyp_mp4_from_synthetic_frames() {
         fps: 30,
         max_edge: 1280,
         bitrate: 1_000_000,
+        quality: splat_video::VideoQuality::High,
     };
 
     match encode_rgba_frames_to_mp4(&frames, 64, 64, &out_path, &cfg) {
@@ -262,6 +263,7 @@ fn test_export_loop_mp4_with_renderer_and_cancel_cleanup() {
             fps: 15,
             max_edge: 128,
             bitrate: 1_000_000,
+            quality: splat_video::VideoQuality::High,
         },
         &|done, _total| {
             if done >= 1 {
@@ -293,6 +295,7 @@ fn test_export_loop_mp4_with_renderer_and_cancel_cleanup() {
             fps: 15,
             max_edge: 128,
             bitrate: 1_000_000,
+            quality: splat_video::VideoQuality::High,
         },
         &|done, total| {
             progress.lock().expect("lock").push((done, total));
@@ -579,13 +582,14 @@ fn test_fit_photo_overlay_bilinear_interpolates_smoothly() {
 }
 
 #[test]
-fn test_target_bitrate_capped_at_50_mbps_at_4k_60fps() {
-    use splat_video::{ExportVideoOptions, MAX_H264_BITRATE_BPS};
+fn test_target_bitrate_capped_at_120_mbps_at_4k_60fps() {
+    use splat_video::{ExportVideoOptions, VideoQuality, MAX_H264_BITRATE_BPS};
 
-    assert_eq!(MAX_H264_BITRATE_BPS, 50_000_000);
+    assert_eq!(MAX_H264_BITRATE_BPS, 120_000_000);
     let opts = ExportVideoOptions {
         fps: 60,
+        quality: VideoQuality::Master,
         ..Default::default()
     };
-    assert_eq!(opts.target_bitrate(3840, 2160), 50_000_000);
+    assert_eq!(opts.target_bitrate(3840, 2160), 120_000_000);
 }

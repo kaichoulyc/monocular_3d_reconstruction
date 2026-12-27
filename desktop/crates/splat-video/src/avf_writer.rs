@@ -255,6 +255,7 @@ mod tests {
             fps: 30,
             max_edge: 1280,
             bitrate: 2_000_000,
+            quality: crate::VideoQuality::High,
         };
 
         encode_rgba_frames_to_mp4(&frames, width, height, &out_path, &cfg)
@@ -297,6 +298,7 @@ mod tests {
                 fps: 30,
                 max_edge: 1280,
                 bitrate: 1_000_000,
+                quality: crate::VideoQuality::High,
             };
             let mut writer =
                 AvfH264Writer::new(&tmp_path, 64, 64, &cfg).expect("create AvfH264Writer");
