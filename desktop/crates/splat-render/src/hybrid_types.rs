@@ -6,6 +6,7 @@ use crate::point_cloud_types::DEFAULT_POINT_CLOUD_PRESET_NAME;
 
 pub const EFFECTS_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_LOOP_DURATION_S: f32 = 4.0;
+pub const DEFAULT_BOOKEND_PRESET_NAME: &str = "Heritage Leak";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

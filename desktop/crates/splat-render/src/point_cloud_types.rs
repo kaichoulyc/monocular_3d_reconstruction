@@ -10,9 +10,9 @@ use thiserror::Error;
 
 pub const MAX_MODIFIER_SLOTS: usize = 8;
 pub const DEFAULT_POINT_CLOUD_PRESET_NAME: &str = "Depth Desat Morph";
-pub const DEFAULT_POINT_BUDGET: usize = 500_000;
+pub const DEFAULT_POINT_BUDGET: usize = 1_500_000;
 pub const MIN_POINT_BUDGET: usize = 100_000;
-pub const MAX_POINT_BUDGET: usize = 1_000_000;
+pub const MAX_POINT_BUDGET: usize = 2_500_000;
 
 const DEFAULT_CAMERA_ARC_DEG: f32 = 8.0;
 const MAX_SLUG_LEN: usize = 64;
@@ -320,6 +320,8 @@ pub struct PointStyleConfig {
     pub bokeh_near_boost: f32,
     #[serde(default = "default_one")]
     pub glow_boost: f32,
+    #[serde(default = "default_one")]
+    pub bokeh_blend: f32,
     #[serde(default)]
     pub blend_mode: PointCloudBlendMode,
     #[serde(default = "default_black_rgb")]
@@ -334,6 +336,7 @@ impl Default for PointStyleConfig {
             softness: default_style_softness(),
             bokeh_near_boost: default_style_bokeh_near_boost(),
             glow_boost: 1.0,
+            bokeh_blend: 1.0,
             blend_mode: PointCloudBlendMode::SoftSolid,
             bg_rgb: default_black_rgb(),
         }
@@ -452,6 +455,7 @@ fn heritage_leak_preset() -> PointCloudPreset {
             softness: 0.65,
             bokeh_near_boost: 0.55,
             glow_boost: 1.35,
+            bokeh_blend: 1.0,
             blend_mode: PointCloudBlendMode::AdditiveGlow,
             bg_rgb: default_black_rgb(),
         },
@@ -507,6 +511,7 @@ fn curl_dissolve_preset() -> PointCloudPreset {
             softness: 0.55,
             bokeh_near_boost: 0.45,
             glow_boost: 1.2,
+            bokeh_blend: 1.0,
             blend_mode: PointCloudBlendMode::AdditiveGlow,
             bg_rgb: default_black_rgb(),
         },
@@ -562,6 +567,7 @@ fn color_stream_preset() -> PointCloudPreset {
             softness: 0.45,
             bokeh_near_boost: 0.3,
             glow_boost: 1.1,
+            bokeh_blend: 1.0,
             blend_mode: PointCloudBlendMode::SoftSolid,
             bg_rgb: default_black_rgb(),
         },
@@ -786,7 +792,7 @@ mod tests {
 
         let default_preset = &presets[0];
         assert_eq!(default_preset, &PointCloudPreset::default());
-        assert_eq!(default_preset.point_budget, 500_000);
+        assert_eq!(default_preset.point_budget, 1_500_000);
         assert!((default_preset.camera_arc_deg - 8.0).abs() < 1e-6);
         assert_eq!(
             default_preset.style.blend_mode,
@@ -914,5 +920,25 @@ mod tests {
         let wind: WindParams = serde_json::from_str("{}").expect("parse empty WindParams");
         assert_eq!(wind.motion_envelope, MotionEnvelope::MidTransitionBell);
         assert_eq!(wind, WindParams::default());
+    }
+
+    #[test]
+    fn test_legacy_point_cloud_preset_json_defaults_bokeh_blend_to_one() {
+        let legacy_json = r#"{
+            "name": "Legacy V1",
+            "style": {
+                "size_px": 2.4,
+                "motion_size_scale": 1.3,
+                "softness": 0.5,
+                "bokeh_near_boost": 0.4,
+                "glow_boost": 1.2,
+                "blend_mode": "AdditiveGlow",
+                "bg_rgb": [0.0, 0.0, 0.0]
+            }
+        }"#;
+        let preset: PointCloudPreset =
+            serde_json::from_str(legacy_json).expect("deserialize legacy v1 preset");
+        assert!((preset.style.bokeh_blend - 1.0).abs() < 1e-6);
+        assert_eq!(preset.point_budget, 1_500_000);
     }
 }

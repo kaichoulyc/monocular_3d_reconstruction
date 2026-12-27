@@ -8,6 +8,7 @@ pub mod point_cloud;
 pub mod point_cloud_types;
 pub mod renderer;
 pub mod sort;
+pub mod splat_morph;
 
 pub use camera::{
     apply_axis_preset, center_depth, clamp_dpr, clamp_pan, clamp_scene_tilt, clamp_tilt,
@@ -27,8 +28,8 @@ pub use hybrid_types::{
     cv_to_gltf_pos, gltf_to_cv_pos, resolve_initial_display, CameraKeyframeData, CameraMotionData,
     HybridInstanceMeta, HybridObjectMeta, HybridSceneManifest, HybridShading, HybridViewMode,
     IntroTransitionMode, LightEmitter, MistEffect, ObjectDisplayMode, OutroTransitionMode,
-    OverlayTransitionData, SceneEffects, WaterEffect, DEFAULT_LOOP_DURATION_S,
-    EFFECTS_SCHEMA_VERSION,
+    OverlayTransitionData, SceneEffects, WaterEffect, DEFAULT_BOOKEND_PRESET_NAME,
+    DEFAULT_LOOP_DURATION_S, EFFECTS_SCHEMA_VERSION,
 };
 pub use point_cloud::{PointCloudFrameParams, PointCloudRenderer};
 pub use point_cloud_types::{
@@ -45,3 +46,4 @@ pub use renderer::{
 pub use sort::{
     camera_pos_changed, sort_splats_depth, view_dir_changed, AsyncSplatSorter, SortScratch,
 };
+pub use splat_morph::{PreviewBudgetCap, SplatMorphFrameParams, SplatMorphRenderer};
