@@ -10,16 +10,13 @@ use egui::{
     Align, Color32, ColorImage, CursorIcon, Frame as EguiFrame, Layout, PointerButton, Pos2, Rect,
     RichText, Sense, Stroke, TextureHandle, TextureOptions, Vec2,
 };
-use splat_core::{
-    lookup_cached_mgp1, pair_point_clouds, point_cloud_cache_hash, MorphTarget, PairedPointClouds,
-    PairingStrategy, PointCloudData, Spv1Scene, CANONICAL_STAGE_DEPTH_M,
-};
+use splat_core::{PairedSplatScenes, Spv1Scene, CANONICAL_STAGE_DEPTH_M};
 use splat_render::{
     apply_axis_preset, clamp_dpr, clamp_pan, clamp_scene_tilt, clamp_zoom, compute_fly_to_pose,
     fit_scale, framed_to_free, free_orbit_camera_pose, free_to_framed, pan_free_camera,
     world_to_camera_matrix, wrap_angle_delta, zoom_around_point, AxisPreset, CameraMode,
     CameraPose, CameraState, FreeCameraState, HybridRenderer, IntroTransitionMode,
-    OutroTransitionMode, PointCloudFrameParams, PointCloudPreset, PointCloudRenderer,
+    OutroTransitionMode, PointCloudPreset, SplatMorphFrameParams, SplatMorphRenderer,
     SplatRenderer, MAX_FREE_PITCH, MAX_ZOOM, MIN_ZOOM,
 };
 use splat_video::{
@@ -28,10 +25,7 @@ use splat_video::{
 };
 
 use crate::mask_canvas::{MaskInteractionMode, MaskTool, MaskView};
-use crate::state::{
-    is_supported_image_path, ActiveTask, AppState, ViewTab, WorkerCommand,
-    DEFAULT_POINT_CLOUD_EXTRACT_EDGE,
-};
+use crate::state::{ActiveTask, AppState, ViewTab, WorkerCommand};
 use crate::theme::{
     accent_button, glass_pill_frame, paint_viewfinder_ticks, stroke_inside, StudioPalette,
 };
@@ -39,7 +33,7 @@ use crate::ui::point_cloud_panel::{
     paired_fovs, point_cloud_model_badge, reset_point_cloud_camera_to_home,
 };
 use crate::ui::telemetry_bar::{format_splat_count, hybrid_telemetry_parts};
-use crate::worker::{point_cloud_cache_dir, resolve_autosave_source_from_scene_json, WorkerHandle};
+use crate::worker::WorkerHandle;
 
 /// Project the 6 OpenCV cardinal axis directions into camera space, sorted by ascending `z`
 /// (`-Z` faces the viewer in OpenCV, so draw in reverse for painter's order).
@@ -371,9 +365,9 @@ pub enum ViewportDrag {
     },
 }
 
-/// Zero-readback `egui-wgpu` wrapper hosting a [`PointCloudRenderer`] and native texture.
+/// Zero-readback `egui-wgpu` wrapper hosting a [`SplatMorphRenderer`] and native texture.
 pub struct PointCloudGpuResource {
-    pub renderer: PointCloudRenderer,
+    pub renderer: SplatMorphRenderer,
     pub uploaded_pair_revision: u64,
     pub tex_id: Option<egui::TextureId>,
     pub tex_size: (u32, u32),
@@ -385,7 +379,7 @@ impl PointCloudGpuResource {
     /// Construct a new resource targeting `target_format`.
     pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
         Self {
-            renderer: PointCloudRenderer::new(device, target_format),
+            renderer: SplatMorphRenderer::new(device, target_format),
             uploaded_pair_revision: u64::MAX,
             tex_id: None,
             tex_size: (0, 0),
@@ -442,14 +436,14 @@ impl PointCloudGpuResource {
         self.tex_id.expect("point-cloud egui texture registered")
     }
 
-    /// Render the currently uploaded point cloud into the native texture and return its `TextureId`.
+    /// Render the currently uploaded 3DGS morph scene into the native texture and return its `TextureId`.
     pub fn render_to_texture_id(
         &mut self,
         rs: &egui_wgpu::RenderState,
         size: (u32, u32),
         pose: &CameraPose,
         preset: &PointCloudPreset,
-        frame: &PointCloudFrameParams,
+        frame: &SplatMorphFrameParams,
     ) -> Result<egui::TextureId, splat_render::RenderError> {
         let tex_id = self.ensure_color_target(rs, size);
         let view = self
@@ -475,12 +469,8 @@ pub struct ViewportResources {
     pub hybrid_tex_size: (u32, u32),
     pub point_cloud_gpu: Option<PointCloudGpuResource>,
     pub hybrid_bookend_gpu: Option<PointCloudGpuResource>,
-    hybrid_bookend_probe_path: Option<PathBuf>,
-    hybrid_bookend_disk_cloud: Option<Arc<PointCloudData>>,
-    hybrid_bookend_pair_key: Option<(PathBuf, PairingStrategy, usize, Option<u32>)>,
-    hybrid_bookend_pair: Option<Arc<PairedPointClouds>>,
-    hybrid_bookend_was_exporting: bool,
-    hybrid_bookend_was_previewing: bool,
+    hybrid_bookend_pair_key: Option<(Option<PathBuf>, usize)>,
+    hybrid_bookend_pair: Option<Arc<PairedSplatScenes>>,
     pub fly_anim: Option<(FreeCameraState, f64)>,
     pub egui_ctx: Option<egui::Context>,
     pub sort_wake_cb: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -500,83 +490,27 @@ impl ViewportResources {
             hybrid_tex_size: (0, 0),
             point_cloud_gpu: None,
             hybrid_bookend_gpu: None,
-            hybrid_bookend_probe_path: None,
-            hybrid_bookend_disk_cloud: None,
             hybrid_bookend_pair_key: None,
             hybrid_bookend_pair: None,
-            hybrid_bookend_was_exporting: false,
-            hybrid_bookend_was_previewing: false,
             fly_anim: None,
             egui_ctx: None,
             sort_wake_cb: None,
         }
     }
 
-    pub(crate) fn refresh_hybrid_bookend_probe(&mut self, is_exporting: bool, is_previewing: bool) {
-        let export_just_finished = self.hybrid_bookend_was_exporting && !is_exporting;
-        self.hybrid_bookend_was_exporting = is_exporting;
-        let preview_just_started = is_previewing && !self.hybrid_bookend_was_previewing;
-        self.hybrid_bookend_was_previewing = is_previewing;
-        if (export_just_finished || preview_just_started)
-            && self
-                .hybrid_bookend_disk_cloud
-                .as_ref()
-                .is_none_or(|c| c.model_tag != 3)
-        {
-            self.hybrid_bookend_probe_path = None;
-        }
-    }
-
     fn resolve_hybrid_bookend_pair(
         &mut self,
-        data_dir: &Path,
         state: &AppState,
         preset: &PointCloudPreset,
-    ) -> Option<Arc<PairedPointClouds>> {
-        let photo_path = resolve_hybrid_bookend_source_path(state)?;
-        let slot_a_match = state.point_cloud_ui.slot_a.source_path.as_deref()
-            == Some(photo_path.as_path())
-            && state.point_cloud_ui.slot_a.cloud.is_some();
-        let (cloud, model_tag) = if slot_a_match {
-            let c = state.point_cloud_ui.slot_a.cloud.as_ref()?;
-            (Arc::clone(c), state.point_cloud_ui.slot_a.model_tag)
-        } else {
-            if self.hybrid_bookend_probe_path.as_deref() != Some(photo_path.as_path()) {
-                self.hybrid_bookend_probe_path = Some(photo_path.clone());
-                self.hybrid_bookend_disk_cloud = std::fs::read(&photo_path)
-                    .ok()
-                    .and_then(|bytes| {
-                        let hash16 = point_cloud_cache_hash(&bytes);
-                        let cache_dir = point_cloud_cache_dir(data_dir);
-                        lookup_cached_mgp1(&cache_dir, &hash16, DEFAULT_POINT_CLOUD_EXTRACT_EDGE)
-                    })
-                    .map(Arc::new);
-                self.hybrid_bookend_pair_key = None;
-                self.hybrid_bookend_pair = None;
-            }
-            let c = self.hybrid_bookend_disk_cloud.as_ref()?;
-            (Arc::clone(c), Some(c.model_tag))
-        };
-
-        let key = (
-            photo_path.clone(),
-            preset.pairing,
-            preset.point_budget,
-            model_tag,
-        );
+    ) -> Option<Arc<PairedSplatScenes>> {
+        let autosave_dir = state.hybrid_ui.local_autosave_dir.as_deref();
+        let key = (state.hybrid_ui.scene_json_path.clone(), preset.point_budget);
         if self.hybrid_bookend_pair_key.as_ref() != Some(&key) {
-            let norm = if (cloud.center_depth_m - CANONICAL_STAGE_DEPTH_M).abs() <= 1e-4 {
-                (*cloud).clone()
-            } else {
-                splat_core::normalize_point_cloud(&cloud).ok()?
-            };
-            let paired = pair_point_clouds(
-                &norm,
-                &MorphTarget::Cloud(norm.clone()),
-                preset.pairing,
-                preset.point_budget,
-            )
-            .ok()?;
+            let spv1 = self
+                .hybrid
+                .as_mut()
+                .and_then(|hyb| hyb.resolve_bookend_spv1(autosave_dir))?;
+            let paired = PairedSplatScenes::from_native_single(&spv1, preset.point_budget).ok()?;
             self.hybrid_bookend_pair = Some(Arc::new(paired));
             self.hybrid_bookend_pair_key = Some(key);
             if let Some(gpu) = &mut self.hybrid_bookend_gpu {
@@ -1835,18 +1769,6 @@ fn render_hybrid_stage(
     }
 }
 
-fn resolve_hybrid_bookend_source_path(state: &AppState) -> Option<PathBuf> {
-    if let Some(path) = state
-        .active_photo_path
-        .as_deref()
-        .filter(|p| p.is_file() && is_supported_image_path(p))
-    {
-        return Some(path.to_path_buf());
-    }
-    let scene_json = state.hybrid_ui.scene_json_path.as_deref()?;
-    resolve_autosave_source_from_scene_json(scene_json)
-}
-
 fn should_skip_hybrid_bookend_pc(has_photo: bool, photo_alpha: f32, pc_alpha: f32) -> bool {
     pc_alpha <= 1e-4 || (has_photo && photo_alpha >= 1.0 - 1e-4)
 }
@@ -1863,19 +1785,15 @@ fn hybrid_bookend_pc_overlay_alpha(has_photo: bool, photo_alpha: f32, pc_alpha: 
 #[allow(clippy::too_many_arguments)]
 fn render_hybrid_bookend_overlay(
     ui: &mut egui::Ui,
-    pal: &StudioPalette,
+    _pal: &StudioPalette,
     state: &AppState,
-    worker: &WorkerHandle,
+    _worker: &WorkerHandle,
     res: &mut ViewportResources,
     rs: &egui_wgpu::RenderState,
     rect: Rect,
     px_size: (u32, u32),
     hyb_fov_deg: f32,
 ) {
-    res.refresh_hybrid_bookend_probe(
-        state.busy_task == Some(ActiveTask::ExportingMp4),
-        state.camera_preview_active,
-    );
     let Some(t) = state
         .camera_preview_active
         .then_some(state.camera_preview_time_s)
@@ -1911,26 +1829,14 @@ fn render_hybrid_bookend_overlay(
     let preset = state
         .point_cloud_ui
         .resolve_preset_by_name(&ov.point_cloud_preset);
-    let Some(pair) = res.resolve_hybrid_bookend_pair(worker.data_dir(), state, &preset) else {
-        egui::Area::new(egui::Id::unique("hybrid_bookend_cache_notice"))
-            .constrain_to(rect)
-            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -56.0))
-            .show(ui.ctx(), |ui| {
-                glass_pill_frame(pal, 10, 10, 4).show(ui, |ui| {
-                    ui.label(
-                        RichText::new(
-                            "Point cloud not cached yet — assign this photo in Slot A or export MP4 once for live preview.",
-                        )
-                        .size(10.0)
-                        .color(pal.signal_warn),
-                    );
-                });
-            });
+    let Some(pair) = res.resolve_hybrid_bookend_pair(state, &preset) else {
         return;
     };
     let gpu = res
         .hybrid_bookend_gpu
         .get_or_insert_with(|| PointCloudGpuResource::new(&rs.device, rs.target_format));
+    gpu.renderer
+        .set_preview_cap(state.point_cloud_ui.preview_cap);
     if gpu.uploaded_pair_revision != 0 {
         gpu.renderer.upload_pair(&rs.device, &rs.queue, &pair);
         gpu.uploaded_pair_revision = 0;
@@ -1940,12 +1846,12 @@ fn render_hybrid_bookend_overlay(
         target: [0.0, 0.0, CANONICAL_STAGE_DEPTH_M],
         fov_deg: hyb_fov_deg.clamp(5.0, 140.0),
     };
-    let frame = PointCloudFrameParams {
-        progress: 0.0,
-        time_s: t,
-        loop_duration_s: sampler.timeline.total_duration_s.max(0.5),
-        endpoint_lock_override: Some(!ov.point_cloud_continuous_leak),
-    };
+    let frame = splat_video::compute_path1_bookend_frame_params(
+        t,
+        sampler.timeline.total_duration_s.max(0.5),
+        weights.point_cloud_alpha,
+        ov.point_cloud_continuous_leak,
+    );
     if let Ok(tex_id) = gpu.render_to_texture_id(rs, px_size, &pc_pose, &preset, &frame) {
         let alpha_pc = hybrid_bookend_pc_overlay_alpha(
             has_photo,
@@ -2181,13 +2087,15 @@ fn render_point_cloud_stage(
     let dpr = clamp_dpr(ui.ctx().pixels_per_point());
     let px_w = ((rect.width() * dpr).round() as u32).max(16);
     let px_h = ((rect.height() * dpr).round() as u32).max(16);
-    let frame = PointCloudFrameParams {
+    let frame = SplatMorphFrameParams {
         progress: pc.progress,
         time_s: pc.time_s,
         loop_duration_s: total_s,
         endpoint_lock_override: None,
+        bookend_intensity: 0.0,
     };
     if let Some(gpu) = res.point_cloud_gpu.as_mut() {
+        gpu.renderer.set_preview_cap(pc.preview_cap);
         if let Ok(tex_id) = gpu.render_to_texture_id(rs, (px_w, px_h), &pose, &pc.preset, &frame) {
             ui.painter().image(
                 tex_id,
@@ -2259,8 +2167,11 @@ fn render_telemetry_pill(
                                     .color(pal.muted),
                             );
                         }
-                        let (dot, badge_lbl, _) =
-                            point_cloud_model_badge(pal, pc.slot_a.model_tag, pc.slot_a.loading);
+                        let (dot, badge_lbl, _) = point_cloud_model_badge(
+                            pal,
+                            pc.slot_a.source_kind_badge.as_deref(),
+                            pc.slot_a.loading,
+                        );
                         ui.label(RichText::new("·").size(10.0).color(pal.border_strong));
                         ui.label(RichText::new(badge_lbl).monospace().size(10.0).color(dot));
                         let cam_lbl = if pc.camera_override {
@@ -2589,6 +2500,7 @@ fn dispatch_point_cloud_mp4_export(state: &mut AppState, worker: &mut WorkerHand
         end_hold_s: pc.end_hold_s,
         fps: pc.fps,
         max_edge: pc.max_edge,
+        quality: pc.video_quality,
         aspect_mode: pc.aspect_mode,
         preset: pc.preset.clone(),
     };
@@ -2596,7 +2508,7 @@ fn dispatch_point_cloud_mp4_export(state: &mut AppState, worker: &mut WorkerHand
     state.progress_pct = Some(0);
     worker.send(WorkerCommand::ExportPointCloudMp4 {
         paired,
-        has_slot_b: pc.slot_b.cloud.is_some(),
+        has_slot_b: pc.slot_b.scene.is_some(),
         out_path,
         opts,
     });
@@ -3169,104 +3081,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    fn make_stage_test_cloud(model_tag: u32) -> PointCloudData {
-        PointCloudData {
-            width: 2,
-            height: 2,
-            focal_px: 500.0,
-            center_depth_m: CANONICAL_STAGE_DEPTH_M,
-            model_tag,
-            flags: 0,
-            points: vec![splat_core::PointCloudPoint {
-                pos: [0.0, 0.0, CANONICAL_STAGE_DEPTH_M],
-                rgb: [120, 160, 200],
-                edge_weight: 64,
-                normal: [0, 0, -127],
-            }],
-        }
-    }
-
-    #[test]
-    fn test_point_cloud_cache_dir_matches_worker_and_upgrades_m2_to_m3() {
-        let root = std::env::temp_dir().join(format!(
-            "splat_stage_pc_cache_{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let data_dir = root.join("data");
-        let autosave_dir = root.join("autosave");
-        let hybrid_dir = autosave_dir.join("hybrid");
-        std::fs::create_dir_all(&hybrid_dir).unwrap();
-        let cache_dir = point_cloud_cache_dir(&data_dir);
-        assert_eq!(cache_dir, data_dir.join("point_clouds"));
-        std::fs::create_dir_all(&cache_dir).unwrap();
-
-        let source_bytes = b"fake-jpeg-bytes-for-cache-test";
-        let source_path = autosave_dir.join("source.jpg");
-        std::fs::write(&source_path, source_bytes).unwrap();
-        let scene_json = hybrid_dir.join("scene.json");
-        std::fs::write(&scene_json, b"{}").unwrap();
-        let ply_path = root.join("imported.ply");
-        std::fs::write(&ply_path, b"ply\n").unwrap();
-
-        let hash16 = point_cloud_cache_hash(source_bytes);
-        splat_core::write_mgp1_atomic(
-            &cache_dir,
-            &hash16,
-            DEFAULT_POINT_CLOUD_EXTRACT_EDGE,
-            &make_stage_test_cloud(2),
-        )
-        .unwrap();
-
-        let mut state = AppState::new();
-        state.hybrid_ui.scene_json_path = Some(scene_json);
-        // Non-image active_photo_path falls back to autosave source.jpg.
-        state.active_photo_path = Some(ply_path);
-        assert_eq!(
-            resolve_hybrid_bookend_source_path(&state),
-            Some(source_path)
-        );
-
-        let preset = PointCloudPreset::default();
-        let mut res = ViewportResources::new(wgpu::TextureFormat::Bgra8Unorm);
-        assert!(res
-            .resolve_hybrid_bookend_pair(&data_dir, &state, &preset)
-            .is_some());
-        assert_eq!(
-            res.hybrid_bookend_disk_cloud.as_ref().map(|c| c.model_tag),
-            Some(2)
-        );
-
-        // Write m3 and verify steady-state frames do not re-probe, while export finish upgrades.
-        splat_core::write_mgp1_atomic(
-            &cache_dir,
-            &hash16,
-            DEFAULT_POINT_CLOUD_EXTRACT_EDGE,
-            &make_stage_test_cloud(3),
-        )
-        .unwrap();
-        res.refresh_hybrid_bookend_probe(true, false);
-        assert!(res.hybrid_bookend_probe_path.is_some());
-        res.refresh_hybrid_bookend_probe(false, false);
-        assert!(res.hybrid_bookend_probe_path.is_none());
-        assert!(res
-            .resolve_hybrid_bookend_pair(&data_dir, &state, &preset)
-            .is_some());
-        assert_eq!(
-            res.hybrid_bookend_disk_cloud.as_ref().map(|c| c.model_tag),
-            Some(3)
-        );
-
-        // Once m3 is loaded, export finish keeps the probe pinned.
-        res.refresh_hybrid_bookend_probe(true, false);
-        res.refresh_hybrid_bookend_probe(false, false);
-        assert!(res.hybrid_bookend_probe_path.is_some());
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

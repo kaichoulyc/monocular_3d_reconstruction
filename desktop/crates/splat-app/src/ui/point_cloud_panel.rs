@@ -14,8 +14,8 @@ use splat_render::{
 use splat_video::evaluate_transition_camera_pose;
 
 use crate::state::{
-    AppState, PointCloudSlot, PointCloudUiState, ViewTab, WorkerCommand,
-    DEFAULT_POINT_CLOUD_EXTRACT_EDGE, POINT_CLOUD_SLOT_A, POINT_CLOUD_SLOT_B,
+    AppState, PointCloudSlot, PointCloudUiState, ViewTab, WorkerCommand, POINT_CLOUD_SLOT_A,
+    POINT_CLOUD_SLOT_B,
 };
 use crate::theme::{
     card_frame, dock_label, seg_track_frame, segmented_option, status_pill, StudioPalette,
@@ -79,7 +79,7 @@ pub fn add_modifier_slot(modifiers: &mut Vec<ModifierSlot>, kind: PointCloudModi
 /// Pick the target slot for drag-and-drop in `ViewTab::PointCloud` (Slot A, or Slot B if A is occupied).
 pub fn choose_point_cloud_drop_slot(pc: &PointCloudUiState) -> u8 {
     let slot_a_empty =
-        pc.slot_a.source_path.is_none() && pc.slot_a.cloud.is_none() && !pc.slot_a.loading;
+        pc.slot_a.source_path.is_none() && pc.slot_a.scene.is_none() && !pc.slot_a.loading;
     if slot_a_empty {
         POINT_CLOUD_SLOT_A
     } else {
@@ -105,13 +105,13 @@ pub fn vertical_fov_deg_from_focal(height: u32, focal_px: f32) -> f32 {
         .clamp(5.0, 140.0)
 }
 
-/// Return `(fov_a, fov_b)` derived from the active paired cloud (or `(45.0, 45.0)` when empty).
+/// Return `(fov_a, fov_b)` derived from the active paired scene (or `(45.0, 45.0)` when empty).
 pub fn paired_fovs(pc: &PointCloudUiState) -> (f32, f32) {
     let Some(pair) = pc.paired.as_deref() else {
         return (45.0, 45.0);
     };
     let fov_a = vertical_fov_deg_from_focal(pair.height_a, pair.focal_a);
-    let fov_b = if pc.slot_b.cloud.is_some() {
+    let fov_b = if pc.slot_b.scene.is_some() {
         vertical_fov_deg_from_focal(pair.height_b, pair.focal_b)
     } else {
         fov_a
@@ -133,16 +133,16 @@ pub fn reset_point_cloud_camera_to_home(pc: &mut PointCloudUiState) {
     pc.camera_override = false;
 }
 
-/// Clear Slot B to enter Single Cloud Mode and re-pair Slot A with itself.
+/// Clear Slot B to enter Single Scene Mode and re-pair Slot A with itself.
 pub fn clear_point_cloud_slot_b(pc: &mut PointCloudUiState) {
     pc.slot_b = PointCloudSlot {
-        label: "Photo B".to_string(),
+        label: "Scene B".to_string(),
         ..Default::default()
     };
-    let _ = pc.recompute_paired_clouds();
+    let _ = pc.recompute_paired_scenes();
 }
 
-/// Assign an image file to Point Cloud Slot A (`0`) or Slot B (`1`) and kick off extraction.
+/// Assign a photo, saved scene folder, or 3DGS scene file to Slot A (`0`) or Slot B (`1`).
 pub fn assign_point_cloud_slot(
     state: &mut AppState,
     worker: &mut WorkerHandle,
@@ -150,9 +150,9 @@ pub fn assign_point_cloud_slot(
     path: PathBuf,
 ) {
     let fallback_lbl = if slot_index == POINT_CLOUD_SLOT_B {
-        "Photo B"
+        "Scene B"
     } else {
-        "Photo A"
+        "Scene A"
     };
     let label = path
         .file_name()
@@ -166,16 +166,23 @@ pub fn assign_point_cloud_slot(
     slot.label = label.clone();
     slot.source_path = Some(path.clone());
     slot.loading = true;
+    slot.progress_text = None;
     slot.error = None;
-    let bridge_url = state.bridge_ready().then(|| state.bridge_url.clone());
     state.switch_view_tab(ViewTab::PointCloud);
-    state.status_message = format!("Extracting point cloud for {label}…");
-    worker.send(WorkerCommand::ExtractPointCloudSlot {
-        slot_index,
-        path,
-        max_edge: DEFAULT_POINT_CLOUD_EXTRACT_EDGE,
-        bridge_url,
-    });
+    let is_scene_file = path.is_dir()
+        || path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+            matches!(
+                e.to_ascii_lowercase().as_str(),
+                "spv1" | "ply" | "splat" | "json"
+            )
+        });
+    if is_scene_file {
+        state.status_message = format!("Loading 3DGS scene {label}…");
+        worker.send(WorkerCommand::LoadTransitionSlotScene { slot_index, path });
+    } else {
+        state.status_message = format!("Reconstructing 3DGS for {label}…");
+        worker.send(WorkerCommand::ReconstructTransitionSlotPhoto { slot_index, path });
+    }
 }
 
 fn format_point_budget(budget: usize) -> String {
@@ -235,34 +242,29 @@ fn srgb_u8_to_f32_rgb(rgb: [u8; 3]) -> [f32; 3] {
     rgb.map(|c| f32::from(c) / 255.0)
 }
 
-/// Return `(dot_color, label, tooltip)` for a slot's extraction backend badge.
-pub(crate) fn point_cloud_model_badge(
+/// Return `(dot_color, label, tooltip)` for a slot's 3DGS source badge.
+pub(crate) fn point_cloud_model_badge<'a>(
     pal: &StudioPalette,
-    model_tag: Option<u32>,
+    badge: Option<&'a str>,
     loading: bool,
-) -> (Color32, &'static str, &'static str) {
+) -> (Color32, &'a str, &'static str) {
     if loading {
         return (
             pal.signal_warn,
-            "Extracting…",
-            "Extracting depth and point cloud…",
+            "Loading…",
+            "Loading or reconstructing 3D Gaussian Splat scene…",
         );
     }
-    match model_tag {
-        Some(3) => (
+    match badge {
+        Some(lbl) => (
             pal.signal_ok,
-            "MoGe-3 CUDA",
-            "Extracted via local Python/CUDA MoGe-3 bridge and cached on disk.",
-        ),
-        Some(_) => (
-            pal.signal_warn,
-            "MoGe-2 Cached",
-            "Loaded from a cached MoGe-2 MGP1 point cloud on disk.",
+            lbl,
+            "3D Gaussian Splat scene normalized for transition morphing.",
         ),
         None => (
             pal.muted,
             "Empty",
-            "Drop a photo onto the viewport or pick one below.",
+            "Drop a photo or 3DGS scene onto the viewport or pick one below.",
         ),
     }
 }
@@ -303,8 +305,8 @@ pub fn render_point_cloud_inspector(
     needs_repair |= render_pairing_and_camera_card(ui, pal, &mut state.point_cloud_ui);
 
     if needs_repair {
-        if let Err(err) = state.point_cloud_ui.recompute_paired_clouds() {
-            state.status_message = format!("Point cloud pairing failed: {err}");
+        if let Err(err) = state.point_cloud_ui.recompute_paired_scenes() {
+            state.status_message = format!("3DGS pairing failed: {err}");
         }
     }
 
@@ -326,7 +328,7 @@ fn render_slot_card(
 ) {
     let is_b = slot_index == POINT_CLOUD_SLOT_B;
     let title = if is_b { "Photo B" } else { "Photo A" };
-    let (label, has_content, model_tag, loading, error) = {
+    let (label, has_content, badge, loading, error) = {
         let slot = if is_b {
             &state.point_cloud_ui.slot_b
         } else {
@@ -334,13 +336,13 @@ fn render_slot_card(
         };
         (
             slot.label.clone(),
-            slot.cloud.is_some() || slot.source_path.is_some(),
-            slot.model_tag,
+            slot.scene.is_some() || slot.source_path.is_some(),
+            slot.source_kind_badge.clone(),
             slot.loading,
             slot.error.clone(),
         )
     };
-    let (dot, badge_lbl, badge_tip) = point_cloud_model_badge(pal, model_tag, loading);
+    let (dot, badge_lbl, badge_tip) = point_cloud_model_badge(pal, badge.as_deref(), loading);
     let mut picked: Option<PathBuf> = None;
     let mut clear_b = false;
 

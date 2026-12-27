@@ -15,20 +15,22 @@ const BRIDGE_START_MAX_POLLS: usize = 120;
 
 use splat_bridge::{
     collect_local_autosave_files, hybrid_scene_json_url_for_ref, BridgeClient, BridgeError,
-    BridgeJob, BridgeJobOptions,
+    BridgeJob, BridgeJobOptions, BridgeStatus,
 };
 use splat_core::{
     convert_splat_bytes_to_spv1, import_scene_file, list_autosaves, load_autosave_folder,
-    lookup_cached_mgp1, normalize_point_cloud, pair_point_clouds, point_cloud_cache_hash,
-    read_image, read_image_bytes, render_focus_png_bytes, resolve_autosave_dir, saved_at_sort_key,
-    validate_autosave_folder_name, validate_image_header as core_validate_image_header,
-    write_mgp1_atomic, DefocusSettings, GrayImage, LoadedAutosave, MaskSettings, MorphTarget,
-    PointCloudData, RgbImage, Spv1Scene, UserConfig, DEFAULT_SPV1_LIMIT,
+    normalize_spv1_for_morph, point_cloud_cache_hash, read_image, read_image_bytes,
+    render_focus_png_bytes, resolve_autosave_dir, saved_at_sort_key, validate_autosave_folder_name,
+    validate_image_header as core_validate_image_header, write_spv1_atomic, DefocusSettings,
+    GrayImage, LoadedAutosave, MaskSettings, NormalizedSpv1, PairedSplatScenes, RgbImage,
+    Spv1Scene, UserConfig, DEFAULT_SPV1_LIMIT,
 };
+#[cfg(test)]
+use splat_core::{lookup_cached_mgp1, normalize_point_cloud, write_mgp1_atomic, PointCloudData};
 use splat_render::{
     create_headless_device, CameraPose, HybridRenderSnapshot, HybridRenderer, IntroTransitionMode,
-    OutroTransitionMode, PointCloudPreset, PointCloudPresetStore, PointCloudRenderer, SceneEffects,
-    SplatRenderer,
+    OutroTransitionMode, PointCloudPreset, PointCloudPresetStore, PreviewBudgetCap, SceneEffects,
+    SplatMorphRenderer, SplatRenderer,
 };
 use splat_video::{
     export_camera_path_mp4, export_hybrid_mp4_with_bookends, export_point_cloud_mp4,
@@ -43,12 +45,14 @@ use crate::mask_canvas::downscale_rgb_preview;
 use crate::pipeline_types::{PipelineEvent, StageTiming};
 use crate::state::{
     is_supported_image_path, ActiveTask, ExportKind, SavedSceneEntry, SavedSceneOrigin,
-    WorkerCommand, WorkerEvent, DEFAULT_POINT_CLOUD_EXTRACT_EDGE, EXAMPLE_WEBP_BYTES,
-    PREVIEW_MAX_EDGE,
+    WorkerCommand, WorkerEvent, EXAMPLE_WEBP_BYTES, PREVIEW_MAX_EDGE,
 };
 
+#[cfg(test)]
 const POINTCLOUD_MIN_EDGE: u32 = 256;
+#[cfg(test)]
 const POINTCLOUD_MAX_EDGE: u32 = 1536;
+#[cfg(test)]
 const AUTOSAVE_SOURCE_CANDIDATES: &[&str] = &[
     "source.jpg",
     "source.jpeg",
@@ -374,20 +378,14 @@ fn worker_loop(
                 &emit,
                 &cancel,
             ),
-            WorkerCommand::ExtractPointCloudSlot {
-                slot_index,
-                path,
-                max_edge,
-                bridge_url,
-            } => handle_extract_point_cloud_slot(
-                slot_index,
-                &path,
-                max_edge,
-                bridge_url.as_deref(),
-                &data_dir,
-                &emit,
-                &cancel,
-            ),
+            WorkerCommand::LoadTransitionSlotScene { slot_index, path } => {
+                handle_load_transition_slot_scene(gpu.as_ref(), slot_index, &path, &emit)
+            }
+            WorkerCommand::ReconstructTransitionSlotPhoto { slot_index, path } => {
+                handle_reconstruct_transition_slot_photo(
+                    slot_index, &path, &data_dir, &emit, &cancel,
+                )
+            }
             WorkerCommand::LoadPointCloudPresets => {
                 let presets = PointCloudPresetStore::list_all(&point_cloud_presets_dir(&data_dir));
                 emit(WorkerEvent::PointCloudPresetsLoaded(presets));
@@ -1492,6 +1490,395 @@ fn handle_export_camera_path_mp4(
     );
 }
 
+/// Directory backing content-hashed `gs-refine` SPV1 scenes for Path 2 auto-3DGS.
+pub(crate) fn splat_cache_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("splat_cache")
+}
+
+/// Content-hashed cache file path for a high-quality `gs-refine` SPV1 scene.
+pub(crate) fn splat_cache_path(cache_dir: &Path, hash16: &str) -> PathBuf {
+    cache_dir.join(format!("{hash16}_gsrefine_high.spv1"))
+}
+
+/// Strict gate enforcing that raw-photo auto-3DGS uses a ready bridge with `gs-refine`.
+pub(crate) fn validate_bridge_for_gs_refine(status: &BridgeStatus) -> Result<(), String> {
+    if !status.ready {
+        return Err(
+            "Local Python/CUDA backend is not ready yet. Wait for it to finish starting before reconstructing raw photos into 3DGS."
+                .to_string(),
+        );
+    }
+    if !status.gs_refine_available {
+        return Err(
+            "Local Python/CUDA backend does not have gs-refine available (gs_refine_available=false). Raw-photo auto-3DGS requires gs-refine and will not fall back to MoGe-3."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedTransitionSlot {
+    pub source_path: PathBuf,
+    pub label: String,
+    pub scene: NormalizedSpv1,
+    pub badge: String,
+}
+
+fn autosave_dir_from_scene_json(scene_json_path: &Path) -> Option<PathBuf> {
+    let scene_dir = scene_json_path.parent()?;
+    if scene_dir.file_name().and_then(|n| n.to_str()) == Some("hybrid") {
+        scene_dir.parent().map(Path::to_path_buf)
+    } else {
+        Some(scene_dir.to_path_buf())
+    }
+}
+
+fn find_scene_url_in_job(job: &BridgeJob) -> Option<(String, bool)> {
+    let scene_obj = job.scene.as_ref()?.as_object()?;
+    for key in ["spv1_url", "viewer_url"] {
+        if let Some(url) = scene_obj
+            .get(key)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            return Some((url.to_string(), false));
+        }
+    }
+    if let Some(url) = scene_obj
+        .get("splat_url")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        return Some((url.to_string(), true));
+    }
+    None
+}
+
+fn poll_transition_bridge_job(
+    client: &BridgeClient,
+    job_id: &str,
+    opts: &BridgeJobOptions,
+    slot_index: u8,
+    emit: &(dyn Fn(WorkerEvent) + Sync),
+    cancel: &AtomicBool,
+) -> Result<BridgeJob, String> {
+    let mut last_msg: Option<String> = None;
+    let mut triggered_full = false;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = client.delete_job(job_id);
+            return Err("3DGS reconstruction cancelled.".to_string());
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        if cancel.load(Ordering::Relaxed) {
+            let _ = client.delete_job(job_id);
+            return Err("3DGS reconstruction cancelled.".to_string());
+        }
+        let job = client.poll_job(job_id).map_err(|e| e.to_string())?;
+        let stage = job
+            .workflow
+            .as_ref()
+            .and_then(|w| w.get("current"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(job.phase.as_str());
+        let msg = match job.progress {
+            Some(p) => format!("3DGS: {stage} ({:.0}%)", p.clamp(0.0, 100.0)),
+            None => format!("3DGS: {stage}…"),
+        };
+        if last_msg.as_deref() != Some(msg.as_str()) {
+            last_msg = Some(msg.clone());
+            emit(WorkerEvent::TransitionSlotProgress {
+                slot_index,
+                message: msg,
+            });
+        }
+        if job.phase == "error" || job.phase == "failed" {
+            return Err(job
+                .error
+                .or(job.detail)
+                .unwrap_or_else(|| "CUDA bridge 3DGS job failed".to_string()));
+        }
+        if !triggered_full && matches!(job.phase.as_str(), "awaiting_mask" | "mask_ready") {
+            triggered_full = true;
+            client
+                .reconstruct_job_full(job_id, opts)
+                .map_err(|e| e.to_string())?;
+            continue;
+        }
+        if job.phase == "ready" {
+            return Ok(job);
+        }
+    }
+}
+
+pub(crate) fn resolve_or_reconstruct_transition_slot_photo(
+    data_dir: &Path,
+    photo_path: &Path,
+    bridge_url: Option<&str>,
+    slot_index: u8,
+    emit: &(dyn Fn(WorkerEvent) + Sync),
+    cancel: &AtomicBool,
+) -> Result<ResolvedTransitionSlot, String> {
+    let label = photo_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("photo.jpg")
+        .to_string();
+    let image_bytes = fs::read(photo_path)
+        .map_err(|err| format!("Failed to read {}: {err}", photo_path.display()))?;
+    let hash16 = point_cloud_cache_hash(&image_bytes);
+    let cache_dir = splat_cache_dir(data_dir);
+    let cache_file = splat_cache_path(&cache_dir, &hash16);
+
+    if let Ok(cached_bytes) = fs::read(&cache_file) {
+        if let Ok(spv) = splat_core::parse_spv1_bytes(&cached_bytes) {
+            if let Ok(norm) = normalize_spv1_for_morph(&spv) {
+                return Ok(ResolvedTransitionSlot {
+                    source_path: photo_path.to_path_buf(),
+                    label,
+                    scene: norm,
+                    badge: "3DGS · Cached".to_string(),
+                });
+            }
+        }
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err("3DGS reconstruction cancelled.".to_string());
+    }
+
+    let url = bridge_url
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .ok_or_else(|| {
+            "Scene not cached in splat_cache and the local Python/CUDA backend is disabled or offline. Start the backend with gs-refine enabled to reconstruct raw photos into 3DGS."
+                .to_string()
+        })?;
+    let client =
+        BridgeClient::new(url).map_err(|e| format!("Invalid Python backend URL ({url}): {e}"))?;
+    let status = client.check_status().map_err(|e| {
+        format!(
+            "Scene not cached in splat_cache and the local Python/CUDA backend is unreachable ({e}). Start the backend with gs-refine enabled."
+        )
+    })?;
+    validate_bridge_for_gs_refine(&status)?;
+
+    emit(WorkerEvent::TransitionSlotProgress {
+        slot_index,
+        message: "3DGS: uploading photo…".to_string(),
+    });
+    let opts = BridgeJobOptions {
+        mode: "full".to_string(),
+        quality: "high".to_string(),
+        auto_objects: false,
+        export_meshes: false,
+        object_preset: "vehicles".to_string(),
+        filename: label.clone(),
+    };
+    let created = client
+        .create_job(photo_path, &opts)
+        .map_err(|e| format!("Failed to start gs-refine 3DGS job: {e}"))?;
+    let job = poll_transition_bridge_job(&client, &created.id, &opts, slot_index, emit, cancel)?;
+
+    let (scene_url, is_splat) = find_scene_url_in_job(&job).ok_or_else(|| {
+        "gs-refine 3DGS job finished without an SPV1/viewer download URL.".to_string()
+    })?;
+    emit(WorkerEvent::TransitionSlotProgress {
+        slot_index,
+        message: "3DGS: downloading scene…".to_string(),
+    });
+    let scene_bytes = client
+        .download_bytes(&scene_url)
+        .map_err(|e| format!("Failed to download reconstructed 3DGS scene: {e}"))?;
+    let mut spv = if is_splat && !scene_bytes.starts_with(b"SPV1") {
+        let w = job
+            .scene
+            .as_ref()
+            .and_then(|s| s.get("width"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1280) as u32;
+        let h = job
+            .scene
+            .as_ref()
+            .and_then(|s| s.get("height"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(720) as u32;
+        let focal = job
+            .scene
+            .as_ref()
+            .and_then(|s| s.get("focal"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(f64::from(w.max(h))) as f32;
+        convert_splat_bytes_to_spv1(&scene_bytes, w, h, focal)
+            .map_err(|e| format!("Failed to convert downloaded .splat scene: {e}"))?
+    } else {
+        splat_core::parse_spv1_bytes(&scene_bytes)
+            .map_err(|e| format!("Failed to parse downloaded SPV1 scene: {e}"))?
+    };
+    if let Some(scene_map) = job.scene.as_ref().and_then(|s| s.as_object()) {
+        apply_scene_json_camera_meta(&mut spv, scene_map, "full");
+    }
+
+    write_spv1_atomic(&spv, &cache_file)
+        .map_err(|e| format!("Failed to cache 3DGS scene in splat_cache: {e}"))?;
+    let norm = normalize_spv1_for_morph(&spv)
+        .map_err(|e| format!("Failed to normalize 3DGS scene for morphing: {e}"))?;
+
+    handle_refresh_autosaves(data_dir, Some(client.base_url()), emit);
+
+    Ok(ResolvedTransitionSlot {
+        source_path: photo_path.to_path_buf(),
+        label,
+        scene: norm,
+        badge: "3DGS · gs-refine".to_string(),
+    })
+}
+
+fn handle_reconstruct_transition_slot_photo(
+    slot_index: u8,
+    path: &Path,
+    data_dir: &Path,
+    emit: &(dyn Fn(WorkerEvent) + Sync),
+    cancel: &AtomicBool,
+) {
+    let cfg = UserConfig::load(data_dir).unwrap_or_default();
+    let bridge_url = cfg
+        .python_bridge_enabled
+        .then_some(cfg.python_bridge_url.as_str());
+    match resolve_or_reconstruct_transition_slot_photo(
+        data_dir, path, bridge_url, slot_index, emit, cancel,
+    ) {
+        Ok(resolved) => emit(WorkerEvent::TransitionSlotReady {
+            slot_index,
+            source_path: resolved.source_path,
+            label: resolved.label,
+            scene: Arc::new(resolved.scene),
+            badge: resolved.badge,
+        }),
+        Err(error) => emit(WorkerEvent::TransitionSlotFailed { slot_index, error }),
+    }
+}
+
+fn load_spv1_from_hybrid_scene_json(
+    gpu: Option<&(wgpu::Device, wgpu::Queue)>,
+    scene_json_path: &Path,
+    autosave_dir: Option<&Path>,
+) -> Result<Spv1Scene, String> {
+    if let Some((device, queue)) = gpu {
+        let mut hybrid = HybridRenderer::new(device, wgpu::TextureFormat::Rgba8Unorm);
+        hybrid
+            .load_scene_json(device, queue, scene_json_path)
+            .map_err(|e| format!("Failed to load hybrid scene.json: {e}"))?;
+        if let Some(spv) = hybrid.resolve_bookend_spv1(autosave_dir) {
+            return Ok((*spv).clone());
+        }
+    }
+    let scene_dir = scene_json_path
+        .parent()
+        .ok_or_else(|| "Invalid hybrid scene.json path.".to_string())?;
+    for candidate in ["fused_3dgs.ply", "fused.ply", "scene.spv1", "street.spv1"] {
+        let p = scene_dir.join(candidate);
+        if p.is_file() {
+            if let Ok(spv) = import_scene_file(&p, DEFAULT_SPV1_LIMIT) {
+                return Ok(spv);
+            }
+        }
+    }
+    if let Some(dir) = autosave_dir {
+        for candidate in ["scene.spv1", "fused_3dgs.ply", "fused.ply", "scene.ply"] {
+            let p = dir.join(candidate);
+            if p.is_file() {
+                if let Ok(spv) = import_scene_file(&p, DEFAULT_SPV1_LIMIT) {
+                    return Ok(spv);
+                }
+            }
+        }
+    }
+    Err(format!(
+        "No 3DGS splat scene found in {}.",
+        scene_json_path.display()
+    ))
+}
+
+fn handle_load_transition_slot_scene(
+    gpu: Option<&(wgpu::Device, wgpu::Queue)>,
+    slot_index: u8,
+    path: &Path,
+    emit: &(dyn Fn(WorkerEvent) + Sync),
+) {
+    let result = (|| -> Result<(String, Spv1Scene, &'static str), String> {
+        let fallback_label = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Scene")
+            .to_string();
+        if path.is_dir() {
+            let loaded = load_autosave_folder(path).map_err(|e| e.to_string())?;
+            let label = if loaded.name.is_empty() {
+                fallback_label
+            } else {
+                loaded.name.clone()
+            };
+            let mut spv = if let Some(scene_json) = loaded.hybrid_scene_json.as_deref() {
+                load_spv1_from_hybrid_scene_json(gpu, scene_json, Some(path))?
+            } else if let Some(p) = loaded.spv1_path.as_deref() {
+                import_scene_file(p, DEFAULT_SPV1_LIMIT).map_err(|e| e.to_string())?
+            } else if let Some(p) = loaded.ply_path.as_deref() {
+                import_scene_file(p, DEFAULT_SPV1_LIMIT).map_err(|e| e.to_string())?
+            } else if let Some(p) = loaded.splat_path.as_deref() {
+                let bytes = fs::read(p).map_err(|e| e.to_string())?;
+                convert_splat_bytes_to_spv1(
+                    &bytes,
+                    loaded.width.unwrap_or(1280),
+                    loaded.height.unwrap_or(720),
+                    loaded.focal.unwrap_or(1280.0),
+                )
+                .map_err(|e| e.to_string())?
+            } else {
+                return Err(format!(
+                    "Saved scene folder {} has no SPV1/PLY/SPLAT or hybrid scene.",
+                    path.display()
+                ));
+            };
+            apply_loaded_autosave_metadata(&mut spv, &loaded);
+            Ok((label, spv, "3DGS · Saved Scene"))
+        } else if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("scene.json"))
+        {
+            let autosave_dir = autosave_dir_from_scene_json(path);
+            let spv = load_spv1_from_hybrid_scene_json(gpu, path, autosave_dir.as_deref())?;
+            Ok((fallback_label, spv, "3DGS · Hybrid"))
+        } else {
+            let spv = import_scene_file(path, DEFAULT_SPV1_LIMIT).map_err(|e| e.to_string())?;
+            Ok((fallback_label, spv, "3DGS · Imported"))
+        }
+    })();
+
+    match result {
+        Ok((label, spv, badge)) => match normalize_spv1_for_morph(&spv) {
+            Ok(norm) => emit(WorkerEvent::TransitionSlotReady {
+                slot_index,
+                source_path: path.to_path_buf(),
+                label,
+                scene: Arc::new(norm),
+                badge: badge.to_string(),
+            }),
+            Err(e) => emit(WorkerEvent::TransitionSlotFailed {
+                slot_index,
+                error: format!("Failed to normalize 3DGS scene: {e}"),
+            }),
+        },
+        Err(error) => emit(WorkerEvent::TransitionSlotFailed { slot_index, error }),
+    }
+}
+
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedPointCloudSource {
     pub image_bytes: Vec<u8>,
@@ -1499,6 +1886,7 @@ pub(crate) struct ResolvedPointCloudSource {
     pub warning: Option<String>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvePointCloudParams<'a> {
     pub cache_dir: &'a Path,
@@ -1508,12 +1896,15 @@ pub(crate) struct ResolvePointCloudParams<'a> {
     pub bridge_url: Option<&'a str>,
 }
 
+#[cfg(test)]
 #[derive(Debug)]
+#[allow(dead_code)]
 pub(crate) enum PointCloudExtractError {
     Cancelled,
     Failed(String),
 }
 
+#[cfg(test)]
 fn find_autosave_source_photo(autosave_dir: &Path) -> Option<PathBuf> {
     AUTOSAVE_SOURCE_CANDIDATES
         .iter()
@@ -1521,6 +1912,7 @@ fn find_autosave_source_photo(autosave_dir: &Path) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+#[cfg(test)]
 fn encode_rgb_png_bytes(rgb: &RgbImage) -> Result<Vec<u8>, String> {
     use image::ImageEncoder;
     let expected = (rgb.width as usize)
@@ -1542,6 +1934,7 @@ fn encode_rgb_png_bytes(rgb: &RgbImage) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+#[cfg(test)]
 pub(crate) fn resolve_autosave_source_from_scene_json(scene_json_path: &Path) -> Option<PathBuf> {
     let scene_dir = scene_json_path.parent()?;
     if let Some(found) = find_autosave_source_photo(scene_dir) {
@@ -1555,8 +1948,8 @@ pub(crate) fn resolve_autosave_source_from_scene_json(scene_json_path: &Path) ->
     None
 }
 
-/// Resolve raw image bytes for Path 1 point-cloud extraction:
-/// explicit `source_photo_path` → autosave `source.*` → `fallback_rgb` (with non-fatal warning).
+/// Resolve raw image bytes for legacy MGP1 point-cloud extraction tests.
+#[cfg(test)]
 pub(crate) fn resolve_point_cloud_source(
     source_photo_path: Option<&Path>,
     scene_json_path: &Path,
@@ -1611,6 +2004,7 @@ pub(crate) fn resolve_point_cloud_source(
     Err("No source photo available for point-cloud bookend extraction.".to_string())
 }
 
+#[cfg(test)]
 fn cache_and_return_normalized(
     cache_dir: &Path,
     hash16: &str,
@@ -1625,8 +2019,9 @@ fn cache_and_return_normalized(
     Ok(normalized)
 }
 
-/// Resolve a normalized point cloud using `m3`-first disk cache lookup and
-/// local Python/CUDA MoGe-3 bridge extraction on cache miss.
+/// Resolve a normalized MGP1 point cloud using `m3`-first disk cache lookup and
+/// local Python/CUDA MoGe-3 bridge extraction on cache miss (legacy Globe helper).
+#[cfg(test)]
 pub(crate) fn resolve_or_extract_point_cloud(
     params: &ResolvePointCloudParams<'_>,
     cancel: &AtomicBool,
@@ -1702,62 +2097,9 @@ fn vertical_fov_deg_from_focal(height: u32, focal_px: f32) -> f32 {
         .clamp(5.0, 140.0)
 }
 
-fn handle_extract_point_cloud_slot(
-    slot_index: u8,
-    path: &Path,
-    max_edge: u32,
-    bridge_url: Option<&str>,
-    data_dir: &Path,
-    emit: &(dyn Fn(WorkerEvent) + Sync),
-    cancel: &AtomicBool,
-) {
-    let image_bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            emit(WorkerEvent::PointCloudSlotFailed {
-                slot_index,
-                error: format!("Failed to read {}: {err}", path.display()),
-            });
-            return;
-        }
-    };
-    let filename = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("photo.jpg");
-    let cache_dir = point_cloud_cache_dir(data_dir);
-    match resolve_or_extract_point_cloud(
-        &ResolvePointCloudParams {
-            cache_dir: &cache_dir,
-            image_bytes: &image_bytes,
-            filename,
-            max_edge,
-            bridge_url,
-        },
-        cancel,
-    ) {
-        Ok(cloud) => {
-            let model_tag = cloud.model_tag;
-            emit(WorkerEvent::PointCloudSlotReady {
-                slot_index,
-                source_path: path.to_path_buf(),
-                cloud: Arc::new(cloud),
-                model_tag,
-            });
-        }
-        Err(PointCloudExtractError::Cancelled) => emit(WorkerEvent::PointCloudSlotFailed {
-            slot_index,
-            error: "Point-cloud extraction cancelled.".to_string(),
-        }),
-        Err(PointCloudExtractError::Failed(error)) => {
-            emit(WorkerEvent::PointCloudSlotFailed { slot_index, error });
-        }
-    }
-}
-
 fn handle_export_point_cloud_mp4(
     gpu: Option<&(wgpu::Device, wgpu::Queue)>,
-    paired: &splat_core::PairedPointClouds,
+    paired: &PairedSplatScenes,
     has_slot_b: bool,
     out_path: &Path,
     opts: &PointCloudExportOptions,
@@ -1782,7 +2124,8 @@ fn handle_export_point_cloud_mp4(
             }
         },
     };
-    let mut renderer = PointCloudRenderer::new(device, wgpu::TextureFormat::Rgba8Unorm);
+    let mut renderer = SplatMorphRenderer::new(device, wgpu::TextureFormat::Rgba8Unorm);
+    renderer.set_preview_cap(PreviewBudgetCap::Full);
     renderer.upload_pair(device, queue, paired);
     let dims_a = (paired.width_a, paired.height_a);
     let dims_b = has_slot_b.then_some((paired.width_b, paired.height_b));
@@ -1880,14 +2223,11 @@ fn handle_export_hybrid_mp4(
     let image_source_path = source_photo_path
         .filter(|p| is_supported_image_path(p))
         .or_else(|| photo_path.filter(|p| is_supported_image_path(p)));
-    let pc_fallback_rgb = needs_pc_bookend
-        .then(|| opts.overlay_photo.clone())
-        .flatten();
     let fallback = opts.overlay_photo.take();
     opts.overlay_photo =
         load_full_res_overlay_photo(image_source_path, fallback, photo_overlay_needed);
 
-    let mut pc_renderer_storage: Option<PointCloudRenderer> = None;
+    let mut morph_renderer_storage: Option<SplatMorphRenderer> = None;
     let mut pc_preset_storage: Option<PointCloudPreset> = None;
     let continuous_leak = opts
         .camera_motion
@@ -1902,76 +2242,35 @@ fn handle_export_hybrid_mp4(
             .clone();
         let preset =
             resolve_point_cloud_preset_for_export(data_dir, &preset_name, point_cloud_preset);
-        let source = match resolve_point_cloud_source(
-            image_source_path,
-            scene_json_path,
-            pc_fallback_rgb.as_ref(),
-        ) {
-            Ok(s) => s,
-            Err(error) => {
-                emit(WorkerEvent::TaskFailed {
-                    task: ActiveTask::ExportingMp4,
-                    error,
-                    media_feature_pack_missing: false,
-                });
-                return;
-            }
+        let autosave_dir = autosave_dir_from_scene_json(scene_json_path);
+        let Some(bookend_spv1) = hybrid.resolve_bookend_spv1(autosave_dir.as_deref()) else {
+            emit(WorkerEvent::TaskFailed {
+                task: ActiveTask::ExportingMp4,
+                error: "No 3DGS splat scene available for Hybrid bookend export.".to_string(),
+                media_feature_pack_missing: false,
+            });
+            return;
         };
-        if let Some(warning) = &source.warning {
-            eprintln!("[point-cloud] {warning}");
-        }
-        let cfg = UserConfig::load(data_dir).unwrap_or_default();
-        let bridge_url = cfg
-            .python_bridge_enabled
-            .then_some(cfg.python_bridge_url.as_str());
-        let cache_dir = point_cloud_cache_dir(data_dir);
-        let cloud = match resolve_or_extract_point_cloud(
-            &ResolvePointCloudParams {
-                cache_dir: &cache_dir,
-                image_bytes: &source.image_bytes,
-                filename: &source.filename,
-                max_edge: DEFAULT_POINT_CLOUD_EXTRACT_EDGE,
-                bridge_url,
-            },
-            cancel,
-        ) {
-            Ok(c) => c,
-            Err(PointCloudExtractError::Cancelled) => {
-                emit(WorkerEvent::TaskCancelled(ActiveTask::ExportingMp4));
-                return;
-            }
-            Err(PointCloudExtractError::Failed(error)) => {
-                emit(WorkerEvent::TaskFailed {
-                    task: ActiveTask::ExportingMp4,
-                    error,
-                    media_feature_pack_missing: false,
-                });
-                return;
-            }
-        };
-        let paired = match pair_point_clouds(
-            &cloud,
-            &MorphTarget::Cloud(cloud.clone()),
-            preset.pairing,
-            preset.point_budget,
-        ) {
+        let paired = match PairedSplatScenes::from_native_single(&bookend_spv1, preset.point_budget)
+        {
             Ok(p) => p,
             Err(err) => {
                 emit(WorkerEvent::TaskFailed {
                     task: ActiveTask::ExportingMp4,
-                    error: format!("Failed to pair bookend point cloud: {err}"),
+                    error: format!("Failed to prepare 3DGS bookend splats: {err}"),
                     media_feature_pack_missing: false,
                 });
                 return;
             }
         };
-        let mut pc_renderer = PointCloudRenderer::new(device, wgpu::TextureFormat::Rgba8Unorm);
-        pc_renderer.upload_pair(device, queue, &paired);
-        pc_renderer_storage = Some(pc_renderer);
+        let mut morph_renderer = SplatMorphRenderer::new(device, wgpu::TextureFormat::Rgba8Unorm);
+        morph_renderer.set_preview_cap(PreviewBudgetCap::Full);
+        morph_renderer.upload_pair(device, queue, &paired);
+        morph_renderer_storage = Some(morph_renderer);
         pc_preset_storage = Some(preset);
     }
 
-    let bookend = match (pc_renderer_storage.as_mut(), pc_preset_storage.as_ref()) {
+    let bookend = match (morph_renderer_storage.as_mut(), pc_preset_storage.as_ref()) {
         (Some(renderer), Some(preset)) => Some(HybridPointCloudBookend {
             renderer,
             preset,
@@ -3935,6 +4234,221 @@ mod tests {
         let resolved_match =
             resolve_point_cloud_preset_for_export(&root, "other scene preset", Some(other.clone()));
         assert_eq!(resolved_match, other);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn make_worker_test_spv1(width: u32, height: u32, center_depth: f32) -> Spv1Scene {
+        let mut bytes = Vec::with_capacity(2 * 32);
+        for (x, y, z, rgb) in [
+            (0.0_f32, 0.0_f32, center_depth, [100u8, 150, 200]),
+            (0.3_f32, -0.1_f32, center_depth * 1.25, [200u8, 120, 80]),
+        ] {
+            bytes.extend_from_slice(&x.to_le_bytes());
+            bytes.extend_from_slice(&y.to_le_bytes());
+            bytes.extend_from_slice(&z.to_le_bytes());
+            for _ in 0..3 {
+                bytes.extend_from_slice(&0.05_f32.to_le_bytes());
+            }
+            bytes.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 230]);
+            bytes.extend_from_slice(&[255, 128, 128, 128]);
+        }
+        let mut spv =
+            convert_splat_bytes_to_spv1(&bytes, width, height, width.max(height) as f32).unwrap();
+        spv.center_depth = center_depth;
+        spv
+    }
+
+    #[test]
+    fn test_splat_cache_hit_loads_without_bridge() {
+        let root = std::env::temp_dir().join(format!(
+            "splat_app_splat_cache_hit_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let data_dir = root.join("data");
+        let cache_dir = splat_cache_dir(&data_dir);
+        assert_eq!(cache_dir, data_dir.join("splat_cache"));
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        let img_bytes = encode_test_png_rgb(8, 6, [11, 22, 33]);
+        let photo_path = root.join("photo.png");
+        fs::write(&photo_path, &img_bytes).unwrap();
+        let hash16 = point_cloud_cache_hash(&img_bytes);
+        let expected_cache = splat_cache_path(&cache_dir, &hash16);
+        assert_eq!(
+            expected_cache,
+            cache_dir.join(format!("{hash16}_gsrefine_high.spv1"))
+        );
+
+        let spv = make_worker_test_spv1(640, 480, 6.0);
+        splat_core::write_spv1_atomic(&spv, &expected_cache).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let resolved = resolve_or_reconstruct_transition_slot_photo(
+            &data_dir,
+            &photo_path,
+            None,
+            0,
+            &|_| {},
+            &cancel,
+        )
+        .expect("cache hit should succeed offline without a bridge URL");
+        assert_eq!(resolved.badge, "3DGS · Cached");
+        assert_eq!(resolved.scene.scene.count, 2);
+        assert!(
+            (resolved.scene.normalized_depth_m - splat_core::CANONICAL_STAGE_DEPTH_M).abs() < 1e-4
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_raw_photo_slot_rejects_missing_gs_refine_without_poisoning_cache() {
+        let status = splat_bridge::BridgeStatus {
+            ready: true,
+            gs_refine_available: false,
+            ..Default::default()
+        };
+        let err = validate_bridge_for_gs_refine(&status)
+            .expect_err("must reject bridge missing gs-refine");
+        assert!(
+            err.to_ascii_lowercase().contains("gs-refine"),
+            "error should mention gs-refine, got: {err}"
+        );
+
+        let root = std::env::temp_dir().join(format!(
+            "splat_app_splat_cache_reject_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let data_dir = root.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let img_bytes = encode_test_png_rgb(8, 6, [44, 55, 66]);
+        let photo_path = root.join("miss.png");
+        fs::write(&photo_path, &img_bytes).unwrap();
+        let hash16 = point_cloud_cache_hash(&img_bytes);
+        let cache_dir = splat_cache_dir(&data_dir);
+        let cache_file = splat_cache_path(&cache_dir, &hash16);
+
+        let (base_url, _reqs, srv) = spawn_mock_bridge(1, |_idx, _req| {
+            (
+                "200 OK",
+                "application/json",
+                br#"{"ready":true,"device":"cuda","gs_refine_available":false}"#.to_vec(),
+            )
+        });
+        let cancel = AtomicBool::new(false);
+        let err = resolve_or_reconstruct_transition_slot_photo(
+            &data_dir,
+            &photo_path,
+            Some(&base_url),
+            0,
+            &|_| {},
+            &cancel,
+        )
+        .expect_err("cache miss with gs_refine_available=false must error");
+        srv.join().unwrap();
+        assert!(
+            err.to_ascii_lowercase().contains("gs-refine"),
+            "error should mention gs-refine, got: {err}"
+        );
+        assert!(
+            !cache_file.exists(),
+            "failed gs-refine gate must never write to splat_cache"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_raw_photo_slot_reconstructs_caches_and_refreshes_saved_scenes() {
+        let root = std::env::temp_dir().join(format!(
+            "splat_app_splat_cache_reconstruct_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let data_dir = root.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let img_bytes = encode_test_png_rgb(8, 6, [77, 88, 99]);
+        let photo_path = root.join("shot.png");
+        fs::write(&photo_path, &img_bytes).unwrap();
+        let hash16 = point_cloud_cache_hash(&img_bytes);
+        let cache_dir = splat_cache_dir(&data_dir);
+        let cache_file = splat_cache_path(&cache_dir, &hash16);
+
+        let spv_bytes = splat_core::serialize_spv1_bytes(&make_worker_test_spv1(640, 480, 5.0));
+        // Sequence: /api/status, POST /api/jobs, GET /api/jobs/j1, GET /api/jobs/j1/viewer, GET /api/autosaves
+        let (base_url, reqs, srv) = spawn_mock_bridge(5, move |_idx, req| {
+            if req.target == "/api/status" {
+                (
+                    "200 OK",
+                    "application/json",
+                    br#"{"ready":true,"device":"cuda","gs_refine_available":true}"#.to_vec(),
+                )
+            } else if req.target.starts_with("/api/jobs?") {
+                (
+                    "202 Accepted",
+                    "application/json",
+                    br#"{"id":"j1","phase":"queued","progress":10}"#.to_vec(),
+                )
+            } else if req.target == "/api/jobs/j1" {
+                (
+                    "200 OK",
+                    "application/json",
+                    br#"{"id":"j1","phase":"ready","progress":100,"scene":{"mode":"full","viewer_url":"/api/jobs/j1/viewer","width":640,"height":480}}"#.to_vec(),
+                )
+            } else if req.target == "/api/jobs/j1/viewer" {
+                ("200 OK", "application/octet-stream", spv_bytes.clone())
+            } else {
+                ("200 OK", "application/json", br#"[]"#.to_vec())
+            }
+        });
+
+        let events = std::sync::Mutex::new(Vec::<WorkerEvent>::new());
+        let cancel = AtomicBool::new(false);
+        let resolved = resolve_or_reconstruct_transition_slot_photo(
+            &data_dir,
+            &photo_path,
+            Some(&base_url),
+            0,
+            &|ev| events.lock().unwrap().push(ev),
+            &cancel,
+        )
+        .expect("happy-path gs-refine reconstruction should succeed");
+        srv.join().unwrap();
+
+        let captured_reqs = reqs.lock().unwrap();
+        let create_req = captured_reqs
+            .iter()
+            .find(|r| r.target.starts_with("/api/jobs?"))
+            .expect("POST /api/jobs should be called");
+        assert!(create_req.target.contains("mode=full"));
+        assert!(create_req.target.contains("quality=high"));
+        assert!(create_req.target.contains("auto_objects=false"));
+        assert!(create_req.target.contains("export_meshes=false"));
+
+        assert_eq!(resolved.badge, "3DGS · gs-refine");
+        assert_eq!(resolved.scene.scene.count, 2);
+        assert!(cache_file.is_file(), "reconstructed SPV1 must be cached");
+
+        let emitted = events.lock().unwrap();
+        assert!(emitted
+            .iter()
+            .any(|e| matches!(e, WorkerEvent::TransitionSlotProgress { slot_index: 0, .. })));
+        assert!(emitted.iter().any(|e| matches!(
+            e,
+            WorkerEvent::SavedScenesListed {
+                include_server: true,
+                ..
+            }
+        )));
 
         let _ = fs::remove_dir_all(&root);
     }

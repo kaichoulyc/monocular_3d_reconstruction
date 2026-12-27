@@ -10,17 +10,19 @@ use std::time::Instant;
 
 use splat_bridge::{BridgeJobOptions, BridgeStatus, ExtractPropsRequest, SamTextInstance};
 use splat_core::{
-    compute_coverage, is_no_subject, normalize_point_cloud, pair_point_clouds, saved_at_sort_key,
-    AccentPreset, DefocusSettings, GrayImage, LoadedAutosave, MaskSettings, MorphTarget,
-    PairedPointClouds, PointCloudData, RgbImage, Spv1Scene, ThemeMode, UserConfig,
-    CANONICAL_STAGE_DEPTH_M, DEFAULT_PYTHON_BRIDGE_URL,
+    compute_coverage, is_no_subject, pair_spv1_scenes, saved_at_sort_key, AccentPreset,
+    DefocusSettings, GrayImage, LoadedAutosave, MaskSettings, NormalizedSpv1, PairedSplatScenes,
+    RgbImage, SplatMorphTarget, Spv1Scene, ThemeMode, UserConfig, CANONICAL_STAGE_DEPTH_M,
+    DEFAULT_PYTHON_BRIDGE_URL,
 };
 use splat_render::{
     builtin_point_cloud_presets, CameraMode, CameraPose, CameraState, FreeCameraState,
     HybridItemState, HybridRenderSnapshot, HybridShading, HybridViewMode, ObjectDisplayMode,
-    PointCloudPreset, SceneEffects,
+    PointCloudPreset, PreviewBudgetCap, SceneEffects,
 };
-use splat_video::{ExportVideoOptions, PointCloudAspectMode, PointCloudExportOptions};
+use splat_video::{
+    ExportVideoOptions, PointCloudAspectMode, PointCloudExportOptions, VideoQuality,
+};
 
 use crate::mask_canvas::{downscale_rgb_preview, union_masks, MaskEditorState};
 use crate::pipeline_types::{BackendDevice, PipelineEvent, SegmentResult, StageTiming};
@@ -191,26 +193,29 @@ impl Default for HybridUiState {
     }
 }
 
-/// One loaded or loading photo slot in the Path 2 Point Cloud transition studio.
+/// One loaded or loading 3DGS scene slot in the Path 2 transition studio.
 #[derive(Debug, Clone, Default)]
 pub struct PointCloudSlot {
     pub label: String,
     pub source_path: Option<PathBuf>,
-    pub cloud: Option<Arc<PointCloudData>>,
-    pub model_tag: Option<u32>,
+    pub scene: Option<Arc<NormalizedSpv1>>,
+    pub source_kind_badge: Option<String>,
+    pub progress_text: Option<String>,
     pub loading: bool,
     pub error: Option<String>,
 }
 
-/// Persistent UI state for the Path 2 Point Cloud presentation and transition studio.
+/// Persistent UI state for the Path 2 3DGS presentation and transition studio.
 #[derive(Debug, Clone)]
 pub struct PointCloudUiState {
     pub slot_a: PointCloudSlot,
     pub slot_b: PointCloudSlot,
-    pub paired: Option<Arc<PairedPointClouds>>,
+    pub paired: Option<Arc<PairedSplatScenes>>,
     pub pair_revision: u64,
     pub preset: PointCloudPreset,
     pub saved_presets: Vec<PointCloudPreset>,
+    pub preview_cap: PreviewBudgetCap,
+    pub video_quality: VideoQuality,
     pub playing: bool,
     pub progress: f32,
     pub time_s: f32,
@@ -229,17 +234,19 @@ impl Default for PointCloudUiState {
     fn default() -> Self {
         Self {
             slot_a: PointCloudSlot {
-                label: "Photo A".to_string(),
+                label: "Scene A".to_string(),
                 ..Default::default()
             },
             slot_b: PointCloudSlot {
-                label: "Photo B".to_string(),
+                label: "Scene B".to_string(),
                 ..Default::default()
             },
             paired: None,
             pair_revision: 0,
             preset: PointCloudPreset::default(),
             saved_presets: builtin_point_cloud_presets(),
+            preview_cap: PreviewBudgetCap::default(),
+            video_quality: VideoQuality::default(),
             playing: false,
             progress: 0.0,
             time_s: 0.0,
@@ -262,13 +269,6 @@ impl Default for PointCloudUiState {
     }
 }
 
-fn ensure_normalized_cloud(cloud: &PointCloudData) -> Result<PointCloudData, String> {
-    if (cloud.center_depth_m - CANONICAL_STAGE_DEPTH_M).abs() <= 1e-4 {
-        return Ok(cloud.clone());
-    }
-    normalize_point_cloud(cloud).map_err(|e| e.to_string())
-}
-
 impl PointCloudUiState {
     /// Return a mutable reference to slot A (`0`) or slot B (`1`).
     pub fn slot_mut(&mut self, slot_index: u8) -> Option<&mut PointCloudSlot> {
@@ -279,9 +279,9 @@ impl PointCloudUiState {
         }
     }
 
-    /// Normalize and pair slot A (with optional slot B, or A→A for single-cloud mode).
-    pub fn recompute_paired_clouds(&mut self) -> Result<(), String> {
-        let Some(cloud_a) = self.slot_a.cloud.as_deref() else {
+    /// Pair slot A (with optional slot B, or A→A for single-scene mode).
+    pub fn recompute_paired_scenes(&mut self) -> Result<(), String> {
+        let Some(scene_a) = self.slot_a.scene.as_deref() else {
             if self.paired.is_some() {
                 self.paired = None;
                 self.pair_revision = self.pair_revision.wrapping_add(1);
@@ -289,20 +289,21 @@ impl PointCloudUiState {
             self.clear_stale_pair_error();
             return Ok(());
         };
-        let result = (|| -> Result<PairedPointClouds, String> {
-            let norm_a = ensure_normalized_cloud(cloud_a)?;
-            let norm_b = match self.slot_b.cloud.as_deref() {
-                Some(cloud_b) => ensure_normalized_cloud(cloud_b)?,
-                None => norm_a.clone(),
-            };
-            pair_point_clouds(
-                &norm_a,
-                &MorphTarget::Cloud(norm_b),
+        let result = {
+            let scene_b = self
+                .slot_b
+                .scene
+                .as_deref()
+                .cloned()
+                .unwrap_or_else(|| scene_a.clone());
+            pair_spv1_scenes(
+                scene_a,
+                &SplatMorphTarget::Scene(scene_b),
                 self.preset.pairing,
                 self.preset.point_budget,
             )
             .map_err(|e| e.to_string())
-        })();
+        };
         match result {
             Ok(paired) => {
                 self.paired = Some(Arc::new(paired));
@@ -328,17 +329,19 @@ impl PointCloudUiState {
         }
     }
 
-    /// Return a non-fatal reminder when Photo A and Photo B aspect ratios differ by > 2%.
+    /// Return a non-fatal reminder when Scene A and Scene B aspect ratios differ by > 2%.
     pub fn aspect_mismatch_warning(&self) -> Option<String> {
-        let (Some(a), Some(b)) = (self.slot_a.cloud.as_deref(), self.slot_b.cloud.as_deref())
+        let (Some(a), Some(b)) = (self.slot_a.scene.as_deref(), self.slot_b.scene.as_deref())
         else {
             return None;
         };
-        if a.width == 0 || a.height == 0 || b.width == 0 || b.height == 0 {
+        let (wa, ha) = (a.scene.width, a.scene.height);
+        let (wb, hb) = (b.scene.width, b.scene.height);
+        if wa == 0 || ha == 0 || wb == 0 || hb == 0 {
             return None;
         }
-        let ar_a = f64::from(a.width) / f64::from(a.height);
-        let ar_b = f64::from(b.width) / f64::from(b.height);
+        let ar_a = f64::from(wa) / f64::from(ha);
+        let ar_b = f64::from(wb) / f64::from(hb);
         let rel_diff = (ar_a - ar_b).abs() / ar_a.max(ar_b);
         if rel_diff <= 0.02 {
             return None;
@@ -346,10 +349,10 @@ impl PointCloudUiState {
         Some(format!(
             "Aspect ratios differ by {:.1}% (A: {}×{}, B: {}×{}) — match the target clip's aspect ratio in your NLE or export settings.",
             rel_diff * 100.0,
-            a.width,
-            a.height,
-            b.width,
-            b.height,
+            wa,
+            ha,
+            wb,
+            hb,
         ))
     }
 
@@ -428,17 +431,19 @@ pub enum WorkerCommand {
         out_path: PathBuf,
         opts: ExportVideoOptions,
     },
-    ExtractPointCloudSlot {
+    LoadTransitionSlotScene {
         slot_index: u8,
         path: PathBuf,
-        max_edge: u32,
-        bridge_url: Option<String>,
+    },
+    ReconstructTransitionSlotPhoto {
+        slot_index: u8,
+        path: PathBuf,
     },
     LoadPointCloudPresets,
     SavePointCloudPreset(PointCloudPreset),
     DeletePointCloudPreset(String),
     ExportPointCloudMp4 {
-        paired: Arc<PairedPointClouds>,
+        paired: Arc<PairedSplatScenes>,
         has_slot_b: bool,
         out_path: PathBuf,
         opts: PointCloudExportOptions,
@@ -663,13 +668,18 @@ pub enum WorkerEvent {
         done_busy: bool,
     },
     LocalFlowMapSaved,
-    PointCloudSlotReady {
+    TransitionSlotProgress {
+        slot_index: u8,
+        message: String,
+    },
+    TransitionSlotReady {
         slot_index: u8,
         source_path: PathBuf,
-        cloud: Arc<PointCloudData>,
-        model_tag: u32,
+        label: String,
+        scene: Arc<NormalizedSpv1>,
+        badge: String,
     },
-    PointCloudSlotFailed {
+    TransitionSlotFailed {
         slot_index: u8,
         error: String,
     },
@@ -1852,42 +1862,51 @@ impl AppState {
             WorkerEvent::LocalFlowMapSaved => {
                 self.hybrid_ui.flow_map_rev = self.hybrid_ui.flow_map_rev.wrapping_add(1);
             }
-            WorkerEvent::PointCloudSlotReady {
+            WorkerEvent::TransitionSlotProgress {
+                slot_index,
+                message,
+            } => {
+                if let Some(slot) = self.point_cloud_ui.slot_mut(slot_index) {
+                    slot.loading = true;
+                    slot.progress_text = Some(message.clone());
+                }
+                self.status_message = message;
+            }
+            WorkerEvent::TransitionSlotReady {
                 slot_index,
                 source_path,
-                cloud,
-                model_tag,
+                label,
+                scene,
+                badge,
             } => {
                 let Some(slot) = self.point_cloud_ui.slot_mut(slot_index) else {
                     return;
                 };
                 slot.source_path = Some(source_path);
-                slot.cloud = Some(cloud);
-                slot.model_tag = Some(model_tag);
+                slot.label = label;
+                slot.scene = Some(scene);
+                slot.source_kind_badge = Some(badge.clone());
+                slot.progress_text = None;
                 slot.loading = false;
                 slot.error = None;
-                let pair_err = self.point_cloud_ui.recompute_paired_clouds().err();
-                let engine_lbl = if model_tag == 3 {
-                    "MoGe-3 CUDA"
-                } else {
-                    "MoGe-2 Local"
-                };
+                let pair_err = self.point_cloud_ui.recompute_paired_scenes().err();
                 let slot_lbl = if slot_index == POINT_CLOUD_SLOT_B {
                     "B"
                 } else {
                     "A"
                 };
                 self.status_message = match pair_err {
-                    Some(err) => format!("Point cloud pairing failed: {err}"),
-                    None => format!("Point cloud {slot_lbl} ready ({engine_lbl})."),
+                    Some(err) => format!("3DGS pairing failed: {err}"),
+                    None => format!("Scene {slot_lbl} ready ({badge})."),
                 };
             }
-            WorkerEvent::PointCloudSlotFailed { slot_index, error } => {
+            WorkerEvent::TransitionSlotFailed { slot_index, error } => {
                 if let Some(slot) = self.point_cloud_ui.slot_mut(slot_index) {
                     slot.loading = false;
+                    slot.progress_text = None;
                     slot.error = Some(error.clone());
                 }
-                self.status_message = format!("Point cloud extraction failed: {error}");
+                self.status_message = format!("3DGS slot load failed: {error}");
             }
             WorkerEvent::PointCloudPresetsLoaded(presets) => {
                 self.point_cloud_ui.saved_presets = presets;
@@ -2228,34 +2247,35 @@ mod tests {
         assert_eq!(state.hybrid_ui.flow_map_rev, 0);
     }
 
-    fn make_test_cloud(
-        width: u32,
-        height: u32,
-        center_depth_m: f32,
-        model_tag: u32,
-    ) -> PointCloudData {
-        PointCloudData {
+    fn make_test_spv1(width: u32, height: u32, center_depth: f32) -> Spv1Scene {
+        let mut bytes = Vec::with_capacity(2 * 32);
+        for (x, y, z, rgb) in [
+            (0.0_f32, 0.0_f32, center_depth, [120u8, 140, 160]),
+            (0.5_f32, -0.25_f32, center_depth * 1.5, [200u8, 180, 160]),
+        ] {
+            bytes.extend_from_slice(&x.to_le_bytes());
+            bytes.extend_from_slice(&y.to_le_bytes());
+            bytes.extend_from_slice(&z.to_le_bytes());
+            for _ in 0..3 {
+                bytes.extend_from_slice(&0.05_f32.to_le_bytes());
+            }
+            bytes.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 230]);
+            bytes.extend_from_slice(&[255, 128, 128, 128]);
+        }
+        let mut spv = splat_core::convert_splat_bytes_to_spv1(
+            &bytes,
             width,
             height,
-            focal_px: width.max(height) as f32,
-            center_depth_m,
-            model_tag,
-            flags: 0,
-            points: vec![
-                splat_core::PointCloudPoint {
-                    pos: [0.0, 0.0, center_depth_m],
-                    rgb: [120, 140, 160],
-                    edge_weight: 10,
-                    normal: [0, 0, -127],
-                },
-                splat_core::PointCloudPoint {
-                    pos: [0.5, -0.25, center_depth_m * 1.5],
-                    rgb: [200, 180, 160],
-                    edge_weight: 200,
-                    normal: [0, 0, -127],
-                },
-            ],
-        }
+            width.max(height) as f32,
+        )
+        .expect("convert test splat bytes");
+        spv.center_depth = center_depth;
+        spv
+    }
+
+    fn make_test_norm_spv1(width: u32, height: u32, center_depth: f32) -> NormalizedSpv1 {
+        splat_core::normalize_spv1_for_morph(&make_test_spv1(width, height, center_depth))
+            .expect("normalize test spv1")
     }
 
     #[test]
@@ -2275,17 +2295,18 @@ mod tests {
         state.point_cloud_ui.fps = 60;
         state.point_cloud_ui.aspect_mode = PointCloudAspectMode::Ratio16x9;
         state.point_cloud_ui.slot_a = PointCloudSlot {
-            label: "Photo A".to_string(),
-            source_path: Some(PathBuf::from("a.jpg")),
-            cloud: Some(Arc::new(make_test_cloud(1280, 720, 4.0, 3))),
-            model_tag: Some(3),
+            label: "Scene A".to_string(),
+            source_path: Some(PathBuf::from("a.spv1")),
+            scene: Some(Arc::new(make_test_norm_spv1(1280, 720, 4.0))),
+            source_kind_badge: Some("3DGS · Cached".to_string()),
+            progress_text: None,
             loading: false,
             error: None,
         };
         state
             .point_cloud_ui
-            .recompute_paired_clouds()
-            .expect("single-cloud pairing should succeed");
+            .recompute_paired_scenes()
+            .expect("single-scene pairing should succeed");
         let rev_before = state.point_cloud_ui.pair_revision;
         assert!(state.point_cloud_ui.paired.is_some());
 
@@ -2301,9 +2322,12 @@ mod tests {
         );
         assert_eq!(
             state.point_cloud_ui.slot_a.source_path,
-            Some(PathBuf::from("a.jpg"))
+            Some(PathBuf::from("a.spv1"))
         );
-        assert_eq!(state.point_cloud_ui.slot_a.model_tag, Some(3));
+        assert_eq!(
+            state.point_cloud_ui.slot_a.source_kind_badge.as_deref(),
+            Some("3DGS · Cached")
+        );
         assert_eq!(state.point_cloud_ui.pair_revision, rev_before);
         assert!(state.point_cloud_ui.paired.is_some());
 
@@ -2317,79 +2341,72 @@ mod tests {
         ]));
         assert_eq!(state.point_cloud_ui.saved_presets, vec![loaded_preset]);
 
-        state.point_cloud_ui.slot_b.loading = true;
-        state.handle_worker_event(WorkerEvent::PointCloudSlotFailed {
+        state.handle_worker_event(WorkerEvent::TransitionSlotProgress {
+            slot_index: 1,
+            message: "Reconstructing…".to_string(),
+        });
+        assert!(state.point_cloud_ui.slot_b.loading);
+        assert_eq!(
+            state.point_cloud_ui.slot_b.progress_text.as_deref(),
+            Some("Reconstructing…")
+        );
+
+        state.handle_worker_event(WorkerEvent::TransitionSlotFailed {
             slot_index: 1,
             error: "boom".to_string(),
         });
         assert!(!state.point_cloud_ui.slot_b.loading);
+        assert!(state.point_cloud_ui.slot_b.progress_text.is_none());
         assert_eq!(state.point_cloud_ui.slot_b.error.as_deref(), Some("boom"));
 
-        state.handle_worker_event(WorkerEvent::PointCloudSlotReady {
+        state.handle_worker_event(WorkerEvent::TransitionSlotReady {
             slot_index: 1,
             source_path: PathBuf::from("b.jpg"),
-            cloud: Arc::new(make_test_cloud(640, 480, 2.0, 2)),
-            model_tag: 2,
+            label: "b.jpg".to_string(),
+            scene: Arc::new(make_test_norm_spv1(640, 480, 2.0)),
+            badge: "3DGS · gs-refine".to_string(),
         });
-        assert_eq!(state.point_cloud_ui.slot_b.model_tag, Some(2));
+        assert_eq!(
+            state.point_cloud_ui.slot_b.source_kind_badge.as_deref(),
+            Some("3DGS · gs-refine")
+        );
         assert!(state.point_cloud_ui.slot_b.error.is_none());
         assert!(state.point_cloud_ui.pair_revision > rev_before);
     }
 
     #[test]
-    fn test_recompute_paired_clouds_supports_single_cloud_and_ab_pair() {
+    fn test_recompute_paired_scenes_single_and_ab_modes() {
         let mut ui_state = PointCloudUiState::default();
         ui_state.preset.point_budget = 6;
-        assert!(ui_state.recompute_paired_clouds().is_ok());
+        assert!(ui_state.recompute_paired_scenes().is_ok());
         assert!(ui_state.paired.is_none());
 
-        // Single cloud A (unnormalized center_depth_m = 6.0).
-        ui_state.slot_a.cloud = Some(Arc::new(make_test_cloud(800, 600, 6.0, 3)));
+        ui_state.slot_a.scene = Some(Arc::new(make_test_norm_spv1(800, 600, 6.0)));
         ui_state
-            .recompute_paired_clouds()
-            .expect("single cloud A should pair");
+            .recompute_paired_scenes()
+            .expect("single-scene pairing should succeed");
         let rev_single = ui_state.pair_revision;
         assert!(rev_single > 0);
         let single = ui_state.paired.as_ref().expect("single pair present");
-        assert_eq!(single.count, 6);
+        assert!(single.count >= 2);
         assert_eq!(single.width_a, 800);
         assert_eq!(single.height_a, 600);
         assert_eq!(single.width_b, 800);
         assert_eq!(single.height_b, 600);
-        // SpatialGrid reorders by Morton code, so check all normalized depths (6.0 -> 3.0, 9.0 -> 4.5).
-        assert!(single
-            .a_pos_edge
-            .iter()
-            .any(|p| (p[2] - splat_core::CANONICAL_STAGE_DEPTH_M).abs() < 1e-4));
-        assert!(single
-            .a_pos_edge
-            .iter()
-            .all(|p| (p[2] - 3.0).abs() < 1e-4 || (p[2] - 4.5).abs() < 1e-4));
 
-        // A -> B pair (distinct dims and unnormalized depth = 12.0).
-        ui_state.slot_b.cloud = Some(Arc::new(make_test_cloud(640, 360, 12.0, 2)));
+        ui_state.slot_b.scene = Some(Arc::new(make_test_norm_spv1(640, 360, 12.0)));
         ui_state
-            .recompute_paired_clouds()
-            .expect("A->B clouds should pair");
+            .recompute_paired_scenes()
+            .expect("A->B scene pairing should succeed");
         assert!(ui_state.pair_revision > rev_single);
         let ab = ui_state.paired.as_ref().expect("A->B pair present");
-        assert_eq!(ab.count, 6);
         assert_eq!(ab.width_a, 800);
         assert_eq!(ab.width_b, 640);
         assert_eq!(ab.height_b, 360);
-        assert!(ab
-            .b_pos_edge
-            .iter()
-            .any(|p| (p[2] - splat_core::CANONICAL_STAGE_DEPTH_M).abs() < 1e-4));
-        assert!(ab
-            .b_pos_edge
-            .iter()
-            .all(|p| (p[2] - 3.0).abs() < 1e-4 || (p[2] - 4.5).abs() < 1e-4));
 
-        // Clearing A clears paired output and bumps revision.
         let rev_ab = ui_state.pair_revision;
-        ui_state.slot_a.cloud = None;
-        assert!(ui_state.recompute_paired_clouds().is_ok());
+        ui_state.slot_a.scene = None;
+        assert!(ui_state.recompute_paired_scenes().is_ok());
         assert!(ui_state.paired.is_none());
         assert!(ui_state.pair_revision > rev_ab);
     }
@@ -2397,16 +2414,16 @@ mod tests {
     #[test]
     fn test_aspect_mismatch_warning_triggers_above_2_percent() {
         let mut ui_state = PointCloudUiState::default();
-        ui_state.slot_a.cloud = Some(Arc::new(make_test_cloud(1000, 1000, 3.0, 3)));
+        ui_state.slot_a.scene = Some(Arc::new(make_test_norm_spv1(1000, 1000, 3.0)));
         assert!(ui_state.aspect_mismatch_warning().is_none());
 
-        ui_state.slot_b.cloud = Some(Arc::new(make_test_cloud(1010, 1000, 3.0, 3)));
+        ui_state.slot_b.scene = Some(Arc::new(make_test_norm_spv1(1010, 1000, 3.0)));
         assert!(ui_state.aspect_mismatch_warning().is_none());
 
-        ui_state.slot_b.cloud = Some(Arc::new(make_test_cloud(1020, 1000, 3.0, 3)));
+        ui_state.slot_b.scene = Some(Arc::new(make_test_norm_spv1(1020, 1000, 3.0)));
         assert!(ui_state.aspect_mismatch_warning().is_none());
 
-        ui_state.slot_b.cloud = Some(Arc::new(make_test_cloud(1030, 1000, 3.0, 3)));
+        ui_state.slot_b.scene = Some(Arc::new(make_test_norm_spv1(1030, 1000, 3.0)));
         let warn = ui_state
             .aspect_mismatch_warning()
             .expect("should warn when aspect ratio differs by > 2%");
@@ -2422,16 +2439,21 @@ mod tests {
         let mut state = AppState::new();
         state.point_cloud_ui.preset.point_budget = 4;
 
-        // Invalid cloud triggers a pairing error recorded on slot_a.error.
-        state.point_cloud_ui.slot_a.cloud = Some(Arc::new(make_test_cloud(100, 100, 0.0, 3)));
-        assert!(state.point_cloud_ui.recompute_paired_clouds().is_err());
+        // Invalid scene (count == 0) triggers a pairing error recorded on slot_a.error.
+        let mut empty_norm = make_test_norm_spv1(100, 100, 3.0);
+        empty_norm.scene.count = 0;
+        empty_norm.scene.pos_alpha.clear();
+        empty_norm.scene.geom.clear();
+        empty_norm.edge_weights.clear();
+        state.point_cloud_ui.slot_a.scene = Some(Arc::new(empty_norm));
+        assert!(state.point_cloud_ui.recompute_paired_scenes().is_err());
         assert!(state.point_cloud_ui.slot_a.error.is_some());
         assert!(state.point_cloud_ui.paired.is_none());
 
         // Subsequent valid pairing clears the stale pairing error without touching slot_b.error.
         state.point_cloud_ui.slot_b.error = Some("unrelated b load error".to_string());
-        state.point_cloud_ui.slot_a.cloud = Some(Arc::new(make_test_cloud(100, 100, 3.0, 3)));
-        assert!(state.point_cloud_ui.recompute_paired_clouds().is_ok());
+        state.point_cloud_ui.slot_a.scene = Some(Arc::new(make_test_norm_spv1(100, 100, 3.0)));
+        assert!(state.point_cloud_ui.recompute_paired_scenes().is_ok());
         assert!(state.point_cloud_ui.slot_a.error.is_none());
         assert_eq!(
             state.point_cloud_ui.slot_b.error.as_deref(),
@@ -2440,11 +2462,12 @@ mod tests {
 
         // Genuine load error on slot_a is preserved when slot_b finishes pairing.
         state.point_cloud_ui.slot_a.error = Some("genuine a load error".to_string());
-        state.handle_worker_event(WorkerEvent::PointCloudSlotReady {
+        state.handle_worker_event(WorkerEvent::TransitionSlotReady {
             slot_index: POINT_CLOUD_SLOT_B,
             source_path: PathBuf::from("b.jpg"),
-            cloud: Arc::new(make_test_cloud(100, 100, 3.0, 3)),
-            model_tag: 3,
+            label: "b.jpg".to_string(),
+            scene: Arc::new(make_test_norm_spv1(100, 100, 3.0)),
+            badge: "3DGS · gs-refine".to_string(),
         });
         assert_eq!(
             state.point_cloud_ui.slot_a.error.as_deref(),
@@ -2454,11 +2477,12 @@ mod tests {
         // Invalid slot_index returns early without bumping pair_revision or changing status_message.
         let rev_before = state.point_cloud_ui.pair_revision;
         state.status_message = "unchanged".to_string();
-        state.handle_worker_event(WorkerEvent::PointCloudSlotReady {
+        state.handle_worker_event(WorkerEvent::TransitionSlotReady {
             slot_index: 99,
             source_path: PathBuf::from("ignored.jpg"),
-            cloud: Arc::new(make_test_cloud(100, 100, 3.0, 3)),
-            model_tag: 3,
+            label: "ignored.jpg".to_string(),
+            scene: Arc::new(make_test_norm_spv1(100, 100, 3.0)),
+            badge: "3DGS · Cached".to_string(),
         });
         assert_eq!(state.point_cloud_ui.pair_revision, rev_before);
         assert_eq!(state.status_message, "unchanged");
