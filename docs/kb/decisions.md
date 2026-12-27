@@ -1,6 +1,6 @@
 # Standing Decisions
 
-Verified against: `b558135`
+Verified against: `430ed8b`
 
 1. **Pure MoGe-2 + Self-Contained Gaussian Math (`Splat Studio`)**:
    - All Apple ML-SHARP checkpoints/sources (`third_party/ml-sharp/`), RK3588/RKNN NPU tooling (`tools/`, `rknn*.py`, `Dockerfile.compiler`, `run.sh`), and `push_bg_behind` ("move background to back") options were removed.
@@ -143,7 +143,7 @@ Verified against: `b558135`
 
 ## MoGe-3 Point-Cloud Presentation & Transitions
 
-26. **MoGe-3 Point-Cloud Presentation & Transitions (`desktop/`, `splat_studio/point_cloud.py`, `docs/kb/features/point-cloud-transitions.md`)**:
+26. **MoGe-3 Point-Cloud Presentation & Transitions (`desktop/`, `splat_studio/point_cloud.py`, `docs/kb/features/point-cloud-transitions.md`)** *(Desktop Path 1/2 later upgraded to 3DGS-always SplatMorphRenderer in #28; MGP1 retained for Globe)*:
     - **Desktop-Only UI Scope**: Implements Path 1 (Hybrid 3D `Point Cloud` / `Photo → Cloud` bookends) and Path 2 (dedicated `Point Cloud` tab, shortcut `5`) inside `desktop/`, connected to `splat_studio` via `POST /api/pointcloud/moge3`.
     - **Compact `MGP1` Format & `m3`-First Disk Cache**: Uses a 64-byte header + 20-byte OpenCV records (`<= 1,000,000` points) cached under `<data_dir>/point_clouds/<hash16>_m<tag>_e<max_edge>.mgp1` (shared between `worker.rs`, `viewport_stage.rs`, and `splat_studio.globe_export`). Extraction uses `ForegroundGeometryModel.predict_point_cloud` with `apply_mask=True` and optional EXIF focal (`41989 → 37386 → None` auto-recovered MoGe FOV). Offline lookup reuses cached `m3` (before legacy `m2`), skipping corrupt/truncated/non-finite entries cleanly; `PointCloudExtractor` keeps MoGe-3 warm for `60s` and unloads before heavy GPU jobs. On cache miss while the backend is offline, extraction fails with a clear message instructing the user to start the local Python backend (local ONNX MoGe-2 was retired with `splat-infer`).
     - **Perspective-Invariant Depth, Pairing & `MorphTarget` Hook**: Normalizes every cloud about `(0, 0, 0)` by `k = 3.0m / center_depth_m` so pinhole projections stay invariant. Pairs via 5 swappable strategies (`SpatialGrid`, `DepthSorted`, `LuminanceSorted`, `ColorCluster`, `Random`) and accepts `MorphTarget::{Cloud, SinglePoint}` so future Earth/globe-collapse transitions reuse the same renderer without shader changes.

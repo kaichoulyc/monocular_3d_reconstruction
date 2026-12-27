@@ -1,6 +1,6 @@
 # 3DGS Morph Transitions, Hybrid Bookends & DaVinci-Ready MP4 Export (`desktop/`, `splat_studio/`)
 
-Verified against: `b558135`
+Verified against: `430ed8b`
 
 ## Purpose
 
@@ -112,7 +112,7 @@ Implemented in [splat_morph.rs](../../../desktop/crates/splat-render/src/splat_m
 ## Controls & UI (`desktop/crates/splat-app/src/ui/`)
 
 - **Path 2 Inspector ([point_cloud_panel.rs](../../../desktop/crates/splat-app/src/ui/point_cloud_panel.rs)):**
-  - **Scene Inputs (`Scene A`, optional `Scene B`):** `Saved Scene…` picker, `Pick A` / `Pick B` (`.spv1`/`.ply`/`.splat`/photos), `Clear B` for Single Scene Mode, provenance/cache badge (`3DGS · Cached`, `3DGS · gs-refine`, `3DGS · Local`, etc.), and live reconstruction progress text.
+  - **Scene Inputs (`Scene A`, optional `Scene B`):** `Saved Scene…` picker, `Pick A` / `Pick B` (`.spv1`/`.ply`/`.splat`/photos), `Clear B` for Single Scene Mode, provenance/cache badge (`3DGS · Cached`, `3DGS · gs-refine`, `3DGS · Saved Scene`, `3DGS · Hybrid`, `3DGS · Imported`), and live reconstruction progress text.
   - **Preset & Pairing (`100k–2.5M`, default `1.5M`):** `PairingStrategy` selector, `Splat Budget` slider (`100k–2.5M`, `50k` step), and `Camera Arc` (`0–25°`).
   - **Splat Style:** `Preview Quality` (`Fast (500k)` | `Balanced (1M)` | `Full`), `Soft Solid | Additive Glow`, `Size (Radius)`, `Motion Size`, `Softness`, **`Bokeh Blend` (`0.00–1.00`)**, `Bokeh Near`, `Glow Boost`, and background RGB picker.
   - **Modifiers (`N/8`) & Export Video:** 8-slot stack (`Morph`, `Leak`, `Noise`, `Wind`, `Decimate`) plus **Quality (`Standard | High | Master`)** and live `encoder_badge_label` (`H.264 · FFmpeg (High · CRF 15)` or `H.264 · Native (High)`).
