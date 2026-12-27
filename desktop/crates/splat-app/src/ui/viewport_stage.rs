@@ -369,6 +369,7 @@ pub enum ViewportDrag {
 pub struct PointCloudGpuResource {
     pub renderer: SplatMorphRenderer,
     pub uploaded_pair_revision: u64,
+    pub sort_wake_cb: Option<Arc<dyn Fn() + Send + Sync>>,
     pub tex_id: Option<egui::TextureId>,
     pub tex_size: (u32, u32),
     pub color_tex: Option<wgpu::Texture>,
@@ -381,10 +382,24 @@ impl PointCloudGpuResource {
         Self {
             renderer: SplatMorphRenderer::new(device, target_format),
             uploaded_pair_revision: u64::MAX,
+            sort_wake_cb: None,
             tex_id: None,
             tex_size: (0, 0),
             color_tex: None,
             color_view: None,
+        }
+    }
+
+    /// Install a wake callback (such as `ctx.request_repaint()`) only when it changes.
+    pub fn set_sort_wake_callback(&mut self, cb: Option<Arc<dyn Fn() + Send + Sync>>) {
+        let needs_set = match (&self.sort_wake_cb, &cb) {
+            (Some(cur), Some(next)) => !Arc::ptr_eq(cur, next),
+            (None, None) => false,
+            _ => true,
+        };
+        if needs_set {
+            self.renderer.set_wake_callback(cb.clone());
+            self.sort_wake_cb = cb;
         }
     }
 
@@ -801,7 +816,7 @@ pub fn render_viewport_stage(
                 ui.painter().rect_filled(inner, 10.0, pal.accent_soft);
                 stroke_inside(ui.painter(), inner, 10.0, Stroke::new(2.0, pal.accent));
                 let drop_hint = if state.view_tab == ViewTab::PointCloud {
-                    "Drop Photo for Slot A (or Slot B if A is filled)"
+                    "Drop 3DGS Scene or Photo for Scene A (or Scene B if filled)"
                 } else {
                     "Drop Photo or .ply / .splat / .spv1 to Open"
                 };
@@ -1787,7 +1802,16 @@ fn should_skip_hybrid_bookend_pc(has_photo: bool, photo_alpha: f32, pc_alpha: f3
     pc_alpha <= 1e-4 || (has_photo && photo_alpha >= 1.0 - 1e-4)
 }
 
-fn hybrid_bookend_pc_overlay_alpha(has_photo: bool, photo_alpha: f32, pc_alpha: f32) -> f32 {
+fn hybrid_bookend_pc_overlay_alpha(
+    has_photo: bool,
+    photo_alpha: f32,
+    pc_alpha: f32,
+    has_active_mesh_or_fx: bool,
+) -> f32 {
+    if !has_active_mesh_or_fx {
+        // Pure 3DGS scene: draw SplatMorphRenderer directly at full opacity (zero crossfade seam).
+        return 1.0;
+    }
     if has_photo {
         let denom = (1.0 - photo_alpha).max(1e-4);
         (pc_alpha / denom).clamp(0.0, 1.0)
@@ -1846,11 +1870,18 @@ fn render_hybrid_bookend_overlay(
     let Some(pair) = res.resolve_hybrid_bookend_pair(state, &preset) else {
         return;
     };
+    let has_active_mesh_or_fx = res
+        .hybrid
+        .as_ref()
+        .is_some_and(HybridRenderer::has_active_mesh_or_fx);
+    let wake_cb = res.sort_wake_callback();
     let gpu = res
         .hybrid_bookend_gpu
         .get_or_insert_with(|| PointCloudGpuResource::new(&rs.device, rs.target_format));
+    gpu.set_sort_wake_callback(wake_cb);
     gpu.renderer
         .set_preview_cap(state.point_cloud_ui.preview_cap);
+    gpu.renderer.poll_async_sort(&rs.queue);
     if gpu.uploaded_pair_revision != 0 {
         gpu.renderer.upload_pair(&rs.device, &rs.queue, &pair);
         gpu.uploaded_pair_revision = 0;
@@ -1866,6 +1897,7 @@ fn render_hybrid_bookend_overlay(
             has_photo,
             weights.photo_alpha,
             weights.point_cloud_alpha,
+            has_active_mesh_or_fx,
         );
         let tint = Color32::from_rgba_unmultiplied(255, 255, 255, (alpha_pc * 255.0) as u8);
         ui.painter().with_clip_rect(rect).image(
@@ -1937,9 +1969,12 @@ fn render_point_cloud_stage(
     }
 
     {
+        let wake_cb = res.sort_wake_callback();
         let gpu = res
             .point_cloud_gpu
             .get_or_insert_with(|| PointCloudGpuResource::new(&rs.device, rs.target_format));
+        gpu.set_sort_wake_callback(wake_cb);
+        gpu.renderer.poll_async_sort(&rs.queue);
         if gpu.uploaded_pair_revision != pc.pair_revision {
             if let Some(pair) = pc.paired.as_deref() {
                 gpu.renderer.upload_pair(&rs.device, &rs.queue, pair);
@@ -1951,7 +1986,7 @@ fn render_point_cloud_stage(
     }
 
     if pc.paired.is_none() {
-        let card_size = Vec2::new(420.0, 196.0);
+        let card_size = Vec2::new(436.0, 204.0);
         let card_rect = Rect::from_center_size(rect.center(), card_size);
         ui.painter().rect_filled(card_rect, 12.0, pal.panel);
         stroke_inside(
@@ -1964,20 +1999,23 @@ fn render_point_cloud_stage(
         child.vertical_centered(|ui| {
             ui.add_space(10.0);
             ui.label(
-                RichText::new("Point Cloud Studio")
+                RichText::new("3DGS Transition Studio")
                     .size(20.0)
                     .strong()
                     .color(pal.text),
             );
             ui.add_space(6.0);
             let msg = if pc.slot_a.loading {
-                "Extracting MoGe point cloud for Photo A…"
+                pc.slot_a
+                    .progress_text
+                    .as_deref()
+                    .unwrap_or("Reconstructing 3DGS for Scene A…")
             } else {
-                "Drop Photo A (and optional Photo B), or click A / B in Sources."
+                "Drop a 3DGS scene (.spv1 / .ply / .splat), saved scene folder, or photo."
             };
             ui.label(RichText::new(msg).size(12.0).color(pal.muted));
             ui.add_space(16.0);
-            if accent_button(ui, pal, "Open Photo A", !pc.slot_a.loading, false).clicked() {
+            if accent_button(ui, pal, "Open Scene A", !pc.slot_a.loading, false).clicked() {
                 *open_pc_photo_a_req = true;
             }
             ui.add_space(10.0);
@@ -3100,10 +3138,13 @@ mod tests {
         assert!(!should_skip_hybrid_bookend_pc(false, 1.0, 0.6));
         assert!(!should_skip_hybrid_bookend_pc(true, 0.5, 0.5));
 
-        assert!((hybrid_bookend_pc_overlay_alpha(false, 1.0, 0.6) - 0.6).abs() < 1e-6);
-        assert!((hybrid_bookend_pc_overlay_alpha(false, 0.8, 0.35) - 0.35).abs() < 1e-6);
-        assert!((hybrid_bookend_pc_overlay_alpha(true, 0.5, 0.25) - 0.5).abs() < 1e-6);
-        assert!((hybrid_bookend_pc_overlay_alpha(true, 0.0, 0.7) - 0.7).abs() < 1e-6);
+        assert!((hybrid_bookend_pc_overlay_alpha(false, 1.0, 0.6, true) - 0.6).abs() < 1e-6);
+        assert!((hybrid_bookend_pc_overlay_alpha(false, 0.8, 0.35, true) - 0.35).abs() < 1e-6);
+        assert!((hybrid_bookend_pc_overlay_alpha(true, 0.5, 0.25, true) - 0.5).abs() < 1e-6);
+        assert!((hybrid_bookend_pc_overlay_alpha(true, 0.0, 0.7, true) - 0.7).abs() < 1e-6);
+        // Pure 3DGS (no active mesh or FX) draws at full opacity for zero crossfade seam.
+        assert!((hybrid_bookend_pc_overlay_alpha(false, 0.0, 0.35, false) - 1.0).abs() < 1e-6);
+        assert!((hybrid_bookend_pc_overlay_alpha(true, 0.5, 0.25, false) - 1.0).abs() < 1e-6);
     }
 
     #[test]

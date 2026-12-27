@@ -8,14 +8,14 @@ use splat_core::{PairingStrategy, CANONICAL_STAGE_DEPTH_M};
 use splat_render::{
     builtin_point_cloud_presets, DecimateParams, FreeCameraState, LeakParams, ModifierSlot,
     MorphParams, MotionEnvelope, NoiseParams, PointCloudBlendMode, PointCloudModifierKind,
-    PointCloudPreset, StaggerMode, WindParams, MAX_MODIFIER_SLOTS, MAX_POINT_BUDGET,
-    MIN_POINT_BUDGET,
+    PointCloudPreset, PreviewBudgetCap, StaggerMode, WindParams, MAX_MODIFIER_SLOTS,
+    MAX_POINT_BUDGET, MIN_POINT_BUDGET,
 };
-use splat_video::evaluate_transition_camera_pose;
+use splat_video::{encoder_badge_label, evaluate_transition_camera_pose, VideoQuality};
 
 use crate::state::{
-    AppState, PointCloudSlot, PointCloudUiState, ViewTab, WorkerCommand, POINT_CLOUD_SLOT_A,
-    POINT_CLOUD_SLOT_B,
+    is_supported_image_path, AppState, PointCloudSlot, PointCloudUiState, SavedSceneOrigin,
+    ViewTab, WorkerCommand, POINT_CLOUD_SLOT_A, POINT_CLOUD_SLOT_B,
 };
 use crate::theme::{
     card_frame, dock_label, seg_track_frame, segmented_option, status_pill, StudioPalette,
@@ -142,6 +142,55 @@ pub fn clear_point_cloud_slot_b(pc: &mut PointCloudUiState) {
     let _ = pc.recompute_paired_scenes();
 }
 
+/// Classification for files or folders dropped onto or picked for a Transition Studio slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransitionDropTarget {
+    Scene,
+    RawPhoto,
+}
+
+/// Classify a path as a 3DGS scene bundle/file, a raw photo, or unsupported.
+pub fn classify_transition_drop_path(path: &Path) -> Option<TransitionDropTarget> {
+    if path.is_dir() {
+        return Some(TransitionDropTarget::Scene);
+    }
+    if path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("scene.json"))
+    {
+        return Some(TransitionDropTarget::Scene);
+    }
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "spv1" | "ply" | "splat"))
+    {
+        return Some(TransitionDropTarget::Scene);
+    }
+    if is_supported_image_path(path) {
+        return Some(TransitionDropTarget::RawPhoto);
+    }
+    None
+}
+
+/// Open a native file dialog accepting both 3DGS scene files and raw photos.
+pub fn open_transition_slot_dialog() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .add_filter(
+            "3DGS Scenes & Photos",
+            &[
+                "spv1", "ply", "splat", "jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff",
+            ],
+        )
+        .add_filter("3DGS Scenes", &["spv1", "ply", "splat"])
+        .add_filter(
+            "Photos",
+            &["jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff"],
+        )
+        .pick_file()
+}
+
 /// Assign a photo, saved scene folder, or 3DGS scene file to Slot A (`0`) or Slot B (`1`).
 pub fn assign_point_cloud_slot(
     state: &mut AppState,
@@ -160,7 +209,16 @@ pub fn assign_point_cloud_slot(
         .filter(|s| !s.is_empty())
         .unwrap_or(fallback_lbl)
         .to_string();
+    let target = classify_transition_drop_path(&path);
     let Some(slot) = state.point_cloud_ui.slot_mut(slot_index) else {
+        return;
+    };
+    let Some(target) = target else {
+        slot.loading = false;
+        slot.progress_text = None;
+        slot.error = Some(format!(
+            "Unsupported file for {fallback_lbl}: {label}. Pick a .spv1/.ply/.splat scene, scene.json, saved scene folder, or photo."
+        ));
         return;
     };
     slot.label = label.clone();
@@ -169,19 +227,15 @@ pub fn assign_point_cloud_slot(
     slot.progress_text = None;
     slot.error = None;
     state.switch_view_tab(ViewTab::PointCloud);
-    let is_scene_file = path.is_dir()
-        || path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-            matches!(
-                e.to_ascii_lowercase().as_str(),
-                "spv1" | "ply" | "splat" | "json"
-            )
-        });
-    if is_scene_file {
-        state.status_message = format!("Loading 3DGS scene {label}…");
-        worker.send(WorkerCommand::LoadTransitionSlotScene { slot_index, path });
-    } else {
-        state.status_message = format!("Reconstructing 3DGS for {label}…");
-        worker.send(WorkerCommand::ReconstructTransitionSlotPhoto { slot_index, path });
+    match target {
+        TransitionDropTarget::Scene => {
+            state.status_message = format!("Loading 3DGS scene {label}…");
+            worker.send(WorkerCommand::LoadTransitionSlotScene { slot_index, path });
+        }
+        TransitionDropTarget::RawPhoto => {
+            state.status_message = format!("Reconstructing 3DGS for {label}…");
+            worker.send(WorkerCommand::ReconstructTransitionSlotPhoto { slot_index, path });
+        }
     }
 }
 
@@ -276,7 +330,7 @@ pub fn render_point_cloud_inspector(
     state: &mut AppState,
     worker: &mut WorkerHandle,
 ) {
-    dock_label(ui, pal, "Point Cloud Inputs");
+    dock_label(ui, pal, "Scene Inputs");
     ui.add_space(4.0);
     render_slot_card(ui, pal, state, worker, POINT_CLOUD_SLOT_A);
     ui.add_space(4.0);
@@ -311,12 +365,60 @@ pub fn render_point_cloud_inspector(
     }
 
     ui.add_space(8.0);
-    render_point_style_card(ui, pal, &mut state.point_cloud_ui.preset);
+    render_point_style_card(ui, pal, &mut state.point_cloud_ui);
 
     ui.add_space(10.0);
     ui.separator();
     ui.add_space(8.0);
     render_modifier_stack(ui, pal, &mut state.point_cloud_ui.preset);
+
+    ui.add_space(10.0);
+    ui.separator();
+    ui.add_space(8.0);
+    render_export_quality_card(ui, pal, &mut state.point_cloud_ui);
+}
+
+fn render_export_quality_card(ui: &mut egui::Ui, pal: &StudioPalette, pc: &mut PointCloudUiState) {
+    dock_label(ui, pal, "Export Video");
+    ui.add_space(4.0);
+    card_frame(pal, false).show(ui, |ui| {
+        ui.label(RichText::new("Quality").size(11.0).color(pal.muted));
+        seg_track_frame(pal).show(ui, |ui| {
+            ui.columns(3, |cols| {
+                segmented_option(
+                    &mut cols[0],
+                    pal,
+                    &mut pc.video_quality,
+                    VideoQuality::Standard,
+                    VideoQuality::Standard.label(),
+                    true,
+                );
+                segmented_option(
+                    &mut cols[1],
+                    pal,
+                    &mut pc.video_quality,
+                    VideoQuality::High,
+                    VideoQuality::High.label(),
+                    true,
+                );
+                segmented_option(
+                    &mut cols[2],
+                    pal,
+                    &mut pc.video_quality,
+                    VideoQuality::Master,
+                    VideoQuality::Master.label(),
+                    true,
+                );
+            });
+        });
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(encoder_badge_label(pc.video_quality))
+                .monospace()
+                .size(9.5)
+                .color(pal.muted),
+        );
+    });
 }
 
 fn render_slot_card(
@@ -327,8 +429,8 @@ fn render_slot_card(
     slot_index: u8,
 ) {
     let is_b = slot_index == POINT_CLOUD_SLOT_B;
-    let title = if is_b { "Photo B" } else { "Photo A" };
-    let (label, has_content, badge, loading, error) = {
+    let title = if is_b { "Scene B" } else { "Scene A" };
+    let (label, has_content, badge, progress_text, loading, error) = {
         let slot = if is_b {
             &state.point_cloud_ui.slot_b
         } else {
@@ -338,6 +440,7 @@ fn render_slot_card(
             slot.label.clone(),
             slot.scene.is_some() || slot.source_path.is_some(),
             slot.source_kind_badge.clone(),
+            slot.progress_text.clone(),
             slot.loading,
             slot.error.clone(),
         )
@@ -345,6 +448,7 @@ fn render_slot_card(
     let (dot, badge_lbl, badge_tip) = point_cloud_model_badge(pal, badge.as_deref(), loading);
     let mut picked: Option<PathBuf> = None;
     let mut clear_b = false;
+    let autosaves = &state.autosaves;
 
     card_frame(pal, false).show(ui, |ui| {
         ui.horizontal(|ui| {
@@ -356,27 +460,63 @@ fn render_slot_card(
         let subtitle = if has_content {
             label
         } else if is_b {
-            "Optional — empty for Single Cloud".to_string()
+            "Optional — empty for Single Scene".to_string()
         } else {
-            "Drop or pick Photo A".to_string()
+            "Drop or pick a 3DGS scene or photo".to_string()
         };
         ui.label(RichText::new(subtitle).size(10.5).color(pal.muted));
+        if loading {
+            let status_txt = progress_text
+                .as_deref()
+                .unwrap_or("Reconstructing 3DGS…");
+            ui.label(RichText::new(status_txt).size(10.0).color(pal.signal_warn));
+        }
         if let Some(err) = error {
             ui.label(RichText::new(err).size(10.0).color(pal.signal_err));
         }
+        ui.add_space(4.0);
+        ui.add_enabled_ui(!loading && !autosaves.is_empty(), |ui| {
+            egui::ComboBox::from_id_salt(("pc_saved_scene_cb", slot_index))
+                .selected_text("Saved Scene…")
+                .width(ui.available_width())
+                .show_ui(ui, |ui| {
+                    for entry in autosaves {
+                        match &entry.origin {
+                            SavedSceneOrigin::Local(dir) => {
+                                if ui.selectable_label(false, &entry.name).clicked() {
+                                    picked = Some(dir.clone());
+                                }
+                            }
+                            SavedSceneOrigin::Server { .. } => {
+                                ui.add_enabled_ui(false, |ui| {
+                                    let _ = ui.selectable_label(
+                                        false,
+                                        format!("{} (Server)", entry.name),
+                                    );
+                                })
+                                .response
+                                .on_disabled_hover_text(
+                                    "Open server scene locally first to load into a transition slot",
+                                );
+                            }
+                        }
+                    }
+                });
+        });
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             let pick_lbl = if is_b { "Pick B" } else { "Pick A" };
             if ui
                 .add_enabled(!loading, Button::new(pick_lbl).small())
+                .on_hover_text("Open a .spv1 / .ply / .splat scene or raw photo")
                 .clicked()
             {
-                picked = crate::ui::open_image_dialog();
+                picked = open_transition_slot_dialog();
             }
             if is_b
                 && ui
                     .add_enabled(has_content && !loading, Button::new("Clear B").small())
-                    .on_hover_text("Clear Slot B for Single Cloud Mode")
+                    .on_hover_text("Clear Scene B for Single Scene Mode")
                     .clicked()
             {
                 clear_b = true;
@@ -497,7 +637,7 @@ fn render_pairing_and_camera_card(
         let max_k = (MAX_POINT_BUDGET / 1_000) as u32;
         let mut budget_resp = None;
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Budget").size(11.0).color(pal.muted));
+            ui.label(RichText::new("Splat Budget").size(11.0).color(pal.muted));
             budget_resp = Some(
                 ui.add(
                     egui::Slider::new(&mut budget_k, min_k..=max_k)
@@ -533,10 +673,41 @@ fn render_pairing_and_camera_card(
     needs_repair
 }
 
-fn render_point_style_card(ui: &mut egui::Ui, pal: &StudioPalette, preset: &mut PointCloudPreset) {
-    dock_label(ui, pal, "Point Style");
+fn render_point_style_card(ui: &mut egui::Ui, pal: &StudioPalette, pc: &mut PointCloudUiState) {
+    let preset = &mut pc.preset;
+    dock_label(ui, pal, "Splat Style");
     ui.add_space(4.0);
     card_frame(pal, false).show(ui, |ui| {
+        ui.label(RichText::new("Preview Quality").size(11.0).color(pal.muted));
+        seg_track_frame(pal).show(ui, |ui| {
+            ui.columns(3, |cols| {
+                segmented_option(
+                    &mut cols[0],
+                    pal,
+                    &mut pc.preview_cap,
+                    PreviewBudgetCap::Fast500k,
+                    PreviewBudgetCap::Fast500k.label(),
+                    true,
+                );
+                segmented_option(
+                    &mut cols[1],
+                    pal,
+                    &mut pc.preview_cap,
+                    PreviewBudgetCap::Balanced1M,
+                    PreviewBudgetCap::Balanced1M.label(),
+                    true,
+                );
+                segmented_option(
+                    &mut cols[2],
+                    pal,
+                    &mut pc.preview_cap,
+                    PreviewBudgetCap::Full,
+                    PreviewBudgetCap::Full.label(),
+                    true,
+                );
+            });
+        });
+        ui.add_space(4.0);
         seg_track_frame(pal).show(ui, |ui| {
             ui.columns(2, |cols| {
                 segmented_option(
@@ -558,6 +729,16 @@ fn render_point_style_card(ui: &mut egui::Ui, pal: &StudioPalette, preset: &mut 
             });
         });
         ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Bokeh Blend").size(11.0).color(pal.muted))
+                .on_hover_text(
+                    "0.0 keeps crisp 3DGS ellipses during motion; 1.0 morphs fully into glowing bokeh/ember discs",
+                );
+            ui.add(egui::Slider::new(&mut preset.style.bokeh_blend, 0.0..=1.0).max_decimals(2))
+                .on_hover_text(
+                    "0.0 keeps crisp 3DGS ellipses during motion; 1.0 morphs fully into glowing bokeh/ember discs",
+                );
+        });
         ui.horizontal(|ui| {
             ui.label(RichText::new("Size (Radius)").size(11.0).color(pal.muted))
                 .on_hover_text("Dot radius (half-extent) in px at 1080p reference height");
@@ -944,5 +1125,63 @@ mod tests {
         assert_eq!(ov.outro_mode, Some(OutroTransitionMode::None));
         assert_eq!(ov.effective_outro_mode(), OutroTransitionMode::None);
         assert!(!ov.outro_enabled);
+    }
+
+    #[test]
+    fn test_classify_transition_drop_path_routes_scenes_vs_raw_photos() {
+        let tmp = std::env::temp_dir().join(format!(
+            "splat_app_drop_classify_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create temp autosave dir");
+
+        assert_eq!(
+            classify_transition_drop_path(Path::new("scene.spv1")),
+            Some(TransitionDropTarget::Scene)
+        );
+        assert_eq!(
+            classify_transition_drop_path(Path::new("export.PLY")),
+            Some(TransitionDropTarget::Scene)
+        );
+        assert_eq!(
+            classify_transition_drop_path(Path::new("cloud.splat")),
+            Some(TransitionDropTarget::Scene)
+        );
+        assert_eq!(
+            classify_transition_drop_path(Path::new("hybrid/scene.json")),
+            Some(TransitionDropTarget::Scene)
+        );
+        assert_eq!(
+            classify_transition_drop_path(Path::new("hybrid/SCENE.JSON")),
+            Some(TransitionDropTarget::Scene)
+        );
+        assert_eq!(
+            classify_transition_drop_path(&tmp),
+            Some(TransitionDropTarget::Scene)
+        );
+
+        assert_eq!(
+            classify_transition_drop_path(Path::new("photo.jpg")),
+            Some(TransitionDropTarget::RawPhoto)
+        );
+        assert_eq!(
+            classify_transition_drop_path(Path::new("frame.PNG")),
+            Some(TransitionDropTarget::RawPhoto)
+        );
+        assert_eq!(
+            classify_transition_drop_path(Path::new("shot.webp")),
+            Some(TransitionDropTarget::RawPhoto)
+        );
+
+        // Non-scene JSON (e.g., effects.json) and unsupported files must not route to either.
+        assert_eq!(
+            classify_transition_drop_path(Path::new("hybrid/effects.json")),
+            None
+        );
+        assert_eq!(classify_transition_drop_path(Path::new("notes.txt")), None);
+        assert_eq!(classify_transition_drop_path(Path::new("clip.mp4")), None);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -21,15 +21,16 @@ use crate::flow_brush::{show_flow_brush_modal, FlowBrushState};
 use crate::mask_canvas::MAX_PREVIEW_EDGE;
 use crate::pipeline_types::BackendDevice;
 use crate::state::{
-    apply_hybrid_display_shortcut, is_autosave_or_hybrid_dir, is_supported_image_path, ActiveTask,
-    AppState, ViewTab, WorkerCommand, WorkerEvent, EXAMPLE_DISPLAY_NAME, EXAMPLE_WEBP_BYTES,
+    apply_hybrid_display_shortcut, is_autosave_or_hybrid_dir, ActiveTask, AppState, ViewTab,
+    WorkerCommand, WorkerEvent, EXAMPLE_DISPLAY_NAME, EXAMPLE_WEBP_BYTES,
 };
 use crate::theme::{apply_optical_darkroom_theme, StudioPalette};
 use crate::worker::{ensure_sample_photo_path, validate_image_header, WorkerHandle};
 
 use self::left_dock::render_left_dock;
 use self::point_cloud_panel::{
-    assign_point_cloud_slot, choose_point_cloud_drop_slot, reset_point_cloud_camera_to_home,
+    assign_point_cloud_slot, choose_point_cloud_drop_slot, classify_transition_drop_path,
+    open_transition_slot_dialog, reset_point_cloud_camera_to_home,
 };
 use self::right_inspector::render_right_inspector;
 use self::shortcuts::{
@@ -224,6 +225,18 @@ impl SplatStudioApp {
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         for file in dropped {
             let path = file.path().to_path_buf();
+            if self.state.view_tab == ViewTab::PointCloud {
+                if classify_transition_drop_path(&path).is_some() {
+                    let slot_idx = choose_point_cloud_drop_slot(&self.state.point_cloud_ui);
+                    assign_point_cloud_slot(&mut self.state, &mut self.worker, slot_idx, path);
+                } else {
+                    self.state.error_banner = Some(
+                        "Drop a .spv1/.ply/.splat scene, scene.json, saved scene folder, or supported photo."
+                            .to_string(),
+                    );
+                }
+                continue;
+            }
             if path.is_dir() {
                 if is_autosave_or_hybrid_dir(&path) {
                     self.state.busy_task = Some(ActiveTask::LoadingAutosave);
@@ -243,14 +256,6 @@ impl SplatStudioApp {
                 self.state.busy_task = Some(ActiveTask::ImportingScene);
                 self.worker.send(WorkerCommand::ImportSceneFile(path));
                 break;
-            } else if self.state.view_tab == ViewTab::PointCloud {
-                if is_supported_image_path(&path) {
-                    let slot_idx = choose_point_cloud_drop_slot(&self.state.point_cloud_ui);
-                    assign_point_cloud_slot(&mut self.state, &mut self.worker, slot_idx, path);
-                } else {
-                    self.state.error_banner =
-                        Some("Drop a supported image file for Photo A or Photo B.".to_string());
-                }
             } else {
                 self.open_photo(path);
             }
@@ -467,7 +472,7 @@ impl eframe::App for SplatStudioApp {
             }
         }
         if stage_actions.open_pc_photo_a_req {
-            if let Some(p) = open_image_dialog() {
+            if let Some(p) = open_transition_slot_dialog() {
                 assign_point_cloud_slot(
                     &mut self.state,
                     &mut self.worker,

@@ -7,21 +7,51 @@ use egui::{Align, Button, CornerRadius, Frame as EguiFrame, Layout, Margin, Rich
 use splat_render::{
     cv_to_gltf_pos, framed_to_free, free_orbit_camera_pose, gltf_to_cv_pos, CameraKeyframeData,
     CameraMode, CameraPose, IntroTransitionMode, OutroTransitionMode, OverlayTransitionData,
+    DEFAULT_BOOKEND_PRESET_NAME, DEFAULT_POINT_CLOUD_PRESET_NAME,
 };
 
+fn apply_pc_bookend_defaults(ov: &mut OverlayTransitionData) {
+    ov.point_cloud_continuous_leak = true;
+    if ov.point_cloud_preset == DEFAULT_POINT_CLOUD_PRESET_NAME {
+        ov.point_cloud_preset = DEFAULT_BOOKEND_PRESET_NAME.to_string();
+    }
+}
+
 /// Update `intro_mode` while keeping the legacy photo-fade `enabled` flag synchronized.
+///
+/// Transitioning from `None`/`Photo` to a 3DGS bookend enables `point_cloud_continuous_leak`
+/// and switches an untouched default preset (`"Depth Desat Morph"`) to `"Heritage Leak"`.
 pub fn set_bookend_intro_mode(ov: &mut OverlayTransitionData, mode: IntroTransitionMode) {
+    let prev = ov.effective_intro_mode();
     ov.intro_mode = Some(mode);
     ov.enabled = matches!(
         mode,
         IntroTransitionMode::Photo | IntroTransitionMode::PhotoToPointCloud
     );
+    let was_pc = matches!(
+        prev,
+        IntroTransitionMode::PointCloud | IntroTransitionMode::PhotoToPointCloud
+    );
+    let now_pc = matches!(
+        mode,
+        IntroTransitionMode::PointCloud | IntroTransitionMode::PhotoToPointCloud
+    );
+    if !was_pc && now_pc {
+        apply_pc_bookend_defaults(ov);
+    }
 }
 
 /// Update `outro_mode` while keeping the legacy photo-fade `outro_enabled` flag synchronized.
+///
+/// Transitioning from `None`/`Photo` to `PointCloud` enables `point_cloud_continuous_leak`
+/// and switches an untouched default preset (`"Depth Desat Morph"`) to `"Heritage Leak"`.
 pub fn set_bookend_outro_mode(ov: &mut OverlayTransitionData, mode: OutroTransitionMode) {
+    let prev = ov.effective_outro_mode();
     ov.outro_mode = Some(mode);
     ov.outro_enabled = mode == OutroTransitionMode::Photo;
+    if prev != OutroTransitionMode::PointCloud && mode == OutroTransitionMode::PointCloud {
+        apply_pc_bookend_defaults(ov);
+    }
 }
 
 const INTRO_MODES: &[(IntroTransitionMode, &str)] = &[
@@ -219,7 +249,10 @@ fn render_hybrid_bookend_controls(
 
     (fx_dirty, discrete_fx_dirty)
 }
-use splat_video::{evaluate_bookend_weights, resolve_motion_timeline, CameraMotionSampler};
+use splat_video::{
+    encoder_badge_label, evaluate_bookend_weights, resolve_motion_timeline, CameraMotionSampler,
+    VideoQuality,
+};
 
 use crate::state::{
     is_supported_image_path, resolve_export_uses_hybrid, ActiveTask, AppState, WorkerCommand,
@@ -987,6 +1020,42 @@ pub fn render_video_panel(
             }
         }
     });
+    ui.add_space(4.0);
+    ui.label(RichText::new("Quality").size(11.0).color(pal.muted));
+    seg_track_frame(pal).show(ui, |ui| {
+        ui.columns(3, |cols| {
+            segmented_option(
+                &mut cols[0],
+                pal,
+                &mut state.video_options.quality,
+                VideoQuality::Standard,
+                VideoQuality::Standard.label(),
+                true,
+            );
+            segmented_option(
+                &mut cols[1],
+                pal,
+                &mut state.video_options.quality,
+                VideoQuality::High,
+                VideoQuality::High.label(),
+                true,
+            );
+            segmented_option(
+                &mut cols[2],
+                pal,
+                &mut state.video_options.quality,
+                VideoQuality::Master,
+                VideoQuality::Master.label(),
+                true,
+            );
+        });
+    });
+    ui.label(
+        RichText::new(encoder_badge_label(state.video_options.quality))
+            .monospace()
+            .size(9.5)
+            .color(pal.muted),
+    );
 
     render_export_source_toggle(ui, pal, state, state.busy_task.is_none());
 
@@ -1067,5 +1136,58 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_enabling_point_cloud_bookend_defaults_to_heritage_leak_and_continuous_leak() {
+        // Intro: None -> PointCloud defaults preset to Heritage Leak and enables continuous leak.
+        let mut ov = OverlayTransitionData::default();
+        assert_eq!(
+            ov.point_cloud_preset,
+            splat_render::DEFAULT_POINT_CLOUD_PRESET_NAME
+        );
+        assert!(!ov.point_cloud_continuous_leak);
+
+        set_bookend_intro_mode(&mut ov, IntroTransitionMode::PointCloud);
+        assert!(ov.point_cloud_continuous_leak);
+        assert_eq!(
+            ov.point_cloud_preset,
+            splat_render::DEFAULT_BOOKEND_PRESET_NAME
+        );
+
+        // Intro: Photo -> PhotoToPointCloud also upgrades untouched default preset and sets continuous leak.
+        let mut ov2 = OverlayTransitionData::default();
+        set_bookend_intro_mode(&mut ov2, IntroTransitionMode::Photo);
+        assert!(!ov2.point_cloud_continuous_leak);
+        set_bookend_intro_mode(&mut ov2, IntroTransitionMode::PhotoToPointCloud);
+        assert!(ov2.point_cloud_continuous_leak);
+        assert_eq!(
+            ov2.point_cloud_preset,
+            splat_render::DEFAULT_BOOKEND_PRESET_NAME
+        );
+
+        // Outro: None -> PointCloud upgrades untouched default preset and sets continuous leak.
+        let mut ov3 = OverlayTransitionData::default();
+        set_bookend_outro_mode(&mut ov3, OutroTransitionMode::PointCloud);
+        assert!(ov3.point_cloud_continuous_leak);
+        assert_eq!(
+            ov3.point_cloud_preset,
+            splat_render::DEFAULT_BOOKEND_PRESET_NAME
+        );
+
+        // Custom user-selected preset is preserved when enabling PointCloud bookend.
+        let mut ov4 = OverlayTransitionData {
+            point_cloud_preset: "Nebula Drift".to_string(),
+            ..Default::default()
+        };
+        set_bookend_intro_mode(&mut ov4, IntroTransitionMode::PointCloud);
+        assert!(ov4.point_cloud_continuous_leak);
+        assert_eq!(ov4.point_cloud_preset, "Nebula Drift");
+
+        // Switching away and back preserves custom preset and does not crash.
+        set_bookend_outro_mode(&mut ov4, OutroTransitionMode::Photo);
+        set_bookend_outro_mode(&mut ov4, OutroTransitionMode::PointCloud);
+        assert!(ov4.point_cloud_continuous_leak);
+        assert_eq!(ov4.point_cloud_preset, "Nebula Drift");
     }
 }
