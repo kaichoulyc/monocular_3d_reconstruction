@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `b61f9e2` + UX/visual/perf polish (`point_cloud_globe_animation`)
+Verified against: `b558135`
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -897,3 +897,18 @@ Verified against: `b61f9e2` + UX/visual/perf polish (`point_cloud_globe_animatio
   - **Web (`globe/`):** `typecheck` **passed**, `vitest run` **`5` files / `66 passed`** (`707ms`), default `vite build` **passed** (`26` modules, `1.14s`), `VITE_ENABLE_DIRECTOR=false vite build` **passed** (`21` modules, `990ms`, `DirectorPanel` omitted). Stray green-color scan in `globe/src` and `globe/index.html` returned `0` hits.
   - **Root Python (`UV_PROJECT_ENVIRONMENT` = main repo `.venv`):** `ruff format --check` **passed** (`79` files), `ruff check` **passed**, strict `mypy` **passed** (`48` source files), `pytest -q` **`218 passed, 1 skipped`** (`22.25s`).
   - Also resolved a preexisting git conflict marker in `docs/kb/run-history.md` header lines `3–7`.
+
+## 2026-12-27 (`9732170`..`b558135`) — 3DGS-Always Morph Transitions, Seamless Hybrid Bookends & DaVinci-Ready MP4 Export
+- **Commits:**
+  - `9732170`: `feat(core): add Spv1Scene morph normalization and zero-alpha-doubling pairing` (`splat-core/src/splat_morph.rs`: `normalize_spv1_for_morph` with external world-space `+Z` framing, `pair_spv1_scenes` zeroing resting alpha on cloned anchors, `from_native_single`, `DEFAULT_SPLAT_MORPH_BUDGET = 1_500_000`, `MAX_SPLAT_MORPH_BUDGET = 2_500_000`).
+  - `9738b66`: `feat(render): add unified SplatMorphRenderer with 3DGS rest parity and bokeh morphing` (`splat_morph.rs` / `splat_morph.wgsl`: `SplatRenderer` resting parity in both `SoftSolid` and `AdditiveGlow`, packed SH buffers keeping vertex storage bindings at 7 `<= 8`, `bokeh_blend`, `PreviewBudgetCap`, async `sort_splats_depth`, `DEFAULT_POINT_BUDGET = 1_500_000`, `MAX_POINT_BUDGET = 2_500_000`).
+  - `a4e8375`: `feat(render): add cutout-aware Hybrid bookend splat resolver and FX check` (`HybridRenderer::resolve_bookend_spv1` prioritizing `fused.ply` / autosave / visible objects over holed `street.spv1` when `cutout_applied` meshes are active and excluding `phase_b_spv1`; `has_active_mesh_or_fx()`).
+  - `510e955`: `feat(video): add DaVinci-ready FFmpeg libx264 writer, VideoQuality tiers, and MF High Profile fallback` (`ffmpeg_writer.rs`: 8-bit `yuv420p` High Profile Rec.709 `+faststart`, `SPLAT_FFMPEG_PATH` override, `VideoQuality::{Standard, High, Master}` CRF `18`/`15`/`12`, upgraded Media Foundation High Profile fallback up to `MAX_H264_BITRATE_BPS = 120_000_000`).
+  - `3b93826`: `feat(video): wire SplatMorphRenderer into Path 1 living-leak bookends and Path 2 export` (`export_hybrid_mp4_with_bookends` direct vs. crossfade via `has_active_mesh_or_fx()`, exact Hybrid OpenCV pose, `export_point_cloud_mp4` on `SplatMorphRenderer`).
+  - `0ea6f8e` / `382cca3` / `b558135`: `splat-app` Transition Studio & Path 1 3DGS-always wiring (`splat_cache/<hash16>_gsrefine_high.spv1`, strict `gs_refine_available` gate with zero MoGe-3 fallback, `SavedScenesListed` refresh merge, active Hybrid pose & bookend cache invalidation on reload, `"Heritage Leak"` + `continuous_leak = true` default on enabling bookends, Saved Scene pickers, `.spv1`/`.ply`/`.splat`/`scene.json` loading, `PreviewBudgetCap`, `bokeh_blend`, and `VideoQuality` selector + encoder badge).
+- **Isolation:** `git diff --name-only d2fe04b..b558135` stayed strictly inside `desktop/crates/{splat-core,splat-render,splat-video,splat-app}` (zero changes to `globe/`, `MGP1`, or retired `frontend/`/`web/`).
+- **Full Verification Gates (Windows x64):**
+  - `cargo fmt --manifest-path desktop/Cargo.toml --all --check` — **passed** (`exit 0`).
+  - `cargo clippy --manifest-path desktop/Cargo.toml --workspace --all-targets -- -D warnings` — **passed** (`exit 0`, 0 warnings).
+  - `cargo test --manifest-path desktop/Cargo.toml --workspace -- --test-threads=1` — **`270 passed, 0 failed, 0 ignored`** (`splat-app`: `50` unit + `52` `mask_canvas`, `splat-bridge`: `13`, `splat-core`: `57`, `splat-render`: `27` unit + `45` `camera_and_offscreen`, `splat-video`: `15` unit + `11` `orbit_and_encode`).
+  - `uv run --no-sync pytest tests/test_point_cloud.py -q` — **`13 passed` in `3.79s`** (`exit 0`).

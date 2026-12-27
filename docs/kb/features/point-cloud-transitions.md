@@ -1,164 +1,128 @@
-# MoGe-3 Point-Cloud Presentation & Transitions (`desktop/`, `splat_studio/`)
+# 3DGS Morph Transitions, Hybrid Bookends & DaVinci-Ready MP4 Export (`desktop/`, `splat_studio/`)
 
-Verified against: `main` merge (`a1086db`) + unified `PointCloudExtractor` (`apply_mask=True`, EXIF auto-FOV)
+Verified against: `b558135`
 
 ## Purpose
 
-The point-cloud presentation and transition system turns single photographs into depth-lifted, bokeh-softened particle clouds in the **standalone native Rust desktop app** (`desktop/`), leaving `frontend/` and `web/` completely untouched. It serves a **two-path external-NLE workflow** built around pixel-exact Home framing seams:
+The desktop presentation and transition system turns reconstructed 3D Gaussian Splats (`SPV1`, `.ply`, `.splat`, Hybrid `scene.json`) and raw photographs (via CUDA `gs-refine`) into razor-sharp, bokeh-morphing 3DGS transitions in the **standalone native Rust desktop app** (`desktop/`). It serves a **two-path external-NLE workflow** built around pixel-exact Home framing seams and DaVinci-Resolve-compatible H.264 MP4 export:
 
-- **Path 1 — Hybrid 3D Bookends (`ViewTab::Hybrid`):** Opens and/or closes an exported Hybrid 3D MP4 (`export_hybrid_mp4`) with a live-rendered point cloud (`None`, `Photo`, `Point Cloud`, or `Photo → Cloud` intro; `None`, `Photo`, or `Point Cloud` outro) configured inside `effects.json` (`camera_motion.overlay_transition`).
-- **Path 2 — Dedicated Transition Studio (`ViewTab::PointCloud`, shortcut `5`):** Interactive 60 FPS sandbox for single-cloud presentation or **A → B** photo-to-photo morph transitions with swappable pairing strategies, an ordered 8-slot WGSL modifier stack, shared presets, and direct H.264 MP4 export (`export_point_cloud_mp4`).
+- **Path 1 — Hybrid 3D Bookends (`ViewTab::Hybrid`):** Opens and/or closes an exported Hybrid 3D MP4 (`export_hybrid_mp4_with_bookends`) with **Option 1: Sharp 3DGS + Living Edge Leak** (`None`, `Photo`, `Point Cloud`, or `Photo → Cloud` intro; `None`, `Photo`, or `Point Cloud` outro) configured inside `effects.json` (`camera_motion.overlay_transition`), with **zero MoGe-3 dependency** for desktop bookend rendering.
+- **Path 2 — Dedicated Transition Studio (`ViewTab::PointCloud`, shortcut `5`):** Interactive 60 FPS sandbox for Single Scene presentation or **A → B** 3DGS-to-3DGS morph transitions with swappable pairing strategies, an ordered 8-slot WGSL modifier stack, per-splat anisotropic-to-bokeh covariance morphing, shared presets, and DaVinci-ready MP4 export (`export_point_cloud_mp4`).
 
-Both paths share the same `PointCloudPreset` JSON store, canonical OpenCV camera origin (`+X` right, `+Y` down, `+Z` forward), `1080px`-normalized sizing, and exact Home framing so clips exported from Path 1 and Path 2 cut together seamlessly in an external editor.
+> [!NOTE]
+> The **Point-Cloud Globe** showcase (`globe/` + `splat_studio/globe_export/`) and its `MGP1` / `GLP1` pipeline remain completely separate and untouched by the desktop 3DGS-always transition stack.
+
+Both desktop paths share `PointCloudPreset` JSON persistence, `SplatMorphRenderer` (`splat_morph.wgsl`), canonical OpenCV camera coordinates (`+X` right, `+Y` down, `+Z` forward), and DaVinci-ready `ffmpeg` `libx264` + Media Foundation High Profile encoding.
 
 ## End-to-End Architecture & Data Flow
 
 ```text
-Photo A / B (or Hybrid source.*)
-        │
-        ├─ SHA-256 prefix (16 hex chars): <hash16>_m<tag>_e<max_edge>.mgp1
-        │   Cache lookup precedence: m3 (MoGe-3) ──▶ m2 (MoGe-2)
-        │   (corrupt/truncated/non-finite files rejected cleanly)
-        │
-        ├─ Cache miss + Python/CUDA bridge ready:
-        │     POST /api/pointcloud/moge3?max_edge=256..1536&moge_version=3
-        │     Warm PointCloudExtractor (60s idle TTL, unloaded before heavy jobs)
-        │     ──▶ MGP1 binary payload (model_tag = 3)
-        │
-        └─ Offline / backend unavailable:
-              Reuses cached MGP1 clouds (`m3` before legacy `m2`);
-              on cache miss, fails with a message to start the Python backend
-              (standalone ONNX MoGe-2 was retired with `splat-infer`)
-        │
-        ▼
-splat_core::normalize_point_cloud   (k = 3.0m / center_depth_m about origin)
-        │
-        ▼
-splat_core::pair_point_clouds       (MorphTarget::{Cloud, SinglePoint}, <= 1,000,000 pts)
-        │
-        ▼
-splat_render::PointCloudRenderer    (split <= 16 MB storage buffers, 8-slot WGSL stack)
-        ├─ SoftSolid:    Rgba16Float accum + R8Unorm reveal WBOIT resolve
-        └─ AdditiveGlow: Rgba16Float linear HDR accumulation + shared resolve
-        │
-        ├─ Path 1: splat_video::export_hybrid_mp4        (Home return legs + bookend blend)
-        └─ Path 2: splat_video::export_point_cloud_mp4   (exact Home endpoints + mid bell arc)
+Path 1 (Hybrid 3D Bookends)                 Path 2 (Transition Studio, Tab 5)
+  HybridRenderer::resolve_bookend_spv1        Saved Scenes picker / .spv1 / .ply / .splat / scene.json
+    ├─ cutout mesh active:                      └─ Raw Photo: <data_dir>/splat_cache/<hash16>_gsrefine_high.spv1
+    │    fused.ply -> autosave -> visible             ├─ cache hit -> load SPV1 offline
+    │    street + objects (never holed street)        └─ cache miss -> strict gs_refine_available gate
+    └─ no cutout mesh:                                     (no MoGe-3 fallback) -> Bridge Full gs-refine
+         street + Splat items -> fused -> autosave
+        │                                             │
+        ▼                                             ▼
+PairedSplatScenes::from_native_single       splat_core::normalize_spv1_for_morph + pair_spv1_scenes
+  (preserves exact Hybrid OpenCV poses)       (external world-space +Z framing, zero-alpha-doubling)
+        │                                             │
+        └──────────────────────┬──────────────────────┘
+                               ▼
+                 splat_render::SplatMorphRenderer (splat_morph.wgsl)
+                   ├─ At rest (bokeh == 0): pixel-exact SplatRenderer 3DGS parity (EWA + SH0..3)
+                   ├─ In motion (bokeh > 0): anisotropic 2D covariance -> glowing bokeh discs (`bokeh_blend`)
+                   ├─ Packed SH vertex buffers (7 storage bindings <= WebGPU 8-buffer baseline)
+                   └─ Async CPU sort (sort_splats_depth) + PreviewBudgetCap (exports uncapped)
+                               │
+                               ▼
+                 splat_video::UnifiedVideoWriter (8-bit yuv420p High Profile Rec.709 +faststart)
+                   ├─ Primary: FfmpegH264Writer (libx264 CRF 18/15/12, SPLAT_FFMPEG_PATH override)
+                   └─ Fallback: Upgraded Media Foundation High Profile (up to 120 Mbps) / AVFoundation
 ```
 
-## `MGP1` Binary Format & SHA-256 `m3`-First Cache
+## `Spv1Scene` Normalization & Zero-Opacity-Doubling Pairing (`splat_core::splat_morph`)
 
-Implemented identically in Python ([point_cloud.py](../../../splat_studio/point_cloud.py)) and Rust ([point_cloud.rs](../../../desktop/crates/splat-core/src/point_cloud.rs)):
+Implemented in [splat_morph.rs](../../../desktop/crates/splat-core/src/splat_morph.rs):
 
-- **Header (64 bytes, little-endian `<4sIIIIffII` + 28 zero bytes):**
-  - `magic`: `b"MGP1"`
-  - `version`: `1`
-  - `count`: `u32` (must be `> 0`)
-  - `width`, `height`: `u32` (must be `> 0`)
-  - `focal_px`: `f32` (finite, `> 0`)
-  - `center_depth_m`: `f32` (median scene depth, finite, `> 0`)
-  - `model_tag`: `u32` (`3` = MoGe-3, `2` = MoGe-2)
-  - `flags`: `u32` (reserved, `0`)
-- **Per-point record (20 bytes, `<3f3BB3bB`):**
-  - `x, y, z`: `f32` OpenCV camera-space coordinates (finite, `z > 0`)
-  - `r, g, b`: `u8` sRGB color
-  - `edge_weight`: `u8` silhouette/discontinuity weight (`0..=255`) combining log-depth gradients and luminance edges (`0.6` weight) so Leak and Decimate modifiers preserve object contours. Note: MoGe-3 Python ([point_cloud.py](../../../splat_studio/point_cloud.py)) computes `3×3` Sobel magnitude on log-depth and BT.709 luminance (`0.2126 R + 0.7152 G + 0.0722 B`) with `1 - exp(-mag * gain)`, whereas offline MoGe-2 Rust (`compute_edge_weight_from_depth_rgb` in [point_cloud.rs](../../../desktop/crates/splat-core/src/point_cloud.rs)) uses central differences on log-depth and BT.601 luminance (`0.299 R + 0.587 G + 0.114 B`) scaled by `DEPTH_EDGE_SCALE` / `LUMA_EDGE_SCALE`.
-  - `nx, ny, nz`: `i8` symmetrically quantized unit surface normal (`[-127, 127]`); invalid, zero, or overflowing vectors fall back to camera-facing `[0, 0, -127]` (`-Z` in OpenCV space) in both Python and Rust.
-  - `reserved`: `u8` (`0`)
-- **Content-addressed disk cache (`<data_dir>/point_clouds/`):**
-  - Keyed by the first 16 lowercase hex characters of `SHA-256(image_bytes)`: `<hash16>_m<model_tag>_e<max_edge>.mgp1`.
-  - `lookup_cached_mgp1` strictly checks `CACHE_MODEL_PRECEDENCE = [3, 2]`, so an offline launch reuses a previously cached MoGe-3 (`m3`) cloud before falling back to MoGe-2 (`m2`).
-  - `parse_mgp1_bytes` validates magic, version, non-zero dimensions, finite positive `focal_px`/`center_depth_m`, exact payload length, and finiteness of every `(x, y, z)` coordinate. Corrupt, truncated, or non-finite cache entries are skipped cleanly for transparent re-extraction.
-  - `write_mgp1_atomic` writes to `<name>.<uuid>.mgp1.tmp`, calls `sync_all()`, and atomically renames.
+- **Budgets:** `MIN_SPLAT_MORPH_BUDGET = 100_000`, `DEFAULT_SPLAT_MORPH_BUDGET = 1_500_000`, `MAX_SPLAT_MORPH_BUDGET = 2_500_000`.
+- **Stage Normalization & External World-Space `+Z` Framing (`normalize_spv1_for_morph`):**
+  - Camera-space reconstructions (`default_free_camera == false`) scale uniformly about `(0, 0, 0)` by `k = CANONICAL_STAGE_DEPTH_M / center_depth_metric` (`3.0 / center_depth_m`), shifting FP16 log-scales by `ln(k)` so projected 3DGS widths stay invariant.
+  - External world-space `.ply`/`.splat` imports (`default_free_camera == true`, e.g., COLMAP or SuperSplat scenes centered around `[0, 0, 0]`) recenter using `scene.world_framing()`, scale by `(CANONICAL_STAGE_DEPTH_M * 0.75) / orbit_dist.max(0.05)`, shift log-scales accordingly, and place every splat in front of the Home camera at `z >= WORLD_MIN_Z` (`0.25`) centered at `Z = 3.0 m` with synthetic FOV metadata (`45°` vertical) so half the scene is never culled behind `-Z`.
+  - Computes per-splat screen-space `edge_weights` (`0.0..=1.0`) on a `256×256` depth/luma grid so `Leak` and `Decimate` modifiers emphasize silhouettes and high-contrast contours.
+- **Zero-Opacity-Doubling Pairing (`pair_spv1_scenes`):**
+  - Equalizes unequal splat counts (`count_a != count_b`) across 5 swappable `PairingStrategy` modes (`SpatialGrid`, `DepthSorted`, `LuminanceSorted`, `ColorCluster`, `Random`) plus `SplatMorphTarget::{Scene, SinglePoint}`.
+  - When duplicating anchors to match the larger scene, cloned slots have their resting alpha zeroed (`pair_meta.w` bit flags `1.0` / `2.0` mark cloned A/B anchors) so resting scenes at `t = 0` and `t = 1` **never double opacity** or over-darken silhouettes, while mid-transition positions, scales, rotations, and colors interpolate cleanly.
+  - `PairedSplatScenes::from_native_single` pairs a single scene against itself in **native world coordinates** (preserving exact `HybridRenderer` OpenCV poses for Path 1 bookends without `normalize_spv1_for_morph` rescaling).
 
-## Warm MoGe-3 Bridge Lifecycle & Offline MoGe-2 Fallback
+## `SplatMorphRenderer` (`splat_render::splat_morph` & `splat_morph.wgsl`)
 
-- **Bridge endpoint (`splat_studio/server.py`, `splat_studio/point_cloud.py`):**
-  - `POST /api/pointcloud/moge3?max_edge=<256..1536>&moge_version=<2|3>&filename=<optional>` accepts either a raw image body or multipart `file` field up to `MAX_UPLOAD` (20 MB, rejecting oversized `Content-Length` headers and bodies with HTTP `413` and empty/invalid payloads with `400`).
-  - Returns `application/octet-stream` `MGP1` bytes with `Cache-Control: private, no-store`.
-  - Runs `ForegroundGeometryModel.predict_point_cloud` with `apply_mask=True` (filtering masked sky/invalid pixels before `compute_edge_weight` and packing). EXIF focal resolution checks tag `41989` → tag `37386` (`* 8.4` when `< 10 mm`) → `None` (no hardcoded `30mm` fallback), letting MoGe auto-recover intrinsics (`intrinsics[1, 1] * height`) when EXIF focal tags are absent. Existing `ForegroundGeometryModel.predict` remains unchanged for Subject Focus / Full Scene callers.
-  - Shared directly by `splat_studio.globe_export` so desktop and globe caches produce byte-identical `.mgp1` entries.
-  - `PointCloudExtractor` keeps a single warm `ForegroundGeometryModel` resident in memory across consecutive Slot A / Slot B / bookend requests, swaps cleanly if `moge_version` changes, and unloads after `IDLE_TTL_SECONDS = 60.0` via the background `_point_cloud_idle_loop` (15 s poll using a non-blocking lock acquire so the event loop never stalls behind an active `extract()`).
-  - `_unload_point_cloud` releases the warm extractor before heavy GPU jobs (reconstruction, matting, SAM, or full-scene work) to prevent VRAM contention.
-- **Rust bridge client (`desktop/crates/splat-bridge/src/lib.rs`):**
-  - `BridgeClient::extract_moge3_point_cloud` clamps `max_edge` to `256..=1536`, URL-encodes optional `filename`, posts raw image bytes, and validates the response with `parse_mgp1_bytes` (rejecting truncated/corrupt responses as `BridgeError::InvalidResponse`).
-- **Offline behavior (unified 5-crate architecture):**
-  - Previously cached `.mgp1` clouds (`m3` preferred over legacy `m2`) load and render offline without the Python backend. On a cache miss while the backend is disabled/offline, extraction returns a clear actionable error prompting the user to start the local Python backend (local ONNX `splat-infer` was retired on `main`).
-  - UI surfaces exact provenance per slot via `MoGe-3 CUDA` (`model_tag == 3`) vs. `MoGe-2 Cached` (`model_tag == 2`) badges.
-  - **Path 1 source resolution (`resolve_point_cloud_source`):** checks explicit `source_photo_path` → autosave `source.*` (`source.jpg`, `source.jpeg`, `source.png`, `source.webp`, `source.img`) → `preview_photo` (with a non-fatal warning).
+Implemented in [splat_morph.rs](../../../desktop/crates/splat-render/src/splat_morph.rs) and [splat_morph.wgsl](../../../desktop/crates/splat-render/src/splat_morph.wgsl):
 
-## Depth Normalization, Pairing & `MorphTarget` Hook
+- **Resting 3DGS Parity (`bokeh == 0`):**
+  - Uses the exact same OpenCV projection, `1.3 * half_fov` EWA Jacobian clamping, Mip-Splatting opacity compensation (`sqrt(det_orig / det_blur)` gated per scene via `effective_ewa_and_aa`), `3.33σ` oriented Gaussian quads, SH degrees `0..3` (`eval_sh_rest_a` / `eval_sh_rest_b` with shortest-arc quaternion `slerp_shortest`), and `target_is_srgb` conversion as `SplatRenderer`.
+  - In **both** `SoftSolid` (`fs_solid_direct`, premultiplied alpha over target) and `AdditiveGlow` (`fs_solid_pass` + `fs_additive_pass` into `Rgba16Float` resolved by `fs_resolve_hdr` without darkening LDR colors), resting frames at `t = 0` and `t = 1` match `SplatRenderer` pixel-for-pixel.
+- **Packed SH Storage Buffers (WebGPU 8-Buffer Baseline Compliance):**
+  - Packs SH bands `1..3` per scene into one storage buffer indexed by `band * sh_meta.y + idx` (`a_sh_packed_buf`, `b_sh_packed_buf`), keeping total vertex-stage storage buffers at **7** (`a_pos_alpha_buf`, `a_geom_buf`, `b_pos_alpha_buf`, `b_geom_buf`, `pair_meta_buf`, `a_sh_packed_buf`, `b_sh_packed_buf`), safely within the `<= 8` WebGPU/DX12 baseline limit.
+- **Per-Splat Anisotropic-to-Bokeh Covariance Morphing & `bokeh_blend`:**
+  - `PointStyleConfig::bokeh_blend` (`0.0..=1.0`, default `1.0`, backwards-compatible `#[serde(default)]` on legacy preset JSON) controls how strongly `motion` morphs each splat's anisotropic 2D Gaussian ellipse `(rx_gauss, ry_gauss)` into a `1080px`-normalized soft bokeh disc (`r_bokeh`), blending both geometry radii and fragment falloff (`eval_morph_alpha`: Gaussian `exp(-0.5 * r^2)` ↔ `soft_disc_alpha`) plus optional `AdditiveGlow` HDR bloom (`fs_additive_pass` scaled by `bokeh`).
+- **Async CPU Depth Sorting & `PreviewBudgetCap`:**
+  - `AsyncMorphSorter` evaluates morphed world positions on a background thread and reuses `splat_render::sort_splats_depth` (65k-bucket IEEE-754 log-depth counting sort) whenever camera pose, `progress`, active modifier slots, or preview cap change.
+  - `PreviewBudgetCap` (`Fast500k` = `500,000`, `Balanced1M` = `1,000,000` default, `Full` = uncapped) truncates live viewport previews for 60 FPS interactivity while `render_offscreen_rgba` and MP4 exports **always** render 100% of `splat_count`.
 
-- **Perspective-invariant normalization (`normalize_point_cloud`):**
-  - Uniformly scales every point about the OpenCV camera origin `(0, 0, 0)` by `k = CANONICAL_STAGE_DEPTH_M / center_depth_m` (`3.0 / center_depth_m`), keeping pinhole projections `(x / z) * f` invariant while placing every scene at a canonical `3.0 m` center depth.
-  - Rejects empty clouds, non-finite/non-positive `center_depth_m`, and non-positive point depths with typed errors rather than dividing by zero.
-- **Pairing strategies (`PairingStrategy`, `pair_point_clouds`):**
-  - Equalizes source and target point counts up to `MAX_PAIRED_POINTS = 1_000_000` (default preset budget `500_000`, UI range `100k–1M`) with deterministic per-slot `seed_01` in `[0, 1)`.
-  - Five strategies order each cloud before rank resampling:
-    - `SpatialGrid` (default): 2D Morton-code order over normalized pinhole `(u, v)`.
-    - `DepthSorted`: normalized depth `z / center_depth_m` with Morton tie-breaking.
-    - `LuminanceSorted`: perceptual luma with Morton tie-breaking.
-    - `ColorCluster`: achromatic/hue bucket + luma + Morton tie-breaking.
-    - `Random`: deterministic hash permutation.
-  - In **Single Cloud Mode** (Slot B empty), Slot A pairs against itself cleanly.
-- **Future Earth-globe collapse hook (`MorphTarget`):**
-  - `pair_point_clouds` accepts `MorphTarget::Cloud(PointCloudData)` for photo-to-photo transitions or `MorphTarget::SinglePoint { position_cv, color_srgb, spread }` (deterministic cube-root uniform ball scatter), allowing future globe-pin or Earth-collapse transitions without changing the renderer or shader contract.
+## Path 1 — Seamless Hybrid 3D Bookends (Option 1: Sharp 3DGS + Living Edge Leak)
 
-## GPU Renderer, WBOIT Parity & 8-Slot Modifier Stack
+- **Zero MoGe-3 Dependency & Default Bookend Preset:**
+  - Path 1 bookends render directly from Hybrid 3D's own 3DGS assets using `SplatMorphRenderer` (`PairedSplatScenes::from_native_single`) at the **exact active Hybrid OpenCV pose** (`render_hybrid_stage` passes `&pose` to `render_hybrid_bookend_overlay`; `export_hybrid_mp4_with_bookends` evaluates `CameraMotionSampler::evaluate_at_time_with_home_return`).
+  - Newly enabling `PointCloud` or `PhotoToPointCloud` intro/outro bookends in `video_panel.rs` (`set_bookend_intro_mode` / `set_bookend_outro_mode`) automatically upgrades an untouched `"Depth Desat Morph"` preset to `DEFAULT_BOOKEND_PRESET_NAME` (`"Heritage Leak"`) and sets `point_cloud_continuous_leak = true` (while preserving any user-customized preset).
+- **Cutout `.glb`-Aware Splat Resolver (`HybridRenderer::resolve_bookend_spv1`):**
+  - When any visible item is a `Mesh` with `cutout_applied == true` (meaning `street.spv1` has holes cut out behind the mesh), `resolve_bookend_spv1` strictly prefers: `fused.ply` (`load_bookend_fused_spv1`) → `<autosave_dir>/scene.spv1` or `scene.ply` → merged `street + all visible objects` (`merge_bookend_layers`), eliminating cutout holes in bookends.
+  - When no cutout mesh is active, it prefers `merge_bookend_layers` (`street + ObjectDisplayMode::Splat` items, explicitly excluding waterfall `phase_b_spv1` splats) → `fused.ply` → autosave `scene.spv1`/`scene.ply`.
+  - Reloading `hybrid/scene.json` or changing `local_autosave_dir` / `point_budget` invalidates `ViewportResources::invalidate_hybrid_bookend_cache` (`HybridBookendPairKey`).
+- **Direct vs. Crossfade Export (`HybridRenderer::has_active_mesh_or_fx`):**
+  - `has_active_mesh_or_fx()` returns `true` when any visible `.glb` mesh or any light, water, or mist effect is enabled.
+  - When `false`, `export_hybrid_mp4_with_bookends` renders the sharp 3DGS bookend **directly** through `SplatMorphRenderer` without a crossfade seam; when `true`, it crossfades cleanly via `composite_bookend_layers_rgba` (avoiding Hybrid bleed mid-`Photo → Cloud`) and seamlessly locks/releases Home return legs (`evaluate_at_time_with_home_return`).
 
-Implemented in [point_cloud.rs](../../../desktop/crates/splat-render/src/point_cloud.rs), [point_cloud_types.rs](../../../desktop/crates/splat-render/src/point_cloud_types.rs), and [point_cloud.wgsl](../../../desktop/crates/splat-render/src/point_cloud.wgsl):
+## Path 2 — Transition Studio Auto-3DGS & `splat_cache`
 
-- **Split storage buffers (<= 16 MB each at 1M points):**
-  - Cloud A and Cloud B upload across four `vec4<f32>` storage buffers (`cloud_a_pos`, `cloud_a_col`, `cloud_b_pos`, `cloud_b_col`: 16 bytes/point per buffer, `<= 16 MB` at `1,000,000` points), storing `xyz + edge_weight` and `rgb + seed_01`.
-- **Canonical `1080px`-normalized sizing:**
-  - `size_px` is a **dot radius (half-extent)** in pixels at the canonical `1080px` vertical reference height: `raw_r_px = size_px * (frame.y / 1080.0) * bokeh_mul * motion_mul`, clamped to `[0.75, 128.0]` with `aa_fade` attenuation for sub-pixel points so viewport previews and `1080p`/`1440p`/`4K` exports maintain matching dot density and softness.
-- **Sort-free blending modes with linear HDR resolve parity:**
-  - `SoftSolid` (**Weighted Blended OIT**): renders into `Rgba16Float` `accum` and `R8Unorm` `reveal` targets using depth weights scaled to `clamp(0.02 / (0.05 + z_norm^2.2), 0.001, 0.4)` (avoiding `f16` overflow on dense overlaps and underflow at far depths). `fs_resolve` clamps non-finite/overflowing channels safely at `65000.0`, computes `mix(bg_lin, avg_lin, coverage)`, and honors `target_is_srgb`.
-  - `AdditiveGlow`: accumulates linear HDR premultiplied RGB (`srgb_to_linear_hdr(rgb) * alpha * boost`, capped at `16.0`) directly into the `Rgba16Float` buffer and resolves via `fs_resolve_additive` (`clamp(bg_lin + accum.rgb, 0.0, 1.0)`), ensuring identical brightness on sRGB swapchain previews and `Rgba8Unorm` MP4 exports.
-- **Ordered 8-slot WGSL modifier stack (`MAX_MODIFIER_SLOTS = 8`):**
-  - Evaluated strictly in slot order per vertex (`PointCloudUniforms` = 640 bytes, 8 × 64-byte `ModifierSlotUniform`):
-    1. `Decimate`: drops points deterministically by `seed_01`, preserving silhouettes via `edge_preserve * edge`.
-    2. `Morph`: quintic-eased A → B interpolation with `stagger_mode` (`Uniform`, `DepthNearToFar`, `DepthFarToNear`, `RadialOut`, `Luminance`, `Noise`), `z_arc`, `swirl_rad`, and mid-transition desaturation (`mid_desaturation`, `mid_tint_rgb`, `mid_brightness`, `color_return_start`).
-    3. `Leak`: edge-biased looping ember particles flowing along `direction_cv` with 3D curl turbulence, `fade_out`, and `endpoint_lock` (default `true` so endpoints sit cleanly on the source photo/Hybrid cut frame).
-    4. `Noise`: organic 3D trig-potential curl noise (`motion_envelope` defaults to `MidTransitionBell`, including partial JSON deserialization).
-    5. `Wind`: directional gust + curl turbulence sweep (`motion_envelope` defaults to `MidTransitionBell`).
-- **Four built-in presets (`builtin_point_cloud_presets`):**
-  - `Depth Desat Morph` (default; `SpatialGrid`, `500k` points, `8°` arc, `SoftSolid`, `mid_desaturation = 0.78`, `endpoint_lock = true`, with the `Leak` slot shipping disabled via `enabled: false`), `Heritage Leak`, `Curl Dissolve`, and `Color Stream`.
+- **Supported Inputs (`classify_transition_drop_path`):**
+  - **Saved Scenes Picker:** Per-slot `Saved Scene…` dropdown lists local autosaves (`SavedSceneOrigin::Local(dir)`); server-only scenes indicate they must be opened locally first.
+  - **3DGS Files & Bundles:** `.spv1`, `.ply`, `.splat`, Hybrid `scene.json`, or autosave/hybrid folders (`LoadTransitionSlotScene`, preserving `scene.json` camera metadata and cutout/merged priority).
+  - **Raw Photos (`ReconstructTransitionSlotPhoto`):**
+    1. Computes `SHA-256` 16-hex prefix of image bytes and checks `<data_dir>/splat_cache/<hash16>_gsrefine_high.spv1`. On a valid, normalizable `SPV1` hit, loads immediately offline with badge `"3DGS · Cached"`.
+    2. On a cache miss, requires the local Python/CUDA bridge (`python_bridge_enabled == true`, `status.ready == true`) and enforces **`validate_bridge_for_gs_refine` (`status.gs_refine_available == true`)** — **never** falling back to MoGe-3 and **never** writing un-normalizable/invalid `SPV1` data into `splat_cache/`.
+    3. Submits `BridgeJobOptions { mode: "full", quality: "high", ... }`, streams progress (`TransitionSlotProgress`), validates and normalizes `SPV1`, writes `<hash16>_gsrefine_high.spv1` atomically via `write_spv1_atomic`, and calls `handle_refresh_autosaves` (`SavedScenesListed`) so the Saved Scenes dock refreshes automatically.
 
-## Path 1 ↔ Path 2 Seam Invariants & Shared Preset Store
+## DaVinci-Ready MP4 Export (`splat-video/src/ffmpeg_writer.rs` & `mf_writer.rs`)
 
-- **`effects.json` lossless bookend schema:**
-  - Both Python ([schema.py](../../../splat_studio/scene_effects/schema.py)) and Rust ([hybrid_types.rs](../../../desktop/crates/splat-render/src/hybrid_types.rs)) parse and serialize `intro_mode` (`none | photo | point_cloud | photo_to_point_cloud`), `outro_mode` (`none | photo | point_cloud`), `photo_to_cloud_s` (`0.2..6.0`, default `1.0`), `point_cloud_preset` (default `"Depth Desat Morph"`), and `point_cloud_continuous_leak` (`bool`, default `false`).
-  - Legacy `enabled` / `outro_enabled` flags are preserved untouched during deserialization (not overwritten from `intro_mode` / `outro_mode` when parsing) and serve as fallback when `intro_mode` / `outro_mode` is unset, empty, or invalid; interactive UI mode changes in `video_panel.rs` keep them synchronized so bridge rewrites (`auto_lights`, `auto_water`, `save_effects`) never strip Desktop bookend configuration.
-- **Exact `endpoint_lock` & continuous-leak override:**
-  - When `point_cloud_continuous_leak` is `false` (default), Path 1 passes `endpoint_lock_override: Some(true)` so `Leak` embers vanish cleanly at the exact photo/Hybrid cut frame. Checking **Continuous Leak** overrides to `Some(false)` so embers keep drifting across the seam.
-- **Home return legs (`CameraMotionSampler::evaluate_at_time_with_home_return`):**
-  - Non-returning Hybrid 3D paths (`OneWay`, `KenBurns`, custom keyframe splines) smoothly blend toward `self.home` across `PointCloud` intro/outro fade windows via `home_return_weight`, guaranteeing zero camera jump at the bookend frame.
-- **No Hybrid bleed during `Photo → Cloud`:**
-  - `composite_bookend_layers_rgba` composes Photo and Point Cloud weights cleanly without leaking the underlying Hybrid frame when `photo_alpha + point_cloud_alpha == 1.0`.
-- **Path 2 Home-locked transition camera (`evaluate_transition_camera_pose`):**
-  - Always pins `[0, 0, 0]` looking at `[0, 0, 3.0]` with exact `fov_a` at `progress == 0.0` and exact `fov_b` at `progress == 1.0`, adding a smooth sine-bell yaw/pitch arc (`camera_arc_deg`, `0..25°`) peaking at `progress == 0.5`.
-- **Shared JSON preset store (`PointCloudPresetStore`):**
-  - Saves custom presets atomically under `<data_dir>/point_cloud_presets/<slug>.json` (blocking path traversal, colons, empty names, and Windows reserved device names; enforcing `<= 8` modifier slots). Built-ins cannot be deleted, and both Path 1's **PC Preset** picker and Path 2's **Preset** bar read the same merged list.
+- **Primary FFmpeg `libx264` Writer (`FfmpegH264Writer`):**
+  - Discovers `SPLAT_FFMPEG_PATH` first, then `ffmpeg` on `PATH` (`probe_default_ffmpeg`, verifying `libx264` encoder support), spawning with `CREATE_NO_WINDOW` on Windows and draining `stderr` safely on a background thread.
+  - Encodes strictly DaVinci-Resolve-Free-compatible H.264 MP4s: **8-bit `yuv420p`**, **`-profile:v high`**, progressive even dimensions, Rec.709 color tags (`scale=in_range=full:out_range=tv:out_color_matrix=bt709,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv`, `-x264-params colorprim=bt709:transfer=bt709:colormatrix=bt709`, `-colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv`), GOP `2 * fps`, and `-movflags +faststart`.
+  - **`VideoQuality` Tiers:**
+    - `Standard`: CRF `18`, preset `medium`
+    - `High` (default): CRF `15`, preset `medium`
+    - `Master`: CRF `12`, preset `slow`
+- **Upgraded Native Fallback (`UnifiedVideoWriter`):**
+  - When `ffmpeg` (`libx264`) is missing or fails to initialize, `UnifiedVideoWriter` falls back cleanly to the platform encoder without leaking `.tmp.mp4` (`TempFileGuard`):
+  - **Windows (`mf_writer.rs`):** Requests `eAVEncH264VProfile_High` (`MF_MT_MPEG2_PROFILE`) with BT.709 matrix/primaries/transfer and `MFNominalRange_16_235` (falling back to default profile if a driver rejects explicit High Profile), with `compute_target_bitrate` scaled by resolution, FPS, and `VideoQuality` up to `MAX_H264_BITRATE_BPS = 120_000_000` (`120 Mbps`: e.g., at 30 FPS, 1080p `20/35/55 Mbps`, 1440p `32/55/85 Mbps`, 4K `50/85/120 Mbps`).
+  - **macOS (`avf_writer.rs` / `avf_writer.m`):** `AVAssetWriter` + VideoToolbox H.264 using the same `compute_target_bitrate` tiers.
 
-## UI, Controls & Shortcuts (`desktop/crates/splat-app/`)
+## Controls & UI (`desktop/crates/splat-app/src/ui/`)
 
-- **Top bar & shortcuts:** Tab `Point Cloud` (shortcut `5`, blocked with modifiers). `Space` toggles playback in `ViewTab::PointCloud`; `R` resets camera to Home. Drag-and-drop populates Slot A if empty, otherwise Slot B. LeftDock source and Saved Scenes rows provide quick **A** / **B** assignment buttons.
-- **Path 2 Right Inspector ([point_cloud_panel.rs](../../../desktop/crates/splat-app/src/ui/point_cloud_panel.rs)):**
-  - **Point Cloud Inputs:** Slot A (required) and Slot B (optional — empty for **Single Cloud Mode**), per-slot model provenance badge (`MoGe-3 CUDA` / `MoGe-2 Local`), aspect-mismatch warning (`> 2%`), and clear Slot B button.
-  - **Preset:** Dropdown merging built-in and custom presets, plus **Save Preset** / **Delete** (shared with Hybrid 3D bookends).
-  - **Pairing & Camera:** Pairing strategy dropdown, point budget slider (`100k–1M`, `50k` step), and Camera Arc (`0–25°`).
-  - **Point Style:** `Soft Solid | Additive Glow` toggle, Size (Radius) (`0.5–12.0 px` half-extent at 1080p reference height), Motion Size (`0.5–3.0×`), Softness (`0.0–1.0`), Bokeh Near (`0.0–2.0`), Glow Boost (`0.2–3.0`, shown in `Additive Glow`), and Background sRGB color picker.
-  - **Modifiers (`N/8`):** `+ Add` (`Morph`, `Leak`, `Noise`, `Wind`, `Decimate`), per-slot enable toggle, reorder up/down, delete, `Endpoint Lock`, and `Always | Mid-Bell` envelope toggles.
-- **Path 2 Timeline HUD ([viewport_stage.rs](../../../desktop/crates/splat-app/src/ui/viewport_stage.rs)):**
-  - Wraps responsively inside narrow stage widths (`horizontal_wrapped`) with Play/Pause (`Space`), progress scrubber, timestamp readout, **Reset to Home** (`R`), `Dur` (`0.5–20.0 s`), `Hold A` / `Hold B` (`0.0–5.0 s`), FPS (`24 | 30 | 60`), Resolution (`1080p | 1440p | 4K`), Aspect (`Match A | Match B | 16:9 | 9:16 | 4:3 | 1:1`), and **Export Transition MP4**.
-- **Path 1 Hybrid Bookend Controls ([video_panel.rs](../../../desktop/crates/splat-app/src/ui/video_panel.rs)):**
-  - **Intro Mode** (`None | Photo | Point Cloud | Photo → Cloud`), **Photo → Cloud** dissolve duration, **Outro Mode** (`None | Photo | Point Cloud`), **PC Preset** selector (reads shared `PointCloudPresetStore`), and **Continuous Leak** checkbox (unchecked locks all modifiers on Path 1 cut frames via `endpoint_lock_override: Some(true)`; checked honors animated leak/noise at the cut). `Photo` and `Photo → Cloud` disable cleanly when no source photo is available. Live Hybrid preview reads the shared `<data_dir>/point_clouds/` cache (`point_cloud_cache_dir`), falls back to autosave `source.*` when `active_photo_path` is absent or non-image, re-probes non-`m3` caches when an export finishes or a new preview starts, skips point-cloud rendering when occluded by an opaque photo (`has_photo && photo_alpha >= 1.0 - 1e-4`), and applies `point_cloud_alpha` directly when `has_photo == false`.
+- **Path 2 Inspector ([point_cloud_panel.rs](../../../desktop/crates/splat-app/src/ui/point_cloud_panel.rs)):**
+  - **Scene Inputs (`Scene A`, optional `Scene B`):** `Saved Scene…` picker, `Pick A` / `Pick B` (`.spv1`/`.ply`/`.splat`/photos), `Clear B` for Single Scene Mode, provenance/cache badge (`3DGS · Cached`, `3DGS · gs-refine`, `3DGS · Local`, etc.), and live reconstruction progress text.
+  - **Preset & Pairing (`100k–2.5M`, default `1.5M`):** `PairingStrategy` selector, `Splat Budget` slider (`100k–2.5M`, `50k` step), and `Camera Arc` (`0–25°`).
+  - **Splat Style:** `Preview Quality` (`Fast (500k)` | `Balanced (1M)` | `Full`), `Soft Solid | Additive Glow`, `Size (Radius)`, `Motion Size`, `Softness`, **`Bokeh Blend` (`0.00–1.00`)**, `Bokeh Near`, `Glow Boost`, and background RGB picker.
+  - **Modifiers (`N/8`) & Export Video:** 8-slot stack (`Morph`, `Leak`, `Noise`, `Wind`, `Decimate`) plus **Quality (`Standard | High | Master`)** and live `encoder_badge_label` (`H.264 · FFmpeg (High · CRF 15)` or `H.264 · Native (High)`).
+- **Path 1 Bookends & Video Quality ([video_panel.rs](../../../desktop/crates/splat-app/src/ui/video_panel.rs)):**
+  - **Intro / Outro Modes** (`None | Photo | Point Cloud | Photo → Cloud`), **PC Preset** (defaults to `"Heritage Leak"` + **Continuous Leak** checked on newly enabling a `PointCloud` bookend), and **Quality (`Standard | High | Master`)** with live encoder badge.
 
 ## Failure & Fallback Modes
 
-- **Python bridge offline or returns corrupt/truncated `MGP1`:** Desktop transparently falls back to local `moge2.onnx` (`MoGe-2 Local` badge) whenever local ONNX weights are available; if `m3` is already cached on disk, it is reused offline without hitting the network.
-- **Corrupt `.mgp1` cache entry:** `lookup_cached_mgp1` skips invalid files cleanly so extraction recovers without panicking or uploading NaNs.
-- **Empty or non-positive depth (e.g., uniform black/sky frame):** Both Python `PointCloudExtractor.extract` and Rust `normalize_point_cloud` reject invalid clouds with typed errors (`400` HTTP / `CoreError::InvalidInput`) instead of dividing by zero.
-- **Missing `source_path` on imported Hybrid scenes:** Path 1 checks autosave `source.*` first, then falls back to `preview_photo` with a non-fatal warning, failing cleanly only when all three are absent.
-- **Mismatched or missing custom preset name during Path 1 export:** `resolve_preset_by_name` falls back cleanly to `PointCloudPreset::default()` (`"Depth Desat Morph"`), and worker preset validation rejects mismatched supplied presets.
-- **Frontend isolation:** Zero changes are made to `frontend/` or `web/`.
+- **Missing `gs-refine` on raw-photo Path 2 drop:** `validate_bridge_for_gs_refine` rejects `gs_refine_available == false` with a clear actionable error and leaves `splat_cache/` untouched (never falling back to MoGe-3).
+- **Corrupt/un-normalizable `SPV1` from cache or bridge:** `normalize_spv1_for_morph` rejects non-finite/degenerate scenes before `write_spv1_atomic`, preventing cache poisoning.
+- **Missing or failing `ffmpeg`:** `UnifiedVideoWriter::new` transparently falls back to Media Foundation High Profile (or AVFoundation on macOS) with zero orphaned `.tmp.mp4` files.
+- **Cutout `.glb` holes in Hybrid bookends:** `resolve_bookend_spv1` routes around holed `street.spv1` via `fused.ply` / autosave `scene.spv1` / merged visible objects.
+- **Frontend & Globe isolation:** Zero changes are made to retired `frontend/`/`web/` or the separate `globe/` / `MGP1` / `GLP1` pipeline.

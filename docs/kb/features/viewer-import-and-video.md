@@ -1,6 +1,6 @@
 # Native Rust `wgpu` Viewer (`SPV1`), Splat Import & MP4 Export
 
-Verified against: `54443f8`
+Verified against: `b558135`
 
 ## Purpose
 
@@ -45,10 +45,11 @@ The native Rust **`wgpu` viewer** (`desktop/crates/splat-render/`) delivers real
 - **Additive Holds & Photo Overlay Fade:**
   - **Start Hold** / **End Hold** extend duration additively (`Total = Start Hold + Motion + End Hold`) while lights, water, mist, and wind sway keep animating smoothly.
   - **Photo → Scene Fade** composites the bilinear cover-fit source photograph onto every frame with configurable Intro/Outro fades (`evaluate_overlay_opacity`, `fit_photo_overlay_rgba`).
-- **Platform Encoders (`1080p` / `1440p` / `4K`, `24` / `30` / `60 fps`):**
-  - Proportional even-pixel dimension scaling (`resolve_export_dimensions`), bitrate capped at `MAX_H264_BITRATE_BPS = 50_000_000`, atomic `<stem>.tmp.mp4` write-and-rename (`TempFileGuard`).
-  - **Windows:** Media Foundation (`IMFSinkWriter`) with frame-0 software retry on hardware `WriteSample` failure.
-  - **macOS:** Native ARC Objective-C `AVAssetWriter` + VideoToolbox (`avf_writer.m`).
+- **Platform & FFmpeg Encoders (`1080p` / `1440p` / `4K`, `24` / `30` / `60 fps`, `VideoQuality::{Standard, High, Master}`):**
+  - Proportional even-pixel dimension scaling (`resolve_export_dimensions`), atomic `<stem>.tmp.mp4` write-and-rename (`TempFileGuard`), and DaVinci-Resolve-safe 8-bit `yuv420p` High Profile Rec.709 output.
+  - **Primary (`ffmpeg_writer.rs`):** Streams RGBA frames to `ffmpeg` (`SPLAT_FFMPEG_PATH` override or `PATH`, probing `libx264`) with `-profile:v high -pix_fmt yuv420p`, `scale` + `setparams` + `-x264-params` Rec.709 metadata, `-movflags +faststart`, and CRF `18` (`Standard`, `medium`) / `15` (`High`, `medium`) / `12` (`Master`, `slow`).
+  - **Fallback (`mf_writer.rs` / `avf_writer.rs`):** When `ffmpeg` is unavailable or fails, falls back cleanly to Windows Media Foundation (`IMFSinkWriter` requesting `eAVEncH264VProfile_High`, BT.709 matrix/primaries/transfer, and `MFNominalRange_16_235`, with frame-0 software retry) or macOS `AVAssetWriter` + VideoToolbox, scaling bitrate by resolution, FPS, and `VideoQuality` up to `MAX_H264_BITRATE_BPS = 120_000_000` (`120 Mbps`).
+  - **Path 1 & Path 2 3DGS Morph Integration:** `export_hybrid_mp4_with_bookends` and `export_point_cloud_mp4` drive `SplatMorphRenderer` (`splat_morph.wgsl`) for Option 1 Sharp 3DGS + Living Edge Leak bookends and Transition Studio MP4 exports.
 
 ## Key Invariants & Edge Cases
 
