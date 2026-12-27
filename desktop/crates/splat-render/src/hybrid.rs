@@ -445,6 +445,7 @@ pub struct HybridRenderer {
     use_composed_splats: bool,
     composed_signature: Vec<String>,
     fused_splats: Option<SplatRenderer>,
+    bookend_fused_spv1_cache: Option<Arc<Spv1Scene>>,
     street_spv1: Option<Arc<Spv1Scene>>,
     object_spv1_cache: HashMap<String, Arc<Spv1Scene>>,
     phase_b_spv1: Option<Arc<Spv1Scene>>,
@@ -972,6 +973,7 @@ impl HybridRenderer {
             use_composed_splats: false,
             composed_signature: Vec::new(),
             fused_splats: None,
+            bookend_fused_spv1_cache: None,
             street_spv1: None,
             object_spv1_cache: HashMap::new(),
             phase_b_spv1: None,
@@ -1080,6 +1082,7 @@ impl HybridRenderer {
         self.street_rev = manifest.street_rev;
         self.fused_ply_rel = manifest.fused_ply.clone();
         self.fused_splats = None;
+        self.bookend_fused_spv1_cache = None;
         self.street_spv1 = None;
         self.phase_b_spv1 = None;
         self.loaded_phase_b_rel = None;
@@ -1485,6 +1488,10 @@ impl HybridRenderer {
         _queue: &wgpu::Queue,
         id: &str,
     ) {
+        self.ensure_object_splat_cached(id);
+    }
+
+    fn ensure_object_splat_cached(&mut self, id: &str) {
         if self.object_spv1_cache.contains_key(id) {
             return;
         }
@@ -1501,6 +1508,129 @@ impl HybridRenderer {
         };
         if let Some(spv) = load_splat_with_neg_cache(&mut self.failed_splat_paths, base_dir, rel) {
             self.object_spv1_cache.insert(id.to_string(), Arc::new(spv));
+        }
+    }
+
+    /// Return `true` when any visible `.glb` mesh or Hybrid FX (lights, water, mist) is active.
+    pub fn has_active_mesh_or_fx(&self) -> bool {
+        let has_visible_mesh = matches!(
+            self.view_mode,
+            HybridViewMode::Hybrid | HybridViewMode::Meshes
+        ) && self
+            .items
+            .iter()
+            .any(|it| it.display == ObjectDisplayMode::Mesh && it.has_mesh);
+        let has_active_light = self
+            .effects
+            .lights
+            .iter()
+            .any(|l| l.enabled && l.intensity > 0.0);
+        has_visible_mesh
+            || has_active_light
+            || self.effects.water.enabled
+            || self.effects.mist.enabled
+    }
+
+    fn load_bookend_fused_spv1(&mut self) -> Option<Arc<Spv1Scene>> {
+        if let Some(cached) = &self.bookend_fused_spv1_cache {
+            return Some(Arc::clone(cached));
+        }
+        let (Some(base_dir), Some(rel)) =
+            (self.scene_dir.as_deref(), self.fused_ply_rel.as_deref())
+        else {
+            return None;
+        };
+        let spv = load_splat_with_neg_cache(&mut self.failed_splat_paths, base_dir, rel)?;
+        if spv.count == 0 {
+            return None;
+        }
+        let arc = Arc::new(spv);
+        self.bookend_fused_spv1_cache = Some(Arc::clone(&arc));
+        Some(arc)
+    }
+
+    fn load_autosave_bookend_spv1(autosave_dir: Option<&Path>) -> Option<Arc<Spv1Scene>> {
+        let dir = autosave_dir?;
+        for name in ["scene.spv1", "scene.ply"] {
+            let path = dir.join(name);
+            if !path.is_file() {
+                continue;
+            }
+            match import_scene_file(&path, DEFAULT_SPV1_LIMIT) {
+                Ok(spv) if spv.count > 0 => return Some(Arc::new(spv)),
+                Ok(_) => {}
+                Err(e) => {
+                    eprintln!(
+                        "[hybrid] failed to load autosave bookend {}: {e}",
+                        path.display()
+                    );
+                }
+            }
+        }
+        None
+    }
+
+    fn merge_bookend_layers(&mut self, item_ids: &[String]) -> Option<Arc<Spv1Scene>> {
+        for id in item_ids {
+            self.ensure_object_splat_cached(id);
+        }
+        let mut sorted_ids: Vec<&str> = item_ids.iter().map(String::as_str).collect();
+        sorted_ids.sort_unstable();
+        sorted_ids.dedup();
+
+        // Explicitly exclude `phase_b_spv1` so waterfall phase-B water splats never duplicate into bookends.
+        let mut layers: Vec<(&Spv1Scene, u32)> = Vec::new();
+        if let Some(street) = self.street_spv1.as_ref().filter(|s| s.count > 0) {
+            layers.push((street.as_ref(), 0));
+        }
+        for id in &sorted_ids {
+            if let Some(obj) = self.object_spv1_cache.get(*id).filter(|s| s.count > 0) {
+                layers.push((obj.as_ref(), 1));
+            }
+        }
+
+        match layers.len() {
+            0 => None,
+            1 => {
+                if let Some(street) = self.street_spv1.as_ref().filter(|s| s.count > 0) {
+                    Some(Arc::clone(street))
+                } else {
+                    sorted_ids
+                        .iter()
+                        .find_map(|id| self.object_spv1_cache.get(*id).filter(|s| s.count > 0))
+                        .map(Arc::clone)
+                }
+            }
+            _ => Some(Arc::new(merge_spv1_layers(&layers, MAX_COMPOSED_SPLATS))),
+        }
+    }
+
+    /// Resolve the best full-3DGS `Spv1Scene` for Path 1 Hybrid intro/outro bookends.
+    pub fn resolve_bookend_spv1(&mut self, autosave_dir: Option<&Path>) -> Option<Arc<Spv1Scene>> {
+        let has_cutout_mesh = self
+            .items
+            .iter()
+            .any(|it| it.display == ObjectDisplayMode::Mesh && it.cutout_applied);
+        if has_cutout_mesh {
+            let visible_ids: Vec<String> = self
+                .items
+                .iter()
+                .filter(|it| it.display != ObjectDisplayMode::Off)
+                .map(|it| it.id.clone())
+                .collect();
+            self.load_bookend_fused_spv1()
+                .or_else(|| Self::load_autosave_bookend_spv1(autosave_dir))
+                .or_else(|| self.merge_bookend_layers(&visible_ids))
+        } else {
+            let splat_ids: Vec<String> = self
+                .items
+                .iter()
+                .filter(|it| it.display == ObjectDisplayMode::Splat)
+                .map(|it| it.id.clone())
+                .collect();
+            self.merge_bookend_layers(&splat_ids)
+                .or_else(|| self.load_bookend_fused_spv1())
+                .or_else(|| Self::load_autosave_bookend_spv1(autosave_dir))
         }
     }
 
@@ -4069,6 +4199,314 @@ mod tests {
         hybrid.rebuild_composed_splats(&device, &queue);
         assert!(!hybrid.use_composed_splats);
         assert_eq!(hybrid.composed_splats.splat_count(), 0);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    fn make_test_item(
+        id: &str,
+        display: ObjectDisplayMode,
+        has_mesh: bool,
+        cutout_applied: bool,
+    ) -> HybridItemState {
+        HybridItemState {
+            id: id.to_string(),
+            label: id.to_string(),
+            prompt: None,
+            prompt_slug: None,
+            is_instance: false,
+            depth_m: 5.0,
+            display,
+            has_mesh,
+            has_splat: false,
+            cutout_applied,
+            length_factor: 1.0,
+            pivot: "bottom".to_string(),
+            axis_long: [0.0, 0.0, 1.0],
+            z_front: 5.0,
+            bounds_min: [-0.5, -0.5, 4.5],
+            bounds_max: [0.5, 0.5, 5.5],
+            base_pos: [0.0, 0.0, 5.0],
+            base_scale: [1.0, 1.0, 1.0],
+            yaw_deg: 0.0,
+            tint_rgb: None,
+            sway_amp: None,
+            sway_phase: None,
+            glb_rel: has_mesh.then(|| format!("objects/{id}.glb")),
+            splat_rel: None,
+        }
+    }
+
+    fn write_test_spv1(count: usize, z_base: f32, path: &Path) {
+        let tmp_ply = path.with_extension("tmp.ply");
+        let means: Vec<[f32; 3]> = (0..count)
+            .map(|i| [i as f32 * 0.1, 0.0, z_base + i as f32 * 0.01])
+            .collect();
+        let scales = vec![[0.1, 0.1, 0.1]; count];
+        let colors = vec![[0.2, 0.6, 0.8]; count];
+        let opacities = vec![0.9; count];
+        write_test_3dgs_ply(
+            &means,
+            &scales,
+            &colors,
+            &opacities,
+            (64, 64, 64.0),
+            &tmp_ply,
+        );
+        let spv = import_scene_file(&tmp_ply, DEFAULT_SPV1_LIMIT).expect("import tmp ply");
+        let _ = fs::remove_file(&tmp_ply);
+        let bytes = splat_core::serialize_spv1_bytes(&spv);
+        fs::write(path, bytes).expect("write spv1");
+    }
+
+    fn write_test_ply_count(count: usize, z_base: f32, path: &Path) {
+        let means: Vec<[f32; 3]> = (0..count)
+            .map(|i| [i as f32 * 0.1, 0.0, z_base + i as f32 * 0.01])
+            .collect();
+        let scales = vec![[0.1, 0.1, 0.1]; count];
+        let colors = vec![[0.8, 0.3, 0.2]; count];
+        let opacities = vec![0.9; count];
+        write_test_3dgs_ply(&means, &scales, &colors, &opacities, (64, 64, 64.0), path);
+    }
+
+    #[test]
+    fn test_has_active_mesh_or_fx_detects_meshes_lights_water_and_mist() {
+        let (device, _queue) = create_headless_device().expect("headless device");
+        let mut hybrid = HybridRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+
+        assert!(!hybrid.has_active_mesh_or_fx());
+
+        // Non-mesh / off / disabled / zero-intensity items must stay false.
+        hybrid.items.push(make_test_item(
+            "splat_only",
+            ObjectDisplayMode::Splat,
+            true,
+            false,
+        ));
+        hybrid.items.push(make_test_item(
+            "hidden_mesh",
+            ObjectDisplayMode::Off,
+            true,
+            false,
+        ));
+        hybrid.items.push(make_test_item(
+            "no_glb",
+            ObjectDisplayMode::Mesh,
+            false,
+            false,
+        ));
+        hybrid.effects.lights.push(LightEmitter {
+            id: "disabled_light".to_string(),
+            kind: "lantern".to_string(),
+            preset: "lantern_flicker".to_string(),
+            position_cv: [0.0, 0.0, 5.0],
+            color_rgb: [1.0, 0.5, 0.2],
+            radius_m: 1.0,
+            intensity: 1.0,
+            amplitude: 0.2,
+            speed: 1.0,
+            phase: 0.0,
+            halo_size: 2.0,
+            cone: false,
+            cone_length_m: 6.0,
+            cone_angle_rad: 0.35,
+            cone_yaw_deg: 0.0,
+            cone_pitch_deg: 0.0,
+            ray_intensity: 1.0,
+            ray_speed: 1.0,
+            enabled: false,
+            source_label: "manual".to_string(),
+        });
+        hybrid.effects.lights.push(LightEmitter {
+            id: "zero_intensity_light".to_string(),
+            enabled: true,
+            intensity: 0.0,
+            ..hybrid.effects.lights[0].clone()
+        });
+        assert!(!hybrid.has_active_mesh_or_fx());
+
+        // 1. Visible Mesh item triggers true in Hybrid/Meshes modes.
+        hybrid.items.push(make_test_item(
+            "visible_mesh",
+            ObjectDisplayMode::Mesh,
+            true,
+            false,
+        ));
+        assert!(hybrid.has_active_mesh_or_fx());
+        hybrid.view_mode = HybridViewMode::Street;
+        assert!(!hybrid.has_active_mesh_or_fx());
+        hybrid.view_mode = HybridViewMode::Hybrid;
+        hybrid.items.pop();
+        assert!(!hybrid.has_active_mesh_or_fx());
+
+        // 2. Enabled light with intensity > 0 triggers true.
+        hybrid.effects.lights[0].enabled = true;
+        assert!(hybrid.has_active_mesh_or_fx());
+        hybrid.effects.lights[0].enabled = false;
+        assert!(!hybrid.has_active_mesh_or_fx());
+
+        // 3. Water enabled triggers true.
+        hybrid.effects.water.enabled = true;
+        assert!(hybrid.has_active_mesh_or_fx());
+        hybrid.effects.water.enabled = false;
+        assert!(!hybrid.has_active_mesh_or_fx());
+
+        // 4. Mist enabled triggers true.
+        hybrid.effects.mist.enabled = true;
+        assert!(hybrid.has_active_mesh_or_fx());
+    }
+
+    #[test]
+    fn test_resolve_bookend_spv1_prefers_fused_when_cutout_mesh_active() {
+        let tmp_dir = std::env::temp_dir().join("splat_render_bookend_cutout_test");
+        let obj_dir = tmp_dir.join("objects");
+        let autosave_dir = tmp_dir.join("autosave");
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&obj_dir).unwrap();
+        fs::create_dir_all(&autosave_dir).unwrap();
+
+        write_test_spv1(2, 4.0, &tmp_dir.join("street.spv1"));
+        write_test_ply_count(5, 4.0, &tmp_dir.join("fused.ply"));
+        write_test_ply_count(3, 6.0, &obj_dir.join("hero.ply"));
+        write_test_spv1(4, 4.0, &autosave_dir.join("scene.spv1"));
+
+        let manifest_path = tmp_dir.join("scene.json");
+        fs::write(
+            &manifest_path,
+            r#"{
+                "schema_version": 1,
+                "street_rev": 1,
+                "street_ply": "street.spv1",
+                "fused_ply": "fused.ply",
+                "objects": [{
+                    "id": "hero_0",
+                    "label": "hero",
+                    "splat_file": "objects/hero.ply",
+                    "depth_m": 6.0,
+                    "display": "mesh",
+                    "cutout_applied": true
+                }]
+            }"#,
+        )
+        .unwrap();
+
+        let (device, queue) = create_headless_device().expect("headless device");
+        let mut hybrid = HybridRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        hybrid
+            .load_scene_json(&device, &queue, &manifest_path)
+            .expect("load cutout scene");
+
+        // Cutout mesh active -> prefers fused.ply (5 splats) over holed street.spv1 (2 splats).
+        let resolved = hybrid
+            .resolve_bookend_spv1(Some(&autosave_dir))
+            .expect("resolve cutout bookend");
+        assert_eq!(resolved.count, 5);
+        assert!(hybrid.bookend_fused_spv1_cache.is_some());
+
+        // Cached fused splats continue serving without re-reading disk until scene reload / cache clear.
+        let _ = fs::remove_file(tmp_dir.join("fused.ply"));
+        let cached = hybrid
+            .resolve_bookend_spv1(Some(&autosave_dir))
+            .expect("cached cutout bookend");
+        assert_eq!(cached.count, 5);
+
+        // When fused.ply cache is cleared and file is unavailable, falls back to autosave_dir/scene.spv1 (4 splats).
+        hybrid.bookend_fused_spv1_cache = None;
+        let fallback_autosave = hybrid
+            .resolve_bookend_spv1(Some(&autosave_dir))
+            .expect("fallback to autosave");
+        assert_eq!(fallback_autosave.count, 4);
+
+        // Without autosave_dir or fused.ply, lazily loads visible item splats and merges with street.spv1 (2 + 3 = 5).
+        let fallback_merged = hybrid
+            .resolve_bookend_spv1(None)
+            .expect("fallback to street + visible object splats");
+        assert_eq!(fallback_merged.count, 5);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_resolve_bookend_spv1_merges_street_and_splat_items_excluding_phase_b() {
+        let tmp_dir = std::env::temp_dir().join("splat_render_bookend_merge_test");
+        let obj_dir = tmp_dir.join("objects");
+        let autosave_dir = tmp_dir.join("autosave");
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&obj_dir).unwrap();
+        fs::create_dir_all(&autosave_dir).unwrap();
+
+        write_test_ply_count(2, 4.0, &tmp_dir.join("street.ply"));
+        write_test_ply_count(3, 5.0, &obj_dir.join("obj_splat.ply"));
+        write_test_ply_count(7, 6.0, &obj_dir.join("obj_mesh.ply"));
+        write_test_ply_count(6, 4.5, &tmp_dir.join("phase_b.ply"));
+        write_test_spv1(4, 4.0, &autosave_dir.join("scene.spv1"));
+
+        fs::write(
+            tmp_dir.join("effects.json"),
+            r#"{
+                "water": {
+                    "enabled": true,
+                    "preset": "waterfall_cascade",
+                    "phase_b_ply": "phase_b.ply"
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let manifest_path = tmp_dir.join("scene.json");
+        fs::write(
+            &manifest_path,
+            r#"{
+                "schema_version": 1,
+                "street_rev": 1,
+                "street_ply": "street.ply",
+                "objects": [
+                    {
+                        "id": "obj_splat",
+                        "label": "tree",
+                        "splat_file": "objects/obj_splat.ply",
+                        "depth_m": 5.0,
+                        "display": "splat"
+                    },
+                    {
+                        "id": "obj_mesh",
+                        "label": "sign",
+                        "splat_file": "objects/obj_mesh.ply",
+                        "depth_m": 6.0,
+                        "display": "mesh",
+                        "cutout_applied": false
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let (device, queue) = create_headless_device().expect("headless device");
+        let mut hybrid = HybridRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        hybrid
+            .load_scene_json(&device, &queue, &manifest_path)
+            .expect("load normal merge scene");
+
+        assert!(hybrid.has_phase_b_loaded());
+
+        // Normal scene merges street (2) + ObjectDisplayMode::Splat item (3) = 5,
+        // excluding obj_mesh (Mesh mode) and phase_b_spv1 (6 splats).
+        let merged = hybrid
+            .resolve_bookend_spv1(Some(&autosave_dir))
+            .expect("resolve merged bookend");
+        assert_eq!(merged.count, 5);
+
+        // When street_spv1, splat items, and fused.ply are absent, falls back to autosave_dir/scene.spv1 (4).
+        let empty_manifest_path = tmp_dir.join("empty_scene.json");
+        fs::write(&empty_manifest_path, r#"{"schema_version": 1}"#).unwrap();
+        hybrid
+            .load_scene_json(&device, &queue, &empty_manifest_path)
+            .expect("load empty scene");
+        assert!(hybrid.resolve_bookend_spv1(None).is_none());
+        let autosave_fallback = hybrid
+            .resolve_bookend_spv1(Some(&autosave_dir))
+            .expect("fallback to autosave scene.spv1");
+        assert_eq!(autosave_fallback.count, 4);
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }
