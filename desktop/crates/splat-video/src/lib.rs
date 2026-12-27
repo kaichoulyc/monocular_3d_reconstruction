@@ -14,10 +14,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use splat_core::{RgbImage, Spv1Scene, CANONICAL_STAGE_DEPTH_M};
+use splat_core::{RgbImage, Spv1Scene};
 use splat_render::{
     cv_to_gltf_pos, gltf_to_cv_pos, max_tilt_angle, CameraMotionData, CameraPose, CameraState,
-    HybridRenderer, PointCloudFrameParams, PointCloudPreset, PointCloudRenderer, SplatRenderer,
+    HybridRenderer, PointCloudPreset, SplatMorphFrameParams, SplatMorphRenderer, SplatRenderer,
 };
 
 fn cv_to_gltf_pose(pose: CameraPose) -> CameraPose {
@@ -642,11 +642,52 @@ pub fn export_camera_path_mp4(
     Ok(())
 }
 
-/// Optional MoGe-3/MoGe-2 point-cloud renderer and style config for Path 1 Hybrid bookends.
+/// Optional 3DGS morph renderer and style config for Path 1 Hybrid bookends.
 pub struct HybridPointCloudBookend<'a> {
-    pub renderer: &'a mut PointCloudRenderer,
+    pub renderer: &'a mut SplatMorphRenderer,
     pub preset: &'a PointCloudPreset,
     pub continuous_leak: bool,
+}
+
+/// Build [`SplatMorphFrameParams`] for Path 1 Hybrid 3DGS bookends (Option 1 Living Edge Leak).
+///
+/// When `continuous_leak` is `true`, `endpoint_lock_override` is `Some(false)` and
+/// `bookend_intensity` ramps smoothly with `pc_weight.clamp(0.0, 1.0)`.
+/// When `continuous_leak` is `false`, `endpoint_lock_override` is `Some(true)` and
+/// `bookend_intensity` is `0.0` for razor-sharp resting parity.
+pub fn compute_path1_bookend_frame_params(
+    t_sec: f32,
+    total_s: f32,
+    pc_weight: f32,
+    continuous_leak: bool,
+) -> SplatMorphFrameParams {
+    let safe_time_s = if t_sec.is_finite() {
+        t_sec.max(0.0)
+    } else {
+        0.0
+    };
+    let safe_loop_s = if total_s.is_finite() {
+        total_s.max(0.5)
+    } else {
+        0.5
+    };
+    let safe_weight = if pc_weight.is_finite() {
+        pc_weight.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let (endpoint_lock_override, bookend_intensity) = if continuous_leak {
+        (Some(false), safe_weight)
+    } else {
+        (Some(true), 0.0)
+    };
+    SplatMorphFrameParams {
+        progress: 0.0,
+        time_s: safe_time_s,
+        loop_duration_s: safe_loop_s,
+        endpoint_lock_override,
+        bookend_intensity,
+    }
 }
 
 fn composite_bookend_layers_rgba(
@@ -722,11 +763,12 @@ pub fn export_hybrid_mp4(
     )
 }
 
-/// Export an animated Hybrid 3D scene with optional Photo and MoGe-3/MoGe-2 Point-Cloud bookends.
+/// Export an animated Hybrid 3D scene with optional Photo and 3DGS Living-Edge-Leak bookends.
 ///
-/// When `bookend` is `Some`, the point-cloud camera FOV is overridden with `hybrid.default_fov_deg`
-/// so projection matches `HybridRenderer` pixel-for-pixel on the cut frame, and non-returning paths
-/// ease cleanly from/to exact Home across active `PointCloud` bookend fade windows.
+/// When `bookend` is `Some`, `bk.renderer` uses `HybridRenderer`'s exact OpenCV `pose` so native
+/// Hybrid coordinates align pixel-for-pixel, and non-returning paths ease cleanly from/to exact Home
+/// across active `PointCloud` bookend fade windows. When no `.glb` meshes or Hybrid FX are active,
+/// the 3DGS bookend renders directly without a crossfade seam.
 #[allow(clippy::too_many_arguments)]
 pub fn export_hybrid_mp4_with_bookends(
     device: &wgpu::Device,
@@ -767,12 +809,8 @@ pub fn export_hybrid_mp4_with_bookends(
     } else {
         home_pose.fov_deg.clamp(5.0, 140.0)
     };
-    let pc_home_pose = CameraPose {
-        position: [0.0, 0.0, 0.0],
-        target: [0.0, 0.0, CANONICAL_STAGE_DEPTH_M],
-        fov_deg: hybrid_fov,
-    };
     let use_bookends = bookend.is_some();
+    let needs_hybrid_crossfade = hybrid.has_active_mesh_or_fx();
     let saved_loop = hybrid.effects.loop_duration_s;
     let saved_time = hybrid.anim_time_s;
     hybrid.effects.loop_duration_s = sampler.timeline.total_duration_s.max(0.5);
@@ -794,54 +832,96 @@ pub fn export_hybrid_mp4_with_bookends(
             }
             let t_sec = sampler.sample_frame_time_sec(frame_idx, total_frames, fps);
             hybrid.anim_time_s = t_sec;
-            let pose = gltf_to_cv_pose(if use_bookends {
+            let mut pose = gltf_to_cv_pose(if use_bookends {
                 sampler.evaluate_at_time_with_home_return(t_sec)
             } else {
                 sampler.evaluate_at_time(t_sec)
             });
-            let mut rgba = hybrid
-                .render_offscreen_rgba(device, queue, &pose, (width, height))
-                .map_err(|e| VideoError::Encode(e.to_string()))?;
+            if use_bookends && !pose.fov_deg.is_finite() {
+                pose.fov_deg = hybrid_fov;
+            }
 
-            if use_bookends {
+            let rgba = if use_bookends {
                 let weights =
                     evaluate_bookend_weights(t_sec, &sampler.timeline, &opts.camera_motion);
-                let pc_rgba = if weights.point_cloud_alpha > 1e-4 {
-                    if let Some(bk) = bookend.as_mut() {
-                        let pc_frame = PointCloudFrameParams {
-                            progress: 0.0,
-                            time_s: t_sec,
-                            loop_duration_s: sampler.timeline.total_duration_s.max(0.5),
-                            endpoint_lock_override: Some(!bk.continuous_leak),
-                        };
-                        Some(
-                            bk.renderer
-                                .render_offscreen_rgba(
-                                    device,
-                                    queue,
-                                    &pc_home_pose,
-                                    (width, height),
-                                    bk.preset,
-                                    &pc_frame,
-                                )
-                                .map_err(|e| VideoError::Encode(e.to_string()))?,
+                if !needs_hybrid_crossfade
+                    && weights.point_cloud_alpha > 1e-4
+                    && weights.photo_alpha < 0.9999
+                {
+                    let bk = bookend
+                        .as_mut()
+                        .expect("bookend must be Some when use_bookends is true");
+                    let pc_frame = compute_path1_bookend_frame_params(
+                        t_sec,
+                        sampler.timeline.total_duration_s,
+                        weights.point_cloud_alpha,
+                        bk.continuous_leak,
+                    );
+                    let mut frame_rgba = bk
+                        .renderer
+                        .render_offscreen_rgba(
+                            device,
+                            queue,
+                            &pose,
+                            (width, height),
+                            bk.preset,
+                            &pc_frame,
                         )
+                        .map_err(|e| VideoError::Encode(e.to_string()))?;
+                    if let Some(ov) = overlay_rgba.as_deref() {
+                        if weights.photo_alpha > 1e-4 {
+                            composite_photo_overlay_rgba(&mut frame_rgba, ov, weights.photo_alpha);
+                        }
+                    }
+                    frame_rgba
+                } else {
+                    let mut frame_rgba = hybrid
+                        .render_offscreen_rgba(device, queue, &pose, (width, height))
+                        .map_err(|e| VideoError::Encode(e.to_string()))?;
+                    let pc_rgba = if weights.point_cloud_alpha > 1e-4 {
+                        if let Some(bk) = bookend.as_mut() {
+                            let pc_frame = compute_path1_bookend_frame_params(
+                                t_sec,
+                                sampler.timeline.total_duration_s,
+                                weights.point_cloud_alpha,
+                                bk.continuous_leak,
+                            );
+                            Some(
+                                bk.renderer
+                                    .render_offscreen_rgba(
+                                        device,
+                                        queue,
+                                        &pose,
+                                        (width, height),
+                                        bk.preset,
+                                        &pc_frame,
+                                    )
+                                    .map_err(|e| VideoError::Encode(e.to_string()))?,
+                            )
+                        } else {
+                            None
+                        }
                     } else {
                         None
-                    }
-                } else {
-                    None
-                };
-                composite_bookend_layers_rgba(
-                    &mut rgba,
-                    pc_rgba.as_deref(),
-                    overlay_rgba.as_deref(),
-                    weights,
-                );
-            } else if let Some(ov) = &overlay_rgba {
-                let alpha = sampler.overlay_opacity_at_time(t_sec);
-                composite_photo_overlay_rgba(&mut rgba, ov, alpha);
-            }
+                    };
+                    composite_bookend_layers_rgba(
+                        &mut frame_rgba,
+                        pc_rgba.as_deref(),
+                        overlay_rgba.as_deref(),
+                        weights,
+                    );
+                    frame_rgba
+                }
+            } else {
+                let mut frame_rgba = hybrid
+                    .render_offscreen_rgba(device, queue, &pose, (width, height))
+                    .map_err(|e| VideoError::Encode(e.to_string()))?;
+                if let Some(ov) = &overlay_rgba {
+                    let alpha = sampler.overlay_opacity_at_time(t_sec);
+                    composite_photo_overlay_rgba(&mut frame_rgba, ov, alpha);
+                }
+                frame_rgba
+            };
 
             if cancel.load(Ordering::Relaxed) {
                 return Err(VideoError::Cancelled);
@@ -928,5 +1008,163 @@ mod tests {
             compute_target_bitrate(3840, 2160, 60, VideoQuality::Master),
             120_000_000
         );
+    }
+
+    #[test]
+    fn test_path1_bookend_frame_params_option1_living_leak_ramp() {
+        let leak_mid = compute_path1_bookend_frame_params(0.75, 6.0, 0.42, true);
+        assert_eq!(leak_mid.progress, 0.0);
+        assert!((leak_mid.time_s - 0.75).abs() < 1e-6);
+        assert!((leak_mid.loop_duration_s - 6.0).abs() < 1e-6);
+        assert_eq!(leak_mid.endpoint_lock_override, Some(false));
+        assert!((leak_mid.bookend_intensity - 0.42).abs() < 1e-6);
+
+        let leak_clamped_hi = compute_path1_bookend_frame_params(0.5, 4.0, 1.8, true);
+        assert_eq!(leak_clamped_hi.endpoint_lock_override, Some(false));
+        assert!((leak_clamped_hi.bookend_intensity - 1.0).abs() < 1e-6);
+
+        let leak_clamped_lo = compute_path1_bookend_frame_params(0.5, 4.0, -0.3, true);
+        assert_eq!(leak_clamped_lo.endpoint_lock_override, Some(false));
+        assert_eq!(leak_clamped_lo.bookend_intensity, 0.0);
+
+        let resting = compute_path1_bookend_frame_params(1.2, 5.0, 0.85, false);
+        assert_eq!(resting.progress, 0.0);
+        assert!((resting.time_s - 1.2).abs() < 1e-6);
+        assert!((resting.loop_duration_s - 5.0).abs() < 1e-6);
+        assert_eq!(resting.endpoint_lock_override, Some(true));
+        assert_eq!(resting.bookend_intensity, 0.0);
+    }
+
+    #[test]
+    fn test_export_hybrid_mp4_with_splat_morph_bookends_succeeds() {
+        use splat_core::{import_ply_bytes_to_spv1, PairedSplatScenes};
+        use splat_render::{
+            create_headless_device, HybridViewMode, IntroTransitionMode, OutroTransitionMode,
+            OverlayTransitionData,
+        };
+
+        let header = "ply\n\
+            format binary_little_endian 1.0\n\
+            element vertex 1\n\
+            property float x\n\
+            property float y\n\
+            property float z\n\
+            property float f_dc_0\n\
+            property float f_dc_1\n\
+            property float f_dc_2\n\
+            property float opacity\n\
+            property float scale_0\n\
+            property float scale_1\n\
+            property float scale_2\n\
+            property float rot_0\n\
+            property float rot_1\n\
+            property float rot_2\n\
+            property float rot_3\n\
+            end_header\n";
+        let mut ply_bytes = Vec::from(header.as_bytes());
+        let vals = [
+            0.0_f32, 0.0, 4.0, 1.0, 0.2, 0.2, 2.5, -2.0, -2.0, -2.0, 1.0, 0.0, 0.0, 0.0,
+        ];
+        for v in vals {
+            ply_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("splat_video_hybrid_bookend_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        fs::write(tmp_dir.join("street.ply"), &ply_bytes).expect("write street.ply");
+        let manifest_path = tmp_dir.join("scene.json");
+        fs::write(
+            &manifest_path,
+            r#"{
+                "image_hw": [96, 128],
+                "focal_px": 128.0,
+                "street_ply": "street.ply",
+                "objects": []
+            }"#,
+        )
+        .expect("write scene.json");
+
+        let (device, queue) = create_headless_device().expect("headless wgpu device");
+        let mut hybrid = HybridRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        hybrid.view_mode = HybridViewMode::Hybrid;
+        hybrid
+            .load_scene_json(&device, &queue, &manifest_path)
+            .expect("load scene json");
+        assert!(!hybrid.has_active_mesh_or_fx());
+
+        let mut spv = import_ply_bytes_to_spv1(&ply_bytes, 64).expect("import ply");
+        spv.apply_camera_metadata(Some(128), Some(96), Some(128.0), None);
+        let paired = PairedSplatScenes::from_native_single(&spv, 64).expect("pair native single");
+        let mut bookend_renderer =
+            SplatMorphRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        bookend_renderer.upload_pair(&device, &queue, &paired);
+
+        let preset = PointCloudPreset::default();
+        let mut opts = ExportVideoOptions {
+            duration_sec: 1,
+            max_edge: 128,
+            fps: 4,
+            quality: VideoQuality::Standard,
+            ..Default::default()
+        };
+        opts.camera_motion.overlay_transition = OverlayTransitionData {
+            intro_mode: Some(IntroTransitionMode::PointCloud),
+            outro_mode: Some(OutroTransitionMode::PointCloud),
+            intro_s: 0.4,
+            outro_s: 0.4,
+            point_cloud_continuous_leak: true,
+            ..Default::default()
+        };
+
+        let out_direct = tmp_dir.join("direct_bookend.mp4");
+        let cancel = AtomicBool::new(false);
+        let home_pose = hybrid.home_camera_pose();
+        export_hybrid_mp4_with_bookends(
+            &device,
+            &queue,
+            &mut hybrid,
+            home_pose,
+            &out_direct,
+            &opts,
+            Some(HybridPointCloudBookend {
+                renderer: &mut bookend_renderer,
+                preset: &preset,
+                continuous_leak: true,
+            }),
+            &|_done, _total| {},
+            &cancel,
+        )
+        .expect("direct bookend export should succeed");
+        let bytes_direct = fs::read(&out_direct).expect("read direct mp4");
+        assert!(bytes_direct.len() > 512);
+        assert_eq!(&bytes_direct[4..8], b"ftyp");
+
+        // Enable water FX so needs_hybrid_crossfade == true and verify blended bookend path too.
+        hybrid.effects.water.enabled = true;
+        assert!(hybrid.has_active_mesh_or_fx());
+        let out_crossfade = tmp_dir.join("crossfade_bookend.mp4");
+        export_hybrid_mp4_with_bookends(
+            &device,
+            &queue,
+            &mut hybrid,
+            home_pose,
+            &out_crossfade,
+            &opts,
+            Some(HybridPointCloudBookend {
+                renderer: &mut bookend_renderer,
+                preset: &preset,
+                continuous_leak: false,
+            }),
+            &|_done, _total| {},
+            &cancel,
+        )
+        .expect("crossfade bookend export should succeed");
+        let bytes_crossfade = fs::read(&out_crossfade).expect("read crossfade mp4");
+        assert!(bytes_crossfade.len() > 512);
+        assert_eq!(&bytes_crossfade[4..8], b"ftyp");
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

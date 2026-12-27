@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use splat_core::CANONICAL_STAGE_DEPTH_M;
-use splat_render::{CameraPose, PointCloudFrameParams, PointCloudPreset, PointCloudRenderer};
+use splat_render::{CameraPose, PointCloudPreset, SplatMorphFrameParams, SplatMorphRenderer};
 
 use crate::camera_path::smootherstep;
 use crate::orbit::resolve_export_dimensions;
@@ -135,7 +135,7 @@ pub fn evaluate_transition_camera_pose(
 pub fn export_point_cloud_mp4(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    renderer: &mut PointCloudRenderer,
+    renderer: &mut SplatMorphRenderer,
     dims_a: (u32, u32),
     dims_b: Option<(u32, u32)>,
     fov_a: f32,
@@ -190,11 +190,12 @@ pub fn export_point_cloud_mp4(
                 effective_fov_b,
                 opts.preset.camera_arc_deg,
             );
-            let frame = PointCloudFrameParams {
+            let frame = SplatMorphFrameParams {
                 progress,
                 time_s: t_sec,
                 loop_duration_s: total_s.max(0.5),
                 endpoint_lock_override: None,
+                bookend_intensity: 1.0,
             };
             let rgba = renderer
                 .render_offscreen_rgba(device, queue, &pose, (width, height), &opts.preset, &frame)
@@ -306,5 +307,101 @@ mod tests {
             ),
             (1080, 1080)
         );
+    }
+
+    #[test]
+    fn test_export_point_cloud_mp4_with_splat_morph_renderer_produces_valid_mp4() {
+        use splat_core::{
+            import_ply_bytes_to_spv1, normalize_spv1_for_morph, pair_spv1_scenes, PairingStrategy,
+            SplatMorphTarget,
+        };
+        use splat_render::{create_headless_device, SplatMorphRenderer};
+
+        let make_ply = |x: f32, r: f32, g: f32, b: f32| {
+            let header = "ply\n\
+                format binary_little_endian 1.0\n\
+                element vertex 1\n\
+                property float x\n\
+                property float y\n\
+                property float z\n\
+                property float f_dc_0\n\
+                property float f_dc_1\n\
+                property float f_dc_2\n\
+                property float opacity\n\
+                property float scale_0\n\
+                property float scale_1\n\
+                property float scale_2\n\
+                property float rot_0\n\
+                property float rot_1\n\
+                property float rot_2\n\
+                property float rot_3\n\
+                end_header\n";
+            let mut bytes = Vec::from(header.as_bytes());
+            let vals = [
+                x, 0.0, 2.5, r, g, b, 2.5, -2.0, -2.0, -2.0, 1.0, 0.0, 0.0, 0.0,
+            ];
+            for v in vals {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            let mut spv = import_ply_bytes_to_spv1(&bytes, 64).expect("import ply");
+            spv.apply_camera_metadata(Some(128), Some(96), Some(128.0), None);
+            spv
+        };
+
+        let norm_a = normalize_spv1_for_morph(&make_ply(-0.2, 1.0, 0.2, 0.2)).expect("norm a");
+        let norm_b = normalize_spv1_for_morph(&make_ply(0.2, 0.2, 0.6, 1.0)).expect("norm b");
+        let paired = pair_spv1_scenes(
+            &norm_a,
+            &SplatMorphTarget::Scene(norm_b),
+            PairingStrategy::SpatialGrid,
+            64,
+        )
+        .expect("pair scenes");
+
+        let (device, queue) = create_headless_device().expect("headless wgpu device");
+        let mut renderer = SplatMorphRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        renderer.upload_pair(&device, &queue, &paired);
+
+        let out_dir =
+            std::env::temp_dir().join(format!("splat_video_morph_export_{}", std::process::id()));
+        let _ = fs::create_dir_all(&out_dir);
+        let out_path = out_dir.join("morph_test.mp4");
+        let _ = fs::remove_file(&out_path);
+
+        let opts = PointCloudExportOptions {
+            duration_s: 0.5,
+            start_hold_s: 0.0,
+            end_hold_s: 0.0,
+            fps: 8,
+            max_edge: 128,
+            quality: VideoQuality::Standard,
+            aspect_mode: PointCloudAspectMode::MatchA,
+            ..Default::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let frame_calls = std::sync::atomic::AtomicU32::new(0);
+        export_point_cloud_mp4(
+            &device,
+            &queue,
+            &mut renderer,
+            (paired.width_a, paired.height_a),
+            Some((paired.width_b, paired.height_b)),
+            45.0,
+            45.0,
+            &out_path,
+            &opts,
+            &|_done, _total| {
+                frame_calls.fetch_add(1, Ordering::Relaxed);
+            },
+            &cancel,
+        )
+        .expect("export_point_cloud_mp4 should succeed");
+
+        let bytes = fs::read(&out_path).expect("read exported mp4");
+        assert!(bytes.len() > 512, "mp4 too small: {} bytes", bytes.len());
+        assert_eq!(&bytes[4..8], b"ftyp");
+        assert_eq!(frame_calls.load(Ordering::Relaxed), 4);
+
+        let _ = fs::remove_dir_all(&out_dir);
     }
 }
