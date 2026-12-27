@@ -82,6 +82,27 @@ describe("FinaleTimeline", () => {
     expect(state.bgHex.toLowerCase()).toBe("#08080a");
   });
 
+  it("holds clouds anchored with container faded during Beat 1 before hurricane spiral", () => {
+    const mergeStart =
+      DEFAULT_FINALE_DURATIONS.holdFullSec +
+      DEFAULT_FINALE_DURATIONS.collapseToContainerSec +
+      DEFAULT_FINALE_DURATIONS.containerHoldSec;
+    const mergeDur = DEFAULT_FINALE_DURATIONS.mergeToPinSec;
+
+    const beat1 = evaluateFinaleState(
+      mergeStart + mergeDur * 0.17,
+      DEFAULT_FINALE_DURATIONS,
+      { startGlobeDistance: 2.65, endGlobeDistance: 3.55 },
+    );
+    expect(beat1.phase).toBe("merge_to_pin");
+    expect(beat1.containerVisible).toBe(true);
+    expect(beat1.containerOpacity).toBe(0);
+    expect(beat1.mergeProgress).toBe(0);
+    expect(beat1.globeDistance).toBeCloseTo(2.65, 6);
+    expect(beat1.containerAnchorDistance).toBeCloseTo(2.65, 6);
+    expect(beat1.impactRippleActive).toBe(false);
+  });
+
   it("ramps mergeProgress monotonically 0 -> 1 and triggers impact ripple at convergence", () => {
     const mergeStart =
       DEFAULT_FINALE_DURATIONS.holdFullSec +
@@ -89,7 +110,7 @@ describe("FinaleTimeline", () => {
       DEFAULT_FINALE_DURATIONS.containerHoldSec;
     const mergeDur = DEFAULT_FINALE_DURATIONS.mergeToPinSec;
 
-    const samples = [0, 0.25, 0.5, 0.75, 0.91, 0.93, 0.999].map((f) =>
+    const samples = [0.2, 0.4, 0.6, 0.8, 0.93, 0.95, 0.999].map((f) =>
       evaluateFinaleState(mergeStart + mergeDur * f, DEFAULT_FINALE_DURATIONS),
     );
 

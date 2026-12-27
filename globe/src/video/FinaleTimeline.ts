@@ -32,6 +32,9 @@ export const DEFAULT_FINALE_DURATIONS: FinaleDurations = {
 };
 
 export const FINALE_IMPACT_RIPPLE_THRESHOLD = 0.92;
+export const FINALE_CONTAINER_FADE_END_FRAC = 0.15;
+export const FINALE_HURRICANE_START_FRAC = 0.2;
+export const FINALE_PULLBACK_START_FRAC = 0.34;
 
 const BLACK_RGB: readonly [number, number, number] = [0x00, 0x00, 0x00];
 const GLOBE_BG_RGB: readonly [number, number, number] = GLOBE_THEME.bgGlobeRgb;
@@ -265,7 +268,11 @@ export function evaluateFinaleState(
 
   if (t < t3) {
     const u = clamp01((t - t2) / Math.max(merge, 1e-6));
-    const distAlpha = smoothstep(0.1, 1, u);
+    const containerOpacity = 1 - smoothstep(0, FINALE_CONTAINER_FADE_END_FRAC, u);
+    const mergeProgress = clamp01(
+      (u - FINALE_HURRICANE_START_FRAC) / (1 - FINALE_HURRICANE_START_FRAC),
+    );
+    const distAlpha = smoothstep(FINALE_PULLBACK_START_FRAC, 1, u);
     const globeDistance = startDist + (endDist - startDist) * distAlpha;
     return {
       ...shared,
@@ -275,17 +282,18 @@ export function evaluateFinaleState(
       bgHex: interpolateFinaleBgHex(1),
       earthVisible: true,
       earthFrozen: false,
-      earthDimFactor: CONTAINER_EARTH_DIM * (1 - smoothstep(0, 0.25, u)),
+      earthDimFactor: CONTAINER_EARTH_DIM * (1 - smoothstep(0, 0.28, u)),
       globeRotLonDeg: targetLon,
       globeDistance,
+      containerAnchorDistance: startDist,
       showBeacons: false,
       containerVisible: true,
-      containerOpacity: 1 - smoothstep(0, 0.18, u),
-      mergeProgress: u,
+      containerOpacity,
+      mergeProgress,
       collapseProgress: 0,
       fullVisible: false,
       fullOpacity: 0,
-      impactRippleActive: u >= FINALE_IMPACT_RIPPLE_THRESHOLD,
+      impactRippleActive: mergeProgress >= FINALE_IMPACT_RIPPLE_THRESHOLD,
     };
   }
 

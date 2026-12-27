@@ -1,6 +1,6 @@
 # Standing Decisions
 
-Verified against: `430ed8b`
+Verified against: `0909542` + two-beat unified hurricane spiral close (`point_cloud_globe_animation`)
 
 1. **Pure MoGe-2 + Self-Contained Gaussian Math (`Splat Studio`)**:
    - All Apple ML-SHARP checkpoints/sources (`third_party/ml-sharp/`), RK3588/RKNN NPU tooling (`tools/`, `rknn*.py`, `Dockerfile.compiler`, `run.sh`), and `push_bg_behind` ("move background to back") options were removed.
@@ -155,7 +155,7 @@ Verified against: `430ed8b`
 27. **Isolated Static Three.js Point-Cloud Globe & Offline Packer CLI (`32d9337`..`8ecdd22`)**:
     - **Decision:** Keep the interactive 3D point-cloud globe showcase strictly isolated in `globe/` (static Vite + TypeScript + Three.js + GLSL) and `splat_studio/globe_export/` (offline Python CLI) without touching `desktop/` or reviving the retired `frontend/`/`web/` Studio UIs.
     - **Formats & Caching:** Define compact `GLP1` v1 (56B header + 12B quantized point) for web delivery, share `MGP1` v1 (64B header + 20B OpenCV metric point) extraction and cache format with `splat_studio/point_cloud.py`, `.pack_state.json` invalidation on LOD/`max_edge` changes, and committed `EDOT` v1 (`earth_dots.bin`, 35,000 Natural Earth 110m dots generated offline from `world-atlas` + `topojson-client`).
-    - **Runtime & Video Export:** Use `BASE_URL`-relative paths (`base: "./"`), centralized **Obsidian & Warm Amber** palette (`globe/src/scene/theme.ts`), comfortable globe framing (`DEFAULT_GLOBE_DISTANCE = 3.7`, `MAX_GLOBE_DISTANCE = 4.6`), in-scene WebGL rounded backdrop (`renderOrder = 15`) behind mini clouds (`renderOrder = 20`) with transparent interior DOM frame and zero live CSS `backdrop-filter` over WebGL, compact orbital merge (`2.1s`), paused `earthTimeSec` clock + pooled beacon SVG/DOM nodes, LRU `3` full clouds, reserved `photo.hybrid`, and hidden `?director=1` deterministic WebCodecs H.264 + `mp4-muxer` (WebM fallback) export gated behind `import.meta.env.VITE_ENABLE_DIRECTOR !== "false"`. Canvas-only capture explicitly excludes DOM overlays (pills/titles).
+    - **Runtime & Video Export:** Use `BASE_URL`-relative paths (`base: "./"`), centralized **Obsidian & Warm Amber** palette (`globe/src/scene/theme.ts`), comfortable globe framing (`DEFAULT_GLOBE_DISTANCE = 3.7`, `MAX_GLOBE_DISTANCE = 4.6`), in-scene WebGL rounded backdrop (`renderOrder = 15`) behind mini clouds (`renderOrder = 20`) with transparent interior DOM frame and zero live CSS `backdrop-filter` over WebGL, two-beat unified hurricane spiral close (`2.3s`, container fade `0..0.15`, world-space locked clouds, hurricane `0.20..1.00`, delayed pullback `0.34..1.00`), paused `earthTimeSec` clock + pooled beacon SVG/DOM nodes, LRU `3` full clouds, reserved `photo.hybrid`, and hidden `?director=1` deterministic WebCodecs H.264 + `mp4-muxer` (WebM fallback) export gated behind `import.meta.env.VITE_ENABLE_DIRECTOR !== "false"`. Canvas-only capture explicitly excludes DOM overlays (pills/titles).
 
 ## 3DGS-Always Transitions, Seamless Hybrid Bookends & DaVinci-Ready MP4 Export
 

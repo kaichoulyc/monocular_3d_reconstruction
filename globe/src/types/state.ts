@@ -53,6 +53,7 @@ export interface SceneEvalState {
   globeRotLatDeg: number;
   globeRotLonDeg: number;
   globeDistance: number;
+  containerAnchorDistance?: number;
   showArcs: boolean;
   showBeacons: boolean;
   containerVisible: boolean;

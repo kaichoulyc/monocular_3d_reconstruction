@@ -2,7 +2,9 @@ import * as THREE from "three";
 import { describe, expect, it } from "vitest";
 import {
   CONTAINER_CLOSE_DURATION_SEC,
+  CONTAINER_CLOSE_FADE_END_FRAC,
   getFullCloudKey,
+  HURRICANE_START_FRAC,
   TransitionController,
 } from "../src/scene/GlobeApp";
 import type { ClusterMarker } from "../src/scene/Clustering";
@@ -119,32 +121,40 @@ describe("TransitionController", () => {
     expect(settled.fullVisible).toBe(false);
   });
 
-  it("closes Level 2 with orbital merge, unfreezes globe, and fires ripple once", () => {
+  it("closes Level 2 in two beats (fade container, hold clouds, hurricane spiral) and fires ripple once", () => {
+    expect(CONTAINER_CLOSE_FADE_END_FRAC).toBeLessThan(HURRICANE_START_FRAC);
     const controller = new TransitionController();
     controller.openPlace("kyoto-gion");
     controller.step(1.0);
 
     expect(controller.closeContainer()).toBe(true);
-    const early = controller.step(0.5);
-    expect(early.snapshot.phase).toBe("closing_container");
-    expect(early.snapshot.earthFrozen).toBe(false);
+    // Beat 1: container border/backdrop fully gone while mini clouds remain in place.
+    const beat1 = controller.step(CONTAINER_CLOSE_DURATION_SEC * 0.17);
+    expect(beat1.snapshot.phase).toBe("closing_container");
+    expect(beat1.snapshot.earthFrozen).toBe(false);
+    expect(beat1.snapshot.containerVisible).toBe(true);
+    expect(beat1.snapshot.containerOpacity).toBe(0);
+    expect(beat1.snapshot.mergeProgress).toBe(0);
+    expect(beat1.impactRipplePlaceId).toBeNull();
+
+    // Beat 2: hurricane spiral begins from anchored positions.
+    const early = controller.step(CONTAINER_CLOSE_DURATION_SEC * 0.23);
     expect(early.snapshot.mergeProgress).toBeGreaterThan(0);
     expect(early.snapshot.mergeProgress).toBeLessThan(0.92);
     expect(early.impactRipplePlaceId).toBeNull();
 
-    // Advance just before impact threshold (CONTAINER_CLOSE_DURATION_SEC * 0.92).
-    const preTarget = CONTAINER_CLOSE_DURATION_SEC * 0.9;
-    const preImpact = controller.step(preTarget - 0.5);
+    // Advance just before impact threshold (mergeProgress = 0.90 < 0.92).
+    const preImpact = controller.step(CONTAINER_CLOSE_DURATION_SEC * 0.52);
     expect(preImpact.snapshot.mergeProgress).toBeLessThan(0.92);
     expect(preImpact.impactRipplePlaceId).toBeNull();
 
-    // Cross >= 0.92 threshold: ripple fires once with active place id.
-    const impact = controller.step(CONTAINER_CLOSE_DURATION_SEC * 0.05);
+    // Cross >= 0.92 threshold (mergeProgress = 0.9375): ripple fires once.
+    const impact = controller.step(CONTAINER_CLOSE_DURATION_SEC * 0.03);
     expect(impact.snapshot.mergeProgress).toBeGreaterThanOrEqual(0.92);
     expect(impact.impactRipplePlaceId).toBe("kyoto-gion");
 
     // Subsequent step still in closing_container must not double-fire.
-    const postImpact = controller.step(0.02);
+    const postImpact = controller.step(CONTAINER_CLOSE_DURATION_SEC * 0.02);
     expect(postImpact.impactRipplePlaceId).toBeNull();
 
     // Finish closing back to globe.

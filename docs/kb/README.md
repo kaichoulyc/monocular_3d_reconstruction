@@ -1,6 +1,6 @@
 # System Knowledge Base
 
-Verified against: `b558135`
+Verified against: `0909542` + two-beat unified hurricane spiral close (`point_cloud_globe_animation`)
 
 This knowledge base documents the architecture, tooling, standing decisions, and verified run history for **Splat Studio**, tracked in [`kaichoulyc/monocular_gausian_splatting`](https://github.com/kaichoulyc/monocular_gausian_splatting).
 

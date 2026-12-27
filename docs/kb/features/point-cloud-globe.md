@@ -1,6 +1,6 @@
 # Interactive 3D Point-Cloud Globe Web App & Packer CLI
 
-Verified against: `b61f9e2` + UX/visual/perf polish (Obsidian & Warm Amber theme, distance `3.7`/`4.6`, WebGL container backdrop, compact merge swirl, DOM/SVG pooling)
+Verified against: `832944d` + two-beat unified hurricane spiral close animation
 
 ## Purpose
 
@@ -16,7 +16,9 @@ The app implements a deterministic 3-level state machine (`TransitionController`
 2. **Level 2 — Hybrid Location Container (`container`):**
    - Clicking a place pauses/dims the Earth background (`earthFrozen = true`, `earthDimFactor = 0.35`, hiding globe beacons, freezing the dedicated `earthTimeSec` clock so ripples/shimmer resume seamlessly without jumping forward) and opens a location container holding **1–12** photo mini point clouds (`8,000` pts default real, `2,000` `--demo`) arranged in an adaptive grid inside a single merged `BufferGeometry` (`ContainerLayer.ts`).
    - The dark rounded obsidian backdrop plane (`#0e0c0a`, `renderOrder = 15`) is rendered in **WebGL behind the mini clouds** (`renderOrder = 20`) using shared `computeContainerFrameRect` bounds, while the HTML overlay frame stays interior-transparent (`background: transparent; backdrop-filter: none;`) with only the amber hairline border, title/close button, and invisible cell hover targets so the 3D mini clouds render crisply in front with zero compositor blur stalls.
-   - Closing triggers a compact **orbital swirl → pin collapse shader** (`CONTAINER_CLOSE_DURATION_SEC = 2.1s`): particles peel outward into a tight swirling funnel (`ringRadius 0.06..0.17`, `liftHeight 0.06..0.19`) just above the globe surface, converge onto the exact world-space location pin as the camera smoothly pulls back (`>= 3.35`), and fire a warm-amber impact ripple once `mergeProgress >= 0.92`.
+   - Closing uses a **two-beat unified hurricane spiral** (`CONTAINER_CLOSE_DURATION_SEC = 2.3s`):
+     - **Beat 1 (`0..0.20`):** The container border, header, and WebGL obsidian backdrop fade out completely by `0.15` (`CONTAINER_CLOSE_FADE_END_FRAC`) while the camera holds still and all mini clouds stay anchored in their exact 3D world positions.
+     - **Beat 2 (`0.20..1.00`, `HURRICANE_START_FRAC`):** Right from those locked positions (zero outward jump and zero lift toward the camera), the whole grid spins together around the pin (`2.2..3.1` accelerating turns) with slight radial shear delay so outer edges trail into curved spiral arms. Radius and depth contract monotonically downward onto the globe surface as colors warm from photo RGB into champagne/amber (`#f7d399` → `#e0a458`), triggering the amber impact ripple at `mergeProgress >= 0.92`. Camera pullback waits until `0.34` (`CLOSE_CAMERA_PULLBACK_START_FRAC`) while clouds stay locked in 3D world space (and Director mode carries `containerAnchorDistance` for parity).
 3. **Level 3 — Full 3D Point Cloud (`full`):**
    - Selecting a tile fades/pauses the container and opens the high-detail full cloud (`FullCloudLayer.ts`, `250,000` pts default real, `12,000` `--demo`) with Home camera at `(0, 0, 0)` looking down `-Z` and vertical FOV `fov_y = 2 * atan((height / 2) / focal_px)`.
    - Keeps at most **3** parsed full clouds resident in CPU memory via `FullCloudLruCache` (`FULL_CLOUD_CACHE_LIMIT = 3`), keyed by `photo.full_cloud` (unique per place, avoiding `photo.id` collisions across places) alongside `fullCloudInflight` and `loadedFullCloudKey`. GPU `BufferGeometry` disposal happens when `FullCloudLayer.setCloud` replaces the active cloud.

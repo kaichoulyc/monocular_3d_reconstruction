@@ -29,7 +29,10 @@ import { GLOBE_RADIUS, latLonToVec3, normalizeLonDeg } from "./geo";
 import { GLOBE_THEME } from "./theme";
 
 export const CONTAINER_OPEN_DURATION_SEC = 0.9;
-export const CONTAINER_CLOSE_DURATION_SEC = 2.1;
+export const CONTAINER_CLOSE_DURATION_SEC = 2.3;
+export const CONTAINER_CLOSE_FADE_END_FRAC = 0.15;
+export const HURRICANE_START_FRAC = 0.2;
+export const CLOSE_CAMERA_PULLBACK_START_FRAC = 0.34;
 export const FULL_OPEN_DURATION_SEC = 1.0;
 export const FULL_CLOSE_DURATION_SEC = 0.9;
 export const CONTAINER_EARTH_DIM = 0.35;
@@ -78,6 +81,12 @@ function clamp01(value: number): number {
 function smoothstep(edge0: number, edge1: number, x: number): number {
   const t = clamp01((x - edge0) / Math.max(edge1 - edge0, 1e-6));
   return t * t * (3 - 2 * t);
+}
+
+function computeHurricaneMergeProgress(closeFrac: number): number {
+  return clamp01(
+    (closeFrac - HURRICANE_START_FRAC) / (1 - HURRICANE_START_FRAC),
+  );
 }
 
 function lerpAngleDeg(from: number, to: number, alpha: number): number {
@@ -230,11 +239,11 @@ export class TransitionController {
           level: "globe",
           phaseProgress: t,
           earthFrozen: false,
-          earthDimFactor: CONTAINER_EARTH_DIM * (1 - smoothstep(0, 0.25, t)),
+          earthDimFactor: CONTAINER_EARTH_DIM * (1 - smoothstep(0, 0.28, t)),
           containerVisible: true,
           containerOpenProgress: 1,
-          containerOpacity: 1 - smoothstep(0, 0.18, t),
-          mergeProgress: t,
+          containerOpacity: 1 - smoothstep(0, CONTAINER_CLOSE_FADE_END_FRAC, t),
+          mergeProgress: computeHurricaneMergeProgress(t),
           showBeacons: false,
         };
       }
@@ -300,9 +309,8 @@ export class TransitionController {
         return null;
 
       case "closing_container": {
-        const mergeProgress = clamp01(
-          this.phaseElapsedSec / CONTAINER_CLOSE_DURATION_SEC,
-        );
+        const t = clamp01(this.phaseElapsedSec / CONTAINER_CLOSE_DURATION_SEC);
+        const mergeProgress = computeHurricaneMergeProgress(t);
         let ripplePlaceId: string | null = null;
         if (
           mergeProgress >= IMPACT_RIPPLE_MERGE_THRESHOLD &&
@@ -381,6 +389,7 @@ export class GlobeApp implements DirectorHost {
   private readonly tmpCellCenter = new THREE.Vector3();
   private readonly tmpBgColor = new THREE.Color();
   private readonly tmpRendererSize = new THREE.Vector2();
+  private readonly tmpAnchorCamera = new THREE.PerspectiveCamera();
 
   private rafId: number | null = null;
   private lastFrameMs = 0;
@@ -393,6 +402,7 @@ export class GlobeApp implements DirectorHost {
   private interactivePaused = false;
   private livingShiftEnabled = true;
   private globeTween: GlobeTween | null = null;
+  private pendingCloseTween: GlobeTween | null = null;
 
   private loadedContainerPlaceId: string | null = null;
   private lastGridLayoutSignature = "";
@@ -557,6 +567,7 @@ export class GlobeApp implements DirectorHost {
   }
 
   restoreInteractiveViewport(): void {
+    this.pendingCloseTween = null;
     if (this.directorMutatedScene) {
       this.directorMutatedScene = false;
       this.transitions.resetToGlobe();
@@ -701,7 +712,18 @@ export class GlobeApp implements DirectorHost {
     this.containerLayer.setVisible(showContainerLayer);
 
     if (place && showContainerLayer) {
-      this.containerLayer.setGridLayout(slots, this.cameraRig.camera);
+      let layoutCamera = this.cameraRig.camera;
+      if (
+        state.phase === "merge_to_pin" &&
+        state.containerAnchorDistance !== undefined
+      ) {
+        this.tmpAnchorCamera.copy(this.cameraRig.camera);
+        this.tmpAnchorCamera.position.set(0, 0, state.containerAnchorDistance);
+        this.tmpAnchorCamera.lookAt(0, 0, 0);
+        this.tmpAnchorCamera.updateMatrixWorld(true);
+        layoutCamera = this.tmpAnchorCamera;
+      }
+      this.containerLayer.setGridLayout(slots, layoutCamera);
       this.lastGridLayoutSignature = "";
       this.containerLayer.setHoverIndex(-1, 0, 0);
       this.containerLayer.updateUniforms({
@@ -896,6 +918,18 @@ export class GlobeApp implements DirectorHost {
     }
 
     // Update globe rotation/tween/inertia only while not frozen.
+    if (snapshot.phase === "closing_container") {
+      if (
+        this.pendingCloseTween !== null &&
+        snapshot.phaseProgress >= CLOSE_CAMERA_PULLBACK_START_FRAC
+      ) {
+        this.globeTween = this.pendingCloseTween;
+        this.pendingCloseTween = null;
+      }
+    } else {
+      this.pendingCloseTween = null;
+    }
+
     if (!snapshot.earthFrozen) {
       this.updateGlobeMotion(dtSec, snapshot.phase);
     }
@@ -938,10 +972,15 @@ export class GlobeApp implements DirectorHost {
         );
         this.lastGridLayoutSignature = "";
       }
-      const gridSig = this.computeGridLayoutSignature(activePlace.id);
-      if (gridSig !== this.lastGridLayoutSignature) {
-        this.lastGridLayoutSignature = gridSig;
-        this.containerLayer.setGridLayout(this.activeSlots, this.cameraRig.camera);
+      if (snapshot.phase !== "closing_container") {
+        const gridSig = this.computeGridLayoutSignature(activePlace.id);
+        if (gridSig !== this.lastGridLayoutSignature) {
+          this.lastGridLayoutSignature = gridSig;
+          this.containerLayer.setGridLayout(
+            this.activeSlots,
+            this.cameraRig.camera,
+          );
+        }
       }
       this.containerLayer.updateUniforms({
         timeSec: this.simTimeSec,
@@ -1224,14 +1263,15 @@ export class GlobeApp implements DirectorHost {
     this.containerLoading = false;
     this.lastInteractionTimeSec = this.simTimeSec;
 
+    this.globeTween = null;
     if (activePlace && hasLoadedClouds) {
-      this.globeTween = {
+      this.pendingCloseTween = {
         lat: activePlace.lat,
         lon: activePlace.lon,
-        distance: Math.max(this.cameraRig.getGlobeState().distance, 3.35),
+        distance: Math.max(this.cameraRig.getGlobeState().distance, 3.45),
       };
-    } else if (!hasLoadedClouds) {
-      this.globeTween = null;
+    } else {
+      this.pendingCloseTween = null;
     }
   }
 
@@ -1405,6 +1445,7 @@ export class GlobeApp implements DirectorHost {
       this.isDragging = true;
       this.dragButton = event.button;
       this.globeTween = null;
+      this.pendingCloseTween = null;
       this.lastInteractionTimeSec = this.simTimeSec;
     }
   }
@@ -1471,6 +1512,7 @@ export class GlobeApp implements DirectorHost {
     if (phase === "globe") {
       event.preventDefault();
       this.globeTween = null;
+      this.pendingCloseTween = null;
       this.cameraRig.zoomGlobeBy(event.deltaY);
       this.lastInteractionTimeSec = this.simTimeSec;
     } else if (phase === "full") {

@@ -1,6 +1,6 @@
 # Run History
 
-Verified against: `b558135`
+Verified against: `0909542` + two-beat unified hurricane spiral close (`point_cloud_globe_animation`)
 
 ## `3a2b93f` — Upstream Import
 - Fetched `Hanzo-Huang/sharp-studio-rk3588` (`main`) and reset local `main` onto it.
@@ -912,3 +912,11 @@ Verified against: `b558135`
   - `cargo clippy --manifest-path desktop/Cargo.toml --workspace --all-targets -- -D warnings` — **passed** (`exit 0`, 0 warnings).
   - `cargo test --manifest-path desktop/Cargo.toml --workspace -- --test-threads=1` — **`270 passed, 0 failed, 0 ignored`** (`splat-app`: `50` unit + `52` `mask_canvas`, `splat-bridge`: `13`, `splat-core`: `57`, `splat-render`: `27` unit + `45` `camera_and_offscreen`, `splat-video`: `15` unit + `11` `orbit_and_encode`).
   - `uv run --no-sync pytest tests/test_point_cloud.py -q` — **`13 passed` in `3.79s`** (`exit 0`).
+
+## 2026-12-27 (`0909542`..HEAD) — Two-Beat Unified Hurricane Spiral Close Animation
+- **Changes:**
+  - **Two-beat close timing (`GlobeApp.ts`, `FinaleTimeline.ts`, `state.ts`):** Extended `CONTAINER_CLOSE_DURATION_SEC` to `2.3s` with `CONTAINER_CLOSE_FADE_END_FRAC = 0.15` (container border/header/backdrop fade completely), `HURRICANE_START_FRAC = 0.20` (brief floating beat holding mini clouds in place before vortex motion starts), and `CLOSE_CAMERA_PULLBACK_START_FRAC = 0.34` (gentle pullback deferred until hurricane is underway). Added `containerAnchorDistance` on `SceneEvalState` and locked mini-cloud world layout in both live mode (skipping `setGridLayout` during `closing_container`) and Director mode (`tmpAnchorCamera`).
+  - **Unified hurricane spiral shader (`ContainerLayer.ts`):** Smoothly dampened living shift/breathing as `uMergeProgress` starts (`calmWeight`), eliminated outward ring puff and camera-ward `liftHeight`, and replaced them with monotonic inward contraction (`pow(safeT, 1.65)`), accelerating hurricane rotation (`2.2..3.1` turns, `pow(safeT, 1.85)`) with smooth radial shear delay (`rNorm * 0.14 + aSeed * 0.04`), subtle coherent wind drift (`0.014`), downward funnel to the globe surface (`pow(safeT, 1.35)`), reduced `flightBoost` (`0.25`), and photo → champagne → amber-gold ignition into the pin ripple (`mergeProgress >= 0.92`).
+  - **Tests:** Updated `stateMachine.test.ts` and `finaleTimeline.test.ts` to verify Beat 1 (container gone, clouds anchored, zero merge/pullback) and Beat 2 monotonic hurricane ramp + single-shot impact ripple.
+- **Verification Gates (Windows x64):**
+  - **Web (`globe/`):** `typecheck` **passed**, `vitest run` **`5` files / `67 passed`** (`1.41s`), default `vite build` **passed** (`26` modules, `2.48s`, `DirectorPanel-DBai0yaV.js` `48.37 kB`, `index-Dxqhbdpl.js` `557.77 kB`), `VITE_ENABLE_DIRECTOR=false vite build` **passed** (`21` modules, `1.04s`, `DirectorPanel` omitted, `index-BQrxXdbS.js` `556.27 kB`). Python files were untouched.

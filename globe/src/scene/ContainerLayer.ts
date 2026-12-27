@@ -146,10 +146,13 @@ const CONTAINER_VERTEX_SHADER = /* glsl */ `
     float photoCountSafe = max(uPhotoCount, 1.0);
     float photoFrac = aPhotoIndex / photoCountSafe;
 
+    // Gently dampen living motion as the hurricane spin takes over.
+    float calmWeight = 1.0 - smoothstep(0.0, 0.25, uMergeProgress);
+
     // Gentle synchronized living shift (+/- 3 deg) with soft phase offset.
     float phase = uTimeSec * 0.85 + aPhotoIndex * 0.34;
-    float livingYaw = sin(phase) * radians(3.0);
-    float livingPitch = cos(phase * 0.76 + 0.6) * radians(2.4);
+    float livingYaw = sin(phase) * radians(3.0) * calmWeight;
+    float livingPitch = cos(phase * 0.76 + 0.6) * radians(2.4) * calmWeight;
 
     // Subtle per-card hover tilt (+/- 10 deg) and pop.
     float isHovered = 1.0 - step(0.5, abs(aPhotoIndex - uHoverIndex));
@@ -173,7 +176,7 @@ const CONTAINER_VERTEX_SHADER = /* glsl */ `
 
     // Subtle edge-weighted depth breathing while open.
     float breath = sin(uTimeSec * 1.15 + aSeed * TWO_PI) * 0.008 * aEdge;
-    local.z += breath * (1.0 - uMergeProgress);
+    local.z += breath * calmWeight;
 
     local.xz = rot2(yaw) * local.xz;
     local.yz = rot2(pitch) * local.yz;
@@ -198,22 +201,10 @@ const CONTAINER_VERTEX_SHADER = /* glsl */ `
       alpha *= mix(1.0, 1.0 - clamp(uDimOthersAmount, 0.0, 1.0), isOther);
     }
 
-    // 3-phase compact orbital swirl -> warm champagne -> amber funnel onto pin.
+    // Unified hurricane spiral: starts at each cloud's exact world position
+    // with zero outward jump, shears into curved spiral arms, and funnels down into the pin.
     float mergeP = clamp(uMergeProgress, 0.0, 1.0);
     if (mergeP > 0.0001) {
-      // Phase 1: staggered wave release driven by photo index, radius, and seed.
-      float radial = clamp(length(aLocalPos.xy) * 1.35, 0.0, 1.0);
-      float releaseStart = mix(
-        0.0,
-        0.32,
-        photoFrac * 0.42 + (1.0 - radial) * 0.26 + aSeed * 0.32
-      );
-      float localT = clamp(
-        (mergeP - releaseStart) / max(1.0 - releaseStart, 0.001),
-        0.0,
-        1.0
-      );
-
       // Build stable orthonormal tangent frame around pin normal.
       float pinLen = length(uTargetPinWorld);
       vec3 pinAxis = pinLen > 1e-4 ? (uTargetPinWorld / pinLen) : vec3(0.0, 0.0, 1.0);
@@ -221,59 +212,56 @@ const CONTAINER_VERTEX_SHADER = /* glsl */ `
       vec3 tangentU = normalize(cross(refUp, pinAxis));
       vec3 tangentV = cross(pinAxis, tangentU);
 
-      // Smooth anchor convergence onto exact uTargetPinWorld.
-      float easeT = smoothstep(0.0, 1.0, localT);
-      float safeT = max(localT, 1e-6);
-      float pullT = mix(easeT, localT > 0.0 ? pow(safeT, 1.55) : 0.0, 0.55);
-      vec3 rel = worldPos - uTargetPinWorld;
-
-      // Envelope that peaks mid-flight and strictly hits 0 at localT == 1.
-      float swirlBell = sin(localT * PI);
-
       // Express relative offset in pin tangent frame.
-      float rU = dot(rel, tangentU);
-      float rV = dot(rel, tangentV);
-      float rN = dot(rel, pinAxis);
+      vec3 rel = worldPos - uTargetPinWorld;
+      vec2 p0 = vec2(dot(rel, tangentU), dot(rel, tangentV));
+      float r0 = length(p0);
+      float z0 = dot(rel, pinAxis);
 
-      // Phase 2: compact orbital vortex rotation around pin axis.
-      float swirlTurns = mix(0.65, 1.15, aSeed) * TWO_PI * 0.65;
-      float swirlEase = localT > 0.0 ? pow(safeT, 0.88) : 0.0;
-      float swirlAngle = swirlTurns * swirlEase + photoFrac * 0.85 * swirlBell;
-      vec2 spun = rot2(swirlAngle) * vec2(rU, rV);
+      // Smooth radial shear delay: center leads slightly so outer edges curve into spiral arms.
+      float rNorm = clamp(r0 / 1.15, 0.0, 1.0);
+      float delay = rNorm * 0.14 + aSeed * 0.04;
+      float localT = clamp((mergeP - delay) / max(1.0 - delay, 0.001), 0.0, 1.0);
+      float safeT = max(localT, 1e-6);
 
-      // Expand into a tight graceful ribbon mid-flight, then funnel in.
-      float ringRadius = mix(0.06, 0.17, aSeed) * swirlBell * (0.45 + 0.55 * (1.0 - localT));
-      float ringPhase = aSeed * TWO_PI + aPhotoIndex * 0.52 + localT * 3.8;
-      vec2 ringOffset = vec2(cos(ringPhase), sin(ringPhase)) * ringRadius;
+      // Strictly monotonic inward contraction (zero initial velocity, zero outward puff).
+      float radialPull = localT > 0.0 ? pow(safeT, 1.65) : 0.0;
+      float radiusScale = 1.0 - radialPull;
 
-      // Deterministic curl-like micro-turbulence.
-      float turbFreq = 3.2 + aSeed * 2.4;
-      float turbX = sin(localT * turbFreq * PI + aLocalPos.y * 5.0 + aSeed * 11.0);
-      float turbY = cos(localT * (turbFreq + 0.7) * PI + aLocalPos.x * 5.0 + aPhotoIndex * 1.7);
-      vec2 turb = vec2(turbX, turbY) * 0.025 * swirlBell * (1.0 - localT);
+      // Hurricane angular acceleration: inner points turn slightly faster than outer edges.
+      float totalTurns = mix(2.2, 3.1, 1.0 - rNorm) + (aSeed - 0.5) * 0.18;
+      float spinCurve = localT > 0.0 ? pow(safeT, 1.85) : 0.0;
+      float swirlAngle = totalTurns * TWO_PI * spinCurve;
+      vec2 spiralPlane = rot2(swirlAngle) * p0 * radiusScale;
 
-      // Gentle lift just above the globe surface before funneling onto the pin.
-      float liftHeight = mix(0.06, 0.19, aSeed) * swirlBell;
-      vec2 funnelPlane = spun * (1.0 - pullT) + ringOffset + turb;
-      float normalHeight = rN * (1.0 - pullT) + liftHeight;
+      // Subtle coherent wind mist drift (strictly 0 at localT == 0 and localT == 1).
+      float swirlBell = sin(localT * PI);
+      float turbFreq = 2.6 + aSeed * 1.8;
+      float turbX = sin(localT * turbFreq * PI + aLocalPos.y * 4.0 + aSeed * 9.0);
+      float turbY = cos(localT * (turbFreq + 0.6) * PI + aLocalPos.x * 4.0 + aPhotoIndex * 1.3);
+      vec2 windDrift = vec2(turbX, turbY) * 0.014 * swirlBell * (1.0 - localT);
+
+      // Strictly downward depth funnel onto the globe surface (no lift toward camera).
+      float depthPull = localT > 0.0 ? pow(safeT, 1.35) : 0.0;
+      float normalHeight = z0 * (1.0 - depthPull);
 
       worldPos = uTargetPinWorld
-        + tangentU * funnelPlane.x
-        + tangentV * funnelPlane.y
+        + tangentU * (spiralPlane.x + windDrift.x)
+        + tangentV * (spiralPlane.y + windDrift.y)
         + pinAxis * normalHeight;
 
-      // Mid-flight desaturation: photo color -> warm champagne (#f7d399) -> amber-gold (#e0a458).
+      // Photo color preservation -> warm champagne (#f7d399) -> amber-gold (#e0a458) eye ignition.
       vec3 flightHighlight = vec3(0.969, 0.827, 0.600);
       vec3 flightAmber = vec3(0.878, 0.643, 0.345);
-      vec3 flightTint = mix(flightHighlight, flightAmber, clamp(localT * 1.15 - 0.15, 0.0, 1.0));
-      float tintMix = clamp(swirlBell * 0.92 + smoothstep(0.55, 0.95, localT) * 0.85, 0.0, 1.0);
+      vec3 flightTint = mix(flightHighlight, flightAmber, smoothstep(0.45, 0.95, localT));
+      float tintMix = smoothstep(0.32, 0.90, localT);
       color = mix(color, flightTint, tintMix);
 
       // Enhance luminous trail energy, then avoid harsh blowout at the exact pin point.
-      glow = mix(glow, 1.0, swirlBell * 0.75 + localT * 0.45);
+      glow = mix(glow, 1.0, smoothstep(0.25, 0.85, localT));
       float tipFade = 1.0 - smoothstep(0.93, 1.0, mergeP);
-      float sparkAlpha = mix(0.95, 0.34, smoothstep(0.75, 1.0, localT));
-      alpha *= mix(1.0, sparkAlpha, smoothstep(0.1, 0.6, localT)) * mix(1.0, tipFade, step(0.92, mergeP));
+      float sparkAlpha = mix(0.96, 0.36, smoothstep(0.76, 1.0, localT));
+      alpha *= mix(1.0, sparkAlpha, smoothstep(0.25, 0.7, localT)) * mix(1.0, tipFade, step(0.92, mergeP));
 
       // Hard safety guarantee: collapse exactly to uTargetPinWorld when mergeP == 1.
       if (mergeP >= 0.9999) {
@@ -287,7 +275,7 @@ const CONTAINER_VERTEX_SHADER = /* glsl */ `
     float vpScale = max(uViewportHeight / 1080.0, 0.35);
     float dist = max(-mvPos.z, 0.25);
     float baseSize = mix(2.8, 4.1, aEdge) + isHovered * 0.55;
-    float flightBoost = mergeP > 0.0001 ? sin(mergeP * PI) * 0.45 : 0.0;
+    float flightBoost = mergeP > 0.0001 ? sin(mergeP * PI) * 0.25 : 0.0;
     float pointPx = (baseSize + flightBoost) * vpScale * (1.8 / dist);
     gl_PointSize = clamp(pointPx, 1.4 * vpScale, 12.0 * vpScale);
 
