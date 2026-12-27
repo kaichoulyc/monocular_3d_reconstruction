@@ -39,8 +39,9 @@ pub use point_cloud::{
     MGP1_POINT_STRIDE, MGP1_VERSION,
 };
 pub use splat_morph::{
-    normalize_spv1_for_morph, pair_spv1_scenes, NormalizedSpv1, PairedSplatScenes,
-    SplatMorphTarget, DEFAULT_SPLAT_MORPH_BUDGET, MAX_SPLAT_MORPH_BUDGET, MIN_SPLAT_MORPH_BUDGET,
+    normalize_spv1_for_morph, pair_spv1_scene_ref, pair_spv1_scenes, NormalizedSpv1,
+    PairedSplatScenes, SplatMorphTarget, DEFAULT_SPLAT_MORPH_BUDGET, MAX_SPLAT_MORPH_BUDGET,
+    MIN_SPLAT_MORPH_BUDGET,
 };
 pub use spv1::{
     center_depth_metric, convert_splat_bytes_to_spv1, decode_smallest_three_quat,

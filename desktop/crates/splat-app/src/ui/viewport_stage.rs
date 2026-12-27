@@ -476,6 +476,17 @@ struct HybridBookendPairKey {
     scene_json_path: Option<PathBuf>,
     local_autosave_dir: Option<PathBuf>,
     point_budget: usize,
+    display_signature: u64,
+}
+
+fn hybrid_display_signature(items: &[splat_render::HybridItemState]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for item in items {
+        item.id.hash(&mut hasher);
+        (item.display as u8).hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 impl HybridBookendPairKey {
@@ -484,6 +495,7 @@ impl HybridBookendPairKey {
             scene_json_path: state.hybrid_ui.scene_json_path.clone(),
             local_autosave_dir: state.hybrid_ui.local_autosave_dir.clone(),
             point_budget,
+            display_signature: hybrid_display_signature(&state.hybrid_ui.items),
         }
     }
 }
@@ -688,6 +700,7 @@ impl ViewportResources {
             }
             state.hybrid_ui.needs_reload = false;
         }
+        let mut display_changed = false;
         if let Some(hyb) = &mut self.hybrid {
             hyb.view_mode = state.hybrid_ui.view_mode;
             hyb.shading = state.hybrid_ui.shading;
@@ -703,7 +716,10 @@ impl ViewportResources {
             let mut need_splat_load = Vec::new();
             for st_item in &state.hybrid_ui.items {
                 if let Some(h_item) = hyb.items.iter_mut().find(|i| i.id == st_item.id) {
-                    h_item.display = st_item.display;
+                    if h_item.display != st_item.display {
+                        h_item.display = st_item.display;
+                        display_changed = true;
+                    }
                     h_item.length_factor = st_item.length_factor;
                     if h_item.display == splat_render::ObjectDisplayMode::Splat && h_item.has_splat
                     {
@@ -717,6 +733,9 @@ impl ViewportResources {
             if state.hybrid_ui.view_mode == splat_render::HybridViewMode::Fused {
                 hyb.ensure_fused_loaded(&rs.device, &rs.queue);
             }
+        }
+        if display_changed {
+            self.invalidate_hybrid_bookend_cache();
         }
     }
 }
@@ -1938,6 +1957,20 @@ fn seed_pc_camera_override_from_pose(pc: &mut crate::state::PointCloudUiState, p
     pc.camera_override = true;
 }
 
+fn build_point_cloud_preview_frame_params(
+    progress: f32,
+    time_s: f32,
+    loop_duration_s: f32,
+) -> SplatMorphFrameParams {
+    SplatMorphFrameParams {
+        progress,
+        time_s,
+        loop_duration_s,
+        endpoint_lock_override: None,
+        bookend_intensity: 1.0,
+    }
+}
+
 fn render_point_cloud_stage(
     ui: &mut egui::Ui,
     pal: &StudioPalette,
@@ -1951,7 +1984,7 @@ fn render_point_cloud_stage(
         ui.painter().text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
-            "wgpu backend required for Point Cloud Studio",
+            "wgpu backend required for 3DGS Transition Studio",
             egui::FontId::proportional(14.0),
             pal.muted,
         );
@@ -1975,6 +2008,7 @@ fn render_point_cloud_stage(
             .get_or_insert_with(|| PointCloudGpuResource::new(&rs.device, rs.target_format));
         gpu.set_sort_wake_callback(wake_cb);
         gpu.renderer.poll_async_sort(&rs.queue);
+        gpu.renderer.set_preview_cap(pc.preview_cap);
         if gpu.uploaded_pair_revision != pc.pair_revision {
             if let Some(pair) = pc.paired.as_deref() {
                 gpu.renderer.upload_pair(&rs.device, &rs.queue, pair);
@@ -2134,13 +2168,7 @@ fn render_point_cloud_stage(
     let dpr = clamp_dpr(ui.ctx().pixels_per_point());
     let px_w = ((rect.width() * dpr).round() as u32).max(16);
     let px_h = ((rect.height() * dpr).round() as u32).max(16);
-    let frame = SplatMorphFrameParams {
-        progress: pc.progress,
-        time_s: pc.time_s,
-        loop_duration_s: total_s,
-        endpoint_lock_override: None,
-        bookend_intensity: 0.0,
-    };
+    let frame = build_point_cloud_preview_frame_params(pc.progress, pc.time_s, total_s);
     if let Some(gpu) = res.point_cloud_gpu.as_mut() {
         gpu.renderer.set_preview_cap(pc.preview_cap);
         if let Ok(tex_id) = gpu.render_to_texture_id(rs, (px_w, px_h), &pose, &pc.preset, &frame) {
@@ -3166,6 +3194,45 @@ mod tests {
         state.hybrid_ui.scene_json_path = Some(PathBuf::from("scene_a/hybrid/scene.json"));
         assert_ne!(key_a, HybridBookendPairKey::from_state(&state, 1_000_000));
 
+        // Toggling an item's display mode changes the cache key signature.
+        let mut item = splat_render::HybridItemState {
+            id: "car_0".to_string(),
+            label: "car".to_string(),
+            prompt: None,
+            prompt_slug: None,
+            is_instance: false,
+            depth_m: 3.0,
+            display: splat_render::ObjectDisplayMode::Mesh,
+            has_mesh: true,
+            has_splat: true,
+            cutout_applied: true,
+            length_factor: 1.0,
+            pivot: "center".to_string(),
+            axis_long: [0.0, 0.0, 1.0],
+            z_front: 3.0,
+            bounds_min: [-0.5; 3],
+            bounds_max: [0.5; 3],
+            base_pos: [0.0; 3],
+            base_scale: [1.0; 3],
+            yaw_deg: 0.0,
+            tint_rgb: None,
+            sway_amp: None,
+            sway_phase: None,
+            glb_rel: None,
+            splat_rel: None,
+        };
+        state.hybrid_ui.items.push(item.clone());
+        let key_mesh = HybridBookendPairKey::from_state(&state, 500_000);
+        item.display = splat_render::ObjectDisplayMode::Splat;
+        state.hybrid_ui.items[0] = item.clone();
+        let key_splat = HybridBookendPairKey::from_state(&state, 500_000);
+        item.display = splat_render::ObjectDisplayMode::Off;
+        state.hybrid_ui.items[0] = item;
+        let key_off = HybridBookendPairKey::from_state(&state, 500_000);
+        assert_ne!(key_mesh, key_splat);
+        assert_ne!(key_splat, key_off);
+        assert_ne!(key_mesh, key_off);
+
         // Explicit invalidation clears cached pair and key.
         let mut res = ViewportResources::new(wgpu::TextureFormat::Bgra8Unorm);
         res.hybrid_bookend_pair_key = Some(key_a);
@@ -3195,5 +3262,15 @@ mod tests {
         res.invalidate_hybrid_bookend_cache();
         assert!(res.hybrid_bookend_pair_key.is_none());
         assert!(res.hybrid_bookend_pair.is_none());
+    }
+
+    #[test]
+    fn test_point_cloud_preview_frame_params_keep_modifiers_enabled() {
+        let params = build_point_cloud_preview_frame_params(0.35, 1.25, 4.0);
+        assert!((params.progress - 0.35).abs() < 1e-6);
+        assert!((params.time_s - 1.25).abs() < 1e-6);
+        assert!((params.loop_duration_s - 4.0).abs() < 1e-6);
+        assert_eq!(params.bookend_intensity, 1.0);
+        assert_eq!(params.endpoint_lock_override, None);
     }
 }

@@ -680,6 +680,66 @@ fn single_point_offset(index: u32, spread: f32) -> [f32; 3] {
     ]
 }
 
+/// Equalize and pair normalized scene `a` against borrowed normalized scene `b` without cloning `b`.
+pub fn pair_spv1_scene_ref(
+    a: &NormalizedSpv1,
+    b: &NormalizedSpv1,
+    strategy: PairingStrategy,
+    budget: usize,
+) -> Result<PairedSplatScenes, CoreError> {
+    validate_spv1_scene(&a.scene)?;
+    validate_spv1_scene(&b.scene)?;
+    let budget = budget.clamp(1, MAX_SPLAT_MORPH_BUDGET);
+
+    let sel_a = select_splat_indices(&a.scene, budget);
+    let ord_a = order_spv1_indices(&a.scene, &sel_a, strategy, SEED_SALT_A);
+    let sel_b = select_splat_indices(&b.scene, budget);
+    let ord_b = order_spv1_indices(&b.scene, &sel_b, strategy, SEED_SALT_B);
+    let target_n = ord_a.len().max(ord_b.len()).min(budget);
+    let max_deg = effective_sh_degree(&a.scene).max(effective_sh_degree(&b.scene));
+
+    let side_a = equalize_side(&a.scene, &a.edge_weights, &ord_a, target_n, max_deg);
+    let side_b = equalize_side(&b.scene, &b.edge_weights, &ord_b, target_n, max_deg);
+    let (ewa_filter_a, antialiased_a) = a.scene.effective_ewa_and_aa(None);
+    let (ewa_filter_b, antialiased_b) = b.scene.effective_ewa_and_aa(None);
+
+    let mut pair_meta = Vec::with_capacity(target_n);
+    for slot in 0..target_n {
+        let flags =
+            (u8::from(side_a.is_anchor[slot]) | (u8::from(side_b.is_anchor[slot]) << 1)) as f32;
+        pair_meta.push([
+            side_a.edges[slot],
+            side_b.edges[slot],
+            hash_seed_01(slot as u32, SEED_SALT_META),
+            flags,
+        ]);
+    }
+
+    Ok(PairedSplatScenes {
+        count: target_n,
+        width_a: a.scene.width,
+        height_a: a.scene.height,
+        focal_a: a.scene.focal,
+        width_b: b.scene.width,
+        height_b: b.scene.height,
+        focal_b: b.scene.focal,
+        sh_degree: max_deg as u8,
+        sh_scales_a: side_a.sh_scales,
+        sh_scales_b: side_b.sh_scales,
+        ewa_filter_a,
+        ewa_filter_b,
+        antialiased_a,
+        antialiased_b,
+        a_pos_alpha: side_a.pos_alpha,
+        a_geom: side_a.geom,
+        b_pos_alpha: side_b.pos_alpha,
+        b_geom: side_b.geom,
+        pair_meta,
+        a_sh_bands: side_a.sh_bands,
+        b_sh_bands: side_b.sh_bands,
+    })
+}
+
 /// Equalize and pair normalized scene `a` against `target` using `strategy` and `budget`.
 ///
 /// `budget` is clamped to `1..=MAX_SPLAT_MORPH_BUDGET`. When `count_a != count_b`, the shorter
@@ -691,64 +751,17 @@ pub fn pair_spv1_scenes(
     strategy: PairingStrategy,
     budget: usize,
 ) -> Result<PairedSplatScenes, CoreError> {
-    validate_spv1_scene(&a.scene)?;
-    let budget = budget.clamp(1, MAX_SPLAT_MORPH_BUDGET);
-
-    let sel_a = select_splat_indices(&a.scene, budget);
-    let ord_a = order_spv1_indices(&a.scene, &sel_a, strategy, SEED_SALT_A);
-
     match target {
-        SplatMorphTarget::Scene(b) => {
-            validate_spv1_scene(&b.scene)?;
-            let sel_b = select_splat_indices(&b.scene, budget);
-            let ord_b = order_spv1_indices(&b.scene, &sel_b, strategy, SEED_SALT_B);
-            let target_n = ord_a.len().max(ord_b.len()).min(budget);
-            let max_deg = effective_sh_degree(&a.scene).max(effective_sh_degree(&b.scene));
-
-            let side_a = equalize_side(&a.scene, &a.edge_weights, &ord_a, target_n, max_deg);
-            let side_b = equalize_side(&b.scene, &b.edge_weights, &ord_b, target_n, max_deg);
-
-            let mut pair_meta = Vec::with_capacity(target_n);
-            for slot in 0..target_n {
-                let flags = (u8::from(side_a.is_anchor[slot])
-                    | (u8::from(side_b.is_anchor[slot]) << 1)) as f32;
-                pair_meta.push([
-                    side_a.edges[slot],
-                    side_b.edges[slot],
-                    hash_seed_01(slot as u32, SEED_SALT_META),
-                    flags,
-                ]);
-            }
-
-            Ok(PairedSplatScenes {
-                count: target_n,
-                width_a: a.scene.width,
-                height_a: a.scene.height,
-                focal_a: a.scene.focal,
-                width_b: b.scene.width,
-                height_b: b.scene.height,
-                focal_b: b.scene.focal,
-                sh_degree: max_deg as u8,
-                sh_scales_a: side_a.sh_scales,
-                sh_scales_b: side_b.sh_scales,
-                ewa_filter_a: a.scene.ewa_filter,
-                ewa_filter_b: b.scene.ewa_filter,
-                antialiased_a: a.scene.antialiased,
-                antialiased_b: b.scene.antialiased,
-                a_pos_alpha: side_a.pos_alpha,
-                a_geom: side_a.geom,
-                b_pos_alpha: side_b.pos_alpha,
-                b_geom: side_b.geom,
-                pair_meta,
-                a_sh_bands: side_a.sh_bands,
-                b_sh_bands: side_b.sh_bands,
-            })
-        }
+        SplatMorphTarget::Scene(b) => pair_spv1_scene_ref(a, b, strategy, budget),
         SplatMorphTarget::SinglePoint {
             position_cv,
             color_srgb,
             spread,
         } => {
+            validate_spv1_scene(&a.scene)?;
+            let budget = budget.clamp(1, MAX_SPLAT_MORPH_BUDGET);
+            let sel_a = select_splat_indices(&a.scene, budget);
+            let ord_a = order_spv1_indices(&a.scene, &sel_a, strategy, SEED_SALT_A);
             if !position_cv.iter().all(|v| v.is_finite()) {
                 return Err(CoreError::InvalidInput(
                     "SinglePoint position_cv must be finite".into(),
@@ -768,6 +781,7 @@ pub fn pair_spv1_scenes(
             let target_n = ord_a.len().min(budget);
             let max_deg = effective_sh_degree(&a.scene);
             let side_a = equalize_side(&a.scene, &a.edge_weights, &ord_a, target_n, max_deg);
+            let (ewa_filter_a, antialiased_a) = a.scene.effective_ewa_and_aa(None);
 
             let clamped_rgb = [
                 color_srgb[0].clamp(0.0, 1.0),
@@ -809,10 +823,10 @@ pub fn pair_spv1_scenes(
                 sh_degree: max_deg as u8,
                 sh_scales_a: side_a.sh_scales,
                 sh_scales_b: [0.0; 3],
-                ewa_filter_a: a.scene.ewa_filter,
-                ewa_filter_b: a.scene.ewa_filter,
-                antialiased_a: a.scene.antialiased,
-                antialiased_b: a.scene.antialiased,
+                ewa_filter_a,
+                ewa_filter_b: ewa_filter_a,
+                antialiased_a,
+                antialiased_b: antialiased_a,
                 a_pos_alpha: side_a.pos_alpha,
                 a_geom: side_a.geom,
                 b_pos_alpha,
@@ -874,6 +888,7 @@ impl PairedSplatScenes {
         let b_pos_alpha = pos_alpha.clone();
         let b_geom = geom.clone();
         let b_sh_bands = sh_bands.clone();
+        let (ewa_filter, antialiased) = scene.effective_ewa_and_aa(None);
 
         Ok(PairedSplatScenes {
             count: target_n,
@@ -886,10 +901,10 @@ impl PairedSplatScenes {
             sh_degree: eff_deg as u8,
             sh_scales_a: sh_scales,
             sh_scales_b: sh_scales,
-            ewa_filter_a: scene.ewa_filter,
-            ewa_filter_b: scene.ewa_filter,
-            antialiased_a: scene.antialiased,
-            antialiased_b: scene.antialiased,
+            ewa_filter_a: ewa_filter,
+            ewa_filter_b: ewa_filter,
+            antialiased_a: antialiased,
+            antialiased_b: antialiased,
             a_pos_alpha: pos_alpha,
             a_geom: geom,
             b_pos_alpha,
@@ -1206,5 +1221,56 @@ mod tests {
 
         let native_capped = PairedSplatScenes::from_native_single(&scene, 40).expect("capped");
         assert_eq!(native_capped.count, 40);
+    }
+
+    #[test]
+    fn test_lifted_scene_uses_effective_ewa_and_aa_across_pairing_paths() {
+        let pts = vec![[0.0, 0.0, 3.0, 0.9], [0.2, -0.1, 3.5, 0.85]];
+        let mut lifted = make_scene(pts.clone(), [-2.5; 3], [0.5, 0.5, 0.5], false, 720.0, 0);
+        lifted.is_lifted = true;
+        lifted.ewa_filter = 0.3;
+        lifted.antialiased = true;
+
+        let mut regular = make_scene(pts, [-2.5; 3], [0.5, 0.5, 0.5], false, 720.0, 0);
+        regular.is_lifted = false;
+        regular.ewa_filter = 0.3;
+        regular.antialiased = true;
+
+        let norm_lifted = normalize_spv1_for_morph(&lifted).expect("norm lifted");
+        let norm_regular = normalize_spv1_for_morph(&regular).expect("norm regular");
+
+        let paired = pair_spv1_scene_ref(
+            &norm_lifted,
+            &norm_regular,
+            PairingStrategy::SpatialGrid,
+            100,
+        )
+        .expect("pair lifted ref");
+        assert!(paired.ewa_filter_a <= 0.1);
+        assert!(!paired.antialiased_a);
+        assert!((paired.ewa_filter_b - 0.3).abs() < 1e-6);
+        assert!(paired.antialiased_b);
+
+        let single = pair_spv1_scenes(
+            &norm_lifted,
+            &SplatMorphTarget::SinglePoint {
+                position_cv: [0.0, 0.0, 3.0],
+                color_srgb: [1.0, 1.0, 1.0],
+                spread: 0.0,
+            },
+            PairingStrategy::SpatialGrid,
+            100,
+        )
+        .expect("pair lifted single point");
+        assert!(single.ewa_filter_a <= 0.1);
+        assert!(!single.antialiased_a);
+        assert_eq!(single.ewa_filter_b, single.ewa_filter_a);
+        assert!(!single.antialiased_b);
+
+        let native = PairedSplatScenes::from_native_single(&lifted, 100).expect("native lifted");
+        assert!(native.ewa_filter_a <= 0.1);
+        assert!(!native.antialiased_a);
+        assert_eq!(native.ewa_filter_b, native.ewa_filter_a);
+        assert!(!native.antialiased_b);
     }
 }

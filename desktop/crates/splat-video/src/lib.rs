@@ -3,7 +3,7 @@
 #[cfg(target_os = "macos")]
 mod avf_writer;
 pub mod camera_path;
-pub mod ffmpeg_writer;
+mod ffmpeg_writer;
 #[cfg(target_os = "windows")]
 pub mod mf_writer;
 pub mod orbit;
@@ -189,7 +189,11 @@ impl UnifiedVideoWriter {
         if let Some(path) = ffmpeg_path {
             match ffmpeg_writer::FfmpegH264Writer::new(&path, tmp_path, width, height, cfg) {
                 Ok(writer) => return Ok(Self::Ffmpeg(writer)),
-                Err(_) => {
+                Err(err) => {
+                    eprintln!(
+                        "[splat-video] ffmpeg libx264 init failed ({}), falling back to native encoder: {err}",
+                        path.display()
+                    );
                     let _ = fs::remove_file(tmp_path);
                 }
             }

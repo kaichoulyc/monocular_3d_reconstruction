@@ -24,6 +24,12 @@ fn new_hidden_command(program: &Path) -> Command {
     cmd
 }
 
+fn encoder_output_has_libx264(stdout: &str) -> bool {
+    stdout
+        .lines()
+        .any(|line| line.split_whitespace().nth(1) == Some("libx264"))
+}
+
 /// Probe a specific `ffmpeg` executable path and confirm it advertises `libx264`.
 pub(crate) fn probe_ffmpeg_path(candidate: &Path) -> Option<PathBuf> {
     let output = new_hidden_command(candidate)
@@ -37,7 +43,7 @@ pub(crate) fn probe_ffmpeg_path(candidate: &Path) -> Option<PathBuf> {
         return None;
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
-    stdout.contains("libx264").then(|| candidate.to_path_buf())
+    encoder_output_has_libx264(&stdout).then(|| candidate.to_path_buf())
 }
 
 /// Probe `SPLAT_FFMPEG_PATH` first, then `ffmpeg` on `PATH`; cached for the process lifetime.
@@ -421,5 +427,18 @@ mod tests {
             .write_rgba_frame(&quadrant_frame(64, 64, 0))
             .expect("write 1 frame");
         drop(writer);
+    }
+
+    #[test]
+    fn test_encoder_output_has_libx264_exact_token() {
+        assert!(encoder_output_has_libx264(
+            "Encoders:\n ------\n V....D libx264              libx264 H.264 / AVC\n"
+        ));
+        assert!(!encoder_output_has_libx264(
+            " V....D libx264rgb           libx264 H.264 / AVC RGB\n"
+        ));
+        assert!(!encoder_output_has_libx264(
+            " V....D h264_nvenc           NVIDIA NVENC (alternative to libx264)\n"
+        ));
     }
 }

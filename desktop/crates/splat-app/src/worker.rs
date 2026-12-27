@@ -19,16 +19,17 @@ use splat_bridge::{
 };
 use splat_core::{
     convert_splat_bytes_to_spv1, import_scene_file, list_autosaves, load_autosave_folder,
-    normalize_spv1_for_morph, point_cloud_cache_hash, read_image, read_image_bytes,
-    render_focus_png_bytes, resolve_autosave_dir, saved_at_sort_key, validate_autosave_folder_name,
-    validate_image_header as core_validate_image_header, write_spv1_atomic, DefocusSettings,
-    GrayImage, LoadedAutosave, MaskSettings, NormalizedSpv1, PairedSplatScenes, RgbImage,
-    Spv1Scene, UserConfig, DEFAULT_SPV1_LIMIT,
+    merge_spv1_layers, normalize_spv1_for_morph, point_cloud_cache_hash, read_image,
+    read_image_bytes, render_focus_png_bytes, resolve_autosave_dir, saved_at_sort_key,
+    validate_autosave_folder_name, validate_image_header as core_validate_image_header,
+    write_spv1_atomic, DefocusSettings, GrayImage, LoadedAutosave, MaskSettings, NormalizedSpv1,
+    PairedSplatScenes, RgbImage, Spv1Scene, UserConfig, DEFAULT_SPV1_LIMIT, MAX_COMPOSED_SPLATS,
 };
 #[cfg(test)]
 use splat_core::{lookup_cached_mgp1, normalize_point_cloud, write_mgp1_atomic, PointCloudData};
 use splat_render::{
-    create_headless_device, CameraPose, HybridRenderSnapshot, HybridRenderer, IntroTransitionMode,
+    create_headless_device, resolve_initial_display, CameraPose, HybridRenderSnapshot,
+    HybridRenderer, HybridSceneManifest, IntroTransitionMode, ObjectDisplayMode,
     OutroTransitionMode, PointCloudPreset, PointCloudPresetStore, PreviewBudgetCap, SceneEffects,
     SplatMorphRenderer, SplatRenderer,
 };
@@ -379,7 +380,7 @@ fn worker_loop(
                 &cancel,
             ),
             WorkerCommand::LoadTransitionSlotScene { slot_index, path } => {
-                handle_load_transition_slot_scene(gpu.as_ref(), slot_index, &path, &emit)
+                handle_load_transition_slot_scene(slot_index, &path, &emit)
             }
             WorkerCommand::ReconstructTransitionSlotPhoto { slot_index, path } => {
                 handle_reconstruct_transition_slot_photo(
@@ -1594,6 +1595,12 @@ fn poll_transition_bridge_job(
                 message: msg,
             });
         }
+        if job.phase == "cancelled" {
+            return Err(job
+                .error
+                .or(job.detail)
+                .unwrap_or_else(|| "CUDA bridge 3DGS job was cancelled.".to_string()));
+        }
         if job.phase == "error" || job.phase == "failed" {
             return Err(job
                 .error
@@ -1762,40 +1769,142 @@ fn handle_reconstruct_transition_slot_photo(
     }
 }
 
+fn resolve_safe_hybrid_rel(base_dir: &Path, rel: &str) -> Option<PathBuf> {
+    let clean = rel.trim();
+    if clean.is_empty() || clean.contains("..") {
+        return None;
+    }
+    let path = Path::new(clean);
+    if path.is_absolute() {
+        return None;
+    }
+    Some(base_dir.join(path))
+}
+
+fn load_spv1_file_checked(path: &Path) -> Option<Spv1Scene> {
+    if !path.is_file() {
+        return None;
+    }
+    import_scene_file(path, DEFAULT_SPV1_LIMIT)
+        .ok()
+        .filter(|s| s.count > 0)
+}
+
+fn merge_hybrid_manifest_layers(
+    scene_dir: &Path,
+    street_rel: Option<&str>,
+    object_rels: &[String],
+) -> Option<Spv1Scene> {
+    let street = street_rel
+        .and_then(|rel| resolve_safe_hybrid_rel(scene_dir, rel))
+        .and_then(|p| load_spv1_file_checked(&p));
+    let mut obj_scenes = Vec::new();
+    let mut sorted = object_rels.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    for rel in &sorted {
+        if let Some(spv) =
+            resolve_safe_hybrid_rel(scene_dir, rel).and_then(|p| load_spv1_file_checked(&p))
+        {
+            obj_scenes.push(spv);
+        }
+    }
+    let mut layers: Vec<(&Spv1Scene, u32)> = Vec::new();
+    if let Some(s) = street.as_ref() {
+        layers.push((s, 0));
+    }
+    for obj in &obj_scenes {
+        layers.push((obj, 1));
+    }
+    match layers.len() {
+        0 => None,
+        1 => street.or_else(|| obj_scenes.into_iter().next()),
+        _ => Some(merge_spv1_layers(&layers, MAX_COMPOSED_SPLATS)),
+    }
+}
+
+fn load_autosave_spv1_cpu(autosave_dir: Option<&Path>) -> Option<Spv1Scene> {
+    let dir = autosave_dir?;
+    for candidate in ["scene.spv1", "fused_3dgs.ply", "fused.ply", "scene.ply"] {
+        if let Some(spv) = load_spv1_file_checked(&dir.join(candidate)) {
+            return Some(spv);
+        }
+    }
+    None
+}
+
 fn load_spv1_from_hybrid_scene_json(
-    gpu: Option<&(wgpu::Device, wgpu::Queue)>,
     scene_json_path: &Path,
     autosave_dir: Option<&Path>,
 ) -> Result<Spv1Scene, String> {
-    if let Some((device, queue)) = gpu {
-        let mut hybrid = HybridRenderer::new(device, wgpu::TextureFormat::Rgba8Unorm);
-        hybrid
-            .load_scene_json(device, queue, scene_json_path)
-            .map_err(|e| format!("Failed to load hybrid scene.json: {e}"))?;
-        if let Some(spv) = hybrid.resolve_bookend_spv1(autosave_dir) {
-            return Ok((*spv).clone());
-        }
-    }
     let scene_dir = scene_json_path
         .parent()
         .ok_or_else(|| "Invalid hybrid scene.json path.".to_string())?;
-    for candidate in ["fused_3dgs.ply", "fused.ply", "scene.spv1", "street.spv1"] {
-        let p = scene_dir.join(candidate);
-        if p.is_file() {
-            if let Ok(spv) = import_scene_file(&p, DEFAULT_SPV1_LIMIT) {
+    if let Ok(raw) = fs::read_to_string(scene_json_path) {
+        if let Ok(manifest) = serde_json::from_str::<HybridSceneManifest>(&raw) {
+            let mut has_cutout_mesh = false;
+            let mut visible_rels = Vec::new();
+            let mut splat_rels = Vec::new();
+            for o in &manifest.objects {
+                let display = resolve_initial_display(o.display.as_deref(), o.visible);
+                if display == ObjectDisplayMode::Mesh && o.cutout_applied {
+                    has_cutout_mesh = true;
+                }
+                if let Some(rel) = o.splat_ply.as_deref() {
+                    if display != ObjectDisplayMode::Off {
+                        visible_rels.push(rel.to_string());
+                    }
+                    if display == ObjectDisplayMode::Splat {
+                        splat_rels.push(rel.to_string());
+                    }
+                }
+            }
+            for i in &manifest.instances {
+                let display = resolve_initial_display(i.display.as_deref(), i.visible);
+                if display == ObjectDisplayMode::Mesh && i.cutout_applied {
+                    has_cutout_mesh = true;
+                }
+                if let Some(rel) = i.splat_ply.as_deref() {
+                    if display != ObjectDisplayMode::Off {
+                        visible_rels.push(rel.to_string());
+                    }
+                    if display == ObjectDisplayMode::Splat {
+                        splat_rels.push(rel.to_string());
+                    }
+                }
+            }
+            let fused = manifest
+                .fused_ply
+                .as_deref()
+                .and_then(|rel| resolve_safe_hybrid_rel(scene_dir, rel))
+                .and_then(|p| load_spv1_file_checked(&p));
+            let resolved = if has_cutout_mesh {
+                fused
+                    .or_else(|| load_autosave_spv1_cpu(autosave_dir))
+                    .or_else(|| {
+                        merge_hybrid_manifest_layers(
+                            scene_dir,
+                            manifest.street_ply.as_deref(),
+                            &visible_rels,
+                        )
+                    })
+            } else {
+                merge_hybrid_manifest_layers(scene_dir, manifest.street_ply.as_deref(), &splat_rels)
+                    .or(fused)
+                    .or_else(|| load_autosave_spv1_cpu(autosave_dir))
+            };
+            if let Some(spv) = resolved {
                 return Ok(spv);
             }
         }
     }
-    if let Some(dir) = autosave_dir {
-        for candidate in ["scene.spv1", "fused_3dgs.ply", "fused.ply", "scene.ply"] {
-            let p = dir.join(candidate);
-            if p.is_file() {
-                if let Ok(spv) = import_scene_file(&p, DEFAULT_SPV1_LIMIT) {
-                    return Ok(spv);
-                }
-            }
+    for candidate in ["fused_3dgs.ply", "fused.ply", "scene.spv1", "street.spv1"] {
+        if let Some(spv) = load_spv1_file_checked(&scene_dir.join(candidate)) {
+            return Ok(spv);
         }
+    }
+    if let Some(spv) = load_autosave_spv1_cpu(autosave_dir) {
+        return Ok(spv);
     }
     Err(format!(
         "No 3DGS splat scene found in {}.",
@@ -1804,7 +1913,6 @@ fn load_spv1_from_hybrid_scene_json(
 }
 
 fn handle_load_transition_slot_scene(
-    gpu: Option<&(wgpu::Device, wgpu::Queue)>,
     slot_index: u8,
     path: &Path,
     emit: &(dyn Fn(WorkerEvent) + Sync),
@@ -1824,7 +1932,7 @@ fn handle_load_transition_slot_scene(
                 loaded.name.clone()
             };
             let mut spv = if let Some(scene_json) = loaded.hybrid_scene_json.as_deref() {
-                load_spv1_from_hybrid_scene_json(gpu, scene_json, Some(path))?
+                load_spv1_from_hybrid_scene_json(scene_json, Some(path))?
             } else if let Some(p) = loaded.spv1_path.as_deref() {
                 import_scene_file(p, DEFAULT_SPV1_LIMIT).map_err(|e| e.to_string())?
             } else if let Some(p) = loaded.ply_path.as_deref() {
@@ -1852,7 +1960,7 @@ fn handle_load_transition_slot_scene(
             .is_some_and(|n| n.eq_ignore_ascii_case("scene.json"))
         {
             let autosave_dir = autosave_dir_from_scene_json(path);
-            let spv = load_spv1_from_hybrid_scene_json(gpu, path, autosave_dir.as_deref())?;
+            let spv = load_spv1_from_hybrid_scene_json(path, autosave_dir.as_deref())?;
             Ok((fallback_label, spv, "3DGS · Hybrid"))
         } else {
             let spv = import_scene_file(path, DEFAULT_SPV1_LIMIT).map_err(|e| e.to_string())?;
@@ -4521,5 +4629,33 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_poll_transition_bridge_job_treats_cancelled_as_terminal_error() {
+        let (base_url, _reqs, srv) = spawn_mock_bridge(1, |_idx, req| {
+            assert_eq!(req.target, "/api/jobs/jcancel");
+            (
+                "200 OK",
+                "application/json",
+                br#"{"id":"jcancel","phase":"cancelled","progress":40}"#.to_vec(),
+            )
+        });
+        let client = BridgeClient::new(&base_url).unwrap();
+        let cancel = AtomicBool::new(false);
+        let err = poll_transition_bridge_job(
+            &client,
+            "jcancel",
+            &BridgeJobOptions::default(),
+            0,
+            &|_| {},
+            &cancel,
+        )
+        .expect_err("cancelled job must return an error");
+        srv.join().unwrap();
+        assert!(
+            err.to_ascii_lowercase().contains("cancel"),
+            "expected cancellation error message, got: {err}"
+        );
     }
 }

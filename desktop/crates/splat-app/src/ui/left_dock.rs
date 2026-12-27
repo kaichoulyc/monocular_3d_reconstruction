@@ -16,7 +16,7 @@ use crate::theme::{
     accent_button, dock_label, paint_active_source_bar, seg_track_frame, segmented_option,
     StudioPalette,
 };
-use crate::ui::point_cloud_panel::{assign_point_cloud_slot, find_autosave_source_image};
+use crate::ui::point_cloud_panel::assign_point_cloud_slot;
 use crate::ui::video_panel::{dispatch_mp4_export, render_export_source_toggle};
 use crate::worker::WorkerHandle;
 
@@ -181,7 +181,7 @@ pub fn render_left_dock(
                                                     src_img_path.is_some() && !slot_a_busy;
                                                 if ui
                                                     .add_enabled(can_assign_b, Button::new("B").small())
-                                                    .on_hover_text("Assign to Point Cloud Slot B")
+                                                    .on_hover_text("Assign to Transition Studio Slot B")
                                                     .clicked()
                                                 {
                                                     if let Some(p) = &src_img_path {
@@ -191,7 +191,7 @@ pub fn render_left_dock(
                                                 }
                                                 if ui
                                                     .add_enabled(can_assign_a, Button::new("A").small())
-                                                    .on_hover_text("Assign to Point Cloud Slot A")
+                                                    .on_hover_text("Assign to Transition Studio Slot A")
                                                     .clicked()
                                                 {
                                                     if let Some(p) = &src_img_path {
@@ -263,10 +263,8 @@ pub fn render_left_dock(
                                 for item in &state.autosaves {
                                     let is_server =
                                         matches!(item.origin, SavedSceneOrigin::Server { .. });
-                                    let saved_img_path = match &item.origin {
-                                        SavedSceneOrigin::Local(dir) => {
-                                            find_autosave_source_image(dir)
-                                        }
+                                    let saved_scene_dir = match &item.origin {
+                                        SavedSceneOrigin::Local(dir) => Some(dir.clone()),
                                         SavedSceneOrigin::Server { .. } => None,
                                     };
                                     let resp = EguiFrame::new()
@@ -330,23 +328,23 @@ pub fn render_left_dock(
                                                         let tip_b = if is_server {
                                                             "Open server scene locally first to assign"
                                                         } else {
-                                                            "Assign source photo to Point Cloud Slot B"
+                                                            "Assign saved 3DGS scene to Transition Studio Slot B"
                                                         };
                                                         let tip_a = if is_server {
                                                             "Open server scene locally first to assign"
                                                         } else {
-                                                            "Assign source photo to Point Cloud Slot A"
+                                                            "Assign saved 3DGS scene to Transition Studio Slot A"
                                                         };
                                                         if ui
                                                             .add_enabled(
-                                                                saved_img_path.is_some()
+                                                                saved_scene_dir.is_some()
                                                                     && !slot_b_busy,
                                                                 Button::new("B").small(),
                                                             )
                                                             .on_hover_text(tip_b)
                                                             .clicked()
                                                         {
-                                                            if let Some(p) = &saved_img_path {
+                                                            if let Some(p) = &saved_scene_dir {
                                                                 assign_pc_slot = Some((
                                                                     POINT_CLOUD_SLOT_B,
                                                                     p.clone(),
@@ -355,14 +353,14 @@ pub fn render_left_dock(
                                                         }
                                                         if ui
                                                             .add_enabled(
-                                                                saved_img_path.is_some()
+                                                                saved_scene_dir.is_some()
                                                                     && !slot_a_busy,
                                                                 Button::new("A").small(),
                                                             )
                                                             .on_hover_text(tip_a)
                                                             .clicked()
                                                         {
-                                                            if let Some(p) = &saved_img_path {
+                                                            if let Some(p) = &saved_scene_dir {
                                                                 assign_pc_slot = Some((
                                                                     POINT_CLOUD_SLOT_A,
                                                                     p.clone(),

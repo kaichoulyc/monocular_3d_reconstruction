@@ -402,12 +402,47 @@ struct MorphSortResult {
 
 type WakeCallback = Arc<dyn Fn() + Send + Sync>;
 
+#[derive(Clone)]
+struct MorphSortReqKey {
+    generation: u64,
+    cap_max: Option<usize>,
+    morph_slots: Vec<MorphSortSlot>,
+    progress: f32,
+    view_dir: [f32; 3],
+    camera_pos: [f32; 3],
+}
+
+impl MorphSortReqKey {
+    fn from_req(req: &MorphSortRequest) -> Self {
+        Self {
+            generation: req.generation,
+            cap_max: req.cap_max,
+            morph_slots: req.morph_slots.clone(),
+            progress: req.progress,
+            view_dir: req.view_dir,
+            camera_pos: req.camera_pos,
+        }
+    }
+
+    fn matches(&self, req: &MorphSortRequest) -> bool {
+        let orbit_ref = (Vec3::from_array(req.camera_pos) - Vec3::from_array(self.camera_pos))
+            .length()
+            .max(1.0);
+        self.generation == req.generation
+            && self.cap_max == req.cap_max
+            && self.morph_slots == req.morph_slots
+            && (self.progress - req.progress).abs() <= 0.002
+            && !view_dir_changed(req.view_dir, self.view_dir)
+            && !camera_pos_changed(req.camera_pos, self.camera_pos, orbit_ref)
+    }
+}
+
 struct SharedMorphSortState {
     scene: Arc<MorphSceneCpu>,
     generation: u64,
     pending: Option<MorphSortRequest>,
     in_flight: bool,
-    in_flight_gen: Option<u64>,
+    in_flight_req: Option<MorphSortReqKey>,
     result: Option<MorphSortResult>,
     wake_callback: Option<WakeCallback>,
     shutdown: bool,
@@ -433,7 +468,7 @@ impl AsyncMorphSorter {
                 generation: 0,
                 pending: None,
                 in_flight: false,
-                in_flight_gen: None,
+                in_flight_req: None,
                 result: None,
                 wake_callback: None,
                 shutdown: false,
@@ -460,7 +495,7 @@ impl AsyncMorphSorter {
                         }
                         let req = guard.pending.take().expect("pending checked");
                         guard.in_flight = true;
-                        guard.in_flight_gen = Some(req.generation);
+                        guard.in_flight_req = Some(MorphSortReqKey::from_req(&req));
                         (req, Arc::clone(&guard.scene))
                     };
                     let key = (
@@ -492,7 +527,7 @@ impl AsyncMorphSorter {
                     let wake_cb = {
                         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                         guard.in_flight = false;
-                        guard.in_flight_gen = None;
+                        guard.in_flight_req = None;
                         if guard.generation == req.generation {
                             guard.result = Some(MorphSortResult {
                                 generation: req.generation,
@@ -540,6 +575,22 @@ impl AsyncMorphSorter {
         let (lock, cvar) = &*self.shared;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         if guard.generation != req.generation {
+            return;
+        }
+        if guard
+            .pending
+            .as_ref()
+            .is_some_and(|p| MorphSortReqKey::from_req(p).matches(&req))
+        {
+            return;
+        }
+        if guard.pending.is_none()
+            && guard.in_flight
+            && guard
+                .in_flight_req
+                .as_ref()
+                .is_some_and(|f| f.matches(&req))
+        {
             return;
         }
         guard.pending = Some(req);
@@ -629,14 +680,24 @@ fn pack_sh_bands_buf(
                 .copy_from_slice(bytes);
         }
         if copy_n < count {
-            let pad = vec![NEUTRAL_SH_WORD4; count - copy_n];
-            let pad_bytes: &[u8] = bytemuck::cast_slice(&pad);
             let pad_offset = band_byte_offset + (copy_n * std::mem::size_of::<[u32; 4]>()) as u64;
-            buffer
-                .slice(pad_offset..pad_offset + pad_bytes.len() as u64)
+            let pad_len = ((count - copy_n) * std::mem::size_of::<[u32; 4]>()) as u64;
+            let mut view = buffer
+                .slice(pad_offset..pad_offset + pad_len)
                 .get_mapped_range_mut()
-                .expect("mapped_at_creation SH pad range")
-                .copy_from_slice(pad_bytes);
+                .expect("mapped_at_creation SH pad range");
+            const PAD_CHUNK_WORDS: usize = 256;
+            let pad_chunk = [NEUTRAL_SH_WORD4; PAD_CHUNK_WORDS];
+            let pad_chunk_bytes: &[u8] = bytemuck::cast_slice(&pad_chunk);
+            let mut dst_off = 0usize;
+            let mut remaining = pad_len as usize;
+            while remaining > 0 {
+                let n = remaining.min(pad_chunk_bytes.len());
+                view.slice(dst_off..dst_off + n)
+                    .copy_from_slice(&pad_chunk_bytes[..n]);
+                dst_off += n;
+                remaining -= n;
+            }
         }
     }
     buffer.unmap();
@@ -2374,6 +2435,9 @@ mod tests {
 
     #[test]
     fn test_preview_budget_cap_helpers_and_async_sort_poll() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
         assert_eq!(PreviewBudgetCap::default(), PreviewBudgetCap::Balanced1M);
         assert_eq!(PreviewBudgetCap::Fast500k.max_splats(), Some(500_000));
         assert_eq!(PreviewBudgetCap::Balanced1M.max_splats(), Some(1_000_000));
@@ -2382,5 +2446,96 @@ mod tests {
         assert!(!PreviewBudgetCap::Balanced1M.label().is_empty());
         assert!(!PreviewBudgetCap::Full.label().is_empty());
         assert_eq!(SplatMorphFrameParams::default().bookend_intensity, 1.0);
+
+        let (device, queue) = create_headless_device().expect("headless wgpu device");
+        let spv = make_synthetic_spv1_with_sh1(
+            &[[-0.25, 0.0, 3.0], [0.25, 0.1, 4.5], [0.0, -0.2, 6.0]],
+            &[[0.5, 0.5, 0.5]; 3],
+            &[[1.0, 0.0, 0.0, 0.0]; 3],
+            &[[0.9, 0.2, 0.2], [0.2, 0.9, 0.2], [0.2, 0.2, 0.9]],
+            &[0.95, 0.95, 0.95],
+            &[[0.0; 9]; 3],
+            (64, 64, 60.0),
+        );
+        let pair = PairedSplatScenes::from_native_single(&spv, 1024).expect("native single pair");
+        let woke = Arc::new(AtomicBool::new(false));
+        let woke_cb = Arc::clone(&woke);
+
+        let mut morph = SplatMorphRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        morph.set_wake_callback(Some(Arc::new(move || {
+            woke_cb.store(true, Ordering::SeqCst);
+        })));
+        morph.upload_pair(&device, &queue, &pair);
+
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("async-sort-test-tex"),
+            size: wgpu::Extent3d {
+                width: 64,
+                height: 64,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let preset = PointCloudPreset::default();
+        let moved_pose = CameraPose {
+            position: [1.5, -0.5, 0.2],
+            target: [0.0, 0.0, 4.0],
+            fov_deg: 45.0,
+        };
+        let frame = SplatMorphFrameParams {
+            progress: 0.45,
+            time_s: 0.5,
+            loop_duration_s: 4.0,
+            endpoint_lock_override: None,
+            bookend_intensity: 1.0,
+        };
+
+        // First render schedules an async sort for the changed pose/progress.
+        morph
+            .render_to_color_view(
+                &device,
+                &queue,
+                &view,
+                (64, 64),
+                &moved_pose,
+                &preset,
+                &frame,
+            )
+            .expect("render triggers async sort");
+
+        // Duplicate identical request while in flight should not starve completion.
+        let req = MorphSortRequest {
+            generation: morph.scene_generation,
+            cap_max: morph.preview_cap.max_splats(),
+            morph_slots: extract_morph_slots(&preset),
+            progress: frame.progress,
+            view_dir: (Vec3::from_array(moved_pose.target) - Vec3::from_array(moved_pose.position))
+                .normalize_or(Vec3::Z)
+                .to_array(),
+            camera_pos: moved_pose.position,
+        };
+        morph.async_sorter.request_sort(req);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut applied = false;
+        while Instant::now() < deadline {
+            if morph.poll_async_sort(&queue) {
+                applied = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(applied, "async morph sort must complete and upload indices");
+        assert!(
+            woke.load(Ordering::SeqCst),
+            "wake callback must fire when async sort finishes"
+        );
+        assert_eq!(morph.visible_count, 3);
     }
 }

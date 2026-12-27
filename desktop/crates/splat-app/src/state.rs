@@ -10,10 +10,9 @@ use std::time::Instant;
 
 use splat_bridge::{BridgeJobOptions, BridgeStatus, ExtractPropsRequest, SamTextInstance};
 use splat_core::{
-    compute_coverage, is_no_subject, pair_spv1_scenes, saved_at_sort_key, AccentPreset,
+    compute_coverage, is_no_subject, pair_spv1_scene_ref, saved_at_sort_key, AccentPreset,
     DefocusSettings, GrayImage, LoadedAutosave, MaskSettings, NormalizedSpv1, PairedSplatScenes,
-    RgbImage, SplatMorphTarget, Spv1Scene, ThemeMode, UserConfig, CANONICAL_STAGE_DEPTH_M,
-    DEFAULT_PYTHON_BRIDGE_URL,
+    RgbImage, Spv1Scene, ThemeMode, UserConfig, CANONICAL_STAGE_DEPTH_M, DEFAULT_PYTHON_BRIDGE_URL,
 };
 use splat_render::{
     builtin_point_cloud_presets, CameraMode, CameraPose, CameraState, FreeCameraState,
@@ -290,15 +289,10 @@ impl PointCloudUiState {
             return Ok(());
         };
         let result = {
-            let scene_b = self
-                .slot_b
-                .scene
-                .as_deref()
-                .cloned()
-                .unwrap_or_else(|| scene_a.clone());
-            pair_spv1_scenes(
+            let scene_b = self.slot_b.scene.as_deref().unwrap_or(scene_a);
+            pair_spv1_scene_ref(
                 scene_a,
-                &SplatMorphTarget::Scene(scene_b),
+                scene_b,
                 self.preset.pairing,
                 self.preset.point_budget,
             )

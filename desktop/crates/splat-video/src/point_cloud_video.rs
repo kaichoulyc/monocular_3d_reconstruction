@@ -1,4 +1,4 @@
-//! Path 2 MoGe-3 point-cloud transition camera sampling, aspect sizing, and MP4 export.
+//! Path 2 3DGS transition camera sampling, aspect sizing, and MP4 export.
 
 use std::f32::consts::PI;
 use std::fs;
@@ -18,7 +18,7 @@ use crate::{
 const MAX_TRANSITION_ARC_DEG: f32 = 25.0;
 const ARC_PITCH_RATIO: f32 = 0.15;
 
-/// Output canvas aspect-ratio preset for Path 2 point-cloud MP4 exports.
+/// Output canvas aspect-ratio preset for Path 2 3DGS transition MP4 exports.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PointCloudAspectMode {
     #[default]
@@ -30,7 +30,7 @@ pub enum PointCloudAspectMode {
     Ratio1x1,
 }
 
-/// Export options for Path 2 point-cloud transition or single-cloud MP4 clips.
+/// Export options for Path 2 3DGS transition or single-scene MP4 clips.
 #[derive(Debug, Clone)]
 pub struct PointCloudExportOptions {
     pub duration_s: f32,
@@ -130,7 +130,7 @@ pub fn evaluate_transition_camera_pose(
     }
 }
 
-/// Render and encode a Path 2 point-cloud transition (or single-cloud clip) to H.264 `.mp4`.
+/// Render and encode a Path 2 3DGS transition (or single-scene clip) to H.264 `.mp4`.
 #[allow(clippy::too_many_arguments)]
 pub fn export_point_cloud_mp4(
     device: &wgpu::Device,
